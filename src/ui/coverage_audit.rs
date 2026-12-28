@@ -19,9 +19,10 @@
 //! Accepted gaps live in EXEMPTIONS below; every row carries a reason.
 //! `skip:<class>` rows encode the v72–v86 skip doctrines (dialog/window
 //! opens, view-state toggles, drag same-view repaint, helper-owned hovers,
-//! self-explaining popup labels, plumbing fns). `gap:<card>` rows are OPEN
-//! work seeded to the ts-018 surface-pass cards — the owning lane fixes the
-//! surface AND deletes the row in the same PR. An exemption matching
+//! self-explaining popup labels, plumbing fns). Every row today is a
+//! `skip:<class>` row (verified 2026-12-14: zero `gap:` rows). A `gap:<card>`
+//! row would be OPEN work seeded to a surface-pass card — the owning lane
+//! fixes the surface AND deletes the row in the same PR. An exemption matching
 //! nothing is STALE and fails the pin: the roster stays honest as surfaces
 //! land, and a NEW un-exempted gap (or a grown count) fails the pin too.
 //!
@@ -45,8 +46,10 @@
 //!   * `menu_button(` argument-closure contents are exempt by the
 //!     v76/v80/v86 doctrine (submenu items are the explanation).
 //!
-//! Known scope limits (deliberate, recorded on ts-027): Sliders/DragValue
-//! are not hover-bearing affordances in the v54..v86 standard; RadioButton
+//! Known scope limits (recorded on ts-027): Sliders/DragValue
+//! are not hover-bearing affordances in the v54..v86 standard — a scope
+//! choice, not proof they are covered: measured 2026-12-14, 6 of the 37
+//! production Slider/DragValue sites carry no hover (card t_338cccb7); RadioButton
 //! is outside the v86 family; echo seams scope to ui.rs (kit/presetbar are
 //! render helpers — hover-scanned, not command seams); `raw string` content
 //! is not parsed by the comment stripper (none exists in scanned regions —
@@ -913,13 +916,21 @@ struct Ex {
 }
 
 const EXEMPTIONS: &[Ex] = &[
-    // Audited off main @ 0d71dd6 (ts-027 landing pass, 2026-11-26). Doctrine
-    // classes follow v72/v76/v80/v86 skip rules; `gap:` rows are OPEN work
-    // seeded to ts-018 surface cards — the owning lane fixes the surface AND
-    // deletes the row in the same PR (the pin goes RED on a stale row).
+    // First audited off main @ 0d71dd6 (ts-027, 2026-11-26); rows have been
+    // added/retargeted per card since (each `why` names its card). Doctrine
+    // classes follow v72/v76/v80/v86 skip rules. A `gap:` row (none today)
+    // is OPEN work: the owning lane fixes the surface AND deletes the row in
+    // the same PR (the pin goes RED on a stale row).
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
+    Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tdocked_head\tapp.side_dirty = true;", n: 1, why: "skip:internal-flag — repaint/pending-save plumbing, not user-visible state" },
+    // v337 (card t_5c1e5f9c): the dock-geometry-history WRITE is
+    // pending-save plumbing (the disk write rides the side_dirty
+    // debounce); the calling layout command echoes its verdict and the
+    // restored geometry paints itself in the slot (v98 intent source —
+    // a painted compromise is never recorded).
+    Ex { kind: "fn", site: "ui.rs\tdock_hist_commit\tdock_hist_commit", n: 1, why: "skip:internal-flag — v337 dock-geometry-history write is pending-save plumbing (side_dirty debounce); the calling layout command echoes and the restored geometry paints itself in the slot" },
     Ex { kind: "blk", site: "ui.rs\tdrum_win_body\tself.drum_commit_note = None;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_path = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
     // v212: n 2->3 — the fourth scope radio adds one more arm that clears
@@ -930,15 +941,16 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(key);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, why: "skip:continuous-scroll — v254 (card t_2408681d) scrollbar drag sets a continuous view offset; the strips+viewport moving IS the feedback, and a per-frame status echo would spam (the v34 R6 / v184 wheel paths to the same offset never echo)" },
+    // v340 (t_7915a9b0): the grid's horizontal scrollbar drag — the same
+    // continuous-scroll class as the mixer bar above: the ruler+lane pan
+    // moving IS the feedback, and the wheel paths to the same offset
+    // never echo either.
+    Ex { kind: "blk", site: "ui.rs\tcentral_panels\tapp.hscroll = target;", n: 1, why: "skip:continuous-scroll — v340 (card t_7915a9b0) grid horizontal-scrollbar drag sets a continuous view offset; the ruler+lanes panning IS the feedback, and a per-frame status echo would spam (the wheel paths to the same offset never echo)" },
     // v271 (t_e1e33b3c): the lane-seam resize setter — the seam drag writes
     // the height per frame; the lane growing under the pointer IS the
     // feedback (v254 continuous-scroll class), the hover echo names the
     // affordance, and the release commit echoes the final number.
     Ex { kind: "fn", site: "ui.rs\tset_vel_lane_h\tset_vel_lane_h", n: 1, why: "skip:continuous-scroll — v271 (card t_e1e33b3c) seam-drag resize setter; the lane growing under the pointer IS the feedback (v254 class), hover echo names it, commit echoes the number" },
-    // v181 (TS-025 R2): the old track_body arm into the retired
-    // proj_confirm twin is GONE (gate migrated onto the standard seam);
-    // the new seam fn echoes every verdict itself (v181 pins).
     // v245: WaveCache accessor — cache invalidation plumbing, not a command.
     Ex { kind: "fn", site: "ui.rs\tremove_asset\tremove_asset", n: 1, why: "skip:internal-flag — waveform LRU cache invalidation (v245); the asset edit that calls it echoes in its own status line" },
     Ex { kind: "fn", site: "ui.rs\trequest_proj_load\trequest_proj_load", n: 1, why: "skip:dialog-prompt — opens the standard v170 seam whose verdicts all echo" },
@@ -951,24 +963,21 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(fp_disp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.rack_rename =", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = Some(apdisp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\troll_rmb_menu\troll.pat.bend_segs.remove(i);", n: 1, why: "skip:same-view — removal/clear repaints visibly; echo would repeat the widget (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\troll_rmb_menu\troll.pat.notes.remove(ix);", n: 1, why: "skip:same-view — removal/clear repaints visibly; echo would repeat the widget (v86 R3)" },
+    Ex { kind: "blk", site: "ui.rs\tsettings_panel\t{", n: 1, why: "skip:window-open — the Routing Graph button toggles a window through the ONE set_igraph_open seam (which status-echoes opened/closed, pinned by v301_igraph_open_close_seam_echoes); the window appearing is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.mcp_token_shown = !shown;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.project_dir = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sel_midi.insert(n.clone());", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter = q.to_string();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 2, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
+    Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsmap_body\tself.smap_sel = Some(i);", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_fx_row\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmaster_out_body\tself.fx_window = Some(FX_MASTER);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v272 card t_caf1b643: the master channel's FX · N entry — the strip FX chip's master twin)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.params_win = Some(GuiTarget::Synth(t));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tview_buttons\tapp.show_drums = !app.show_drums;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\ttop_bar\tapp.palette = Some((String::new(), 0));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\twindows_menu_body\tapp.palette = Some((String::new(), 0));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\ttop_bar\tapp.show_settings = !app.show_settings;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tview_buttons\tapp.show_export = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tview_buttons\tapp.show_master = !app.show_master;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\ttrack_head_menu\tapp.tpl_track = t;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tvalue_menu_items\tapp.value_dialog = Some((", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\twindow_slot_menu\tapp.dock_just_floated = Some(idx);", n: 1, why: "skip:window-chrome — float bookkeeping for window menus (v76 R3)" },
@@ -989,12 +998,12 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     Ex { kind: "fn", site: "ui.rs\tset_trk_pan\tset_trk_pan", n: 1, why: "skip:same-view — pan knob shows the value continuously (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_trk_vol\tset_trk_vol", n: 1, why: "skip:same-view — fader shows the value continuously; echo would flood (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_visible\tset_visible", n: 1, why: "skip:view-state — visibility toggle paints itself (v86 R3)" },
+    Ex { kind: "fn", site: "ui.rs\tstart_rack_asset_drag\tstart_rack_asset_drag", n: 1, why: "skip:internal-flag — tracks the active egui payload for asset-table edits; the grabbing cursor and drop target show the gesture before any project change" },
     Ex { kind: "fn", site: "ui.rs\tstart_transport_now\tstart_transport_now", n: 1, why: "skip:self-evident-toggle — PLAY indicator shows transport state" },
     Ex { kind: "fn", site: "ui.rs\tstop_previews\tstop_previews", n: 1, why: "skip:internal-cleanup — silent preview stop; no user action to echo" },
     Ex { kind: "fn", site: "ui.rs\tundock_to\tundock_to", n: 1, why: "skip:window-chrome — undock visibly floats the window (v76 R3)" },
     Ex { kind: "hov", site: "kit.rs\tconfirm\tui.checkbox(&mut ask.never_warn, label);", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tauto_inner\tui.selectable_value(&mut ed.len_bars, false, \"sec\");", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tauto_inner\tui.selectable_value(&mut ss, i, format!(\"{l} ({c}/beat)\"));", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tdrum_win_body\t.selectable_value(&mut self.drum.sub, *s, format!(\"{label} ({s}/beat)\"))", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tdrum_win_body\tegui::ComboBox::from_id_salt(\"drum_sub\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tdrum_win_body\tegui::ComboBox::from_id_salt(\"drum_track\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
@@ -1009,15 +1018,16 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     Ex { kind: "hov", site: "ui.rs\tload_opts_window\tui.checkbox(&mut sel.tempo, \"Tempo, meter and grid\");", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tport_list\tif ui.checkbox(&mut checked, short).clicked() {", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\track_body\tegui::Button::new(", n: 1, why: "skip:file-row-label — rack row label shows the file/folder name and count (v76 R2)" },
-    Ex { kind: "hov", site: "ui.rs\troll_inner\tegui::ComboBox::from_id_salt(\"roll_snap_cb\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\troll_inner\tegui::ComboBox::from_id_salt(\"roll_track_pick\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\troll_inner\tif ui.selectable_value(&mut self.snap_sub, n, s.1).changed() {", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tsample_edit_window\tegui::ComboBox::from_id_salt(format!(\"se-curve-{label}\"))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\track_body\tlet hr = rack_aligned_button(", n: 1, why: "skip:overlay-owned-hover — folder group paint button shares its rect with hg, which owns the tooltip and click/drag actions (v1099)" },
+    Ex { kind: "hov", site: "ui.rs\track_body\tlet prow = rack_aligned_button(", n: 1, why: "skip:file-row-label — existing saved-project row label names the project and clicking opens the load confirmation (v1099 layout only)" },
+    Ex { kind: "hov", site: "ui.rs\troll_body\tegui::ComboBox::from_id_salt(\"roll_track_pick\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tsnap_selector_body\tif ui.selectable_label(on, s.1).clicked() {", n: 1, why: "skip:popup-item — the item label is the option; the owner combo shows the selection (v393, v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_label(bound_now.as_deref() == Some(p.name.as_str()), txt)", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_label(bound_now.is_none(), \"(default) \\u{2014} text labels\")", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_value(&mut app.edo_root, k, crate::tune::std_name(k as i32))", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_value(&mut app.light_theme, false, \"dark\")", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_value(&mut app.light_theme, true, \"light\")", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tsettings_panel\tif ui.selectable_value(&mut app.ui_theme, id, label).changed() {", n: 1, why: "skip:popup-item — the item label IS the theme id (v86 R2); the owner combo shows the selection (THEME-2 card t_f90cff4d)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tegui::ComboBox::from_id_salt(\"bind_loop_sel\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tegui::ComboBox::from_id_salt(\"edo_pack_pick\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tegui::ComboBox::from_id_salt(\"edo_root_pick\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
@@ -1030,12 +1040,12 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tif ui.checkbox(&mut checked, n.as_str()).clicked() {", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tui.selectable_value(&mut app.bind_loop_sel, n, format!(\"{}\", n + 1));", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tui.selectable_value(&mut chosen, label.clone(), label);", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tsample_edit_window\taudition = sample_header_tools::audition_button(ui, self, ai, &key).clicked();", n: 1, why: "skip:helper-owned-hover — the shared sample_header_tools renderer owns the enabled tooltip and both disabled reasons; v1139 and v1168 drive both surfaces" },
     Ex { kind: "hov", site: "ui.rs\tsmap_body\tegui::ComboBox::from_id_salt((\"smapcombo\", t, i))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\trec_group_button\tlet g_btn = egui::Button::new(", n: 1, why: "skip:response-hover — hover + disabled-reason text chain on the .add(g_btn) response (v182_rec_group_empty_disabled pins the reason)" },
     Ex { kind: "hov", site: "ui.rs\tsynth_sliders_body\tegui::ComboBox::from_id_salt((\"sampler_asset_pick\", t))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\ttarget_search_box\tif !q2.is_empty() && ui.small_button(\"×\").clicked() {", n: 1, why: "skip:self-explaining-glyph — standard clear glyph, shown only when non-empty (v76 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\ttarget_search_inline\tif !q2.is_empty() && ui.small_button(\"×\").clicked() {", n: 1, why: "skip:self-explaining-glyph — standard clear glyph, shown only when non-empty (v76 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tvalue_binds_inner\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tvalue_binds_inner\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
 ];
 
 /// Split gaps vs the table: unmatched gap sites (NEW) + stale rows +
@@ -1249,7 +1259,7 @@ const ROSTER: [&str; 41] = [
     "track_head_menu",
     "track_color_submenu",
     "clip_props_strip",
-    "roll_inner",
+    "roll_body",
     "roll_rmb_menu",
     "drum_win_body",
     "smap_body",
@@ -1299,4 +1309,58 @@ fn v173_surface_roster_scan() {
         "ts-019 surface roster drifted (a surface vanished, duplicated, or left the scan region):\n{}",
         missing.join("\n")
     );
+}
+
+/// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
+/// `v173_hover_program_scan` skips them (module doc, known scope limits), so
+/// this sibling pin scans production sliders and DragValues in ui.rs and both
+/// shared sample renderers. Each constructor or kit call site must attach
+/// hover within 25 lines. No exemptions.
+#[test]
+fn v581_slider_dragvalue_hover_scan() {
+    let raw = include_str!("../ui.rs");
+    let prod = match raw.find("\nmod tests") {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    let mut gaps: Vec<String> = Vec::new();
+    for (file, src, floor) in [
+        // Shared pitch/bend, envelope, trim and stretch renderers now own these sites.
+        ("ui.rs", prod, 37 - 3 - 4 - 2 - 1),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 4),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+    ] {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut sites = 0usize;
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim_start().starts_with("//") {
+                continue;
+            }
+            if !(l.contains("Slider::new(") || l.contains("DragValue::new(") || l.contains("kit::filled_slider(")) {
+                continue;
+            }
+            sites += 1;
+            let win = lines[i..(i + 25).min(lines.len())].join("\n");
+            if !(win.contains("on_hover_text") || win.contains("on_hover(")) {
+                gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
+            }
+        }
+        assert!(sites >= floor, "{file}: slider scan found only {sites} sites — broken scan");
+    }
+    assert!(
+        gaps.is_empty(),
+        "Slider/DragValue without hover text (v581: add on_hover_text naming what it does + range/gesture):\n{}",
+        gaps.join("\n")
+    );
+    // the six v581 sites carry their distinctive hover needles.
+    for needle in [
+        "node position in beats",
+        "node position in seconds",
+        "interface scale 0.7",
+        "number of tracks (1",
+        "divisions per octave (1",
+        "drag to set \\u{b7} range",
+    ] {
+        assert!(raw.contains(needle), "v581 hover needle missing: {needle}");
+    }
 }

@@ -20,6 +20,9 @@
  */
 #include <stdint.h>
 #include <string.h>
+#include "v1650_midi_observer.h"
+
+static MidiObserver midi_obs;
 
 #if defined(_WIN32)
 #define W6EXPORT __declspec(dllexport)
@@ -109,6 +112,30 @@ static void w6_copy64(char *dst, const char *src) {
 #define W6OP_ProbeNoteOns 9007 /* count of 0x9x messages seen          */
 #define W6OP_ProbeMaxBatch 9008 /* largest single-call num_events seen   */
 
+/* v520 (card t_d2de8ad2): host-transport observer. process() asks the host
+ * for audioMasterGetTime (crate host OpCode::GetTime = 7 == the SDK value)
+ * every block and records what came back: tempo, time signature, playing
+ * flag, ppq position. Read back through private opcodes 9009..9015. A
+ * host that answers null (pre-v520 StubHost) leaves tempo 0 and bumps
+ * the null counter — the pin's negative control. */
+#define W6OP_ProbeTempoMilli 9009 /* last tempo * 1000 (0 = never)       */
+#define W6OP_ProbeSigNum 9010
+#define W6OP_ProbeSigDen 9011
+#define W6OP_ProbePlaying 9012    /* 1 if kVstTransportPlaying           */
+#define W6OP_ProbePpqMilli 9013   /* last ppq_pos * 1000                 */
+#define W6OP_ProbeNullTime 9014   /* getTime calls answered null         */
+#define W6OP_ProbeBlocks 9015     /* process() calls                     */
+typedef intptr_t (*W6HostCb)(void *e, int32_t op, int32_t idx, intptr_t v,
+                             void *p, float opt);
+typedef struct {
+    double sample_pos, sample_rate, nanoseconds, ppq_pos, tempo, bar_start,
+        cycle_start, cycle_end;
+    int32_t num, den, smpte_offset, smpte_rate, to_next_clock, flags;
+} w6_time_info;
+static W6HostCb g_host_cb = 0;
+static long g_tempo_milli = 0, g_sig_num = 0, g_sig_den = 0, g_playing = 0,
+            g_ppq_milli = 0, g_null_time = 0, g_blocks = 0;
+
 static int g_rpn_sel_msb = -1; /* last CC101 value            */
 static int g_rpn_active = 0;   /* slot 0/0 currently selected */
 static int g_rpn_writes = 0;
@@ -180,8 +207,10 @@ static void w6_process_events(void *ptr) {
     for (int i = 0; i < n; i++) {
         w6_midi_event *m = (w6_midi_event *)ev->events[i];
         /* EventType::Midi = 1 (vendored api enum). */
-        if (m && m->type == 1)
+        if (m && m->type == 1) {
             w6_note_midi(m->midi);
+            observe_midi(&midi_obs, m->midi[0], m->midi[1], m->midi[2], m->delta_frames);
+        }
     }
 }
 
@@ -191,6 +220,7 @@ static long w6_dispatch(W6AEffect *e, int opcode, int index, long value,
     (void)index;
     (void)value;
     (void)opt;
+    if (opcode >= 9016 && opcode < 9016 + OBS_LEN) return midi_obs.count[opcode - 9016];
     switch (opcode) {
     case W6OP_GetCategory:
         return 1; /* plugin::Category::Effect */
@@ -235,6 +265,20 @@ static long w6_dispatch(W6AEffect *e, int opcode, int index, long value,
         return g_note_ons;
     case W6OP_ProbeMaxBatch:
         return g_max_batch;
+    case W6OP_ProbeTempoMilli:
+        return g_tempo_milli;
+    case W6OP_ProbeSigNum:
+        return g_sig_num;
+    case W6OP_ProbeSigDen:
+        return g_sig_den;
+    case W6OP_ProbePlaying:
+        return g_playing;
+    case W6OP_ProbePpqMilli:
+        return g_ppq_milli;
+    case W6OP_ProbeNullTime:
+        return g_null_time;
+    case W6OP_ProbeBlocks:
+        return g_blocks;
     default:
         return 0;
     }
@@ -242,10 +286,25 @@ static long w6_dispatch(W6AEffect *e, int opcode, int index, long value,
 
 static void w6_process(W6AEffect *e, float *const *i, float *const *o,
                        int f) {
-    (void)e;
     (void)i;
     (void)o;
     (void)f;
+    observe_midi_block_end(&midi_obs);
+    g_blocks++;
+    if (g_host_cb) {
+        /* kVstTempoValid | kVstPpqPosValid | kVstTimeSigValid | kVstBarsValid */
+        w6_time_info *ti = (w6_time_info *)g_host_cb(
+            e, 7, 0, (1 << 10) | (1 << 9) | (1 << 13) | (1 << 11), 0, 0.0f);
+        if (!ti) {
+            g_null_time++;
+        } else {
+            g_tempo_milli = (long)(ti->tempo * 1000.0 + 0.5);
+            g_sig_num = ti->num;
+            g_sig_den = ti->den;
+            g_playing = (ti->flags & 2) ? 1 : 0;
+            g_ppq_milli = (long)(ti->ppq_pos * 1000.0 + 0.5);
+        }
+    }
 }
 static void w6_process64(W6AEffect *e, double *const *i, double *const *o,
                          int f) {
@@ -268,8 +327,11 @@ static float w6_getparam(W6AEffect *e, int i) {
 static W6AEffect g_fx;
 
 W6EXPORT void *VSTPluginMain(void *host_callback) {
-    (void)host_callback;
+    g_host_cb = (W6HostCb)host_callback;
+    g_tempo_milli = g_sig_num = g_sig_den = g_playing = g_ppq_milli = 0;
+    g_null_time = g_blocks = 0;
     memset(&g_fx, 0, sizeof g_fx);
+    memset(&midi_obs, 0, sizeof midi_obs);
     /* v60: every VSTPluginMain call hands the host a FRESH plugin state,
      * like a real effect allocating a new AEffect — the program counter
      * must not carry from a previous instance of the same file (the

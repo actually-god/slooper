@@ -35,6 +35,44 @@ pub struct Note {
     pub bend: Option<u32>,
 }
 
+/// v308: what [`Pattern::resolve_same_pitch_overlaps`] changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlapFix {
+    /// Earlier notes shortened to end where a later same-pitch note starts.
+    pub trimmed: usize,
+    /// Notes dropped because a newer one sits on the same (ch, pitch, start).
+    pub removed: usize,
+    /// Distinct pitches touched (ascending) — names the echo.
+    pub pitches: Vec<u8>,
+    /// Old index -> new index (`None` = removed); empty unless `removed > 0`.
+    pub remap: Vec<Option<usize>>,
+}
+
+impl OverlapFix {
+    pub fn any(&self) -> bool {
+        self.trimmed + self.removed > 0
+    }
+
+    /// Status-echo clause, e.g. `trimmed 1 overlapping C3 note` /
+    /// `trimmed 2 overlapping notes (C3, E3)`; empty when nothing changed.
+    pub fn echo(&self) -> String {
+        if !self.any() {
+            return String::new();
+        }
+        let names: Vec<String> = self.pitches.iter().map(|p| crate::midi::note_name(*p)).collect();
+        let (verb, k) = match (self.trimmed, self.removed) {
+            (t, 0) => ("trimmed", t),
+            (0, r) => ("replaced", r),
+            (t, r) => ("trimmed/replaced", t + r),
+        };
+        if names.len() == 1 {
+            format!("{verb} {k} overlapping {} note{}", names[0], if k == 1 { "" } else { "s" })
+        } else {
+            format!("{verb} {k} overlapping notes ({})", names.join(", "))
+        }
+    }
+}
+
 /// A timed controller change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cc {
@@ -137,11 +175,12 @@ pub struct NoteBend {
 
 /// One control point of a per-note pitch curve: note-fraction `t`,
 /// pitch offset `cents`, and the OPTIONAL curvature `c` of the segment
-/// arriving here (−1..=1, same family as [`crate::automation::Node::c`]).
+/// arriving here (±[`NB_MAX_C`], same family as [`crate::automation::Node::c`]
+/// up to ±1 and steeper beyond it).
 /// `None` = "unshaped": while EVERY point is unshaped the curve evaluates
 /// with the exact v105 PCHIP (bit-identical); once ANY point carries a c
 /// the curve evaluates as per-segment warp interpolation
-/// (`automation::warp(c, s)` between the endpoint values — monotone,
+/// (`automation::warp_wide(c, s)` between the endpoint values — monotone,
 /// never overshooting, and c = 0 reproduces the straight lerp).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NBPt {
@@ -167,18 +206,17 @@ impl From<(f32, f32)> for NBPt {
     }
 }
 
-/// Point cap the engine enforces on top of the UI's (RDP simplification
-/// is pb-3's; the engine still refuses to evaluate runaway tables).
+/// Point cap the engine enforces on top of the UI's (the freehand-stroke
+/// RDP simplification lives in `ui::rdp_simplify`; the engine still
+/// refuses to evaluate runaway tables).
 pub const NB_MAX_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
-
-/// Cents → playback frequency multiplier. Composes MULTIPLICATIVELY
-/// after the note's base frequency and any detune (B_T13 lesson: bends
-/// must compose with detune, never replace it).
-pub fn cents_to_freq_mult(cents: f32) -> f32 {
-    (cents * (1.0 / 1200.0)).exp2()
-}
+/// Two points closer than this in `t` could be stored at the same time: the
+/// file keeps 1/1000 steps. The rest is room for f32 rounding.
+const NB_MIN_DT: f32 = 1.001e-3;
+/// Widest curvature of a note-curve segment (±2 = near-instant).
+pub const NB_MAX_C: f32 = 2.0;
 
 impl NoteBend {
     /// Sanitize + wrap a control-point list (what the UI/API hands in).
@@ -200,7 +238,7 @@ impl NoteBend {
         for p in self.pts.iter_mut() {
             p.t = p.t.clamp(0.0, 1.0);
             p.cents = p.cents.clamp(-NB_MAX_CENTS, NB_MAX_CENTS);
-            p.c = p.c.map(|c| c.clamp(-1.0, 1.0));
+            p.c = p.c.map(|c| c.clamp(-NB_MAX_C, NB_MAX_C));
         }
         self.pts
             .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -215,7 +253,7 @@ impl NoteBend {
     /// `c = None` — the whole v105/v168 corpus): exact PCHIP, hold-first /
     /// hold-last outside the point span, empty = 0 = no bend. Shaped
     /// curves: per-segment warp interpolation between the endpoint values
-    /// (`automation::warp(c, s)` on the segment ARRIVING at each point;
+    /// (`automation::warp_wide(c, s)` on the segment ARRIVING at each point;
     /// unshaped segments use the straight lerp). Both are monotone and
     /// never overshoot the control values.
     pub fn cents_at(&self, t: f32) -> f32 {
@@ -239,7 +277,7 @@ impl NoteBend {
                     let h = p[k + 1].t - p[k].t;
                     let s = ((t - p[k].t) / h).clamp(0.0, 1.0);
                     let sp = match p[k + 1].c {
-                        Some(c) => crate::automation::warp(c, s),
+                        Some(c) => crate::automation::warp_wide(c, s),
                         None => s,
                     };
                     (p[k].cents + (p[k + 1].cents - p[k].cents) * sp)
@@ -313,6 +351,122 @@ impl NoteBend {
         !self.pts.is_empty()
     }
 
+    /// Add one point ON the curve at `t`, at the pitch the curve has there,
+    /// and return its index. The caller checks [`NB_MAX_PTS`] first. Existing
+    /// points keep their time and pitch. The shape between them is nearly
+    /// kept: a shaped segment splits into one exact half and one re-fitted
+    /// half ([`part_curvature`]); a smooth curve gets new tangents.
+    pub fn add_on_curve(&mut self, t: f32) -> usize {
+        debug_assert!(self.pts.len() < NB_MAX_PTS);
+        self.insert_on_curve(t)
+    }
+
+    fn insert_on_curve(&mut self, t: f32) -> usize {
+        let at = self.pts.partition_point(|p| p.t < t);
+        let mut new = NBPt::plain(t, self.cents_at(t));
+        if at > 0 && at < self.pts.len() {
+            if let Some(c) = self.pts[at].c {
+                let s = (t - self.pts[at - 1].t) / (self.pts[at].t - self.pts[at - 1].t);
+                new.c = Some(c);
+                if c > 0.0 {
+                    new.c = Some(part_curvature(c, 0.0, s));
+                } else if c < 0.0 {
+                    self.pts[at].c = Some(part_curvature(c, s, 1.0));
+                }
+            }
+        }
+        self.pts.insert(at, new);
+        at
+    }
+
+    /// Cut the curve at `t` (inside 0..1) for a note cut in two there. Each
+    /// half is its own part of the curve, stretched to 0..=1. A straight part
+    /// is exact; a curved one gets extra points where it would be more than
+    /// 4 cents off, as far as [`NB_MAX_PTS`] allows.
+    pub fn split_at(&self, t: f32) -> [NoteBend; 2] {
+        let mut all = self.clone();
+        let cut = all.insert_on_curve(t);
+        let end = all.pts.len() - 1;
+        let mut left = all.pts[..=cut].to_vec();
+        for p in &mut left {
+            p.t /= t;
+        }
+        let mut right = all.pts[cut..].to_vec();
+        for p in &mut right {
+            p.t = (p.t - t) / (1.0 - t);
+        }
+        // Outside its points the curve holds, so a cut there adds no point.
+        // Neither does a cut the file could not tell from the point next to
+        // it: that point moves onto the cut.
+        if cut > 0 && cut == end {
+            left.pop();
+        } else if cut > 0 && 1.0 - left[cut - 1].t < NB_MIN_DT {
+            left.pop();
+            left[cut - 1].t = 1.0;
+        }
+        if cut == 0 && end > 0 {
+            right.remove(0);
+        } else if cut < end && right[1].t < NB_MIN_DT {
+            right.remove(0);
+            right[0].t = 0.0;
+        }
+        right[0].c = None;
+        let half = |pts: Vec<NBPt>, want: &dyn Fn(f32) -> f32| {
+            let mut nb = NoteBend { pts };
+            if nb.pts.len() == 1 {
+                // The roll draws and edits curves of two points or more.
+                let cents = nb.pts[0].cents;
+                nb.pts = vec![NBPt::plain(0.0, cents), NBPt::plain(1.0, cents)];
+            }
+            nb.keep_straight(self);
+            nb.refine(want);
+            nb
+        };
+        [half(left, &|u| self.cents_at(u * t)), half(right, &|u| self.cents_at(t + u * (1.0 - t)))]
+    }
+
+    /// The same curve on a note that got longer: `k` = old length / new
+    /// length. It keeps its timing, then holds its last value. Points closer
+    /// than the file can store give way to the later one.
+    pub fn squeezed(&self, k: f32) -> NoteBend {
+        let mut pts: Vec<NBPt> = Vec::with_capacity(self.pts.len());
+        for p in &self.pts {
+            let mut p = NBPt { t: p.t * k, ..*p };
+            if pts.len() > 1 && p.t - pts[pts.len() - 1].t < NB_MIN_DT {
+                pts.pop();
+            }
+            if let Some(q) = pts.last() {
+                p.t = p.t.max(q.t + NB_MIN_DT);
+            }
+            pts.push(p);
+        }
+        let mut nb = NoteBend { pts };
+        nb.keep_straight(self);
+        nb
+    }
+
+    /// One shaped point makes every other segment straight instead of smooth.
+    /// Keep it so in a part of `whole` that lost its shaped points.
+    fn keep_straight(&mut self, whole: &NoteBend) {
+        if whole.shaped() && !self.shaped() && self.pts.len() > 2 {
+            self.pts[1].c = Some(0.0);
+        }
+    }
+
+    /// Add points until the curve is within 4 cents of `want`.
+    fn refine(&mut self, want: &dyn Fn(f32) -> f32) {
+        while self.pts.len() < NB_MAX_PTS {
+            let worst = (1..200)
+                .map(|i| i as f32 / 200.0)
+                .filter(|t| self.pts.iter().all(|p| (p.t - t).abs() > NB_MIN_DT))
+                .map(|t| (t, (self.cents_at(t) - want(t)).abs()))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((t, _)) = worst.filter(|w| w.1 > 4.0) else { return };
+            let i = self.insert_on_curve(t);
+            self.pts[i].cents = want(t);
+        }
+    }
+
     /// v167 (pbc-1, card t_879a77ef): exact |cents| bound of the curve.
     /// PCHIP is monotone and never overshoots its control values, so the
     /// bound is simply the largest |point| — the engine uses it to size the
@@ -320,6 +474,33 @@ impl NoteBend {
     pub fn max_cents_abs(&self) -> f32 {
         self.pts.iter().fold(0.0f32, |a, p| a.max(p.cents.abs()))
     }
+}
+
+/// Curvature that makes a whole segment follow the part `a..b` of a segment
+/// curved by `c`. Matched where that part is halfway through its change, and
+/// evaluated through [`NoteBend::cents_at`] so it uses the playback law.
+/// Rounded to the 1/1000 step the file stores.
+fn part_curvature(c: f32, a: f32, b: f32) -> f32 {
+    let law = |c: f32, s: f32| {
+        NoteBend { pts: vec![NBPt::plain(0.0, 0.0), NBPt::shaped(1.0, 1.0, c)] }.cents_at(s)
+    };
+    // The value in lo..hi where `below` stops holding.
+    let bisect = |mut lo: f32, mut hi: f32, below: &dyn Fn(f32) -> bool| {
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if below(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let half = 0.5 * (law(c, a) + law(c, b));
+    let u = (bisect(a, b, &|s| law(c, s) < half) - a) / (b - a);
+    // A part is never more curved than the whole, so scale `c` by 0..1.
+    let k = bisect(0.0, 1.0, &|m| (law(m * c, u) < 0.5) == (c > 0.0));
+    (k * c * 1000.0).round() / 1000.0
 }
 
 /// A timed polyphonic aftertouch (0xA) message, v42/MPE: pressure for ONE
@@ -355,9 +536,12 @@ pub struct Pattern {
     /// gaps); owned glides live on their note as [`Pattern::note_bends`].
     pub bend_segs: Vec<BendSeg>,
     /// v101 (pb-2): in-roll per-note pitch curves (spec § 5). Table is
-    /// INDEXED BY `Note::bend`; entries unowned after a note removal are
-    /// harmless (bake iterates notes) and compact away at save/load
-    /// (see [`Pattern::compact_note_bends`]).
+    /// INDEXED BY `Note::bend`; an entry left unowned by a note removal
+    /// never sounds or exports (bake/export/save all iterate NOTES, pin
+    /// `v449_unowned_note_bend_entry_is_inert_and_compacts`). The roll's
+    /// delete sites compact immediately ([`Pattern::compact_note_bends`]);
+    /// the toolbar CLEAR does not, so the residue lingers in RAM only
+    /// until the next delete/overlap-fix/save-load.
     pub note_bends: Vec<NoteBend>,
 }
 
@@ -651,7 +835,10 @@ impl Pattern {
             let te = nb.pts[nb.pts.len() - 1].t;
             let t0 = (ns as f32 + ts * len).round() as u32;
             let t1 = ((ns as f32 + te * len).round() as u32).max(t0 + 1);
-            let steps = ((t1 - t0) / 8).max(1);
+            // Past |c| = 1 a segment can change within a few ticks: bake
+            // those curves on every tick so the lane keeps the shape.
+            let steep = nb.pts.iter().any(|p| p.c.is_some_and(|c| c.abs() > 1.0));
+            let steps = ((t1 - t0) / if steep { 1 } else { 8 }).max(1);
             for i in 0..=steps {
                 let s = i as f32 / steps as f32;
                 let at = t0 + ((t1 - t0) as f64 * s as f64).round() as u32;
@@ -660,6 +847,11 @@ impl Pattern {
                 put(&mut lane, at, ns, st_to_bend(nb.cents_at(tn) * 0.01));
             }
             let r_end = ns + nl.max(1);
+            // A steep rush into the note end arrives inside the last tick,
+            // and the hand-back below takes the end tick itself.
+            if te >= 1.0 && nb.pts.last().and_then(|p| p.c).is_some_and(|c| c < -1.0) {
+                put(&mut lane, r_end - 1, ns, st_to_bend(nb.cents_at(1.0) * 0.01));
+            }
             if nb.cents_at(1.0) != 0.0 && !owned.iter().any(|&(s, e)| s < r_end && r_end < e)
             {
                 put(&mut lane, r_end, ns, st_to_bend(0.0));
@@ -725,11 +917,49 @@ impl Pattern {
     pub fn quantize_grid(&mut self, step_ticks: u32, snap: bool) {
         let step = step_ticks.max(1);
         if snap {
-            for n in &mut self.notes {
-                n.start = n.start.div_euclid(step) * step;
-                n.len = (n.len.div_euclid(step).max(1)) * step;
-            }
+            // v303: NEAREST grid line (ties up), like the audio
+            // quantizer's `.round()` — the old `div_euclid` floored, so a
+            // note played late was pulled a whole step EARLY. Lengths snap
+            // to the nearest multiple, never below one step. u64 math: no
+            // overflow for any u32 tick.
+            let nearest = |x: u32| -> u32 {
+                ((2 * x as u64 + step as u64) / (2 * step as u64) * step as u64) as u32
+            };
+            self.snap_grid_notes(step, nearest);
         }
+        self.round_grid_length();
+    }
+
+    /// Snap to rounded fractional grid lines, rather than multiples of a
+    /// rounded step. Choose by distance to the stored ticks, ties later.
+    pub(crate) fn quantize_fractional_grid(&mut self, step: f64) {
+        use crate::quantize::grid_line;
+
+        debug_assert!(step.is_finite() && step >= 1.0);
+        if step.fract() == 0.0 {
+            self.quantize_grid(step as u32, true);
+            return;
+        }
+        let nearest = |x: u32| {
+            let k = (f64::from(x) / step).floor() as i64;
+            let x = i64::from(x);
+            let lo = grid_line(k, step);
+            let hi = grid_line(k + 1, step);
+            let line = if x - lo < hi - x { lo } else { hi };
+            line.min(i64::from(u32::MAX)) as u32
+        };
+        self.snap_grid_notes(grid_line(1, step) as u32, nearest);
+        self.round_grid_length();
+    }
+
+    fn snap_grid_notes(&mut self, min_len: u32, nearest: impl Fn(u32) -> u32) {
+        for n in &mut self.notes {
+            n.start = nearest(n.start);
+            n.len = nearest(n.len).max(min_len);
+        }
+    }
+
+    fn round_grid_length(&mut self) {
         let end = self
             .notes
             .iter()
@@ -748,6 +978,93 @@ impl Pattern {
         self.notes.sort_by_key(|n| (n.start, n.note));
         self.ccs.sort_by_key(|c| c.at);
         self.press.sort_by_key(|p| p.at);
+    }
+
+    /// v308 (card t_a953b980): the ONE same-pitch overlap rule. A `.mid`
+    /// round trip cannot hold two overlapping notes of the same (channel,
+    /// pitch) — `load_mid` ends a held voice at the next note-on of that
+    /// pitch — so RAM must never hold them either, or the song that was
+    /// edited plays differently from the song that reloads. Rule (the
+    /// exact image of `load_mid`): the note that starts LATER wins; the
+    /// earlier one is trimmed to end where the later begins; two notes on
+    /// the SAME start collapse to the newest (highest index). Note ORDER
+    /// is preserved (selection indices stay valid); `remap` (old index ->
+    /// new index, `None` = removed) is filled only when a note was removed.
+    /// Idempotent; a pattern without overlaps is returned untouched.
+    pub fn resolve_same_pitch_overlaps(&mut self) -> OverlapFix {
+        self.resolve_same_pitch_overlaps_pref(&[])
+    }
+
+    /// Same rule; on an equal-start tie the notes listed in `newest`
+    /// (indices into `notes` — the just-pasted / just-dragged ones) beat the
+    /// resident note instead of the plain highest-index order.
+    pub fn resolve_same_pitch_overlaps_pref(&mut self, newest: &[usize]) -> OverlapFix {
+        let mut fix = OverlapFix::default();
+        let n = self.notes.len();
+        if n < 2 {
+            return fix;
+        }
+        // Group indices by (ch, pitch), ordered by (start, index).
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (self.notes[i].ch, self.notes[i].note, self.notes[i].start, newest.contains(&i), i));
+        let mut drop = vec![false; n];
+        let mut pitches: Vec<u8> = Vec::new();
+        let mut g = 0;
+        while g < n {
+            let key = (self.notes[order[g]].ch, self.notes[order[g]].note);
+            let mut e = g;
+            while e < n && (self.notes[order[e]].ch, self.notes[order[e]].note) == key {
+                e += 1;
+            }
+            // Equal-start twins: keep the newest (last in order).
+            let grp = &order[g..e];
+            let mut live: Vec<usize> = Vec::with_capacity(grp.len());
+            for (k, &i) in grp.iter().enumerate() {
+                let twin = grp.get(k + 1).is_some_and(|&j| self.notes[j].start == self.notes[i].start);
+                if twin {
+                    drop[i] = true;
+                    fix.removed += 1;
+                    if !pitches.contains(&key.1) {
+                        pitches.push(key.1);
+                    }
+                } else {
+                    live.push(i);
+                }
+            }
+            for w in live.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (sa, ea, sb) = (self.notes[a].start, self.notes[a].start.saturating_add(self.notes[a].len.max(1)), self.notes[b].start);
+                if ea > sb {
+                    self.notes[a].len = sb - sa;
+                    fix.trimmed += 1;
+                    if !pitches.contains(&key.1) {
+                        pitches.push(key.1);
+                    }
+                }
+            }
+            g = e;
+        }
+        if fix.removed > 0 {
+            let mut remap = vec![None; n];
+            let mut next = 0usize;
+            for (i, d) in drop.iter().enumerate() {
+                if !*d {
+                    remap[i] = Some(next);
+                    next += 1;
+                }
+            }
+            let mut i = 0;
+            self.notes.retain(|_| {
+                let keep = !drop[i];
+                i += 1;
+                keep
+            });
+            fix.remap = remap;
+            self.compact_note_bends();
+        }
+        pitches.sort_unstable();
+        fix.pitches = pitches;
+        fix
     }
 
     // ------------------------------------------------------------------
@@ -841,7 +1158,7 @@ impl Pattern {
         // OWN text record so readers before v264 ignore it wholesale
         // (their curves load unshaped, exactly the pre-v264 audio). One
         // entry per shaped point: <ch>:<pitch>:<start>:<pt-i>,<c>x1000
-        // — c in 1/1000 of the ±1 curvature range.
+        // — c in 1/1000 curvature units, ±NB_MAX_C.
         {
             let mut s = String::new();
             for n in &self.notes {
@@ -1266,7 +1583,7 @@ impl Pattern {
                 if lch == ch && lpitch == pitch && lstart == start {
                     if let Some(nb) = pat.note_bends.get_mut(lidx as usize) {
                         if let Some(p) = nb.pts.get_mut(pi) {
-                            p.c = Some(c.clamp(-1.0, 1.0));
+                            p.c = Some(c.clamp(-NB_MAX_C, NB_MAX_C));
                         }
                     }
                 }
@@ -1438,6 +1755,59 @@ mod tests {
         assert_eq!(n.start % (PPQ as u32 / 4), 0);
         assert_eq!(n.len % (PPQ as u32 / 4), 0);
         assert_eq!(p.len_ticks % (4 * PPQ as u32), 0);
+    }
+
+    /// v303: quantize snaps to the NEAREST line (ties up), lengths to the
+    /// nearest multiple (>= one step) — values on BOTH sides of the midpoint.
+    #[test]
+    fn v303_quantize_grid_snaps_to_nearest_not_floor() {
+        let step = PPQ as u32 / 4; // 16th grid
+        assert_eq!(step, 120);
+        // (start, len) -> (start', len')
+        let cases = [
+            (110, 100, 120, 120),
+            (59, 70, 0, 120),
+            (61, 70, 120, 120),
+            (60, 179, 120, 120), // tie start rounds UP; len 179 < 180 -> 1 step
+            (180, 180, 240, 240), // tie len rounds up too
+            (959, 959, 960, 960),
+            (0, 0, 0, 120), // zero length never below one step
+        ];
+        let mut p = Pattern::new(120);
+        for &(s, l, _, _) in &cases {
+            p.notes.push(Note { ch: 0, note: 60, vel: 90, press: 0, start: s, len: l, bend: None });
+        }
+        p.quantize_grid(step, true);
+        for (n, &(s, l, es, el)) in p.notes.iter().zip(cases.iter()) {
+            assert_eq!((n.start, n.len), (es, el), "start {s} len {l}");
+        }
+        // bar round-up unchanged: furthest end 1920 = exactly one 4/4 bar
+        // at 480 PPQ is NOT assumed here — derive from the snapped notes.
+        let end = p.notes.iter().map(|n| n.start + n.len).max().unwrap();
+        let bar = 4 * PPQ as u32;
+        assert_eq!(p.len_ticks, end.div_ceil(bar).max(1) * bar);
+        // snap=false leaves notes alone
+        let mut q = Pattern::new(120);
+        q.notes.push(Note { ch: 0, note: 60, vel: 90, press: 0, start: 110, len: 100, bend: None });
+        q.quantize_grid(step, false);
+        assert_eq!((q.notes[0].start, q.notes[0].len), (110, 100));
+    }
+
+    #[test]
+    fn v994_fractional_grid_preserves_pattern_bar_roundup() {
+        let mut pat = Pattern::new(120);
+        pat.notes.push(Note {
+            ch: 0, note: 60, vel: 100, press: 0, start: 1645, len: 275, bend: None,
+        });
+        // The snapped tail is exactly one bar; rounding uses the snapped notes.
+        pat.quantize_fractional_grid(crate::quantize::denom_step_f(PPQ.into(), 7));
+        assert_eq!((pat.notes[0].start, pat.notes[0].len), (1646, 274));
+        assert_eq!(pat.len_ticks, 1920);
+
+        pat.notes[0].len = 548;
+        pat.quantize_fractional_grid(crate::quantize::denom_step_f(PPQ.into(), 7));
+        assert_eq!(pat.notes[0].len, 549);
+        assert_eq!(pat.len_ticks, 3840);
     }
 
     #[test]
@@ -1696,11 +2066,6 @@ mod tests {
         }
         assert_eq!(c.cents_at(-0.5), 0.0, "hold first");
         assert_eq!(c.cents_at(3.0), 1200.0, "hold last — 808 slides stay put");
-        // The engine's freq mult composes multiplicatively (B_T13).
-        assert!((cents_to_freq_mult(1200.0) - 2.0).abs() < 1e-6);
-        assert!((cents_to_freq_mult(-1200.0) - 0.5).abs() < 1e-6);
-        assert!((cents_to_freq_mult(0.0) - 1.0).abs() < 1e-9);
-        assert!((cents_to_freq_mult(100.0) - 2f32.powf(1.0 / 12.0)).abs() < 1e-5);
     }
 
     #[test]
@@ -2446,7 +2811,107 @@ mod tests {
             pts: vec![NBPt::shaped(0.0, 0.0, 0.0), NBPt::shaped(1.0, 500.0, 5.0)],
         };
         wild.sanitize();
-        assert_eq!(wild.pts[1].c, Some(1.0), "c clamped to +-1");
+        assert_eq!(wild.pts[1].c, Some(2.0), "c clamped to +-NB_MAX_C");
+    }
+
+    /// v1690 (card t_3da04092): a point added on the curve sits on it, leaves
+    /// the other points alone and keeps the shape on both sides of it.
+    #[test]
+    fn v1690_split_keeps_the_shape() {
+        let max_diff = |a: &NoteBend, b: &NoteBend| {
+            (0..=1000)
+                .map(|i| i as f32 / 1000.0)
+                .map(|t| (a.cents_at(t) - b.cents_at(t)).abs())
+                .fold(0.0f32, f32::max)
+        };
+        for c in [-NB_MAX_C, -1.5, -1.0, -0.75, -0.3, 0.0, 0.3, 0.75, 1.0, 1.5, NB_MAX_C] {
+            for t in [0.1f32, 0.35, 0.5, 0.65, 0.9] {
+                let old = NoteBend {
+                    pts: vec![NBPt::plain(0.0, -200.0), NBPt::shaped(1.0, 800.0, c)],
+                };
+                let mut new = old.clone();
+                assert_eq!(new.add_on_curve(t), 1);
+                assert_eq!(new.pts.len(), 3);
+                assert_eq!((new.pts[1].t, new.pts[1].cents), (t, old.cents_at(t)));
+                assert_eq!((new.pts[0].t, new.pts[0].cents), (0.0, -200.0));
+                assert_eq!((new.pts[2].t, new.pts[2].cents), (1.0, 800.0));
+                // Under 5% of the 1000 cent change (3% up to c = 1). One
+                // curvature cannot fit a part exactly; the old one would be
+                // up to 200 cents off (700 past c = 1).
+                let d = max_diff(&old, &new);
+                assert!(d < if c.abs() > 1.0 { 50.0 } else { 30.0 }, "c {c} split at {t}: {d} cents off");
+            }
+        }
+        // An unshaped line stays unshaped, and stays the same line.
+        let old = NoteBend::new([(0.0, 0.0), (1.0, 300.0)]);
+        let mut new = old.clone();
+        new.add_on_curve(0.4);
+        assert!(!new.shaped());
+        assert!(max_diff(&old, &new) < 0.01);
+        // A smooth curve bends slightly around the new point, because its
+        // tangents follow the points: under 5% of this 1000 cent swing.
+        let old = NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]);
+        for i in 1..100 {
+            let mut new = old.clone();
+            new.add_on_curve(i as f32 / 100.0 + 0.002);
+            let d = max_diff(&old, &new);
+            assert!(d < 50.0, "smooth split {i}: {d} cents off");
+        }
+    }
+
+    /// v1810 (card t_4a9e8844): cutting a note keeps each half's own part of
+    /// its curve, with points the file can tell apart.
+    #[test]
+    fn v1810_split_curve_halves_match_the_whole() {
+        let mut curves = vec![
+            NoteBend::new([(0.0, 0.0), (1.0, 300.0)]),
+            NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]),
+            NoteBend::new([(0.2, 100.0), (0.7, 500.0)]),
+            NoteBend::new([(0.5, 250.0)]),
+            // Straight segments, then a curved one.
+            NoteBend::new([NBPt::plain(0.0, 0.0), NBPt::plain(0.3, 600.0), NBPt::plain(0.5, 0.0), NBPt::shaped(1.0, 900.0, 0.75)]),
+            // A full table.
+            NoteBend::new((0..16).map(|i| (i as f32 / 15.0, if i % 2 == 0 { 0.0 } else { 120.0 }))),
+        ];
+        for c in [-NB_MAX_C, -1.0, -0.3, 0.0, 0.3, 1.0, NB_MAX_C] {
+            curves.push(NoteBend::new([NBPt::plain(0.0, -200.0), NBPt::shaped(1.0, 800.0, c)]));
+        }
+        for (k, whole) in curves.iter().enumerate() {
+            for cut in [0.1f32, 0.2, 0.2996, 0.3, 0.5, 0.65, 0.7003, 0.9] {
+                for (half, (a, b)) in whole.split_at(cut).iter().zip([(0.0, cut), (cut, 1.0)]) {
+                    let n = half.pts.len();
+                    assert!((2..=NB_MAX_PTS).contains(&n), "curve {k} at {cut}: {half:?}");
+                    assert!(half.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "curve {k} at {cut}: {half:?}");
+                    // A full half has no room for the points that fix its shape.
+                    let max = if n == NB_MAX_PTS { 12.0 } else { 4.5 };
+                    for i in 1..100 {
+                        let u = i as f32 / 100.0;
+                        let d = (half.cents_at(u) - whole.cents_at(a + u * (b - a))).abs();
+                        assert!(d < max, "curve {k} at {cut}, {a}..{b}: {d} cents off at {u}: {half:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// v1810: a joined note's curve keeps its timing, then holds, and no two
+    /// points land on one storage step.
+    #[test]
+    fn v1810_squeezed_curve_keeps_its_timing_then_holds() {
+        let old = NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]);
+        let new = old.squeezed(0.25);
+        assert_eq!(new.pts.len(), 4);
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            assert!((new.cents_at(t * 0.25) - old.cents_at(t)).abs() < 0.01);
+            assert_eq!(new.cents_at(0.25 + 0.75 * t), 200.0);
+        }
+        let wide = NoteBend::new((0..16).map(|i| NBPt::shaped(i as f32 / 15.0, i as f32 * 10.0, 0.5)));
+        for k in [0.01, 0.0005] {
+            let nb = wide.squeezed(k);
+            assert!(nb.pts.len() >= 2 && nb.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "{k}: {nb:?}");
+            assert_eq!((nb.pts[0].cents, nb.pts.last().unwrap().cents), (0.0, 150.0), "{k}: both ends stay");
+        }
     }
 
     /// v265 (card t_0dc36e26): shapes persist through the ADDITIVE
@@ -2519,5 +2984,61 @@ mod tests {
         // The EXPORT lane sounds the shape (it differs from unshaped):
         let lane_plain = mk(None).bake_bends_for_export();
         assert_ne!(lane_shaped, lane_plain, "shape must reach the audible bake");
+    }
+
+    /// v449 (card t_33832842): the claim on `Pattern::note_bends` - an entry
+    /// left unowned by a note removal is INERT (not baked, not exported,
+    /// not written) and compaction only reclaims the slot.
+    #[test]
+    fn v449_unowned_note_bend_entry_is_inert_and_compacts() {
+        let mut raw = Pattern::new(120);
+        raw.note_bends.push(NoteBend::new(vec![(0.0, -600.0), (1.0, -600.0)]));
+        raw.note_bends.push(NoteBend::new(vec![(0.0, 900.0), (1.0, 900.0)]));
+        for (i, start) in [0u32, 480].into_iter().enumerate() {
+            raw.notes.push(Note {
+                ch: 0,
+                note: 60 + i as u8 * 4,
+                vel: 90,
+                press: 0,
+                start,
+                len: 240,
+                bend: Some(i as u32),
+            });
+        }
+        raw.notes.remove(0); // a bare removal / the toolbar CLEAR leaves the entry behind
+        assert_eq!(raw.note_bends.len(), 2, "residue is still in the table");
+        let mut compacted = raw.clone();
+        compacted.compact_note_bends();
+        assert_eq!(compacted.note_bends.len(), 1, "compaction reclaims the slot");
+        compacted.bake_bends();
+        raw.bake_bends();
+        assert_eq!(raw.bends, compacted.bends, "audible lane identical with residue");
+        assert_eq!(
+            raw.bake_bends_for_export(),
+            compacted.bake_bends_for_export(),
+            "export lane identical with residue"
+        );
+        let pid = std::process::id();
+        let fa = std::env::temp_dir().join(format!("sp-v449a-{pid}.mid"));
+        let fb = std::env::temp_dir().join(format!("sp-v449b-{pid}.mid"));
+        raw.save_mid(&fa).unwrap();
+        compacted.save_mid(&fb).unwrap();
+        let (ba, bb) = (std::fs::read(&fa).unwrap(), std::fs::read(&fb).unwrap());
+        std::fs::remove_file(&fa).ok();
+        std::fs::remove_file(&fb).ok();
+        assert_eq!(ba, bb, "an unowned entry never reaches the file");
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `cents_to_freq_mult` is
+    /// GONE — the production bend path converts cents to SEMITONES
+    /// (roll-space), never to a frequency multiplier. Needles concat!-split
+    /// (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_midipat() {
+        let src = include_str!("midipat.rs");
+        assert!(
+            !src.contains(concat!("fn ", "cents_to_freq_mult(")),
+            "cents_to_freq_mult retired (v345)"
+        );
     }
 }

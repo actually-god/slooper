@@ -12,7 +12,7 @@
 // held note when the bend arrives AFTER? Measures onset-inclusive
 // zero-crossing Hz for four cases and prints DIAG lines.
 //
-//   cargo run --example edo_bend_spike -- <path> <V2|V3>
+//   cargo run --example v165_bend_probe -- <path> <V2|V3>
 //   PROBE_CENTS=50 PROBE_RANGE=2 (bend range announced, default ±2)
 use std::path::Path;
 

@@ -169,12 +169,10 @@ pub(crate) fn endpoint_now() -> (u16, String) {
     crate::mcp::bridge::read_endpoint().expect("endpoint file")
 }
 
-/// v107 pumping model: the worker parses, queues, and THEN parks on the
-/// oneshot — so after writing a request we sleep, execute one real
-/// `McpServer::drain` on this thread (= the frame-loop role), run the
-/// family's optional per-frame work (`after_drain` — the windows pins
-/// DRAW a frame here), and only then read the response. Deterministic,
-/// single-threaded, bounded.
+/// Pump the real UI-thread queue until the worker closes its reply.
+/// Keep draining while the worker accepts and parses; a single drain can
+/// run before the request is queued. Run the optional post-dispatch work
+/// once, before returning the reply (the windows pins draw a frame here).
 pub(crate) fn socket_request_with<F: FnOnce(&mut App)>(
     app: &mut App,
     port: u16,
@@ -182,19 +180,39 @@ pub(crate) fn socket_request_with<F: FnOnce(&mut App)>(
     body: &str,
     after_drain: F,
 ) -> (u16, Option<String>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(8))).unwrap();
     sock.write_all(post_request(port, token, body).as_bytes()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    {
+    socket_reply_with(app, sock, after_drain)
+}
+
+fn socket_reply_with<F: FnOnce(&mut App)>(
+    app: &mut App,
+    mut sock: std::net::TcpStream,
+    after_drain: F,
+) -> (u16, Option<String>) {
+    use std::io::{ErrorKind, Read};
+    use std::time::{Duration, Instant};
+
+    sock.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut raw = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        assert!(Instant::now() < deadline, "timed out pumping MCP socket reply ({} bytes received)", raw.len());
         let mut srv = app.mcp.take().unwrap();
         srv.drain(app);
         app.mcp = Some(srv);
+
+        match sock.read(&mut buf) {
+            Ok(0) => break, // The server sends one response and closes the connection.
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read MCP socket reply: {e}"),
+        }
     }
     after_drain(app);
-    let mut raw = Vec::new();
-    sock.read_to_end(&mut raw).unwrap();
     parse_http(&raw)
 }
 
@@ -213,10 +231,57 @@ pub(crate) fn socket_json_with<F: FnOnce(&mut App)>(
 ) -> Value {
     let (st, body) = socket_request_with(app, port, token, body, after_drain);
     assert_eq!(st, 200, "wire status {st}, body: {body:?}");
-    serde_json::from_str(body.as_ref().expect("JSON body")).expect("JSON body")
+    let reply: Value = serde_json::from_str(body.as_ref().expect("JSON body")).expect("JSON body");
+    assert!(reply.get("error").is_none(), "unexpected JSON-RPC error: {reply}");
+    reply
 }
 
 /// [`socket_json_with`] without per-frame work.
 pub(crate) fn socket_json(app: &mut App, port: u16, token: &str, body: &str) -> Value {
     socket_json_with(app, port, token, body, |_| {})
+}
+
+#[test]
+fn v1200_mcp_pump_dispatches_late_window_open() {
+    use std::io::Write;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let _dir = isolated_data_dir("v1200mcp");
+    let mut app = crate::ui::headless_app("v1200mcp");
+    let ctx = egui::Context::default();
+    let (port, token) = start_mcp_socket(&mut app, &ctx, Some(Duration::from_millis(800)));
+    let body = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+        "params":{"name":"windows.open","arguments":{"id":"drums"}}}).to_string();
+    let request = post_request(port, &token, &body);
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // Leave the last byte unwritten past the original single-drain point:
+    // even an already-running worker cannot queue the incomplete request.
+    let (prefix, last) = request.as_bytes().split_at(request.len() - 1);
+    sock.write_all(prefix).unwrap();
+    let mut writer = sock.try_clone().unwrap();
+    let mut after_drain_calls = 0;
+    let (status, reply) = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            writer.write_all(last).unwrap();
+        });
+        socket_reply_with(&mut app, sock, |app| {
+            after_drain_calls += 1;
+            // Floating windows join the live roster when a frame draws them.
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_root(ui));
+        })
+    });
+    let v: Value = serde_json::from_str(reply.as_deref().expect("JSON body")).unwrap();
+    assert_eq!(status, 200, "window open over the wire: {v}");
+    assert_eq!(v["result"]["structuredContent"]["window"]["open"], true, "window open: {v}");
+    assert_eq!(after_drain_calls, 1, "one post-dispatch callback per reply");
+
+    let v = socket_json(&mut app, port, &token, &json!({"jsonrpc":"2.0","id":8,
+        "method":"tools/call","params":{"name":"windows.list","arguments":{}}}).to_string());
+    let windows = v["result"]["structuredContent"]["windows"].as_array()
+        .unwrap_or_else(|| panic!("windows.list: {v}"));
+    assert!(windows.iter().any(|win| win["id"] == "drums" && win["open"] == true));
+    drop(app);
+    clear_data_dir();
 }

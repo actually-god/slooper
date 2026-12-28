@@ -494,7 +494,8 @@ fn pattern_json(app: &App, id: usize) -> Result<Value, ToolError> {
         "asset": id,
         "bpm": pat.bpm,
         "len_ticks": pat.len_ticks,
-        "tick": "start/len are MIDI ticks (PPQ = {PPQ})",
+        "tick": format!("start/len are MIDI ticks (PPQ = {PPQ})"),
+        "ppq": PPQ,
         "note_count": pat.notes.len(),
         "notes": notes,
         "truncated": pat.notes.len() > 4096,
@@ -896,8 +897,8 @@ fn plugin_preset_load(app: &mut App, args: &Value) -> ToolResult {
                 .map_err(ToolError::invalid)?;
             let tgt = Target::Fx { track, row };
             let (_s, metas, values) = target_read(app, &tgt)?;
-            let echo = format!("MCP: fx preset \"{}\" loaded on track {} row {} ({applied} params)",
-                fx::sanitize_preset_name(raw), track + 1, row);
+            let echo = format!("MCP: fx preset \"{}\" loaded on {} row {} ({applied} params)",
+                fx::sanitize_preset_name(raw), app.trk_phrase(track), row);
             app.status = echo.clone();
             Ok(json!({"storage": "fx-user", "name": fx::sanitize_preset_name(raw),
                       "applied": applied, "observed": params_json(&tgt, &stem, &metas, &values),
@@ -914,7 +915,7 @@ fn plugin_preset_load(app: &mut App, args: &Value) -> ToolResult {
             app.mcp05_synth_preset_load(track, &name);
             let tgt = Target::Synth { track };
             let (_s, metas, values) = target_read(app, &tgt)?;
-            let echo = format!("MCP: synth preset {name} loaded on track {}", track + 1);
+            let echo = format!("MCP: synth preset {name} loaded on {}", app.trk_phrase(track));
             app.status = echo.clone();
             Ok(json!({"storage": "synth", "name": name,
                       "observed": params_json(&tgt, &stem, &metas, &values), "status": echo}))
@@ -932,7 +933,7 @@ fn plugin_preset_load(app: &mut App, args: &Value) -> ToolResult {
             if !st.contains("loaded") {
                 return Err(ToolError::invalid(format!("preset load failed ({st})")));
             }
-            let echo = format!("MCP: sampler map preset {name} loaded on track {}", track + 1);
+            let echo = format!("MCP: sampler map preset {name} loaded on {}", app.trk_phrase(track));
             app.status = echo.clone();
             Ok(json!({"storage": "sampler-map", "name": name,
                       "observed": smap_json(app, track), "status": echo}))
@@ -1008,7 +1009,7 @@ fn sampler_map_set(app: &mut App, args: &Value) -> ToolResult {
         return Err(ToolError::invalid("nothing to do — pass slot{asset_id|path,root,vel} or mode"));
     }
     app.mcp05_sampler_map_commit(t, map);
-    let echo = format!("MCP: sampler map track {} — {what} applied", t + 1);
+    let echo = format!("MCP: sampler map {} — {what} applied", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = smap_json(app, t);
     ack["status"] = json!(echo);
@@ -1028,7 +1029,7 @@ fn sampler_layers_add(app: &mut App, args: &Value) -> ToolResult {
     map.slots.push(SamplerSlotSave { asset: path, root: root as u8, vel });
     let slot = map.slots.len() - 1;
     app.mcp05_sampler_map_commit(t, map);
-    let echo = format!("MCP: sampler layer slot {slot} (root {root}, vel {vel}) added on track {}", t + 1);
+    let echo = format!("MCP: sampler layer slot {slot} (root {root}, vel {vel}) added on {}", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = smap_json(app, t);
     ack["added_slot"] = json!(slot);
@@ -1051,7 +1052,7 @@ fn sampler_layers_remove(app: &mut App, args: &Value) -> ToolResult {
     }
     map.slots.remove(slot);
     app.mcp05_sampler_map_commit(t, map);
-    let echo = format!("MCP: sampler slot {slot} removed on track {}", t + 1);
+    let echo = format!("MCP: sampler slot {slot} removed on {}", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = smap_json(app, t);
     ack["removed_slot"] = json!(slot);
@@ -1100,7 +1101,7 @@ fn drum_pad_set(app: &mut App, args: &Value) -> ToolResult {
     if !app.mcp05_pad_set(t, pad, name.as_deref(), path.as_deref(), vel, muted) {
         return Err(ToolError::out_of_range(format!("pad {pad} went out of range mid-write")));
     }
-    let echo = format!("MCP: track {} pad {} updated ({} pads in kit)", t + 1, pad, kit.len());
+    let echo = format!("MCP: {} pad {} updated ({} pads in kit)", app.trk_phrase(t), pad, kit.len());
     app.status = echo.clone();
     let mut ack = kit_json(app, t);
     ack["pad"] = json!(pad);
@@ -1146,7 +1147,7 @@ fn drum_preset_load(app: &mut App, args: &Value) -> ToolResult {
     if !st.starts_with("drum kit preset loaded") {
         return Err(ToolError::invalid(format!("kit preset load failed ({st})")));
     }
-    let echo = format!("MCP: drum kit {name} loaded on track {}", t + 1);
+    let echo = format!("MCP: drum kit {name} loaded on {}", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = kit_json(app, t);
     ack["preset"] = json!(name);
@@ -1160,6 +1161,9 @@ fn midi_get(app: &mut App, args: &Value) -> ToolResult {
     let id = pattern_target(app, args)?;
     pattern_json(app, id)
 }
+
+/// v309: the most bars `midi.note.set` may grow a pattern to (refused beyond).
+const MIDI_MAX_GROW_BARS: u64 = 64;
 
 fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
     let id = pattern_target(app, args)?;
@@ -1182,6 +1186,27 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
     let mut pat = app.mcp05_pattern(id).ok_or_else(|| {
         ToolError::wrong_kind(format!("asset {id} has no pattern in memory"))
     })?;
+    // v309 (card t_0a8ebd86): a note past the pattern end GROWS the pattern
+    // (whole bars, what a .mid reload does). Cap the resulting length and
+    // echo the before/after so the growth is never silent.
+    let len_before = pat.len_ticks;
+    let bar = 4 * PPQ as u64;
+    let end = start + len;
+    let len_after = if end > len_before as u64 {
+        end.div_ceil(bar) * bar
+    } else {
+        len_before as u64
+    };
+    if len_after > len_before as u64 && len_after > MIDI_MAX_GROW_BARS * bar {
+        return Err(ToolError::out_of_range(format!(
+            "note {note}@{start} len {len} would grow pattern asset {id} from {} to {} bars; \
+             the cap is {MIDI_MAX_GROW_BARS} bars ({} ticks at PPQ {PPQ}) — pick an earlier start",
+            len_before as u64 / bar,
+            len_after / bar,
+            MIDI_MAX_GROW_BARS * bar
+        )));
+    }
+    pat.len_ticks = len_after as u32;
     // ONE note per (pitch, start): an overwrite replaces (idempotent).
     pat.notes.retain(|n| !(n.note as u64 == note && n.start as u64 == start));
     pat.notes.push(Note {
@@ -1193,6 +1218,11 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
         len: len as u32,
         bend: None,
     });
+    // v308 (card t_a953b980): the same-pitch overlap rule — the later note
+    // wins, the earlier is trimmed to end where it starts (what a .mid
+    // reload would do) — applied HERE so memory == post-reload, and echoed.
+    let fix = pat.resolve_same_pitch_overlaps_pref(&[pat.notes.len() - 1]);
+    let adj = fix.echo();
     app.mcp05_pattern_commit(id, pat);
     let after = app.mcp05_pattern(id).ok_or_else(|| {
         let st = app.status.clone();
@@ -1203,11 +1233,25 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
         let st = app.status.clone();
         return Err(ToolError::invalid(format!("pattern commit did not land ({st})")));
     };
-    let echo = format!("MCP: midi note {note}@{start} set in pattern asset {id} ({} notes)", after.notes.len());
+    let mut echo = format!("MCP: midi note {note}@{start} set in pattern asset {id} ({} notes)", after.notes.len());
+    if !adj.is_empty() {
+        echo.push_str(&format!(" \u{b7} {adj}"));
+    }
+    let grew = after.len_ticks > len_before;
+    if grew {
+        echo.push_str(&format!(
+            " \u{b7} pattern grew {} \u{2192} {} bars ({len_before} \u{2192} {} ticks)",
+            len_before as u64 / bar,
+            after.len_ticks as u64 / bar,
+            after.len_ticks
+        ));
+    }
     app.status = echo.clone();
     Ok(json!({
         "asset": id, "note": note, "start": start, "len": n.len, "vel": n.vel,
-        "note_count": after.notes.len(), "status": echo,
+        "note_count": after.notes.len(), "trimmed": fix.trimmed, "replaced": fix.removed,
+        "len_ticks_before": len_before, "len_ticks_after": after.len_ticks, "grew": grew,
+        "status": echo,
     }))
 }
 
@@ -1468,7 +1512,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
     push(
         "midi.get",
         "Read a MIDI pattern asset: bpm, length, and its notes {note, vel, start, len, ch, \
-         press} (start/len in ticks, PPQ 480). Read-only.",
+         press} (start/len in ticks; the reply carries the numeric `ppq`, 480). Read-only.",
         schema(json!({"asset": {"type": "integer", "minimum": 0,
                                 "description": "0-based rack id of a MIDI pattern asset"}}), &["asset"]),
         true, false, true,
@@ -1478,7 +1522,11 @@ pub fn register(v: &mut Vec<ToolDef>) {
         "midi.note.set",
         "Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit \
          through the piano roll's in-place seam (.mid save + engine pattern table) — every \
-         clip already pointing at the asset plays the update.",
+         clip already pointing at the asset plays the update. Same-pitch notes never overlap \
+         (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note \
+         running past its start is TRIMMED to end there, and the ack reports trimmed/replaced. A note \
+         past the pattern end GROWS it (whole bars; ack carries len_ticks_before/len_ticks_after, \
+         status names the growth); growth beyond 64 bars is refused out_of_range.",
         schema(json!({
             "asset": {"type": "integer", "minimum": 0},
             "note": {"type": "integer", "minimum": 0, "maximum": 127},

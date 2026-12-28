@@ -41,6 +41,11 @@ use crate::config::{Config, McpPending};
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 use crate::ui::App;
 
+mod themes;
+
+#[cfg(test)]
+mod themes_tests;
+
 #[cfg(test)]
 mod tests;
 
@@ -71,6 +76,7 @@ pub const LIVE: &[&str] = &[
     "q_sub",
     "snap_sub",
     "auto_quantize",
+    "follow_playhead",
     "loop_tl",
     "loop_mode",
     "loop_area_start",
@@ -81,6 +87,7 @@ pub const LIVE: &[&str] = &[
     "preview_on",
     "preview_secs",
     "preview_tracks",
+    "preview_piano",
     "snap_on",
     "auto_snap_on",
     "auto_snap_sub",
@@ -89,10 +96,25 @@ pub const LIVE: &[&str] = &[
     // seam drag writes it per frame and the frame read clamps it to
     // 12..240 px; live is correct (the roll re-reads every frame).
     "vel_lane_h",
+    // v1114 (card t_0bd59dcb): arranger toolbar icon visibility (stable action
+    // ID -> bool) - pure UI scoping read every frame, live is correct.
+    "main_toolbar_visibility",
+    // The piano roll's own toolbar icon visibility; same live read.
+    "roll_toolbar_visibility",
     // v268 (card t_91a42416): pitch-curve draw mode (0=continuous,
     // 1=simple) — pure UI gate read at the next stroke commit, live is
     // correct.
     "nb_draw_mode",
+    // v382 (card t_5acd5b6c): velocity-lane edit mode (0=bars, 1=curve) —
+    // pure UI gate read at the next lane press, live is correct.
+    "vel_edit_mode",
+    // v1117 (card t_fc0c5e07): enabled header sample tool IDs - pure UI
+    // visibility read every frame, live is correct.
+    "sample_header_tools",
+    // v408 (card t_63650ba8): automation-manager draw mode (0=continuous,
+    // 1=simple) — pure UI gate read at the next stroke commit, live is
+    // correct.
+    "auto_draw_mode",
     "project_dir",
     "dir_memo",
     "rack_collapsed",
@@ -101,7 +123,7 @@ pub const LIVE: &[&str] = &[
     "rack_group_by_dir",
     "rec_src",
     "rec_prev",
-    "rec_loop",
+    "rec_loop_all",
     "value_binds",
     "drum",
     "show_drums",
@@ -124,6 +146,9 @@ pub const LIVE: &[&str] = &[
     // v164 (card t_0c73850c): EDO tuning — apply republishes the atomic.
     "edo_n",
     "edo_root",
+    // v1055 (card t_fbce4948): A4 reference (Hz) — apply republishes the
+    // tune atomic (sanitized by tune::set_ref), like the EDO pair.
+    "a4_ref",
     // v172 (card t_7ca820d3): notation font-pack bindings — a UI-side
     // lookup table; applying it republishes the tune registry live.
     "edo_packs",
@@ -131,13 +156,27 @@ pub const LIVE: &[&str] = &[
     "show_rack",
     "show_mixer",
     "mixer_follow_tracks",
+    // v1490: the loading-intro flags - read at the next launch, so a live
+    // write is honest.
+    "intro_seen",
+    "intro_on_launch",
     // v184 (card t_ef31d00d): mixer scroll mode — pure UI scoping, the
     // widgets and the wheel law read it every frame, live is correct.
     "mixer_scroll_linked",
+    // v335 (card t_a4c0609e): the mixer window's per-edge view memory —
+    // pure UI scoping; the edge law reads it every frame, live is correct.
+    "mixer_view",
     "show_midi",
     "show_binds",
     "theme",
+    // THEME-2 (card t_f90cff4d): the custom-theme id — LIVE; the apply
+    // seam re-resolves on the next frame. Choices are DYNAMIC (builtin +
+    // the published registry), so `domain_check` needs the meta hook.
+    "ui_theme",
     "mpe",
+    // v439 (card t_7474aac2): count-in bars - the GUI mirror pushes the
+    // request at every recorder arm, so a live write is honest.
+    "count_in_bars",
     "win_editor_embed",
     "mcp_enabled",
     "mcp_port",
@@ -151,11 +190,22 @@ pub const RESTART: &[&str] = &[
     "rack_folders",
     "fx_dir",
     "vst_dirs",
+    // v391 (custom snap fractions 2/4): the shared user snap-preset list
+    // and the per-selector custom picks are resolved at boot (App::new
+    // normalizes the list + validates every pick against it); no live MCP
+    // write path exists for them yet, so a settings.set here is honest
+    // only as "applies on restart".
+    "snap_custom_presets",
+    "snap_custom",
+    "q_custom",
+    "auto_snap_custom",
     "track_fx",
     "track_chain",
     // v272 (card t_caf1b643): the master channel's chain is a slot table
     // like track_chain — config-load at boot, republished through
-    // set_master_fx; no live MCP write path exists for it yet.
+    // set_master_fx. `settings.set` only persists it (applies on restart);
+    // the LIVE write path is `chain.pick` / `chain.remove` with
+    // track:"master" (v313, pin v313_chain_master_roundtrip_list_pick_remove).
     "master_chain",
     "track_vst",
     "track_synth",
@@ -205,6 +255,8 @@ fn meta(name: &str) -> Value {
     };
     match name {
         "theme" => meta(None, None, None, Some(json!(["dark", "light"]))),
+        // THEME-2: dynamic — builtin + every discovered theme id.
+        "ui_theme" => meta(None, None, None, Some(json!(crate::theme::choices()))),
         "loop_mode" => meta(
             None,
             Some(0),
@@ -223,10 +275,20 @@ fn meta(name: &str) -> Value {
         // v268: pitch-curve draw mode — u8 enum (0=continuous, 1=simple);
         // the int bounds ARE the domain (docs/SAMPLER-PITCH.md § 4).
         "nb_draw_mode" => meta(Some("draw mode 0=cont 1=simple"), Some(0), Some(1), None),
-        "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // Config doc
+        // v382: velocity-lane edit mode — u8 enum (0=bars, 1=curve).
+        "vel_edit_mode" => meta(Some("vel lane 0=bars 1=curve"), Some(0), Some(1), None),
+        // v408: automation draw mode — u8 enum (0=continuous, 1=simple).
+        "auto_draw_mode" => meta(Some("auto draw 0=cont 1=simple"), Some(0), Some(1), None),
+        // v850: the product range is 1..=MAX_LOOPS (GUI DragValue, App::new, project
+        // load); the old 16 came from a stale Config doc comment.
+        "n_tracks" => meta(Some("tracks"), Some(1), Some(crate::audio::MAX_LOOPS as i64), None),
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))
         }
+        "snap_custom" | "q_custom" | "auto_snap_custom" => meta(
+            Some("whole-note denominator"), Some(1),
+            Some(i64::from(crate::quantize::MAX_DENOMINATOR)), None,
+        ),
         "master_vol" | "trk_vol" => meta(Some("MIDI (0=-inf, 115=0 dB)"), None, None, None),
         "trk_gain" => meta(Some("MIDI (80=0 dB)"), None, None, None),
         "trk_pan" => meta(Some("MIDI (64=centre)"), None, None, None),
@@ -243,6 +305,10 @@ fn domain_check(name: &str, value: &Value) -> Option<String> {
     let m = meta(name);
     let m = m.as_object()?;
     if let Some(c) = m.get("choices").and_then(|c| c.as_array()) {
+        // THEME-2: the on-disk empty id and "builtin" are the same choice.
+        if name == "ui_theme" && value.as_str() == Some("") {
+            return None;
+        }
         if !c.contains(value) {
             // loop_mode declares int bounds AND human labels: labels pass
             // only as documentation, the int range below still applies.
@@ -329,6 +395,7 @@ fn entry(name: &str, value: &Value) -> Result<Value, ToolError> {
 // ── tools ─────────────────────────────────────────────────────────────────
 
 pub fn register(v: &mut Vec<ToolDef>) {
+    themes::register(v); // v472 (settings.reload_themes)
     v.push(ToolDef {
         name: "settings.list",
         description: "Every persisted setting with JSON type, current live value, \
@@ -404,6 +471,59 @@ fn get(app: &mut App, args: &Value) -> ToolResult {
     }
 }
 
+const CUSTOM_SNAP_PICKS: &[&str] = &["snap_custom", "q_custom", "auto_snap_custom"];
+const CUSTOM_SNAP_PRESETS: &str = "snap_custom_presets";
+
+/// Check the proposed custom-snap change against the settings that would
+/// survive the restart overlay. Reads still report the running values.
+fn custom_snap_restart_value(
+    app: &App, name: &str, value: &Value, tree: &Value, cfg: &Config,
+) -> Result<Option<Value>, ToolError> {
+    if name != CUSTOM_SNAP_PRESETS && !CUSTOM_SNAP_PICKS.contains(&name) {
+        return Ok(None);
+    }
+    let pending = app.mcp_cfg_pending.borrow();
+    // Only look up sibling fields; the edited field is read from the request.
+    let effective = |key: &str| -> &Value {
+        pending.iter()
+            .find(|p| p.name == key && p.applies_to(tree))
+            .map(|p| &p.new)
+            .unwrap_or(&tree[key])
+    };
+    if name == CUSTOM_SNAP_PRESETS {
+        let raw = &cfg.snap_custom_presets;
+        let cap = crate::config::SNAP_CUSTOM_CAP;
+        if raw.len() > cap {
+            return Err(ToolError::out_of_range(format!("{name} may contain at most {cap} entries")));
+        }
+        let sorted = crate::config::normalize_snap_presets(raw);
+        if sorted.len() != raw.len() {
+            let max = crate::quantize::MAX_DENOMINATOR;
+            return Err(ToolError::out_of_range(format!(
+                "{name} must contain unique denominators in 1..={max}"
+            )));
+        }
+        let canonical = json!(sorted);
+        let presets = canonical.as_array().expect("serialized preset list");
+        for &pick in CUSTOM_SNAP_PICKS {
+            let selected = effective(pick);
+            if !selected.is_null() && !presets.contains(selected) {
+                return Err(ToolError::out_of_range(format!(
+                    "{name} must keep {pick}={selected}; clear or change {pick} first"
+                )));
+            }
+        }
+        return Ok(Some(canonical));
+    }
+    let presets = effective(CUSTOM_SNAP_PRESETS).as_array().expect("validated preset list");
+    if !value.is_null() && !presets.contains(value) {
+        return Err(ToolError::out_of_range(format!(
+            "{name}={value} must be in the next-start {CUSTOM_SNAP_PRESETS} list; set the list first"
+        )));
+    }
+    Ok(None)
+}
+
 fn set(app: &mut App, args: &Value) -> ToolResult {
     let name = need_name(args)?;
     let value = args
@@ -430,6 +550,8 @@ fn set(app: &mut App, args: &Value) -> ToolResult {
     if let Some(msg) = domain_check(name, value) {
         return Err(ToolError::out_of_range(msg));
     }
+    let canonical = custom_snap_restart_value(app, name, value, &tree, &cfg)?;
+    let value = canonical.as_ref().unwrap_or(value);
     let restart = classify(name) == Some(Apply::Restart);
     if restart {
         // PERSIST only — the running app keeps its live value (a half-

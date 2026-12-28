@@ -158,7 +158,7 @@ pub struct EffectInfoV1 {
 //     render block (one block of detection latency, ~21 ms at 1024/48k;
 //     standard practice, inaudible on any envelope). Since v189/v207
 //     the row is PER-CONSUMER: sources picked on the effect itself
-//     (chain window "listen") feed it EXCLUSIVELY; with no pick on the
+//     (mixer SC popup, per-effect scope) feed it EXCLUSIVELY; with no pick on the
 //     slot it is the strip's track-level sidechain sum (default law).
 //   * SC never loops within a block, so mutual sends can never self-oscillate.
 //   * Silence on the SC bus is a hard 0.0 — gate on `sc != 0.0` only if a
@@ -413,8 +413,26 @@ pub struct EffectInfoV4 {
 //     pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 //
 // with a `GUI: EffectGuiV1` static (its own version field:
-// SLOOPER_EFFECT_GUI_ABI). Effects without this symbol keep the auto
-// slider window; everything else in this file is unchanged for them.
+// SLOOPER_EFFECT_GUI_ABI). A full custom editor replaces the auto controls.
+//
+// To keep the host's sliders, units, pickers and gestures, export an inline
+// VISUALIZER instead (same table and callbacks; no audio ABI change):
+//
+//     #[no_mangle]
+//     pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 { &VIZ }
+//
+// The host draws it between the preset strip and the auto controls, in one
+// scrollable body. `want_width` is an opening hint, not a minimum width;
+// the canvas follows the viewport. Height stays at the preferred size
+// (90–520 points; smaller or non-finite hints default to 320). Use the
+// actual `frame.width` / `frame.height` to lay out the drawing. Keep the
+// parameter controls in the host; the canvas can read `api.get_param`.
+//
+// If both symbols exist, only `slooper_effect_gui` is used. The selected
+// symbol must return a non-null static table with the matching GUI ABI;
+// an invalid export rejects the script. A null `create` return declines
+// the canvas and leaves the auto controls. With neither export (or on an
+// older host that does not know `slooper_effect_viz`), auto controls remain.
 //
 // The child GUI is IMMEDIATE MODE, like the primitives below suggest:
 // slooper calls your `draw` once per frame while the window is open.
@@ -430,6 +448,10 @@ pub struct EffectInfoV4 {
 // push new values with `api.set_param(k, v)` — the same params `process`
 // reads, so audio follows automatically (and slooper persists them).
 //
+// Mouse wheel: `gui_wheel(frame, api)` returns `(notches, ctrl)` while the
+// pointer is over your canvas. When you act on a notch, call
+// `gui_use_wheel(api)` in the same draw, so the window does not scroll too.
+//
 // GUI-thread rules (relaxed vs. process, but real):
 //   * Allocation, format!, Vec are OK here (60 fps UI code).
 //   * NEVER block, and NEVER free instance state from here.
@@ -442,6 +464,12 @@ pub struct EffectInfoV4 {
 
 /// Child-GUI ABI version (independent of the audio ABI above).
 pub const SLOOPER_EFFECT_GUI_ABI: u32 = 1;
+
+/// Host revision passed in [`GuiApiV1::abi`] from which the mouse wheel
+/// reaches child GUIs. Older hosts pass 1, and their frame and api structs
+/// end before the wheel fields: use [`gui_wheel`] and [`gui_use_wheel`],
+/// which check this, instead of touching those fields directly.
+pub const SLOOPER_GUI_HOST_WHEEL: u32 = 2;
 
 /// Everything one `draw` call knows about the current frame. Plain data.
 #[repr(C)]
@@ -466,15 +494,46 @@ pub struct GuiFrameV1 {
     pub frame: u64,
     /// Audio engine sample rate in Hz (0.0 until the backend is up).
     pub sample_rate: f64,
+    // ---- appended: host revision >= SLOOPER_GUI_HOST_WHEEL only ----
+    /// Vertical wheel movement this frame in notches, positive = wheel up
+    /// (touchpads report fractions). 0.0 unless the pointer is on the canvas.
+    pub wheel: f32,
+    /// 1 while Ctrl (Cmd) is held with the pointer on the canvas.
+    pub ctrl: u32,
+}
+
+/// `(wheel notches, Ctrl held)` for this frame; `(0.0, false)` on a host
+/// that does not deliver the wheel.
+///
+/// # Safety
+/// `frame` and `api` must be the pointers this `draw` call received.
+pub unsafe fn gui_wheel(frame: *const GuiFrameV1, api: *const GuiApiV1) -> (f32, bool) {
+    if (*api).abi < SLOOPER_GUI_HOST_WHEEL {
+        return (0.0, false);
+    }
+    ((*frame).wheel, (*frame).ctrl != 0)
+}
+
+/// Tell the host this frame's wheel movement was used, so the editor window
+/// does not also scroll with it. Does nothing on an older host.
+///
+/// # Safety
+/// `api` must be the pointer this `draw` call received.
+pub unsafe fn gui_use_wheel(api: *const GuiApiV1) {
+    if (*api).abi >= SLOOPER_GUI_HOST_WHEEL {
+        ((*api).use_wheel)((*api).ctx);
+    }
 }
 
 /// Immediate-mode canvas + param access. Every function takes the `ctx`
 /// from [`GuiApiV1::ctx`] as its first argument — pass it through
 /// untouched. Coordinates are canvas points (origin top-left, y down).
-/// Colors are RGBA floats 0..1.
+/// Colors are RGBA floats 0..1. The canvas background is a fixed dark fill
+/// in both the light and dark app themes, so author colors for a dark ground.
 #[repr(C)]
 pub struct GuiApiV1 {
-    /// Must be [`SLOOPER_EFFECT_GUI_ABI`] (checked for you).
+    /// Host GUI revision: [`SLOOPER_EFFECT_GUI_ABI`] or later (only ever
+    /// grows by appending; see [`SLOOPER_GUI_HOST_WHEEL`]).
     pub abi: u32,
     /// Per-frame context token. Pass it as the first argument of EVERY
     /// call below: `(api.line)(api.ctx, …)`. Valid only during `draw`.
@@ -558,6 +617,9 @@ pub struct GuiApiV1 {
     pub set_param: extern "C" fn(ctx: *mut core::ffi::c_void, k: u32, v: f32),
     /// How many params this effect has.
     pub n_params: u32,
+    // ---- appended: host revision >= SLOOPER_GUI_HOST_WHEEL only ----
+    /// Claim this frame's wheel movement; call through [`gui_use_wheel`].
+    pub use_wheel: extern "C" fn(ctx: *mut core::ffi::c_void),
 }
 
 /// The optional editor window, as a C-ABI vtable. Like `EffectInfoV1`:
@@ -602,6 +664,11 @@ const _: () = assert!(core::mem::offset_of!(EffectInfoV4, set_sync)
     == core::mem::offset_of!(EffectInfoV4, stereo) + 8);
 const _: () = assert!(core::mem::offset_of!(EffectInfoV4, param_meta)
     == core::mem::offset_of!(EffectInfoV4, set_sync) + 8);
+// The wheel fields sit past everything a script built before them reads.
+const _: () = assert!(core::mem::offset_of!(GuiFrameV1, wheel)
+    == core::mem::offset_of!(GuiFrameV1, sample_rate) + 8);
+const _: () = assert!(core::mem::offset_of!(GuiApiV1, use_wheel)
+    > core::mem::offset_of!(GuiApiV1, n_params));
 
 // The description blocks live in read-only statics and are only ever shared
 // one way (effect -> loader); nothing in Rust mutates them after the library
@@ -615,3 +682,601 @@ unsafe impl Sync for SyncInfoV1 {}
 unsafe impl Sync for ParamMetaV1 {}
 unsafe impl Sync for GuiApiV1 {}
 unsafe impl Sync for EffectGuiV1 {}
+
+// ---------------------------------------------------------------------------
+// OPTIONAL DSP HELPERS (v352) — shared math for effect scripts.
+// ---------------------------------------------------------------------------
+// NOT part of the C ABI: nothing here crosses into the host, no struct
+// layout or version changes, and a script that ignores this module is
+// unaffected. It exists because the same one-pole / biquad / dB / allpass
+// math was copy-pasted across the bundled scripts (compressor,
+// sidechain_comp, vfilter, vocoder, gater, parametric_eq, multiband,
+// shifter …) — a fix landing in one copy silently missed the other six.
+// Everything is namespaced under `dsp::` so a script's own local helpers
+// (`fn db`, `struct Biquad`, `fn tc` …) can never collide with these.
+//
+// The laws below are the EXACT expressions the bundled scripts already
+// ran (same operand order, same rounding) — migrating a site to a helper
+// is value-preserving, not a retune. Keep them that way: if you change a
+// law, every script using it changes audibly, and the v230 fleet golden
+// windows (src/fx.rs) will say so.
+//
+//   dsp::db(x)               amplitude -> dBFS, hard 1e-7 floor
+//   dsp::one_pole_ms(ms,sr)  one-pole coeff from a time constant in ms
+//   dsp::one_pole_tau(tau)   one-pole coeff from a time constant in SAMPLES
+//   dsp::one_pole_hz(fc,sr)  one-pole coeff from a TRUE cutoff frequency
+//                            (the `one_c` convention: exp(-2*pi*fc/sr))
+//   dsp::rbj_alpha(sw,q)     RBJ biquad alpha = sin(w0)/(2Q)
+//   dsp::DspBiquad           DF1 biquad + BYPASS + NaN-reset run()
+//   dsp::DspAllpass1         first-order allpass H = (a + z^-1)/(1 + a z^-1)
+//
+// Per-site clamp policies (floor a ms before calling, clamp a coeff
+// after, guard an exponent) stay AT THE CALL SITE — they are voice, not
+// math. Compute coefficients only while the knob changes (the k_* guard
+// idiom, see template.rs), never per sample.
+// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+pub mod dsp {
+    /// Amplitude -> dBFS (20*log10) with a hard floor so silence can never
+    /// produce -inf/NaN.
+    ///
+    /// The 8.685889638 literal is the scripts' historical f32 constant —
+    /// truncating or re-deriving it (20/ln10) shifts the f32 bits and the
+    /// audio, so the excessive-precision lint is allowed here on purpose.
+    #[inline]
+    #[allow(clippy::excessive_precision)]
+    pub fn db(x: f32) -> f32 {
+        (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
+    }
+
+    /// One-pole smoothing coeff from a time constant in MILLISECONDS:
+    /// `exp(-1 / (ms * 0.001 * sr))`. Clamp the ms value at the call site
+    /// if your slider needs a floor.
+    #[inline]
+    pub fn one_pole_ms(ms: f64, sr: f64) -> f64 {
+        (-(1.0 / (ms * 0.001 * sr))).exp()
+    }
+
+    /// One-pole smoothing coeff from a time constant in SAMPLES:
+    /// `exp(-1 / tau)`.
+    #[inline]
+    pub fn one_pole_tau(tau: f64) -> f64 {
+        (-(1.0 / tau)).exp()
+    }
+
+    /// One-pole lowpass coeff from a TRUE cutoff frequency (Hz):
+    /// `exp(-2*pi*fc/sr)` — the bundled scripts' `one_c` convention.
+    /// Clamp fc (or the exponent) at the call site as your slider needs.
+    #[inline]
+    pub fn one_pole_hz(fc: f64, sr: f64) -> f64 {
+        (-(core::f64::consts::TAU * fc / sr)).exp()
+    }
+
+    /// RBJ biquad alpha: `sin(w0) / (2Q)`. Feed `sin_cos()`'s sine of
+    /// `TAU * f0 / sr`.
+    #[inline]
+    pub fn rbj_alpha(sin_w0: f64, q: f64) -> f64 {
+        sin_w0 / (2.0 * q)
+    }
+
+    /// Direct-form-I biquad with the shared NaN-containment law: a
+    /// non-finite output zeroes the delay states and returns 0.0, so one
+    /// bad sample never leaks into the loop buffer. Fields are pub so a
+    /// script can glide/swap coefficients itself (see vocoder.rs).
+    #[derive(Clone, Copy)]
+    pub struct DspBiquad {
+        pub b0: f64,
+        pub b1: f64,
+        pub b2: f64,
+        pub a1: f64,
+        pub a2: f64,
+        pub x1: f64,
+        pub x2: f64,
+        pub y1: f64,
+        pub y2: f64,
+    }
+
+    impl DspBiquad {
+        /// Unity pass-through coefficients (y == x).
+        pub const BYPASS: Self = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        };
+
+        #[inline]
+        pub fn run(&mut self, x: f64) -> f64 {
+            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+                - self.a1 * self.y1
+                - self.a2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x;
+            self.y2 = self.y1;
+            self.y1 = y;
+            if !y.is_finite() {
+                self.x1 = 0.0;
+                self.x2 = 0.0;
+                self.y1 = 0.0;
+                self.y2 = 0.0;
+                return 0.0;
+            }
+            y
+        }
+    }
+
+    /// First-order allpass `H(z) = (a + z^-1) / (1 + a z^-1)` with the
+    /// shared NaN-reset law. `a` stays a field so a sweeping script can
+    /// retune it per sample (phaser-style) without reallocating state.
+    #[derive(Clone, Copy)]
+    pub struct DspAllpass1 {
+        pub a: f64,
+        pub x1: f64,
+        pub y1: f64,
+    }
+
+    impl DspAllpass1 {
+        #[inline]
+        pub fn new(a: f64) -> Self {
+            Self { a, x1: 0.0, y1: 0.0 }
+        }
+
+        #[inline]
+        pub fn run(&mut self, x: f64) -> f64 {
+            let y = self.a * (x - self.y1) + self.x1;
+            self.x1 = x;
+            self.y1 = y;
+            if !y.is_finite() {
+                self.x1 = 0.0;
+                self.y1 = 0.0;
+                return 0.0;
+            }
+            y
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OPTIONAL LEVEL HISTORY — read-only effect visualizers (not a C ABI).
+// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+pub mod level_history {
+    //! Keep a [`History`] in each effect instance and a matching [`PeakCapture`]
+    //! in its audio-thread-only state. In `process`, compute the audible output
+    //! as usual, then call `capture.record(&history, || Peaks { ... })` for
+    //! the already-computed levels. Never use metered data to drive DSP.
+    //! For stereo, use the larger magnitude of the two finite samples.
+    //!
+    //! On the GUI thread, arm with `set_open(true)` once the instance pointer
+    //! is available in `draw`, and disarm in `gui_destroy`. Borrow only the
+    //! `History` field through the raw instance pointer; on the audio side take
+    //! mutable references only to the separate DSP/producer fields, not to the
+    //! entire instance while the GUI may be reading the shared field.
+    //!
+    //! `snapshot` and drawing are GUI work. Neither holds up the sole audio
+    //! producer; history follows processed samples, not the paint rate. When
+    //! no audio frames run the plot stays still. No state crosses the C ABI.
+
+    use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+
+    /// 20 ms per bucket, 3 seconds of audio history at any sample rate.
+    pub const BUCKET_MS: u32 = 20;
+    pub const CAPACITY: usize = 150;
+
+    /// One frame of measurements on input; one bucket of maxima on output.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Peaks {
+        pub input: f32,
+        pub output: f32,
+        /// External key amplitude, or zero if the effect has no key.
+        pub key: f32,
+        /// Positive attenuation in dB from the gain computer, before makeup
+        /// and dry/wet mix. Pass zero if there is no gain reduction.
+        pub gain_reduction_db: f32,
+    }
+
+    #[inline]
+    fn finite_magnitude(sample: f32) -> f32 {
+        if sample.is_finite() { sample.abs() } else { 0.0 }
+    }
+
+    struct Bucket<const N: usize> {
+        stamp: AtomicU64,
+        session: AtomicU64,
+        values: [AtomicU32; N],
+    }
+
+    impl<const N: usize> Bucket<N> {
+        const fn new() -> Self {
+            Self { stamp: AtomicU64::new(0), session: AtomicU64::new(0), values: [const { AtomicU32::new(0) }; N] }
+        }
+
+        fn write(&self, stamp: u64, session: u64, values: [f32; N]) {
+            // A reader that sees *any* replacement data synchronizes with
+            // this fence and cannot see the old stamp on its second read.
+            self.stamp.store(0, Relaxed);
+            fence(Release);
+            self.session.store(session, Relaxed);
+            for (dst, value) in self.values.iter().zip(values) {
+                dst.store(value.to_bits(), Relaxed);
+            }
+            self.stamp.store(stamp, Release);
+        }
+
+        fn read(&self, stamp: u64, session: u64) -> Option<[f32; N]> {
+            if self.stamp.load(Acquire) != stamp || self.session.load(Relaxed) != session {
+                return None;
+            }
+            let values = self.values.each_ref().map(|v| f32::from_bits(v.load(Relaxed)));
+            fence(Acquire);
+            (self.stamp.load(Relaxed) == stamp).then_some(values)
+        }
+    }
+
+    /// Fixed-width frames shared between a single GUI controller and the
+    /// instance's single audio producer. Starts closed. The consumer never
+    /// owns a slot. Use with [`PointCapture`] for native-unit traces.
+    pub struct SampleHistory<const N: usize> {
+        // Odd = open. Count both transitions so close/reopen is observable
+        // even if there were no process calls while the window was closed.
+        session: AtomicU64,
+        head: AtomicU64,
+        buckets: [Bucket<N>; CAPACITY],
+    }
+
+    /// Four level/reduction channels plus the optional detector envelope.
+    pub type History = SampleHistory<5>;
+
+    impl<const N: usize> Default for SampleHistory<N> {
+        fn default() -> Self { Self::new() }
+    }
+
+    impl<const N: usize> SampleHistory<N> {
+        pub const fn new() -> Self {
+            Self {
+                session: AtomicU64::new(0),
+                head: AtomicU64::new(0),
+                buckets: [const { Bucket::new() }; CAPACITY],
+            }
+        }
+
+        /// GUI thread only. Repeating the current state does not reset it.
+        pub fn set_open(&self, open: bool) {
+            let session = self.session.load(Relaxed);
+            if (session & 1 != 0) != open {
+                self.session.store(session.wrapping_add(1), Relaxed);
+            }
+        }
+
+        fn slot(&self, stamp: u64) -> &Bucket<N> {
+            &self.buckets[(stamp % CAPACITY as u64) as usize]
+        }
+
+        fn publish(&self, session: u64, values: [f32; N]) {
+            let stamp = self.head.load(Relaxed).wrapping_add(1);
+            self.slot(stamp).write(stamp, session, values);
+            self.head.store(stamp, Release);
+        }
+
+        /// GUI thread only. Completed frames, oldest first, no padding.
+        /// Concurrent overwrites can shorten the snapshot, but not mix
+        /// channels, reorder time or surface a frame from an old session.
+        pub fn snapshot_points(&self) -> Vec<[f32; N]> {
+            self.snapshot_with(|values| values)
+        }
+
+        fn snapshot_with<T>(&self, mut decode: impl FnMut([f32; N]) -> T) -> Vec<T> {
+            let session = self.session.load(Relaxed);
+            let mut frames = Vec::new();
+            if session & 1 == 0 {
+                return frames;
+            }
+            let head = self.head.load(Acquire);
+            for stamp in ((head.saturating_sub(CAPACITY as u64 - 1)).max(1)..=head).rev() {
+                let Some(values) = self.slot(stamp).read(stamp, session) else { break };
+                frames.push(decode(values));
+            }
+            frames.reverse();
+            frames
+        }
+    }
+
+    impl History {
+        /// GUI thread only. Completed peak buckets, oldest first.
+        pub fn snapshot(&self) -> Vec<Peaks> {
+            self.snapshot_with_detector().0
+        }
+
+        /// Also returns the detector envelope at the end of the newest
+        /// completed bucket, if supplied. It is not a peak or an input/key
+        /// meter. A new editor session cannot see a previous session's dot.
+        pub fn snapshot_with_detector(&self) -> (Vec<Peaks>, Option<f32>) {
+            let mut detector = None;
+            let mut newest = true;
+            let frames = self.snapshot_with_readback(|peaks, level| {
+                if newest && level.is_finite() {
+                    detector = Some(level);
+                }
+                newest = false;
+                peaks
+            });
+            (frames, detector)
+        }
+
+        /// Decode the peaks and instantaneous end-of-bucket value together.
+        /// `decode` visits newest first; the returned frames are oldest first.
+        pub fn snapshot_with_readback<T>(&self, mut decode: impl FnMut(Peaks, f32) -> T) -> Vec<T> {
+            self.snapshot_with(|[input, output, key, gain_reduction_db, level]| {
+                decode(Peaks { input, output, key, gain_reduction_db }, level)
+            })
+        }
+    }
+
+    fn bucket_samples(sample_rate: f64) -> u32 {
+        let sr = if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 };
+        ((sr * (f64::from(BUCKET_MS) / 1000.0)).round() as u32).max(1)
+    }
+
+    /// Audio-owned sampler for values such as delay lengths, where a peak
+    /// would distort the curve. The callback runs only on publication ticks.
+    pub struct PointCapture {
+        session: u64,
+        period: u32,
+        remaining: u32,
+    }
+
+    impl PointCapture {
+        pub fn new(sample_rate: f64) -> Self {
+            let period = bucket_samples(sample_rate);
+            Self { session: 0, period, remaining: period }
+        }
+
+        /// Call once per audio frame. A closed editor does just one atomic
+        /// read; an open editor samples the last frame of each 20 ms bucket.
+        #[inline]
+        pub fn record<const N: usize>(&mut self, history: &SampleHistory<N>, sample: impl FnOnce() -> [f32; N]) {
+            let session = history.session.load(Relaxed);
+            if session & 1 == 0 { return }
+            if self.session != session {
+                self.session = session;
+                self.remaining = self.period;
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.remaining = self.period;
+                if history.session.load(Relaxed) == session {
+                    history.publish(session, sample());
+                }
+            }
+        }
+    }
+
+    /// Per-instance, audio-thread-only peak accumulator. Create once at the
+    /// same sample rate as the effect, and use with exactly one `History`.
+    pub struct PeakCapture {
+        session: u64,
+        bucket_samples: u32,
+        remaining: u32,
+        peaks: Peaks,
+    }
+
+    impl PeakCapture {
+        pub fn new(sample_rate: f64) -> Self {
+            let bucket_samples = bucket_samples(sample_rate);
+            Self { session: 0, bucket_samples, remaining: bucket_samples, peaks: Peaks::default() }
+        }
+
+        /// Call once per processed sample/frame, not once per stereo channel.
+        /// `sample` runs only while open, so closed editors do not even
+        /// compute meter-only values (e.g. stereo maxima or derived dB).
+        /// Use an inline closure that only reads already-computed DSP data.
+        #[inline]
+        pub fn record(&mut self, history: &History, sample: impl FnOnce() -> Peaks) {
+            self.record_with_detector(history, || (sample(), f32::NAN));
+        }
+
+        /// In addition to trace peaks, supply the current linear detector
+        /// envelope. Only its value on the bucket's final sample is published.
+        #[inline]
+        pub fn record_with_detector(&mut self, history: &History, sample: impl FnOnce() -> (Peaks, f32)) {
+            let session = history.session.load(Relaxed);
+            if session & 1 == 0 { return }
+            let (sample, detector) = sample();
+            if self.session != session {
+                self.session = session;
+                self.remaining = self.bucket_samples;
+                self.peaks = Peaks::default();
+            }
+            self.peaks.input = self.peaks.input.max(finite_magnitude(sample.input));
+            self.peaks.output = self.peaks.output.max(finite_magnitude(sample.output));
+            self.peaks.key = self.peaks.key.max(finite_magnitude(sample.key));
+            if sample.gain_reduction_db.is_finite() {
+                self.peaks.gain_reduction_db = self.peaks.gain_reduction_db.max(sample.gain_reduction_db);
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                // A close racing this call may finish an in-flight write;
+                // its session tag makes it invisible to the next editor.
+                if history.session.load(Relaxed) == session {
+                    let Peaks { input, output, key, gain_reduction_db } = self.peaks;
+                    history.publish(session, [input, output, key, gain_reduction_db, detector]);
+                }
+                self.remaining = self.bucket_samples;
+                self.peaks = Peaks::default();
+            }
+        }
+    }
+
+    use super::{dsp, GuiApiV1};
+
+    /// Script-provided canvas color, in `GuiApiV1` RGBA order (0..=1).
+    pub type Rgba = [f32; 4];
+
+    /// Shared signal colors for the bundled history canvases. Contrast
+    /// against KIT_BG / stock dark panel / stock light panel (WCAG):
+    pub mod palette {
+        use super::Rgba;
+
+        pub const AXIS: Rgba = rgb(126, 133, 151);   // 4.86 / 4.67 / 3.48 : 1
+        pub const INPUT: Rgba = rgb(93, 142, 192);   // 5.20 / 5.00 / 3.24 : 1
+        pub const OUTPUT: Rgba = rgb(126, 149, 120); // 5.51 / 5.30 / 3.06 : 1
+        pub const GRID: Rgba = rgb(104, 112, 129);   // 3.61 / 3.46 / 4.68 : 1
+
+        pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+        }
+    }
+
+    /// Shared canvas-space mapping for grid and traces. Uses the caller's
+    /// units and colors, never allocating UI space or drawing chrome.
+    pub struct LinearPlot {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        min: f32,
+        span: f32,
+    }
+
+    /// For level/reduction meters and transfer curves in dB.
+    pub type DbPlot = LinearPlot;
+
+    impl LinearPlot {
+        /// `[x, y, width, height]` in canvas points; `[min, max]`
+        /// ascending. `None` for a degenerate plot.
+        pub fn new([left, top, width, height]: [f32; 4], [min, max]: [f32; 2]) -> Option<Self> {
+            let span = max - min;
+            let right = left + width;
+            let bottom = top + height;
+            if !right.is_finite() || !bottom.is_finite() || !span.is_finite()
+                || right <= left || bottom <= top || span <= 0.0
+            {
+                return None;
+            }
+            Some(Self { left, top, width, height, min, span })
+        }
+
+        fn x(&self, frac: f32) -> f32 { self.left + self.width * frac }
+        fn y(&self, value: f32) -> f32 {
+            let frac = ((value - self.min) / self.span).clamp(0.0, 1.0);
+            self.top + self.height * (1.0 - frac)
+        }
+
+        /// Draw uniform grid subdivisions `[columns, rows]` and their
+        /// edges. Grid strokes use the supplied color; zero omits an axis.
+        pub fn draw_grid(&self, api: &GuiApiV1, [columns, rows]: [u32; 2], [r, g, b, a]: Rgba) {
+            if columns > 0 {
+                let columns = columns.min(32);
+                for i in 0..=columns {
+                    let x = self.x(i as f32 / columns as f32);
+                    (api.line)(api.ctx, x, self.top, x, self.top + self.height, 1.0, r, g, b, a);
+                }
+            }
+            if rows > 0 {
+                let rows = rows.min(32);
+                for i in 0..=rows {
+                    let y = self.top + self.height * (i as f32 / rows as f32);
+                    (api.line)(api.ctx, self.left, y, self.left + self.width, y, 1.0, r, g, b, a);
+                }
+            }
+        }
+
+        /// Plot completed buckets oldest-to-newest, with the latest at the
+        /// right edge. A partly filled history leaves the left side empty.
+        /// Trace colors are `[input, output, key, gain reduction]`; `None`
+        /// hides a trace. The first three are dBFS; reduction shows as dB
+        /// below unity (e.g. 6 dB reduction appears at -6 on the scale).
+        pub fn draw_history(&self, api: &GuiApiV1, frames: &[Peaks], colors: [Option<Rgba>; 4]) {
+            for (channel, color) in colors.into_iter().enumerate() {
+                let Some(color) = color else { continue };
+                self.draw_series(api, frames, color, |p| match channel {
+                    0 => dsp::db(finite_magnitude(p.input)),
+                    1 => dsp::db(finite_magnitude(p.output)),
+                    2 => dsp::db(finite_magnitude(p.key)),
+                    _ if p.gain_reduction_db.is_finite() => -p.gain_reduction_db.max(0.0),
+                    _ => 0.0,
+                });
+            }
+        }
+
+        /// Plot one native-unit series (e.g. milliseconds), without a dB
+        /// conversion. Non-finite values leave a gap, e.g. for inactive voices.
+        pub fn draw_samples<const N: usize>(&self, api: &GuiApiV1, frames: &[[f32; N]], channel: usize, color: Rgba) {
+            if channel < N {
+                self.draw_series(api, frames, color, |frame| frame[channel]);
+            }
+        }
+
+        fn draw_series<T>(&self, api: &GuiApiV1, frames: &[T], color: Rgba, value: impl Fn(&T) -> f32) {
+            let frames = &frames[frames.len().saturating_sub(CAPACITY)..];
+            let pad = CAPACITY - frames.len();
+            let mut xy = [0.0; CAPACITY * 2];
+            let mut len = 0;
+            for (i, frame) in frames.iter().enumerate() {
+                let value = value(frame);
+                if !value.is_finite() {
+                    trace(api, &xy[..len], color);
+                    len = 0;
+                    continue;
+                }
+                xy[len] = self.x((i + pad) as f32 / (CAPACITY - 1) as f32);
+                xy[len + 1] = self.y(value);
+                len += 2;
+            }
+            if frames.len() == 1 && len == 2 {
+                // The ABI only draws paths with >=2 points. Give the
+                // first bucket one tick of width, without padding silence.
+                xy[2] = xy[0];
+                xy[3] = xy[1];
+                xy[0] = self.x((CAPACITY - 2) as f32 / (CAPACITY - 1) as f32);
+                len = 4;
+            }
+            trace(api, &xy[..len], color);
+        }
+
+        /// The point for a transfer marker on the same axes as `draw_transfer`.
+        pub fn transfer_point(&self, input_db: f32, output_db: f32) -> [f32; 2] {
+            [self.x(((input_db - self.min) / self.span).clamp(0.0, 1.0)), self.y(output_db)]
+        }
+
+        /// Draw input dB (x) -> output dB (y), both on the plot's range.
+        /// Pass the effect's own static transfer law (ratio, knee, etc.),
+        /// not a duplicate approximation. Non-finite outputs break the line.
+        pub fn draw_transfer(&self, api: &GuiApiV1, color: Rgba, mut output_db: impl FnMut(f32) -> f32) {
+            self.draw_curve::<65>(api, color, |frac| output_db(self.min + self.span * frac));
+        }
+
+        /// Draw a dB curve over a caller-defined horizontal scale. The
+        /// callback maps a normalized x (0..=1) to dB; for a logarithmic
+        /// frequency axis, convert x to Hz inside it. Non-finite values
+        /// break the line. Used on the GUI thread only.
+        pub fn draw_curve<const POINTS: usize>(&self, api: &GuiApiV1, color: Rgba, mut db_at: impl FnMut(f32) -> f32) {
+            if POINTS < 2 { return; }
+            let mut xy = [[0.0; 2]; POINTS];
+            let mut len = 0;
+            for i in 0..POINTS {
+                let frac = i as f32 / (POINTS - 1) as f32;
+                let out = db_at(frac);
+                if !out.is_finite() {
+                    trace(api, xy[..len].as_flattened(), color);
+                    len = 0;
+                    continue;
+                }
+                xy[len] = [self.x(frac), self.y(out)];
+                len += 1;
+            }
+            trace(api, xy[..len].as_flattened(), color);
+        }
+    }
+
+    fn trace(api: &GuiApiV1, xy: &[f32], [r, g, b, a]: Rgba) {
+        if xy.len() >= 4 {
+            (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.4, r, g, b, a);
+        }
+    }
+}

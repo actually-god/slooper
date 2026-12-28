@@ -1,4 +1,5 @@
-//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire).
+//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire)
+//! and Windows (native WASAPI; see the README).
 //!
 //! Library surface:
 //! - [`audio`]: JACK/PipeWire-JACK backend (manager thread + realtime
@@ -30,7 +31,16 @@ pub mod ffiguard;
 pub mod fx;
 pub mod fxgui;
 pub mod frametime;
+/// v357 (card t_ab112cd0): the undo / redo snapshot stack (docs/UNDO-DESIGN.md).
+pub mod history;
+/// v298 (IGRAPH-1): inter-instance routing graph — frozen model + pure
+/// snapshot builder (docs/INTER-INSTANCE.md § 6).
+pub mod igraph;
+/// v298 (IGRAPH-1): the sibling-instance registry (docs/INTER-INSTANCE.md § 5).
+pub mod instances;
 pub(crate) mod kit;
+/// The maintainer's startup animation, painted only by `ui::Startup`.
+mod intro;
 pub mod mcp;
 pub mod mcp_plugins;
 pub mod mcp_settings;
@@ -47,6 +57,9 @@ pub mod sample_edit;
 pub mod samples808;
 pub mod scriptbuild;
 pub mod synth;
+pub mod hosttransport;
+pub mod tempo;
+pub mod theme;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
 pub mod tune;
 /// v188 (SAMP-XF-1): sampler crossfade-curve model (docs/SAMPLER-XFADE.md).
@@ -63,29 +76,32 @@ pub mod wake;
 
 pub use midi::{MidiAction, MidiBind, MidiMsg};
 
-/// Single source of truth for the internal series stamp (vNN). The public
-/// release version is Cargo.toml's version — read through
-/// `env!("CARGO_PKG_VERSION")` (header, host reports, crash reports).
-/// This constant is the ONLY place the internal series number lives:
-/// one line here (FROZEN at v130 since v217 — per-build freshness moved
-/// to BUILD_STAMP below). Never rendered in the header (pins v91_* hold
-/// that seam). v262 (card t_4680e9bf): the settings-panel footer shows
-/// it ONLY as a clearly-labeled SECONDARY row (`dev chain: vNN`) — a
-/// user must never read the chain number as THE version; the footer's
-/// PRIMARY row is the public version (same single-source rule as the
-/// header).
-pub const INTERNAL_VERSION: &str = "v130";
-
+/// The public release version is Cargo.toml's version — read through
+/// `env!("CARGO_PKG_VERSION")` (header, host reports, crash reports, the
+/// settings footer's primary row). Single-source law: only the env! macro
+/// may read it (pins v91_* hold the seam).
+///
+/// v325 (card t_3b671b9d): the internal series stamp (the `INTERNAL_VERSION`
+/// constant, frozen at "v130" since v217) is RETIRED. It rendered under a
+/// `dev chain:` label that promised the current chain while the freeze made
+/// it ~191 passes stale — three user reports read it as "the app is old".
+/// The chain number has no git source and keeping it accurate would mean
+/// every pass editing this one line (the churn v217 froze it over);
+/// per-build provenance is BUILD_STAMP's job alone. The settings footer now
+/// shows exactly one version row.
+///
 /// v217 (card t_e894ae51): per-build provenance stamp — `git describe
-/// --always --dirty --abbrev=7` of the checkout this binary was compiled
-/// from, or the sentinel `nogit` when git metadata was unavailable at
-/// build time (release tarballs, hosts without git). Baked by build.rs;
-/// unlike the frozen chain stamp above this CHANGES with every commit, so
-/// one Settings-footer screenshot proves which build is running (desktop
-/// freshness triage). v262 (card t_4680e9bf): the footer's PRIMARY row
-/// leads with the public version and carries this stamp (`version:
-/// v<semver> · build <stamp>`); the chain stamp rides a secondary
-/// `dev chain:` row. Pins v91_*/v217_* hold the wiring, sentinel, format.
+/// --tags --match 'v[0-9]*' --always --dirty --abbrev=7` of the checkout
+/// this binary was compiled from, or the sentinel `nogit` when git metadata
+/// was unavailable at build time (release tarballs, hosts without git).
+/// Baked by build.rs; it CHANGES with every commit, so one Settings-footer
+/// screenshot proves which build is running (desktop freshness triage).
+/// v325: the base is the latest RELEASE tag (v0.24.0 when v325 landed; it
+/// moves with each release — the plain invocation saw only annotated tags
+/// and pinned the base at v0.8.0). The footer's
+/// PRIMARY row leads with the public version and carries this stamp
+/// (`version: v<semver> · build <stamp>`). Pins v91_*/v217_*/v325_* hold
+/// the wiring, sentinel, format.
 pub const BUILD_STAMP: &str = env!("SLOOPER_BUILD_SHA");
 
 /// Arm the vendor-teardown hush (v73/S8, shared body): SIGTRAP becomes
@@ -170,6 +186,13 @@ pub fn test_real_home() -> String {
 #[cfg(test)]
 mod readme;
 
+/// Per-thread counting allocator for lib-test binaries (v560: shared so a
+/// second module can measure allocations — rustc allows ONE
+/// `#[global_allocator]` per binary; theme/expr.rs v451 was the first
+/// user, audio v560 the second).
+#[cfg(test)]
+mod testing_alloc;
+
 /// Repo-hygiene pins (vNN series). These walk the checkout on disk — keep
 /// them cheap: bounded dirs, nothing inside `target/` or `.git/`.
 #[cfg(test)]
@@ -249,4 +272,120 @@ mod hygiene_tests {
              add a one-line pointer to the docs/AGENT-GUIDE.md roster: {dead:?}"
         );
     }
+
+    /// v341 (card t_cf06dd20): examples/v33_load_probe.rs used to point its
+    /// child-process guidance at a "v19 audit driver note" that exists
+    /// nowhere in the tree. The real v19 audit driver IS in the tree:
+    /// examples/plugin_one.rs ("v19: audit ONE plugin path in a dedicated
+    /// process"). Pin all three legs of that contract so the pointer can
+    /// never rot back into a phantom reference.
+    #[test]
+    fn v341_load_probe_points_at_real_v19_driver() {
+        use std::path::Path;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let probe = std::fs::read_to_string(root.join("examples/v33_load_probe.rs"))
+            .expect("examples/v33_load_probe.rs vanished");
+        // Negative leg: the dead "audit driver note" phrasing is gone.
+        assert!(
+            !probe.contains("audit driver note"),
+            "v33_load_probe.rs references the phantom 'v19 audit driver note' again"
+        );
+        // Positive leg: the guidance names the real v19 audit driver file.
+        assert!(
+            probe.contains("examples/plugin_one.rs"),
+            "v33_load_probe.rs no longer points at the real v19 audit driver (examples/plugin_one.rs)"
+        );
+        // Resolve leg: the pointer's target exists in this checkout.
+        assert!(
+            root.join("examples/plugin_one.rs").is_file(),
+            "examples/plugin_one.rs vanished — v33_load_probe's pointer is dead"
+        );
+    }
+
+    /// v347 (card t_75bf77a7): the vendored-winit `[patch.crates-io]` entry
+    /// (the v11 fix for the X11 IM-focus `.expect()` panics that kill the
+    /// whole DAW under panic=abort) applies ONLY to dependency requests its
+    /// version satisfies. If a dep bump ever requests winit >=0.31, cargo
+    /// silently drops the patch from the graph (a warning nobody gates on)
+    /// and the BadMatch death class returns with every gate green. Pin: the
+    /// lockfile resolves winit exactly once, FROM THE VENDORED PATH (a
+    /// path-patched package carries NO `source =` line; a registry one
+    /// does), at the vendored version, and the vendored tree still carries
+    /// its `SLOOPER PATCH` markers. Red => re-derive per
+    /// vendor/winit/VENDOR-NOTES.md (copy a fresh registry winit, re-apply
+    /// the SLOOPER PATCH sites) and bump `[patch]`'s base to match.
+    #[test]
+    fn v347_vendored_winit_patch_is_applied() {
+        use std::path::Path;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        let norm = lock.replace("\r\n", "\n");
+        let stanzas: Vec<&str> = norm
+            .split("\n[[package]]\n")
+            .filter(|b| b.lines().next() == Some("name = \"winit\""))
+            .collect();
+        assert_eq!(
+            stanzas.len(),
+            1,
+            "Cargo.lock must resolve winit exactly once (a second copy means the [patch] \
+             missed a dependency request); re-derive per vendor/winit/VENDOR-NOTES.md"
+        );
+        let st = stanzas[0];
+        assert!(
+            !st.lines().any(|l| l.starts_with("source =")),
+            "winit resolves from a registry/git source, not vendor/winit — the \
+             [patch.crates-io] entry went INERT (a dep now requests a winit version \
+             the patch does not satisfy) and the v11 X11 focus-churn panic=abort death \
+             is back; re-derive per vendor/winit/VENDOR-NOTES.md"
+        );
+        let ver = st
+            .lines()
+            .find_map(|l| l.strip_prefix("version = \""))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("winit stanza has a version");
+        let vend = std::fs::read_to_string(root.join("vendor/winit/Cargo.toml"))
+            .expect("vendor/winit/Cargo.toml vanished");
+        assert!(
+            vend.contains(&format!("version = \"{ver}\"")),
+            "lock winit {ver} != vendor/winit/Cargo.toml version"
+        );
+        let ep = std::fs::read_to_string(
+            root.join("vendor/winit/src/platform_impl/linux/x11/event_processor.rs"),
+        )
+        .expect("vendored X11 event_processor.rs vanished");
+        assert!(
+            ep.matches("SLOOPER PATCH").count() >= 2,
+            "vendored winit lost its SLOOPER PATCH markers (FocusIn/FocusOut IM handlers) \
+             — a blind re-vendor reverted the v11 fix"
+        );
+    }
+
+    /// v369: the package manifest must carry the clip-based DAW positioning
+    /// (matching slooper.desktop and the deb/rpm text), not the retired
+    /// 2023 looper line that cargo-metadata consumers republish.
+    #[test]
+    fn v369_cargo_manifest_describes_daw_not_looper() {
+        let manifest = include_str!("../Cargo.toml");
+        let desc_line = manifest
+            .lines()
+            .find(|l| l.starts_with("description = "))
+            .expect("Cargo.toml has a description");
+        assert!(
+            desc_line.to_ascii_lowercase().contains("daw"),
+            "Cargo.toml description lost DAW positioning: {desc_line}"
+        );
+        assert!(
+            !desc_line.to_ascii_lowercase().contains("looper"),
+            "Cargo.toml description regressed to looper-era branding: {desc_line}"
+        );
+        let kw_line = manifest
+            .lines()
+            .find(|l| l.starts_with("keywords = "))
+            .expect("Cargo.toml has keywords");
+        assert!(
+            !kw_line.contains("looper") && kw_line.contains("daw"),
+            "Cargo.toml keywords must carry daw and drop looper: {kw_line}"
+        );
+    }
+
 }

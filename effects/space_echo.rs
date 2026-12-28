@@ -390,8 +390,9 @@ extern "C" fn destroy(state: *mut core::ffi::c_void) {
 
 #[inline]
 fn one_c(fc_hz: f64, sr: f64) -> f64 {
-    // one-pole lowpass coefficient
-    (-(core::f64::consts::TAU * fc_hz.max(20.0) / sr)).exp()
+    // one-pole lowpass coefficient (v502: shared dsp law; the 20 Hz floor
+    // stays here — it is this script's voice, not math)
+    dsp::one_pole_hz(fc_hz.max(20.0), sr)
 }
 
 /// One-pole DC blocker (high-pass) state: previous input and output.
@@ -723,12 +724,12 @@ extern "C" fn gui_draw(
         unsafe { (*(state as *mut SpaceEcho)).gui_open.store(1, Relaxed) };
     }
 
-    let gp = |k: u32| unsafe { (api.get_param)(c, k) };
-    let sp = |k: u32, v: f32| unsafe { (api.set_param)(c, k, v) };
+    let gp = |k: u32| (api.get_param)(c, k);
+    let sp = |k: u32, v: f32| (api.set_param)(c, k, v);
 
     let w = fr.width;
     let h = fr.height;
-    let canvas_h = (h - 132.0).max(100.0);
+    let canvas_h = (h - 147.0).max(100.0);
 
     // ---- level history ----------------------------------------------------
     let lvl = if !state.is_null() {
@@ -739,7 +740,7 @@ extern "C" fn gui_draw(
     gs.hist.remove(0);
     gs.hist.push(lvl);
 
-    unsafe {
+    {
         (api.rect_filled)(c, 8.0, 8.0, w - 16.0, canvas_h, 0.09, 0.10, 0.13, 1.0);
         // history trace — bottom-up like the EQ's analyser: silence sits at
         // the floor, louder input climbs toward the top (0 dBFS). The old
@@ -805,8 +806,13 @@ extern "C" fn gui_draw(
 
         // ---- knob row ----------------------------------------------------
         // (ky starts high in the strip: the preset row lives at its bottom.)
-        // Pitch 61 fits twelve knobs across the 760 px window.
+        // Pitch 61 fits twelve knobs across the 760 px window. The host
+        // paints each caption (script label + live value, 70-110 px) centred
+        // under its knob, wider than the 61 px pitch: ODD knobs sit one
+        // caption line lower (STAGGER) so neighbouring captions never share a
+        // line, while captions two apart (122 px) clear each other.
         let ky = canvas_h + 6.0;
+        const STAGGER: f32 = 15.0;
         let row = |i: usize, label: &str, idx: usize, min: f32, max: f32, curve: f32, fmt: &str| {
             let mut v = gp(idx as u32);
             let shown = match fmt {
@@ -818,7 +824,7 @@ extern "C" fn gui_draw(
                 _ => format!("{label} {v:.2}"),
             };
             let s = std::ffi::CString::new(shown).unwrap();
-            if (api.knob)(c, 12.0 + i as f32 * 61.0, ky + 18.0, 44.0, s.as_ptr(), &mut v, min, max, curve) != 0 {
+            if (api.knob)(c, 12.0 + i as f32 * 61.0, ky + 18.0 + (i % 2) as f32 * STAGGER, 44.0, s.as_ptr(), &mut v, min, max, curve) != 0 {
                 sp(idx as u32, v);
             }
         };
@@ -838,9 +844,9 @@ extern "C" fn gui_draw(
         // ---- factory presets ------------------------------------------
         // One click applies all twelve params: plain echo, or a room with
         // the reverb carrying the tail (echo low, verb full).
-        let py = canvas_h + 96.0;
+        let py = canvas_h + 96.0 + STAGGER;
         let s = std::ffi::CString::new("presets:").unwrap();
-        (api.text)(c, 8.0, py + 5.0, 10.0, 0, 0.7, 0.7, 0.75, 1.0, s.as_ptr());
+        (api.text)(c, 8.0, py + 10.0, 10.0, 0, 0.7, 0.7, 0.75, 1.0, s.as_ptr());
         for (pi, (name, vals)) in PRESETS.iter().enumerate() {
             let s = std::ffi::CString::new(*name).unwrap();
             if (api.button)(c, 62.0 + pi as f32 * 122.0, py, 118.0, s.as_ptr()) != 0 {
@@ -887,37 +893,10 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: c"Echo + Reverb".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: DESC_TEXT.as_ptr(),
-    n_params: NPARAMS,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"Echo + Reverb".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: DESC_TEXT.as_ptr(),
-    n_params: NPARAMS,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 pub static GUI: EffectGuiV1 = EffectGuiV1 {
     abi: SLOOPER_EFFECT_GUI_ABI,
     want_width: 760.0,
-    want_height: 424.0,
+    want_height: 439.0,
     create: gui_create,
     draw: gui_draw,
     destroy: gui_destroy,
@@ -962,16 +941,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]

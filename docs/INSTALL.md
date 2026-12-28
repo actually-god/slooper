@@ -12,31 +12,34 @@ notes see [AGENT-GUIDE.md](AGENT-GUIDE.md).
 
 ## Arch Linux (and Arch derivatives, e.g. CachyOS/Manjaro)
 
-**AUR package: pending publication.** Once it is live, slooper installs
-from the **AUR** like any other package:
+slooper is **not on the AUR yet**: AUR new-account registration is currently
+closed, and the maintainer plans to upload the package once it reopens. Until
+then there are two ways to install:
+
+- **Prebuilt:** use the release tarball in the next section, plus
+  `pipewire-jack` (or `jack2`) and `rust` from the official repos.
+- **As a pacman package, from v0.25.0 on:** build the in-repo
+  [PKGBUILD](../packaging/aur/PKGBUILD) (needs `git` and `base-devel`). It
+  downloads that release's source, so it fails until v0.25.0 is out.
 
 ```sh
-yay -S slooper        # or: paru -S slooper
+git clone https://github.com/actually-god/slooper
+cd slooper/packaging/aur
+makepkg -si
 ```
 
-Until then, Arch users install the prebuilt tarball from
-[the GitHub Releases page](https://github.com/actually-god/slooper/releases)
-(next section) — it lands the same binary, desktop entry and icon, and
-its only runtime need (`libjack.so`, via `pipewire-jack`) is in the
-official repos.
-
-When published, the package will live at
-`https://aur.archlinux.org/slooper.git` — it is **not** kept in this
-source repo. Notes about the PKGBUILD:
+Notes about the PKGBUILD:
 
 - It builds from the GitHub **tag tarball** `v<version>`, so the package always
   matches a released version (this is not a `-git` package).
 - Runtime dep is the shared library `libjack.so` — satisfied by **either**
   `pipewire-jack` or the official JACK packages, so it does not force one
   implementation on you.
-- `optdepends`: `rust` (needed to compile effect and synth scripts at runtime —
-  without it the bundled effects and synths do not load either, see
-  *Optional runtime packages*) and `ffmpeg` (only for MP3/OGG export).
+- `rust` is a required dependency, installed with the package: every effect and
+  synth script, the bundled ones included, is compiled with `rustc` at runtime.
+- `optdepends`: `ffmpeg` (MP3/OGG export), `xdg-desktop-portal` or `zenity`
+  (file dialogs), `libpulse` (switched-off sound cards), `yabridge` (Windows
+  VST plugins).
 
 ## Any Linux distro — prebuilt binary
 
@@ -52,12 +55,13 @@ tar --zstd -xf slooper-<version>-linux-x86_64.tar.zst
 sudo cp -a slooper-<version>-linux-x86_64/usr /   # binary + desktop entry + icon
 # uninstall again:
 sudo rm /usr/bin/slooper /usr/share/applications/slooper.desktop \
-        /usr/share/pixmaps/slooper.png
+        /usr/share/pixmaps/slooper.png \
+        /usr/share/icons/hicolor/*/apps/slooper.png
 ```
 
-Per-distro runtime packages (see the contract below; Arch users: the
-tarball above is the install path until the AUR package lands). The two
-hard deps are the same everywhere; only the JACK-provider name varies:
+Per-distro runtime packages (see the contract below; for Arch, see the
+section above). The two hard deps are the same everywhere; only the
+JACK-provider name varies:
 
 ```sh
 # Debian 12 / Ubuntu 24.04+ (pipewire-jack provides libjack.so.0):
@@ -72,8 +76,8 @@ On Debian/Ubuntu you can skip the tar entirely: grab
 `slooper-<version>_amd64.deb` from the same Releases page — apt pulls the
 runtime deps for you (`sudo apt install ./slooper-<version>_amd64.deb`,
 remove again with `sudo apt remove slooper`). Fedora/openSUSE likewise:
-`slooper-<version>-1.fc40.x86_64.rpm`
-(`sudo dnf install ./slooper-<version>-1.fc40.x86_64.rpm` or
+`slooper-<version>-1.fc45.x86_64.rpm`
+(`sudo dnf install ./slooper-<version>-1.fc45.x86_64.rpm` or
 `sudo rpm -Uvh …rpm`). Same binary, same payload as the tar.zst — the
 packages exist to answer "there's no .deb/.rpm" reports; the tar.zst
 stays the reference artifact.
@@ -140,8 +144,7 @@ To get the application-menu entry and icon as well (system-wide install):
 ```sh
 sudo install -Dm755 target/release/slooper /usr/bin/slooper
 sudo install -Dm644 slooper.desktop /usr/share/applications/slooper.desktop
-sudo install -Dm644 assets/icon.png \
-  /usr/share/icons/hicolor/256x256/apps/slooper.png
+sudo cp -r assets/icons/hicolor /usr/share/icons/
 ```
 
 ## Audio server setup
@@ -165,6 +168,10 @@ slooper, e.g. `jackd -d alsa` or via your GUI of choice (qjackctl).
 On launch, slooper prints `JACK client 'slooper' active @ <rate> Hz` and
 shows `JACK ready` in the top bar. If no server is up, you'll see a connection
 error instead — start your server, then relaunch.
+
+If the server is up but INPUTS/OUTPUTS only offer a dummy device, your sound
+cards are switched off at the OS level — see the troubleshooting row
+"INPUTS/OUTPUTS list only a dummy device" in [USAGE.md](USAGE.md).
 
 ## Optional runtime packages
 

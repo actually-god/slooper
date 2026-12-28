@@ -1,17 +1,23 @@
 // ============================================================ slooper ==
-// sidechain_comp.rs — the stock SIDECHAIN compressor (ABI v2).
+// sidechain_comp.rs — the stock SIDECHAIN compressor (sidechain-keyed).
+//
+// DEPRECATED (v349): the stock Compressor now does everything this
+// script does — `ext sc` = 1 (key-only detector) + `duck` (this script's
+// duck amount) + the factory preset "Sidechain duck". This script stays
+// seeded and loadable ONLY so saved chains/projects that reference the
+// stem keep working; it is no longer offered in the +effect picker.
+// New work: use the Compressor.
 //
 // A compressor whose detector listens to ANOTHER track: route one or
-// more source tracks into this strip's "Sidechain in" row (mixer CHAIN
-// window), and every hit on the source makes this track duck — the
+// more source tracks into this strip's SC popup (mixer, per-effect scope), and every hit on the source makes this track duck — the
 // classic pump of a pad under a kick, or a bed under a voice.
 //
-// This is slooper's reference sidechain effect: it exports BOTH entry
-// points, so it also loads in older hosts (there it simply passes
-// audio through — a sidechain compressor with no key does exactly
-// that). The engine delivers `sc`, one sample per sample, as THIS
+// This is slooper's reference sidechain effect: it exports the v1
+// fallback plus the v4 table, so it also loads in older hosts (there it
+// simply passes audio through — a sidechain compressor with no key does
+// exactly that). The engine delivers `sc`, one sample per sample, as THIS
 // SLOT'S key row (v189/MIX-SC-1, docs/SIDECHAIN.md § per-consumer):
-// pick sources on the slot in the chain window ("listen") and `sc` is
+// pick sources in the mixer strip SC popup (per-effect scope) and `sc` is
 // EXCLUSIVELY the chosen tracks' mix (post sender gain/pan, immune to
 // their fader/mute); with no pick on the slot it falls back to the
 // track-level sidechain bus (bit-exact default law). No routing at all
@@ -23,9 +29,12 @@
 //                                     \--- (1-depth) dry leg
 //
 // ---------------------------------------------------------------------------
-// The five pieces + the v2 extra: include!("effect_api.rs"), state,
-// create/process/destroy, DESC, `slooper_effect_info`, and the ONE v2
-// addition: DESC2 + `slooper_effect_info_v2` with `process_sc`.
+// The pieces: include!("effect_api.rs"), state, create/process/destroy,
+// the v1 DESC + `slooper_effect_info` fallback, and the v4 DESC4 +
+// `slooper_effect_info_v4` carrying `process_sc` (this slot's key row)
+// and the param metadata. (v354: the unused middle rungs and their
+// v2/v3 entry symbols are retired — the loader probes v4 first and
+// never reads them.)
 // process runs on the AUDIO THREAD: no allocation, no locks, no I/O,
 // no panics — and NaN must never escape.
 // ---------------------------------------------------------------------------
@@ -64,7 +73,7 @@ const P_DEPTH: usize = 5;     // 0..1 duck amount
 static NAME: &core::ffi::CStr = c"Sidechain Compressor";
 static AUTHOR: &core::ffi::CStr = c"slooper";
 static DESC_TEXT: &core::ffi::CStr =
-    c"Compressor whose detector listens to other tracks — pick them per effect (chain window: listen) or use the mixer Sidechain in bus. Keys duck this track.";
+    c"DEPRECATED - use Compressor (ext sc 100% + duck; preset Sidechain duck). Kept so saved chains still load. Detector listens to other tracks or the track SC row; keys duck this track.";
 
 static PARAMS: [EffectParamV1; 6] = [
     EffectParamV1 { label: c"Threshold (key dB)".as_ptr(), min: -60.0, max: 0.0, default: -24.0 },
@@ -103,11 +112,6 @@ extern "C" fn process(_state: *mut core::ffi::c_void, input: f32, _params: *cons
     input
 }
 
-#[inline]
-fn db(x: f32) -> f32 {
-    (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
-}
-
 extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
@@ -128,11 +132,11 @@ extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *con
     let sr = st.sr;
     if attack != st.k_att {
         st.k_att = attack;
-        st.c_att = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
+        st.c_att = dsp::one_pole_ms(attack as f64, sr) as f32;
     }
     if release != st.k_rel {
         st.k_rel = release;
-        st.c_rel = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+        st.c_rel = dsp::one_pole_ms(release as f64, sr) as f32;
     }
     if ratio != st.k_ratio || knee != st.k_knee {
         st.k_ratio = ratio;
@@ -155,7 +159,7 @@ extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *con
     }
 
     // --- soft-knee gain computer on the envelope level (dB domain) ------
-    let lvl = db(st.env);
+    let lvl = dsp::db(st.env);
     let over = lvl - threshold;
     let half = st.half;
     let reduction_db = if over <= 0.0 {
@@ -187,19 +191,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     create,
     destroy,
     process,
-};
-
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: NAME.as_ptr(),
-    author: AUTHOR.as_ptr(),
-    description: DESC_TEXT.as_ptr(),
-    n_params: PARAMS.len() as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
 };
 
 // ---------------------------------------------------------------------------
@@ -235,11 +226,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
 }
 
 #[no_mangle]

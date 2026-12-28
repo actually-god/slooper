@@ -5,6 +5,8 @@
 # unaffected (git auto-detects blobs already stored binary).
 * text=auto
 *.rs text eol=lf
+# The UI pin registry is append-only: keep both branches' complete, one-line entries.
+/src/ui/pins.rs merge=union
 *.toml text eol=lf
 *.md text eol=lf
 *.json text eol=lf

@@ -44,7 +44,7 @@ fn legacy_c(s: LegacyShape) -> f32 {
 
 /// One control point of the curve. `t` is a SAMPLE position inside the
 /// asset (0 .. len_samples); `v` is the absolute target value.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Node {
     pub t: i64,
     pub v: f32,
@@ -186,7 +186,8 @@ impl Automation {
     /// `clip_pos` covering `play_len` source samples from `cut`, looping
     /// the curve with period `len_samples` (R4 semantics: the clip window
     /// CLIPS the asset, never stretches it).
-    pub fn eval_at(&self, clip_pos: i64, pos: i64, cut: i64, play_len: i64) -> f32 {
+    #[allow(dead_code)] // the R4 semantics pin reads it (v345: was pub)
+    fn eval_at(&self, clip_pos: i64, pos: i64, cut: i64, play_len: i64) -> f32 {
         let rel = pos.saturating_sub(clip_pos).saturating_add(cut);
         let local = if self.len_samples.max(1) == 0 {
             0
@@ -211,14 +212,24 @@ impl Automation {
 /// monotonic for every `c`; c = ±1 are the legacy Slow/Fast cubics exactly,
 /// c = 0 is the identity.
 pub fn warp(c: f32, u: f32) -> f32 {
+    warp_wide(c.clamp(-1.0, 1.0), u)
+}
+
+/// The one warp body, over the WIDE range −2..=+2 that only piano-roll
+/// pitch curves use (`NBPt::c`; automation goes through [`warp`]).
+/// Up to |c| = 1 the exponent is `1 + 2|c|`. From 1 to 2 it grows
+/// geometrically from 3 to 384, so ±2 is a near-instant change.
+pub fn warp_wide(c: f32, u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
-    let c = c.clamp(-1.0, 1.0);
+    let c = c.clamp(-2.0, 2.0);
+    let m = c.abs();
+    let e = if m <= 1.0 { 1.0 + 2.0 * m } else { 3.0 * (7.0 * (m - 1.0)).exp2() };
     if c >= 0.0 {
-        // ease-out family: slope (1+2c) at u=0, settling into the node.
-        1.0 - (1.0 - u).powf(1.0 + 2.0 * c)
+        // ease-out family: slope `e` at u=0, settling into the node.
+        1.0 - (1.0 - u).powf(e)
     } else {
         // ease-in family: creeping away, rushing into the node.
-        u.powf(1.0 - 2.0 * c)
+        u.powf(e)
     }
 }
 
@@ -373,11 +384,6 @@ pub const TARGET_TRACK_SOLO: &str = "track.solo";
 pub const TARGET_MASTER_VOL: &str = "master.vol";
 pub const TARGET_MASTER_TEMPO: &str = "master.tempo";
 
-/// True for target ids of the form `synth:<idx>` / `fx:<row>:<idx>`.
-pub fn is_plugin_target(t: &str) -> bool {
-    t.starts_with("synth:") || t.starts_with("fx:")
-}
-
 /// Human-readable target name for windows and status lines. Plugin
 /// v34 R11: where inside the CURVE a timeline position lands for one
 /// automation clip. `off` is samples from the clip's first frame.
@@ -451,13 +457,13 @@ pub fn target_range(t: &str) -> (f32, f32) {
 // of the target's min..max range — so one preset fits every target and
 // length it is applied to.
 
-pub const PRESET_DIR: &str = "automation presets";
+const PRESET_DIR: &str = "automation presets";
 
 pub fn presets_dir() -> std::path::PathBuf {
     crate::samples808::data_dir().join(PRESET_DIR)
 }
 
-pub fn preset_path(name: &str) -> std::path::PathBuf {
+fn preset_path(name: &str) -> std::path::PathBuf {
     presets_dir().join(format!("{}.json", crate::fx::sanitize_preset_name(name)))
 }
 
@@ -758,8 +764,6 @@ mod tests {
     fn v11_target_helpers() {
         assert_eq!(describe_target("track.vol"), "track volume");
         assert_eq!(describe_target("fx:2:3"), "effect row 2 param 3");
-        assert!(is_plugin_target("synth:0"));
-        assert!(!is_plugin_target("track.vol"));
         assert_eq!(target_range(TARGET_MASTER_TEMPO), (20.0, 300.0));
         assert_eq!(target_range("synth:5"), (0.0, 1.0));
     }
@@ -806,5 +810,23 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `is_plugin_target` is
+    /// GONE — the predicate lives inline at its five production sites (the
+    /// BIND picker + value dispatch); `eval_at` (R4 clip-window semantics)
+    /// stays private. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_automation() {
+        let src = include_str!("automation.rs");
+        assert!(
+            !src.contains(concat!("fn ", "is_plugin_target(")),
+            "is_plugin_target retired (v345)"
+        );
+        assert!(
+            !src.contains(concat!("pub fn ", "eval_at(")),
+            "eval_at must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "eval_at(&self")));
     }
 }

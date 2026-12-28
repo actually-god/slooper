@@ -1,13 +1,13 @@
 //! v248: shared build machinery for the bundled script compilations
 //! (`fx` effects + `synth` instruments). A cold tree — first CI run of a
-//! commit, first launch after an install — compiles ~34 small rustc cdylibs
-//! (24 stock effects + ~10 bundled synths). They used to run strictly one at
+//! commit, first launch after an install — compiles ~32 small rustc cdylibs
+//! (every `fx::EXAMPLES` effect + every `synth::BUNDLED` `.rs`). They used to run strictly one at
 //! a time: the fx registry compiles in its rescan loop order, and the synth
 //! registry additionally serialized every `compile_synth` behind one global
 //! mutex ("test threads must not write the same `.tmp` sidecar" — true, but
 //! the lock covers far more ground than the one sidecar that is actually
 //! shared). OPT-R2 sweep finding #7 asked for a pool; the contention battery
-//! (16-core host, the 32 real bundled scripts) measured
+//! (16-core host, the 32 bundled scripts at v248) measured
 //! `P1 2.55 s | P4 0.69 s | P8 0.48 s | P16 0.41 s, 0 failures at any width`
 //! — parallelism is near-linear up to the core count, so the pool cap is
 //! `min(available_parallelism, 8)` (CI runners have 4; memory stays bounded).
@@ -94,8 +94,11 @@ where
 /// The per-artifact build mutex guarding `out`'s staging sidecar and final
 /// rename. Keyed by the `.tmp` sidecar path — the one file two same-stamp
 /// builders would interleave writes on — so equal artifacts share one lock
-/// while distinct artifacts never contend. Entries live for the process
-/// (a cache of bounded-size locks; nothing is ever evicted).
+/// while distinct artifacts never contend. Entries live for the process and
+/// are never evicted: ~220 bytes per DISTINCT stamped artifact path built this
+/// run (measured 219 B/entry at 100k entries), so the map grows with script
+/// EDITS, not with rescans of an unchanged folder. A lock for a pruned
+/// artifact is harmless. Pin: `v248_compile_mutex_is_per_artifact`.
 pub fn compile_mutex_for(out: &Path) -> Arc<Mutex<()>> {
     // Option-HashMap because std HashMap::new is not const (RandomState).
     static LOCKS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);

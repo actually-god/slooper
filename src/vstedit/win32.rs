@@ -42,9 +42,10 @@
 //! Known W8a deviations from the X11 path (documented on purpose, none
 //! silent): no `audioMasterSizeWindow` synthetic Configure routing (children
 //! get real `WM_SIZE`s), no key/focus relay (Win32 focus is standard), no
-//! per-editor display connection, and VST3 content-scale/DPI plumbing is
-//! W12 polish — geometry follows `WM_DPICHANGED` but the plugin is not
-//! re-scaled through the host frame.
+//! per-editor display connection. v710: VST3 shadow editors are offered
+//! the container's DPI as an `IPlugViewContentScaleSupport` factor at
+//! attach and again on every `WM_DPICHANGED` (a view that declines is the
+//! normal answer); VST2 bitmap editors are still not re-scaled.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -54,6 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
@@ -83,7 +85,6 @@ use crate::vsthost::Vst2Handle;
 
 /// VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 /// vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
@@ -91,16 +92,6 @@ const EFF_EDIT_IDLE: i32 = 19;
 // VST2.4 editor resize negotiation (aeff.h).
 const EFF_EDIT_CAN_SIZE: i32 = 79;
 const EFF_EDIT_SIZE: i32 = 80;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Distinctive container background (COLORREF 0x00BBGGRR of RGB(42,22,180)
 /// — the X twin's `0x2A16B4`). The "did the plugin paint?" probe compares
@@ -167,7 +158,8 @@ pub fn set_probe_mode(v: bool) -> bool {
 // ordered around the call) and carry it into the job
 // ([`create_container_at`]). The frozen `x11.rs` twin keeps its exact
 // signatures. Probe children never set a parent; embed mode is opt-in
-// via `SLOOPER_WIN_EMBED` until the v47 dock integration (W8b p2) ships.
+// via the Settings switch `win_editor_embed` (W8b p2, shipped) or the
+// `SLOOPER_WIN_EMBED` force-override.
 
 static EMBED_PARENT: AtomicUsize = AtomicUsize::new(0);
 
@@ -182,8 +174,9 @@ pub fn set_embed_parent(handle: u64) {
     EMBED_PARENT.store(handle as usize, Ordering::SeqCst);
 }
 
-/// Is in-window embedding wanted? Live env read (the suite's env-swap
-/// discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF.
+/// Is the `SLOOPER_WIN_EMBED` force-override set? Live env read (the suite's
+/// env-swap discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF; the
+/// UI ORs it with the Settings switch (`ui.rs` `embed_wanted`).
 pub fn embed_requested() -> bool {
     std::env::var_os("SLOOPER_WIN_EMBED").is_some_and(|v| !v.is_empty())
 }
@@ -252,6 +245,36 @@ pub fn set_container_rect(handle: u64, x: i32, y: i32, w: i32, h: i32) -> bool {
             flags |= SWP_NOSIZE;
         }
         SetWindowPos(win, None, x, y, w.max(0), h.max(0), flags).is_ok()
+    }
+}
+
+/// v456: scroll an embedded editor whose plugin area exceeds the slot.
+/// The container stays pinned (origin law); the plugin's first sized
+/// child window is moved to `(-ox, -oy)` inside it and the container's
+/// client area clips the rest. `ox`/`oy` are non-negative physical px.
+/// vst2-gui thread only (route through `vsthost::post`).
+pub fn set_container_scroll(handle: u64, ox: i32, oy: i32) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let win = hwnd_of(handle);
+    unsafe {
+        if !IsWindow(Some(win)).as_bool() {
+            return false;
+        }
+        match first_sized_child(win) {
+            Some((k, _, _, _)) => SetWindowPos(
+                k,
+                None,
+                -ox.max(0),
+                -oy.max(0),
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            )
+            .is_ok(),
+            None => false,
+        }
     }
 }
 
@@ -436,6 +459,10 @@ struct Tables {
     /// top-level frame and the user asks for it back from the native
     /// title-bar menu.
     parent: HashMap<isize, isize>,
+    /// v710: newest DPI a container's `WM_DPICHANGED` reported, consumed
+    /// by the VST3 Live phase to re-offer the content scale (the window
+    /// procedure must never call into the plugin).
+    dpi: HashMap<isize, u32>,
 }
 
 fn tables() -> &'static Mutex<Tables> {
@@ -446,6 +473,7 @@ fn tables() -> &'static Mutex<Tables> {
             pinned: HashMap::new(),
             resizes: HashMap::new(),
             parent: HashMap::new(),
+            dpi: HashMap::new(),
         })
     })
 }
@@ -484,7 +512,27 @@ fn forget_window(win: HWND) {
         t.pinned.remove(&k);
         t.resizes.remove(&k);
         t.parent.remove(&k);
+        t.dpi.remove(&k);
     }
+}
+
+/// v710: record the DPI a `WM_DPICHANGED` announced for `win`.
+fn note_dpi(win: HWND, dpi: u32) {
+    if dpi == 0 {
+        return;
+    }
+    if let Ok(mut t) = tables().lock() {
+        t.dpi.insert(win.0 as isize, dpi);
+    }
+}
+
+/// v710: take the pending DPI change for `win` (the Live phase re-offers
+/// the content scale to the VST3 view).
+fn take_dpi_change(win: HWND) -> Option<u32> {
+    tables()
+        .lock()
+        .ok()
+        .and_then(|mut t| t.dpi.remove(&(win.0 as isize)))
 }
 
 fn note_parent(win: HWND, parent: HWND) {
@@ -646,6 +694,9 @@ unsafe extern "system" fn container_proc(
             DefWindowProcW(win, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
+            // v710: remember the new DPI for the VST3 content-scale
+            // re-offer (consumed on the editor's own pump, never here).
+            note_dpi(win, super::dpi_from_wparam(wparam.0));
             // Apply the DPI verdict synchronously (SetWindowPos may
             // re-enter messages, so do it before any table lock).
             if lparam.0 != 0 {
@@ -992,36 +1043,6 @@ fn lock_wm_size(win: HWND, size: Option<(i32, i32)>) {
 
 // ----------------------------------------------------------------- VST2 core
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -1042,8 +1063,8 @@ struct Shared {
     params: SharedPatch,
 }
 
-/// Teardown hand-off of the shadow's model parameter values.
-type SharedPatch = Arc<Mutex<Option<Vec<(u32, f32)>>>>;
+use super::SharedPatch;
+use super::edit_rect_locked;
 
 impl Shared {
     fn new() -> Self {
@@ -1067,6 +1088,8 @@ impl Shared {
 /// `vsthost::open`) — the same thread that instantiated the plugin.
 pub struct EditorWindow {
     path: String,
+    /// v1570: which plugin of a multi-plugin file (see [`Self::bind_plugin`]).
+    plugin_id: Option<String>,
     /// v85: the identity string the window was opened with
     /// (`{plugin} — track N [fx M]`) — every status echo about THIS
     /// window (open, refused-to-draw, close) must name it.
@@ -1097,18 +1120,7 @@ impl EditorWindow {
     /// v23: take the FULL harvest — state chunk plus the shadow's own
     /// parameter values at teardown.
     pub fn take_patch(&mut self) -> Option<crate::vsthost::VstPatch> {
-        let chunk = self.take_state()?;
-        let params = self
-            .params
-            .lock()
-            .ok()
-            .and_then(|mut p| p.take())
-            .unwrap_or_default();
-        Some(crate::vsthost::VstPatch {
-            chunk,
-            params,
-            program: None,
-        })
+        super::assemble_patch(&self.state, &self.params)
     }
 
     /// v22: non-destructive peek at the harvested chunk (see `take_state`).
@@ -1116,15 +1128,56 @@ impl EditorWindow {
         self.state.lock().ok().and_then(|c| c.clone())
     }
 
+    /// v1590: harvest this window's VST3 instance NOW, for a save. A change
+    /// made inside the plugin that it never reports (a Cardinal cable) arms
+    /// no periodic harvest, so the snapshot is older than the sound. `true`
+    /// = [`Self::state_snapshot`] is current; a closed window or another
+    /// format has nothing to add and answers `true`.
+    pub(crate) fn request_snapshot(&self) -> std::sync::mpsc::Receiver<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closed = self.closed.clone();
+        crate::vsthost::post(move || {
+            REG3.with(|reg| {
+                let mut reg = reg.borrow_mut();
+                let editor = reg.iter_mut().find(|e| Arc::ptr_eq(&e.shared.closed, &closed));
+                let _ = tx.send(editor.is_none_or(|e| e.harvest()));
+            });
+        });
+        rx
+    }
+
     /// Plugin path this editor was opened for (stale-editor detection).
     pub fn path(&self) -> &str {
         &self.path
+    }
+    /// v1570: remember which plugin of its file this window belongs to.
+    pub fn bind_plugin(&mut self, plugin_id: Option<&str>) {
+        self.plugin_id = plugin_id.map(str::to_string);
+    }
+    /// v1570: the id given to [`Self::bind_plugin`].
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
     }
     /// v85: identity the window carries (plugin name + track/slot) — the
     /// honest subject for status echoes; empty only for handles created
     /// before this field existed (there are none).
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+    /// v1290: rename the open window (a track rename), on the GUI thread
+    /// that owns it.
+    pub fn retitle(&mut self, title: &str) {
+        self.identity = title.to_string();
+        let (hwnd, closed) = (self.hwnd.clone(), self.closed.clone());
+        let t = utf16(&super::identity_title(title));
+        crate::vsthost::post(move || {
+            let win = hwnd.load(Ordering::SeqCst);
+            if win != 0 && !closed.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = SetWindowTextW(HWND(win as *mut _), PCWSTR(t.as_ptr()));
+                }
+            }
+        });
     }
     /// True once the editor has retired.
     pub fn is_closed(&self) -> bool {
@@ -1166,18 +1219,7 @@ impl EditorWindow {
     /// Retire the editor: ask the GUI thread to close it and wait (with a
     /// bound) for the `effEditClose` + window teardown to finish.
     pub fn close(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // v16: wake the pump thread immediately (same hand-off trick as
-        // the X twin — post a no-op job so the next tick comes early).
-        crate::vsthost::post(move || ());
-        for _ in 0..500 {
-            if self.closed.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Only reachable if the GUI thread is wedged inside plugin code.
-        eprintln!("[vstedit] {} close did not settle in 5 s", self.path);
+        super::close_handshake(&self.stop, &self.closed, &self.path);
     }
 }
 
@@ -1231,6 +1273,7 @@ pub fn open_editor(
     Ok(EditorWindow {
         path: path.to_string(),
         identity,
+        plugin_id: None,
         stop: shared.stop.clone(),
         closed: shared.closed.clone(),
         open_failed: shared.open_failed.clone(),
@@ -1546,7 +1589,7 @@ impl Editor {
     /// X twin's decorate beat (there is no WM handshake to wait for on
     /// Win32, so this is purely cosmetic symmetry).
     unsafe fn decorate(&mut self) {
-        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         // v85: front-on-open parity with the X twin's XRaiseWindow (see
         // its decorate note). HWND(0) insert-after = HWND_TOP; NOMOVE +
@@ -1618,20 +1661,15 @@ impl Drop for Editor {
 // verbatim; only the container calls differ.
 
 struct Editor3 {
-    /// The shadow instance, owned by the GUI thread. `Option` so
-    /// teardown can retire it under the loader lock exactly once.
-    plugin: Option<vst3_host::Plugin>,
+    /// The SOUNDING instance's editor handle (v1530): no second plugin is
+    /// loaded. `Option` so teardown can hand it back exactly once.
+    plugin: Option<vst3_host::LiveEditor>,
+    /// Keeps the sounding instance alive while its window is open.
+    entry: Arc<crate::vsthost::RtStageEntry>,
     /// v36: `Some(size)` while the frame is pinned.
     fixed: Option<(i32, i32)>,
-    /// VST3 parameter ids in `VstParams`-cell order.
-    ids: Vec<u32>,
-    /// v233 (OPT-R2 sweep #3): `id → cell` index of `ids`, built once
-    /// — `ids` never changes; whole-model performEdit dumps route in
-    /// O(batch) instead of O(batch×N) (X twin carries the full why).
-    id_cells: std::collections::HashMap<u32, usize>,
-    params: Arc<crate::vsthost::VstParams>,
-    /// Load-time sample rate for the teardown state flush.
-    sr: u32,
+    /// Parameter sync between the window and the live cells.
+    live: super::LiveSync,
     win: HWND,
     title: String,
     phase: Phase,
@@ -1641,31 +1679,23 @@ struct Editor3 {
     house: Instant,
     dead_ticks: u32,
     /// v20/v221: harvest gate — sticky "the user demonstrably edited
-    /// through this shadow" verdict (plugin-UI edit, restartComponent,
+    /// through this window" verdict (plugin-UI edit, restartComponent,
     /// model-sync diff, host injection) gating the teardown harvest,
     /// PLUS the edge-triggered, quiescence-gated periodic save_state
     /// (v221; see the X twin + [`super::HarvestGate`]).
     harvest: super::HarvestGate,
-    /// Cell-order writability mirror of `ids`.
-    writable: Vec<bool>,
-    /// v24: last observed shadow-model value per cell (model-sync).
-    shadow_last: Vec<f32>,
-    /// v24: the parameter ids this shadow has actually seen move.
-    edited: std::collections::HashSet<u32>,
     /// Model-sync beat.
     sync: Instant,
 }
 
-/// Open a VST3 plugin's own editor window. Mirrors [`open_editor`] from the
-/// caller's side — same handle type, same verified-paint rule, same
-/// close-button behaviour, same GUI-thread ownership.
-#[allow(clippy::too_many_arguments)] // (path, title, sr, seed, state) + (ids, writable, cells) — the editor's full identity, one per slot
+/// Open the SOUNDING VST3 instance's own editor window. Mirrors
+/// [`open_editor`] from the caller's side — same handle type, same
+/// verified-paint rule, same close-button behaviour, same GUI-thread
+/// ownership.
 pub fn open_vst3_editor(
     path: &str,
     title: &str,
-    sample_rate: u32,
-    initial: Vec<(u32, f64)>,
-    state: Option<Vec<u8>>,
+    entry: Arc<crate::vsthost::RtStageEntry>,
     ids: Vec<u32>,
     writable: Vec<bool>,
     params: Arc<crate::vsthost::VstParams>,
@@ -1677,37 +1707,27 @@ pub fn open_vst3_editor(
     let title = title.to_string();
     let identity = title.clone(); // v85: same reason as open_editor
     let path_h = path.to_string();
-    let path_j = path.to_string();
     let s2 = shared.clone();
     // v270 (card t_36d000e8): embed parent captured at open time as a
-    // raw handle value (see `open_editor`); the shadow instantiation +
-    // creation is queued, never awaited.
+    // raw handle value (see `open_editor`); creation is queued, never
+    // awaited.
     let parent = embed_parent().map(|h| h.0 as usize);
     crate::vsthost::post(move || {
         REG3.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
             // editor state (see module docs).
-            if let Some(e) = unsafe {
-                make_editor3(
-                    path_j,
-                    title,
-                    sample_rate,
-                    initial,
-                    state,
-                    ids,
-                    writable,
-                    params,
-                    s2,
-                    parent,
-                )
-            } {
+            if let Some(e) =
+                unsafe { make_editor3(title, entry, ids, writable, params, s2, parent) }
+            {
                 reg.borrow_mut().push(e);
             }
         });
     });
+
     Ok(EditorWindow {
         path: path_h,
         identity,
+        plugin_id: None,
         stop: shared.stop.clone(),
         closed: shared.closed.clone(),
         open_failed: shared.open_failed.clone(),
@@ -1740,48 +1760,20 @@ pub fn inject_shadow_edit(hwnd: u64, cell: usize, v: f32) {
     })
 }
 
-/// Test hook (v24): change the shadow MODEL for cell `cell` and write
-/// NOTHING else — exactly what a vendor UI that never reports does to its
-/// own instance. The model-sync must notice and carry the edit into the
-/// cells on its own.
+/// Test hook (v24): change the editor MODEL for cell `cell` and write
+/// NOTHING else — see the X twin.
 pub fn mutate_shadow_model(hwnd: u64, cell: usize, v: f32) {
     crate::vsthost::post(move || {
         REG3.with(|reg| {
             for e in reg.borrow_mut().iter_mut() {
                 if e.shared.hwnd.load(Ordering::SeqCst) as u64 == hwnd {
-                    if let (Some(p), Some(&id)) = (e.plugin.as_mut(), e.ids.get(cell)) {
-                        let _ = p.set_parameter(id, v as f64);
+                    if let Some(p) = e.plugin.as_mut() {
+                        e.live.mutate_model(p, cell, v);
                     }
                 }
             }
         });
     })
-}
-
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor; duplicate ids keep `Vec::position`
-/// semantics (FIRST occurrence wins). Identical to the X twin.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync (identical to the X twin —
-/// this is plugin logic, not window logic). `id_cells` is the
-/// [`id_cell_index`] of the editor's `ids`.
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
 }
 
 /// Advance every open VST3 editor one step; called by `pump_editors` on
@@ -1802,16 +1794,36 @@ fn pump_vst3_editors() {
     });
 }
 
-/// Load the shadow instance, create the container, attach the editor view
-/// to the HWND (`kPlatformTypeHWND`), and hand back the state machine.
-/// `None` retires with the failure flags already set on `shared`.
-#[allow(clippy::too_many_arguments)] // one bundle per editor: paths, state, param rings
+/// v710: offer `win`'s DPI as the VST3 content scale (`GetDpiForWindow` /
+/// 96 via [`super::dpi_scale_factor`]). Failure and decline are both
+/// silent-by-design (logged under `SLOOPER_VSTEDIT_DEBUG`).
+fn offer_content_scale(plugin: &mut vst3_host::LiveEditor, win: HWND, dbg: bool, title: &str) {
+    let dpi = unsafe { GetDpiForWindow(win) };
+    offer_content_scale_dpi(plugin, dpi, dbg, title);
+}
+
+fn offer_content_scale_dpi(plugin: &mut vst3_host::LiveEditor, dpi: u32, dbg: bool, title: &str) {
+    let factor = super::dpi_scale_factor(dpi);
+    match plugin.set_scale_factor(factor) {
+        Ok(accepted) => {
+            if dbg {
+                eprintln!("[vstedit3] {title}: content scale {factor} ({dpi} dpi) accepted={accepted}");
+            }
+        }
+        Err(e) => {
+            if dbg {
+                eprintln!("[vstedit3] {title}: content scale {factor} refused: {e}");
+            }
+        }
+    }
+}
+
+/// Create the container, attach the sounding instance's editor view to the
+/// HWND (`kPlatformTypeHWND`), and hand back the state machine. `None`
+/// retires with the failure flags already set on `shared`.
 unsafe fn make_editor3(
-    path: String,
     title: String,
-    sample_rate: u32,
-    initial: Vec<(u32, f64)>,
-    state: Option<Vec<u8>>,
+    entry: Arc<crate::vsthost::RtStageEntry>,
     ids: Vec<u32>,
     writable: Vec<bool>,
     params: Arc<crate::vsthost::VstParams>,
@@ -1822,44 +1834,15 @@ unsafe fn make_editor3(
     // `make_editor` — HWND is not Send).
     let parent = parent.map(|h| HWND(h as *mut c_void));
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
-    // Shadow instantiation runs under the process-wide loader lock, on
-    // the GUI thread — the same discipline as every other plugin load.
-    let mut plugin = {
-        let _loader = crate::vsthost::vst_loader_lock();
-        match vst3_host::simple::load_plugin_with_settings(
-            &path,
-            sample_rate as f64,
-            crate::vsthost::VST_BLOCK,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                if dbg {
-                    eprintln!("[vstedit3] {title}: shadow load failed: {e}");
-                }
-                shared.open_failed.store(true, Ordering::SeqCst);
-                shared.closed.store(true, Ordering::SeqCst);
-                return None;
-            }
-        }
+    let Some(mut plugin) = entry.take_live_editor() else {
+        shared.open_failed.store(true, Ordering::SeqCst);
+        shared.closed.store(true, Ordering::SeqCst);
+        return None;
     };
-    // v20: restore the live instance's state chunk FIRST when it has one,
-    // then layer the cell mirror on top. A refused chunk degrades to
-    // cell-only priming.
-    if let Some(bytes) = &state {
-        if let Err(e) = plugin.load_state(bytes) {
-            if dbg {
-                eprintln!(
-                    "[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only"
-                );
-            }
-        }
-    }
-    // Prime from the sounding instance BEFORE the view exists, so the
-    // editor paints its real current state, and adopt the preferred size.
-    for (id, v) in &initial {
-        let _ = plugin.set_parameter(*id, *v);
-    }
-    let (w0, h0) = plugin.get_editor_size().unwrap_or((720, 480));
+    // Show the live cells BEFORE the view exists, so the editor paints its
+    // real current state.
+    let live = super::LiveSync::new(&mut plugin, ids, writable, params);
+    let (w0, h0) = plugin.editor_size().unwrap_or((720, 480));
     let (w0, h0) = (w0.clamp(200, 3840), h0.clamp(150, 2160));
     shared.width.store(w0, Ordering::SeqCst);
     shared.height.store(h0, Ordering::SeqCst);
@@ -1868,6 +1851,7 @@ unsafe fn make_editor3(
     let win = match unsafe { create_container_at(&title, (w0, h0), parent) } {
         Ok(w) => w,
         Err(_) => {
+            entry.return_live_editor(plugin);
             shared.open_failed.store(true, Ordering::SeqCst);
             shared.closed.store(true, Ordering::SeqCst);
             return None;
@@ -1878,6 +1862,12 @@ unsafe fn make_editor3(
     // container at (w0, h0) first; the Win32 window was created with outer
     // ~(w0, h0) — normalise the client now).
     set_client_size(win, w0, h0);
+    // v710: offer the container's DPI scale to the view. Set BEFORE the
+    // attach: vst3-host stores the factor and re-offers it to the freshly
+    // created view inside `open_editor` (before `attached`), so the first
+    // paint is already at the right scale. A declining view (`Ok(false)`)
+    // or a refused call is the normal answer, never a failed open.
+    offer_content_scale(&mut plugin, win, dbg, &title);
     {
         let _loader = crate::vsthost::vst_loader_lock();
         // SAFETY: `win` is a live HWND that outlives the attach —
@@ -1886,6 +1876,7 @@ unsafe fn make_editor3(
             if std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some() {
                 eprintln!("[vstedit3] {title}: open_editor refused: {e}");
             }
+            entry.return_live_editor(plugin);
             let _ = DestroyWindow(win);
             forget_window(win);
             shared.open_failed.store(true, Ordering::SeqCst);
@@ -1893,7 +1884,6 @@ unsafe fn make_editor3(
             return None;
         }
     }
-    let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     if dbg {
         eprintln!(
             "[vstedit3] {title}: view attached to {:?} ({w0}x{h0})",
@@ -1901,14 +1891,11 @@ unsafe fn make_editor3(
         );
     }
     EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
-    let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
+        entry,
         fixed: None,
-        ids,
-        id_cells,
-        params,
-        sr: sample_rate,
+        live,
         win,
         title,
         phase: Phase::Verify { it: 0 },
@@ -1918,9 +1905,6 @@ unsafe fn make_editor3(
         house: Instant::now(),
         dead_ticks: 0,
         harvest: super::HarvestGate::new(),
-        writable,
-        shadow_last: Vec::new(),
-        edited: std::collections::HashSet::new(),
         sync: Instant::now(),
     })
 }
@@ -1931,6 +1915,15 @@ impl Editor3 {
     /// shared message pump.)
     fn step(&mut self) {
         unsafe {
+            // The host dropped the instance under the window (rebind, row
+            // removed): nothing here sounds any more, so retire quietly.
+            if Arc::strong_count(&self.entry) == 1 {
+                if let Ok(mut c) = self.shared.state.lock() {
+                    *c = None;
+                }
+                self.teardown(false);
+                return;
+            }
             let Some(plugin) = self.plugin.as_mut() else {
                 self.teardown(true);
                 return;
@@ -1943,13 +1936,8 @@ impl Editor3 {
                         return;
                     }
                     plugin.service_run_loop();
-                    {
-                        let edits = plugin.get_parameter_changes();
-                        if !edits.is_empty() {
-                            self.edited.extend(edits.iter().map(|(id, _)| *id));
-                            route_param_edits3(edits, &self.id_cells, &self.params);
-                            self.harvest.mark_edit();
-                        }
+                    if self.live.drain_edits(plugin) {
+                        self.harvest.mark_edit();
                     }
                     // The VST3 view creates a real child window; same
                     // live-child / painted-pixel verdict as VST2.
@@ -1963,13 +1951,10 @@ impl Editor3 {
                         // Views sometimes only commit their real rect once
                         // mapped: take the attached size before the borrow
                         // of the plugin is dropped for decorate/resize.
-                        let attached = match plugin.attached_editor_size() {
-                            Ok(Some((w, h))) if w > 0 && h > 0 => Some((w, h)),
-                            _ => None,
-                        };
+                        let attached = plugin.attached_size().filter(|&(w, h)| w > 0 && h > 0);
                         // v36: query the view's resize stance BEFORE the
                         // `self.decorate()` borrow.
-                        let can_resize = plugin.attached_editor_can_resize();
+                        let can_resize = plugin.can_resize();
                         self.shared.painted.store(true, Ordering::SeqCst);
                         self.decorate();
                         // v36: pin the frame when the view itself says it
@@ -2012,49 +1997,25 @@ impl Editor3 {
                         self.teardown(false);
                         return;
                     }
+                    // v710: a monitor/DPI change re-offers the content scale.
+                    if let Some(dpi) = take_dpi_change(self.win) {
+                        offer_content_scale_dpi(plugin, dpi, self.dbg, &self.title);
+                    }
                     plugin.service_run_loop();
-                    {
-                        let edits = plugin.get_parameter_changes();
-                        if !edits.is_empty() {
-                            self.edited.extend(edits.iter().map(|(id, _)| *id));
-                            route_param_edits3(edits, &self.id_cells, &self.params);
+                    if self.live.drain_edits(plugin) {
+                        self.harvest.mark_edit();
+                    }
+                    self.live.push_host(plugin);
+                    // v24 model-sync (see the X twin for the full why):
+                    // unreported plugin-side changes still reach the cells.
+                    if self.sync.elapsed() >= MODEL_SYNC {
+                        self.sync = Instant::now();
+                        if self.live.pull_model(plugin) {
                             self.harvest.mark_edit();
                         }
                     }
-                    // v24 model-sync (see the X twin for the full why):
-                    // vendor UIs that mutate their own instance without
-                    // reporting still change the SOUND live.
-                    if self.sync.elapsed() >= MODEL_SYNC {
-                        self.sync = Instant::now();
-                        if let Ok(model) = plugin.get_parameters() {
-                            let mut touched = false;
-                            if self.shadow_last.len() != model.len() {
-                                // first beat (or the plugin renumbered):
-                                // baseline without pushing.
-                                self.shadow_last = model.iter().map(|x| x.value as f32).collect();
-                            } else {
-                                for (k, pm) in model.iter().enumerate() {
-                                    let v = pm.value as f32;
-                                    if (self.shadow_last[k] - v).abs() <= 1.0 / 8192.0 {
-                                        continue;
-                                    }
-                                    self.shadow_last[k] = v;
-                                    if self.writable.get(k).copied().unwrap_or(false) {
-                                        if let Some(&id) = self.ids.get(k) {
-                                            self.edited.insert(id);
-                                            self.params.set(k, v);
-                                            touched = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if touched {
-                                self.harvest.mark_edit();
-                            }
-                        }
-                    }
                     // The plugin may request a size change.
-                    if let Some((w, h)) = plugin.take_editor_resize_request() {
+                    if let Some((w, h)) = plugin.take_resize_request() {
                         if w > 0 && h > 0 {
                             set_client_size(self.win, w, h);
                             // v36: a pinned view whose PLUGIN chose the
@@ -2074,7 +2035,7 @@ impl Editor3 {
                             set_client_size(self.win, fw, fh);
                         } else if (w, h) != *last_container && w >= 8 && h >= 8 {
                             *last_container = (w, h);
-                            let _ = plugin.resize_editor(w as i32, h as i32);
+                            let _ = plugin.resize(w as i32, h as i32);
                         }
                     }
                     // Housekeeping on a timer (v16, VST2 parity).
@@ -2089,6 +2050,7 @@ impl Editor3 {
                         // carries the full comment).
                         if self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
+                                self.entry.set_chunk(Some(bytes.clone()));
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
                                 }
@@ -2097,7 +2059,7 @@ impl Editor3 {
                         }
                         // v20: restartComponent announcements mark changes
                         // without performEdit broadcasts.
-                        if !plugin.take_restart_flags().is_empty() {
+                        if plugin.take_restart_requested() {
                             self.harvest.mark_edit();
                         }
                         let kids = count_children(self.win);
@@ -2111,7 +2073,7 @@ impl Editor3 {
                             return;
                         }
                         // Track the view size; keep the container to it.
-                        if let Ok(Some((w, h))) = plugin.attached_editor_size() {
+                        if let Some((w, h)) = plugin.attached_size() {
                             if w > 0 && h > 0 {
                                 self.shared.width.store(w, Ordering::SeqCst);
                                 self.shared.height.store(h, Ordering::SeqCst);
@@ -2136,130 +2098,79 @@ impl Editor3 {
     /// Name — only after the view proved itself (mirrors the X twin's
     /// decorate beat; no Win32 handshake depends on it).
     unsafe fn decorate(&mut self) {
-        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         // v85: front-on-open parity (see the VST2 `decorate` note).
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
 
-    /// v20/v22: serialize a shadow's component state into `shared.state`
-    /// — silent-block flush first, then `save_state` (the full PROBE FACT
-    /// rationale lives on the X twin; identical reasoning, OS-independent).
-    fn harvest3(
-        p: &mut vst3_host::Plugin,
-        sr: u32,
-        dbg: bool,
-        title: &str,
-        shared: &Shared,
-        edited: &std::collections::HashSet<u32>,
-    ) {
-        if let Err(e) = p.start_processing() {
-            if dbg {
-                eprintln!("[vstedit3] {title}: state-flush start failed: {e}");
-            }
-        } else {
-            let ch = p.output_channel_count().max(1);
-            let mut bufs = vst3_host::audio::AudioBuffers::new(
-                ch,
-                ch,
-                crate::vsthost::VST_BLOCK,
-                sr.max(1) as f64,
-            );
-            for _ in 0..4 {
-                if p.process_audio(&mut bufs).is_err() {
-                    break;
-                }
-            }
-            let _ = p.stop_processing();
-        }
-        match p.save_state() {
-            Ok(bytes) => {
-                match p.get_parameters() {
-                    Ok(all) => {
-                        // v24: ride-along parameter snapshot — ONLY the
-                        // params this shadow actually saw move.
-                        let psnap: Vec<(u32, f32)> = all
-                            .into_iter()
-                            .filter(|x| edited.contains(&x.id))
-                            .map(|x| (x.id, x.value as f32))
-                            .collect();
-                        if let (Ok(mut cell), Ok(mut pcell)) =
-                            (shared.state.lock(), shared.params.lock())
-                        {
-                            *cell = Some(bytes);
-                            *pcell = Some(psnap);
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok(mut cell) = shared.state.lock() {
-                            *cell = Some(bytes);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                if dbg {
-                    eprintln!("[vstedit3] {title}: save_state failed: {e}");
-                }
-            }
-        }
-    }
-
-    /// v20/v22: harvest the shadow's chunk (see [`Self::harvest3`]).
-    /// v221: the STICKY gate half (`is_changed`) — periodic saves commit
-    /// only the pending half (X twin: the flush + param snapshot here is
-    /// the only path that lands host-set values in the chunk, v20).
-    fn harvest(&mut self) {
-        if !self.harvest.is_changed() {
-            return;
+    /// Harvest on close and on save (v1590) even if the live snapshot
+    /// already ran (v221). The sounding instance keeps its state; this only
+    /// persists it. False when the plugin refused to supply its state.
+    fn harvest(&mut self) -> bool {
+        if Arc::strong_count(&self.entry) == 1 {
+            return true; // the instance is gone from the project
         }
         if let Some(p) = self.plugin.as_mut() {
-            Self::harvest3(
-                p,
-                self.sr,
-                self.dbg,
-                &self.title,
-                &self.shared,
-                &self.edited,
+            // Gestures made since the last pump.
+            let edited = self.live.drain_edits(p);
+            if self.live.pull_model(p) || edited {
+                self.harvest.mark_edit();
+            }
+        }
+        // A window the user could see is harvested even without a reported
+        // edit: a file or preset loaded inside the plugin often reports none.
+        if !(self.harvest.is_changed() || self.shared.painted.load(Ordering::SeqCst)) {
+            return true;
+        }
+        if let Some(p) = self.plugin.as_mut() {
+            let bytes = match p.save_state() {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    if self.dbg {
+                        eprintln!("[vstedit3] {}: save_state failed: {e}", self.title);
+                    }
+                    return false; // keep any previous chunk, report even a first-save refusal
+                }
+            };
+            self.entry.set_chunk(bytes.clone());
+            let all = self.live.edited_values(p);
+            super::commit_harvest(
+                &self.shared.state,
+                &self.shared.params,
+                bytes,
+                Some(all.into_iter()),
+                &self.live.edited,
             );
         }
+        true
     }
 
-    /// Backing for [`inject_shadow_edit`].
+    /// Backing for [`inject_shadow_edit`]: move cell `cell` the way the
+    /// plugin UI's `performEdit` does, and record the id as edited so it
+    /// lands in the harvested patch.
     fn inject_edit(&mut self, cell: usize, v: f32) -> bool {
-        let Some(id) = self.ids.get(cell).copied() else {
-            return false;
-        };
         let ok = match self.plugin.as_mut() {
-            Some(p) => p.set_parameter(id, v as f64).is_ok(),
+            Some(p) => self.live.inject(p, cell, v),
             None => false,
         };
         if ok {
             self.harvest.mark_edit();
-            self.edited.insert(id);
-            if let Some(slot) = self.shadow_last.get_mut(cell) {
-                *slot = v;
-            }
-            self.params.set(cell, v);
         }
         ok
     }
 
-    /// Detach the view, retire the shadow instance under the loader lock,
+    /// Detach the view, hand the handle back to the sounding instance,
     /// destroy the container, mark the handle retired.
     fn teardown(&mut self, refused: bool) {
         unsafe {
             // v20: harvest BEFORE anything is torn down.
             self.harvest();
-            // View first, plugin second — close_editor must run before
-            // the instance tears down.
-            let plugin = self.plugin.take();
-            if let Some(mut p) = plugin {
-                {
-                    let _loader = crate::vsthost::vst_loader_lock();
-                    let _ = p.close_editor();
-                }
-                drop(p);
+            // The view detaches before the instance can tear down.
+            if let Some(mut p) = self.plugin.take() {
+                let _loader = crate::vsthost::vst_loader_lock();
+                let _ = p.close_editor();
+                self.entry.return_live_editor(p);
             }
             if self.shared.hwnd.load(Ordering::SeqCst) != 0 {
                 EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
@@ -2328,10 +2239,10 @@ fn probe_exit(code: u32) -> ! {
 // Verbatim architecture twin of the X11 `EditorClap` (read that first —
 // the phases, the drain protocol, the PullBudget beat, the v36 blue-
 // sentinel pin and the closed(was_destroyed) double-destroy law are
-// identical; only the windowing verbs differ). MAIN-THREAD OWNERSHIP
-// likewise: the CLAP gui calls run on the thread that opened the editor
-// (the UI thread / probe-child top level) — the JUCE MessageManagerLock
-// deadlock class is OS-independent, and `clap_window_api = "win32"`
+// identical; only the windowing verbs differ). OWNER-THREAD OWNERSHIP
+// likewise (v266): the CLAP gui calls run on the clap-gui owner thread (a
+// probe child / headless pin runs them inline on its own thread) — the JUCE
+// MessageManagerLock deadlock class is OS-independent, and `clap_window_api = "win32"`
 // means the plugin creates its OWN child HWND inside our container
 // (plain Win32 reparenting semantics — no XEmbed step).
 
@@ -2607,7 +2518,7 @@ impl EditorClap {
     }
 
     unsafe fn decorate(&mut self) {
-        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
@@ -2657,7 +2568,8 @@ thread_local! {
 }
 
 /// Drive every live CLAP editor once (see the X twin for the full
-/// contract). MAIN THREAD ONLY — REG4 is main-thread owned there too.
+/// contract). OWNER THREAD ONLY (clap-gui, or the inline caller) — REG4 is
+/// owner-thread owned there too.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2712,6 +2624,7 @@ pub(crate) fn open_clap_editor(req: crate::vstedit::ClapEditorReq) -> Result<Edi
     Ok(EditorWindow {
         path: path_h,
         identity,
+        plugin_id: None,
         stop: shared.stop.clone(),
         closed: shared.closed.clone(),
         open_failed: shared.open_failed.clone(),
@@ -2783,8 +2696,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();
@@ -3289,5 +3203,31 @@ mod embed_tests {
             (12345, 12300, 800, 500),
             "a resizable container follows the whole suggested rect"
         );
+    }
+
+    #[test]
+    fn v710_dpichanged_records_the_new_dpi_for_the_vst3_pump() {
+        set_embed_parent(0);
+        let win = unsafe { create_container("V710", (320, 200)) }.expect("top-level container");
+        let _c = Ctx(win);
+        assert_eq!(take_dpi_change(win), None, "nothing pending before a change");
+        let mut sugg = RECT {
+            left: 12345,
+            top: 12300,
+            right: 12345 + 480,
+            bottom: 12300 + 300,
+        };
+        let dpi = ((144i32) << 16 | 144i32) as usize;
+        unsafe {
+            SendMessageW(
+                win,
+                WM_DPICHANGED,
+                Some(WPARAM(dpi)),
+                Some(LPARAM(&mut sugg as *mut RECT as isize)),
+            );
+        }
+        assert_eq!(take_dpi_change(win), Some(144), "recorded for the pump");
+        assert_eq!(take_dpi_change(win), None, "consumed exactly once");
+        assert!(unsafe { GetDpiForWindow(win) } >= 96, "container reports a real DPI");
     }
 }

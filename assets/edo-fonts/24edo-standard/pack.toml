@@ -1,0 +1,24 @@
+# slooper-bundled-pack: 24edo-standard v1
+# Bundled with slooper (card t_76bb6854): standardized half-sharp / half-flat
+# notation for 24-EDO, built on the edo-3 pack system (crate::tune).
+#
+# Glyph source — subset of Bravura 1.482 (the SMuFL reference font):
+#   (c) 2026 Steinberg Media Technologies GmbH, SIL Open Font License 1.1
+#   (OFL.txt ships beside this manifest; RFN "Bravura" not used — the subset
+#   is renamed "Slooper Edo Accidentals" per OFL section 3).
+#   Source: https://github.com/steinbergmedia/bravura/releases/tag/bravura-1.482
+#   Reproducible subset:
+#     pyftsubset Bravura.otf --unicodes="U+E280,U+E282" \
+#       --output-file=edo-accidentals.otf --layout-features= --glyph-names
+#     + name-table rewrite (family "Slooper Edo Accidentals"), fontTools 4.69.1.
+#   Codepoints verified against the source font's cmap:
+#     U+E282 accidentalQuarterToneSharpStein  "Half sharp (quarter-tone sharp)"
+#     U+E280 accidentalQuarterToneFlatStein   "Reversed flat (quarter-tone flat)"
+#
+# Residual law (verified in crate::tune, v166 tie law): in 24-EDO EVERY
+# intermediate step reads as (lower anchor)+50c, so +50 is the glyph 24-EDO
+# paints; -50 is the mirrored half-flat convention and fires under other EDO
+# bindings (signed residuals exist in non-tie EDOs).
+edo = 24
+glyph = 50 
+glyph = -50 

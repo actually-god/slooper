@@ -47,8 +47,11 @@ const PARTIALS: usize = 32;
 const TAU: f64 = core::f64::consts::TAU;
 
 // Table sine: 4096-entry linear-interpolated unit circle, phase in turns
-// [0,1). ~10x cheaper than f64 sin per partial and band-clean enough for
-// additive partials (each bin is a single sine).
+// [0,1). ~10x cheaper than f64 sin per partial. The TABLE is band-clean
+// (measured: interpolation images <= -54 dB below their partial, 4096
+// points); the SUM is not band-limited — a partial above Nyquist folds at
+// its own amplitude (measured: partial 6 of note 108 at 25116 Hz folds to
+// 18984 Hz at -15.6 dB = its full 1/6 level).
 const TLOG: usize = 12;
 const TLEN: usize = 1 << TLOG;
 const TMASK: usize = TLEN - 1;
@@ -191,7 +194,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
     v.note = note;
     v.held = true;
     v.stage = Stage::Attack;
-    v.freq = 440.0 * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
+    v.freq = slooper_a4_hz() * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
     v.vel = (vel.max(1) as f64 / 127.0).powf(0.6);
     v.press = 0.0;
     // Random start phases: stacked sines at phase 0 sum to a huge transient.
@@ -311,7 +314,7 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             if form_amt > 0.001 && form_hz > 1.0 {
                 // Gaussian formant bell; profile-space reference pitch is
                 // A4 so the bell sits at a fixed reference frequency.
-                let f = k as f64 * 440.0;
+                let f = k as f64 * slooper_a4_hz();
                 let w = (form_hz / 3.0).max(40.0);
                 let d = (f - form_hz) / w;
                 l *= (1.0 + (form_amt * 4.0) * (-d * d).exp()) as f32;

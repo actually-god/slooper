@@ -1,0 +1,20 @@
+# mixer-levels.slscript
+# what:        sets a starting mixer for tracks 0..3 (one fader level and one pan
+#              position each), the master volume, then reads every strip back.
+# inputs:      vars master (master_vol 0..=127), level (strip vol 0..=127;
+#              115 = 0 dB), pan (0..=127; 64 = centre). Override on the CLI:
+#              slooper --run-script mixer-levels.slscript --var level=100
+#              Needs a running slooper with MCP ticked on and >= 4 tracks.
+# determinism: no clock, RNG or environment is read. The `in` list runs in the
+#              order written, so the same script + vars + project gives the same
+#              ordered calls and the same request bytes (see --log calls).
+{"slscript":1,"mode":"write","name":"mixer-levels","vars":{"master":110,"level":100,"pan":64}}
+{"call":"mixer.set","args":{"control":"master_vol","value":"$master"}}
+{"for":"t","in":[0,1,2,3]}
+{"call":"mixer.set","args":{"track":"$t","control":"vol","value":"$level"},"expect":[{"path":"row.vol","eq":"$level"}]}
+{"call":"mixer.set","args":{"track":"$t","control":"pan","value":"$pan"},"expect":[{"path":"row.pan","eq":"$pan"}]}
+{"end":true}
+# read back: the same four strips, through the read tool
+{"for":"t","in":[0,1,2,3]}
+{"call":"mixer.get","args":{"track":"$t"},"expect":[{"path":"vol","eq":"$level"},{"path":"pan","eq":"$pan"}]}
+{"end":true}

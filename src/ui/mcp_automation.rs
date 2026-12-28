@@ -26,7 +26,9 @@
 //! 0..2 linear, `track.gain` 0..3.162 linear, `track.pan` -1..1,
 //! `track.mute` 0..1, `master.tempo` 20..300 bpm, plugin params
 //! (`synth:<param>` / `fx:<row>:<param>`) normalized 0..1 — exactly
-//! `automation::target_range`; out-of-range is REFUSED (the manager clamps
+//! `automation::target_range` (v500: a script FX/synth param maps 0..1 onto its
+//! declared min..max at the write seam; hosted plugins are natively normalized);
+//! out-of-range is REFUSED (the manager clamps
 //! silently, an agent deserves the honest error). `c` = segment curvature
 //! −1..1 (0 = linear; the v27/v264 single continuous storage).
 //! Length: `len_samples` | `len_seconds` | `len_bars`, default = the last
@@ -448,7 +450,7 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
                 .position(|a| a.id == id && a.automation.is_some())
                 .filter(|_| app.assets.len() == n0 + 1)
                 .ok_or_else(|| ToolError::invalid("the new asset did not land in the table"))?;
-            app.status = format!("MCP: automation asset {id} placed on track {} lane {}", track + 1, lane + 1);
+            app.status = format!("MCP: automation asset {id} placed on {} lane {}", app.trk_phrase(track), lane + 1);
             (k, app.status.clone())
         }
         (None, None) => unreachable!("create is Some whenever over is None"),
@@ -473,8 +475,8 @@ fn automation_record(app: &mut App, args: &Value) -> ToolResult {
     let armed = app.auto_rec[t].armed;
     if want == armed {
         app.status = format!(
-            "MCP: track {} automation recorder already {}",
-            t + 1,
+            "MCP: {} automation recorder already {}",
+            app.trk_phrase(t),
             if armed { "armed" } else { "idle" }
         );
         return Ok(json!({

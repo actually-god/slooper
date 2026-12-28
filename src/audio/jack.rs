@@ -22,6 +22,10 @@ use super::rt_recovery;
 
 pub const CLIENT_NAME: &str = "slooper";
 const MIDI_PORT_SHORT: &str = "midi_in";
+/// v298 (IGRAPH-1, Law 8.2): the graph read is capped at one per second
+/// while the window is open — a registration storm must not turn into an
+/// IPC flood (the v224 coalescing spirit).
+const GRAPH_READ_INTERVAL_MS: u64 = 1000;
 
 // one bundle per RT thread: command/event channels, master gain, transport
 // mirrors and the v39 meter taps — every handle `run` owns for its lifetime.
@@ -39,6 +43,7 @@ pub fn run(
     meter: Arc<crate::meter::MeterRing>,
     xruns: Arc<AtomicU64>,
     midi_drops: Arc<AtomicU64>,
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
 ) -> ManagerExit {
     // Test-only kill switch: headless GUI tests must not open PipeWire-JACK
@@ -74,9 +79,10 @@ pub fn run(
     let mask_out_l = Arc::new(AtomicU64::new(0));
     let mask_out_r = Arc::new(AtomicU64::new(0));
     // v118 liveness slots: created ONCE per manager thread and re-handled
-    // into every rebuild. The RT shim bumps `liveness` once per audio block;
+    // into every rebuild. The RT shim bumps `liveness` entering and leaving
+    // each audio block (odd = inside, v1550);
     // the server's shutdown notification latches `server_dead`. The idle
-    // tick watches both (pure rule: `rt_recovery::jack_alive`).
+    // tick watches both (pure rule: `rt_recovery::jack_beat`).
     let liveness = Arc::new(AtomicU64::new(0));
     let server_dead = Arc::new(AtomicBool::new(false));
     // v224 (OPT-R2): port-push coalescing slot. Registration notifications
@@ -92,6 +98,7 @@ pub fn run(
         meter,
         midi_drops,
         xruns,
+        rt,
         engine: engine.clone(),
         mask_in: mask_in.clone(),
         mask_out_l: mask_out_l.clone(),
@@ -136,6 +143,9 @@ pub fn run(
         liveness,
         server_dead,
         ports_dirty,
+        graph_watch: false,
+        graph_due: false,
+        last_graph_ms: 0,
         desired: None,
         loss: rt_recovery::JackLoss::new(0),
         t0: std::time::Instant::now(),
@@ -161,6 +171,9 @@ struct RecoverCtx {
     meter: Arc<crate::meter::MeterRing>,
     midi_drops: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
+    /// v306: served-block timing counters for `backend.stats` (into the
+    /// ProcessHandler; survives server-loss rebuilds — same Arc).
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
     mask_in: Arc<AtomicU64>,
     mask_out_l: Arc<AtomicU64>,
@@ -195,6 +208,7 @@ fn bring_up(
         meter,
         midi_drops,
         xruns,
+        rt,
         engine,
         mask_in,
         mask_out_l,
@@ -278,17 +292,313 @@ fn bring_up(
         },
         midi_ev_scratch: Vec::new(),
         liveness: liveness.clone(),
+        rt: rt.clone(),
     };
     // The death flag is per-client: a fresh client starts alive. Store
     // BEFORE activate so a death racing activation can only set it after.
     server_dead.store(false, Ordering::SeqCst);
+    // v1550: the beat is shared across rebuilds, and a torn-down client may
+    // have died mid-callback. Start outside (even).
+    liveness.fetch_and(!1, Ordering::Relaxed);
     match client.activate_async(notif, proc) {
-        Ok(a) => Ok(a),
+        Ok(a) => {
+            // v298 (IGRAPH-1, Laws 5.2/5.4): announce this instance to its
+            // siblings — registry file + startup sweep + server-side
+            // marker. ONE call site for first boot AND every v118 rebuild.
+            announce_identity(a.as_client());
+            Ok(a)
+        }
         Err(e) => Err(BringUpErr::Setup(format!(
             "failed to activate JACK client: {}",
             describe_err(e)
         ))),
     }
+}
+
+/// v298 (IGRAPH-1): registry write + dead-entry sweep + the server-side
+/// JACK marker, once per client activation. The registry carries the
+/// ASSIGNED name (post-rename — Law 5.1/5.2); the marker is the identity
+/// a sibling on ANOTHER user's data dir can still see (Law 5.4).
+fn announce_identity(client: &Client) {
+    // v318: the shared announce path (registry write + sweep) lives in
+    // `instances::announce`, used by the WASAPI entry too (Law 10.1).
+    crate::instances::announce("jack", Some(client.name().to_string()));
+    set_instance_marker(client);
+}
+
+/// v298 (Law 5.4): stamp the client-uuid property
+/// `https://slooper.app/ns#instance` = "pid=<pid>;v=<version>". All calls
+/// are jack-sys whitelist entries (design spike 4); failures log and move
+/// on — the marker is the SECOND identity, the registry is primary.
+fn set_instance_marker(client: &Client) {
+    use std::ffi::CString;
+    let value = format!(
+        "pid={};v={}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let (Ok(key), Ok(val)) = (
+        CString::new(crate::igraph::MARKER_KEY),
+        CString::new(value),
+    ) else {
+        return;
+    };
+    let raw = unsafe { j::jack_client_get_uuid(client.raw()) };
+    if raw.is_null() {
+        eprintln!("[slooper] instance marker: server gave no client uuid");
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { j::jack_free(raw as *mut _) };
+    let Ok(cs) = CString::new(text) else {
+        return;
+    };
+    let mut uuid: j::jack_uuid_t = 0;
+    if unsafe { j::jack_uuid_parse(cs.as_ptr(), &mut uuid) } != 0 {
+        eprintln!("[slooper] instance marker: uuid parse failed");
+        return;
+    }
+    let rc = unsafe {
+        j::jack_set_property(
+            client.raw(),
+            uuid,
+            key.as_ptr(),
+            val.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        eprintln!("[slooper] instance marker: set_property rc={rc}");
+    }
+}
+
+/// v298 (Law 5.4): read ANOTHER client's marker value. None when the
+/// client is gone, has no uuid, or carries no marker (rc=-1 — the exact
+/// spike-4 behavior for foreign clients).
+fn read_marker_raw(client: &Client, name: &str) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    let cname = CString::new(name).ok()?;
+    let raw = unsafe { j::jack_get_uuid_for_client_name(client.raw(), cname.as_ptr()) };
+    if raw.is_null() {
+        return None;
+    }
+    let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    unsafe { j::jack_free(raw as *mut _) };
+    let cs = CString::new(text).ok()?;
+    let mut uuid: j::jack_uuid_t = 0;
+    if unsafe { j::jack_uuid_parse(cs.as_ptr(), &mut uuid) } != 0 {
+        return None;
+    }
+    let mut value: *mut std::os::raw::c_char = std::ptr::null_mut();
+    let mut typ: *mut std::os::raw::c_char = std::ptr::null_mut();
+    let key = CString::new(crate::igraph::MARKER_KEY).ok()?;
+    let rc = unsafe { j::jack_get_property(uuid, key.as_ptr(), &mut value, &mut typ) };
+    if rc != 0 || value.is_null() {
+        return None;
+    }
+    let out = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+    unsafe {
+        j::jack_free(value as *mut _);
+        if !typ.is_null() {
+            j::jack_free(typ as *mut _);
+        }
+    }
+    Some(out)
+}
+
+/// v298 (IGRAPH-1): the ports of ONE slooper client, with flags/type/
+/// connections (Law 6.1: `port_by_name` + `get_connections` work on
+/// REMOTE ports — design spike 1, re-verified by the v298 e2e pin).
+fn observe_client(
+    client: &Client,
+    name: &str,
+    grouped: &std::collections::HashMap<String, Vec<String>>,
+    pid: Option<u32>,
+    version: Option<String>,
+    backend: Option<String>,
+    with_conns: bool,
+) -> crate::igraph::ObsClient {
+    let mut ports = Vec::new();
+    for full in grouped.get(name).into_iter().flatten() {
+        let Some(p) = client.port_by_name(full) else {
+            continue; // raced away between enumeration and lookup
+        };
+        let is_output = p.flags().contains(PortFlags::IS_OUTPUT);
+        let ty = p.port_type().unwrap_or_default();
+        let midi = ty == "midi";
+        // v430: anything that is neither audio nor midi (video…) is shown
+        // as its own kind, never mislabeled audio. An unreadable type
+        // (raced away) stays audio — the next read corrects it.
+        let other_type = !ty.is_empty() && !midi && ty != "audio";
+        let physical = p.flags().contains(PortFlags::IS_PHYSICAL);
+        let short = p
+            .short_name()
+            .unwrap_or_else(|_| crate::igraph::split_endpoint(full).map_or(full.as_str(), |x| x.1).to_string());
+        // v430: foreign clients skip the per-port connection IPC (wires
+        // come from the slooper side, Law 6.1).
+        let conns = if with_conns { p.get_connections() } else { Vec::new() };
+        ports.push(crate::igraph::ObsPort {
+            short,
+            is_output,
+            midi,
+            physical,
+            other_type,
+            conns,
+        });
+    }
+    crate::igraph::ObsClient {
+        name: name.to_string(),
+        pid,
+        version,
+        backend,
+        ports,
+    }
+}
+
+/// v298 (IGRAPH-1): one whole graph read — the reader half of
+/// docs/INTER-INSTANCE.md § 7. MANAGER THREAD ONLY (Law 8.4): every call
+/// here is server IPC or a file read; the RT thread never sees this
+/// feature. Built entirely from existing primitives (no new FFI, no
+/// vendoring — design § 7): `Client::ports` + `port_by_name` +
+/// `Port::get_connections` + the jack-sys whitelist marker/uuid calls.
+fn observe_graph(client: &Client) -> crate::igraph::ObsGraph {
+    use crate::igraph::split_endpoint;
+    let self_name = client.name().to_string();
+    // Law 5.2/5.3: sweep dead registry entries at every registry read.
+    let mut by_name: std::collections::HashMap<String, crate::instances::InstanceEntry> =
+        std::collections::HashMap::new();
+    for e in crate::instances::sweep(&crate::instances::instances_dir()) {
+        if let Some(n) = e.name.clone() {
+            by_name.entry(n).or_insert(e);
+        }
+    }
+    // One enumeration of every port on the server (single IPC), grouped
+    // by client. Full names are "client:port" in the server's separator.
+    let mut grouped: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for full in client.ports(None, None, PortFlags::empty()) {
+        if let Some((c, _)) = split_endpoint(&full) {
+            grouped.entry(c.to_string()).or_default().push(full);
+        }
+    }
+    let hidden = hidden_clients_cached();
+    let is_hidden =
+        |c: &str| hidden.as_ref().is_some_and(|s| s.contains(c));
+    // Identity (Law 5.4): registry name match OR the server-side marker.
+    // Marker checks run ONLY for slooper-named candidates the registry did
+    // not match (cost budget § 7); a name-lookalike failing both checks is
+    // never a node candidate — it can only appear as an edge endpoint
+    // (Law 5.6, the "sloppertv" case).
+    let mut names: Vec<&String> = grouped.keys().collect();
+    names.sort();
+    let mut clients = Vec::new();
+    for name in names {
+        if name == &self_name {
+            clients.push(observe_client(
+                client,
+                name,
+                &grouped,
+                Some(std::process::id()),
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+                Some("jack".to_string()),
+                true,
+            ));
+            continue;
+        }
+        if is_hidden(name) {
+            continue; // Law 6.2 (the builder re-checks; cheap here)
+        }
+        if let Some(e) = by_name.get(name) {
+            clients.push(observe_client(
+                client,
+                name,
+                &grouped,
+                Some(e.pid),
+                Some(e.version.clone()),
+                Some(e.backend.clone()),
+                true,
+            ));
+            continue;
+        }
+        if name.starts_with(CLIENT_NAME) {
+            if let Some(raw) = read_marker_raw(client, name) {
+                let (pid, ver) = crate::igraph::parse_marker(&raw)
+                    .map(|(p, v)| (Some(p), Some(v)))
+                    .unwrap_or((None, None));
+                clients.push(observe_client(
+                    client,
+                    name,
+                    &grouped,
+                    pid,
+                    ver,
+                    Some("jack".to_string()),
+                    true,
+                ));
+            }
+        }
+    }
+    // External pids (weak symbol — absent on servers that do not export
+    // it): one query per distinct external client name seen in connections.
+    let known: std::collections::HashSet<&str> =
+        clients.iter().map(|c| c.name.as_str()).collect();
+    let mut externals: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in &clients {
+        for p in &c.ports {
+            for conn in &p.conns {
+                if let Some((c2, _)) = split_endpoint(conn) {
+                    if !known.contains(c2) && !is_hidden(c2) {
+                        externals.insert(c2.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut external_pids = std::collections::HashMap::new();
+    for name in &externals {
+        if let Ok(cn) = std::ffi::CString::new(name.clone()) {
+            if let Some(pid) = unsafe { j::jack_get_client_pid(cn.as_ptr()) } {
+                if pid > 0 {
+                    external_pids.insert(name.clone(), pid as u32);
+                }
+            }
+        }
+    }
+    // v430 (ROUTE-ALL-1): every OTHER client on the server — hardware
+    // system/alsa nodes, MIDI bridges, app clients — with its full port
+    // list, so the routing window shows ALL devices, not just wire
+    // endpoints. Visibility (Law 6.2) + the dummy rule are the PURE
+    // builder's job; skipping hidden here only saves the per-port IPC.
+    // `conns` stays empty: wires come from the slooper side (Law 6.1), and
+    // a `get_connections` per foreign port would multiply the IPC.
+    let slooper_names: std::collections::HashSet<String> =
+        clients.iter().map(|c| c.name.clone()).collect();
+    let mut others = Vec::new();
+    let mut other_names: Vec<&String> = grouped
+        .keys()
+        .filter(|n| !slooper_names.contains(*n) && !is_hidden(n))
+        .collect();
+    other_names.sort();
+    for name in other_names {
+        others.push(observe_client(client, name, &grouped, None, None, None, false));
+    }
+    crate::igraph::ObsGraph {
+        self_client: self_name,
+        clients,
+        others,
+        hidden,
+        external_pids,
+        taken_at_ms: crate::instances::now_ms(),
+    }
+}
+
+/// v298 (Law 6.5 transport): read the graph and push it to the GUI.
+/// Called from the manager thread only (idle tick / watch / Refresh).
+fn read_graph(client: &Client, tx: &EvtTx) {
+    let obs = observe_graph(client);
+    let snap = crate::igraph::build_snapshot(&obs);
+    let _ = tx.send(Evt::Graph(snap));
 }
 
 /// Tell the GUI the client is live: status log, `Evt::Ready` (name + rate —
@@ -486,6 +796,13 @@ fn apply_layout(
 fn send_ports(client: &Client, tx: &EvtTx) {
     let (ins, outs) = enumerate_visible_ports(client);
     let _ = tx.send(Evt::Ports { ins, outs });
+    // v322 (card t_f69fcfb4): tell the GUI WHICH devices the hidden filter
+    // removed, so the AUDIO PORTS panel can offer a one-click recovery
+    // instead of a silent dummy-only world. Unix-only (pactl is a
+    // PipeWire-Pulse tool); Windows' native-JACK path keeps the old shape.
+    if cfg!(unix) {
+        let _ = tx.send(Evt::IoHealth(crate::ports::disabled_cards_cached()));
+    }
 }
 
 /// Re-derive which remote MIDI source ports feed `slooper:midi_in` and
@@ -632,6 +949,13 @@ struct JackSession {
     server_dead: Arc<AtomicBool>,
     // v224: registration-storm slot (see run() and the idle drain).
     ports_dirty: Arc<AtomicBool>,
+    // v298 (IGRAPH-1): routing-graph window watch (Laws 8.1/8.2).
+    // `graph_watch` = the window is open; `graph_due` forces the next
+    // tick's read (opened / Refresh button); `last_graph_ms` is the
+    // 1 s-cap clock (session-origin ms, same as every *_ms field).
+    graph_watch: bool,
+    graph_due: bool,
+    last_graph_ms: u64,
     loss: rt_recovery::JackLoss,
     desired: Option<Patch>,
     t0: std::time::Instant,
@@ -736,6 +1060,21 @@ impl ManagerBackend for JackSession {
             .as_ref()
             .is_some_and(|c| is_self_output_port(c.as_client().name(), name))
     }
+    /// v298 (Laws 8.1/8.2): the graph window opened/closed. Opening
+    /// forces the first read on the next idle tick ("immediate");
+    /// closing stops ALL graph reads.
+    fn set_graph_watch(&mut self, on: bool, _tx: &EvtTx) {
+        self.graph_watch = on;
+        if on {
+            self.graph_due = true;
+        }
+    }
+    /// v298: the window's Refresh button — read now (no-op while closed).
+    fn graph_read(&mut self, _tx: &EvtTx) {
+        if self.graph_watch {
+            self.graph_due = true;
+        }
+    }
     fn refresh(&mut self, tx: &EvtTx) {
         // Dead-safe (v118): while the server is gone there is nothing to
         // enumerate; the live list returns with `announce_live` after a
@@ -797,29 +1136,29 @@ impl ManagerBackend for JackSession {
     fn idle(&mut self, tx: &EvtTx) {
         // v118: every tick first checks the RT liveness pair — the
         // shutdown-callback flag (fast path, ~1 tick after the server dies)
-        // and the process-block counter (backstop for a hard-killed server
-        // that never fires it). A live client keeps its duties; a dead one
-        // transitions once (mourn) and then steps the reconnect table.
+        // and the process-block beat (backstop for a hard-killed server
+        // that never fires it). A live client keeps its duties, also while
+        // its callback is blocked (v1550); a dead one transitions once
+        // (mourn) and then steps the reconnect table.
         let now = self.now_ms();
         if self.client.is_some() {
             let dead_flag = self.server_dead.load(Ordering::SeqCst);
             let ticks = self.liveness.load(Ordering::Relaxed);
-            if !dead_flag
-                && rt_recovery::jack_alive(
-                    self.loss.live_ticks,
-                    ticks,
-                    self.loss.last_live_ms,
-                    now,
-                )
-            {
-                if ticks != self.loss.live_ticks {
-                    self.loss.live_ticks = ticks;
-                    self.loss.last_live_ms = now;
+            let beat = rt_recovery::jack_beat(&mut self.loss, ticks, now);
+            if !dead_flag && beat != rt_recovery::JackBeat::Lost {
+                if beat == (rt_recovery::JackBeat::Stalled { first: true }) {
+                    let msg = "Audio thread blocked — a plugin call has not returned; \
+                               waiting for it (JACK client kept)";
+                    eprintln!("[slooper] {msg}");
+                    let _ = tx.try_send(Evt::Notice(msg.into()));
                 }
                 let JackSession {
                     client,
                     midi_sources,
                     ports_dirty,
+                    graph_watch,
+                    graph_due,
+                    last_graph_ms,
                     ..
                 } = self;
                 if let Some(c) = client.as_ref() {
@@ -827,12 +1166,33 @@ impl ManagerBackend for JackSession {
                     // v224: coalesced port push. Registration notifications
                     // (notify thread) only set the flag; one drain per idle
                     // tick enumerates the CURRENT graph and sends the full
-                    // list — latest-wins, so intermediate states may be
-                    // skipped and that is the documented safe contract.
+                    // list — latest-wins: intermediate states may be
+                    // skipped because every `Evt::Ports` is a full snapshot
+                    // the GUI replaces wholesale (never a delta).
                     // The enumerate + hidden-clients (pactl/pw-cli) work
                     // therefore runs HERE, on the manager thread.
                     if ports_dirty.swap(false, Ordering::Relaxed) {
                         send_ports(c.as_client(), tx);
+                    }
+                    // v298 (Law 8.2): while the graph window is open, read
+                    // at most once per second — a registration drain does
+                    // NOT bypass the cap (the next <= 1 s read carries it,
+                    // latest-wins). Only a forced read (window opened /
+                    // Refresh button) fires immediately. Closed window =
+                    // zero reads (Law 8.1). Pure rule: igraph::graph_read_due.
+                    if *graph_watch {
+                        let due = crate::igraph::graph_read_due(
+                            *graph_watch,
+                            *graph_due,
+                            now,
+                            *last_graph_ms,
+                            GRAPH_READ_INTERVAL_MS,
+                        );
+                        if due {
+                            *graph_due = false;
+                            *last_graph_ms = now;
+                            read_graph(c.as_client(), tx);
+                        }
                     }
                 }
                 return;
@@ -861,6 +1221,10 @@ impl ManagerBackend for JackSession {
         // that glibc reports (in whichever thread frees first) as "corrupted size
         // vs. prev_size" and aborts. Let a dozen audio cycles elapse so every
         // dispatched callback runs against still-live state, then close.
+        // TIME-BASED MITIGATION, not a proof: 250 ms ~ 12 cycles at 47
+        // blocks/s (48k/1024); the race is inside libpipewire-jack and has
+        // no deterministic repro or pin — the lib suite avoids it entirely
+        // by never opening JACK (SLOOPER_NULL_AUDIO).
         std::thread::sleep(std::time::Duration::from_millis(250));
 
             drop(client); // deactivates + closes the client
@@ -888,8 +1252,10 @@ impl NotificationHandler for Notif {
         // old per-event `send_ports_try` cost a full remote-port enumeration
         // — 2 String allocs per port — and, on the 2 s hidden-clients cache
         // expiry, pactl + 2× pw-cli process spawns ON THE NOTIFY THREAD.
-        // Latest-wins is the documented contract: "a full list is carried
-        // in every Ports event".
+        // Latest-wins is safe because `Evt::Ports` always carries the FULL
+        // current list (never a delta) and the GUI replaces its mirror
+        // wholesale (ui.rs `Evt::Ports` arm); pinned by
+        // v224_dirty_slot_single_origin / v224_send_ports_try_retired.
         self.ports_dirty.store(true, Ordering::Relaxed);
     }
 
@@ -941,6 +1307,8 @@ struct JackProc {
     midi_ev_scratch: Vec<(u32, Vec<u8>)>,
     // v118: blocks-served counter shared with the session (see run()).
     liveness: Arc<AtomicU64>,
+    /// v306: served-block timing counters (backend.stats seam).
+    rt: Arc<RtStats>,
 }
 
 /// JACK shim (WINDOWS-PORT W4): the ONLY job left here is JACK plumbing —
@@ -950,10 +1318,18 @@ struct JackProc {
 /// entry point and `crate::backend::BlockIo`.
 impl ProcessHandler for JackProc {
     fn process(&mut self, _client: &Client, ps: &ProcessScope) -> Control {
+        // v1560: jack_deactivate cancels this thread; a cancel taken inside
+        // the callback aborts the process (see `CancelGuard`). Keep first.
+        let _no_cancel = crate::ffiguard::CancelGuard::new();
+        // v306: served-block timing — the wall time of the WHOLE callback
+        // (the quantity an xrun overruns). Two clock reads + four relaxed
+        // atomic stores per block: RT-safe, and the MCP backend.stats tool
+        // reads them on the frame thread.
+        let t0 = std::time::Instant::now();
         // Liveness beat for the manager's idle tick: an active client whose
         // server is alive receives this callback even with zero connections
         // and no traffic (measured on PipeWire-JACK: 47 blocks/s @
-        // 48k/1024) — so a stopped counter is unambiguous server loss.
+        // 48k/1024). Bumped once more on the way out: odd = inside (v1550).
         self.liveness.fetch_add(1, Ordering::Relaxed);
         // The borrowed `RawMidi`s die with this loop; the engine sees owned
         // events (same one-`Vec`-per-event allocation count as before W4).
@@ -969,6 +1345,8 @@ impl ProcessHandler for JackProc {
         };
         self.proc.process_block(n, &mut evs, &io);
         self.midi_ev_scratch = evs;
+        self.rt.note_block(t0.elapsed().as_nanos() as u64, n as u64);
+        self.liveness.fetch_add(1, Ordering::Relaxed);
         Control::Continue
     }
 }
@@ -1030,7 +1408,7 @@ fn describe_err(e: ::jack::Error) -> String {
 //
 // The jack crate loads libjack at RUNTIME on every OS (jack-sys' DEFAULT
 // `dynamic_loading` feature dlopens `JACK_LIB` on first use — that is why
-// the Linux binary never links libjack either, cf. the W13 preamble).
+// the Linux binary never links libjack either — docs/WINDOWS-PORT.md W13a).
 // Windows has no pkg-config and no rpath, so the only thing needed to make
 // that runtime load work is making the BARE name (`libjack64.dll`)
 // resolvable: find the DLL, prove it is really a JACK library, and point
@@ -1038,8 +1416,9 @@ fn describe_err(e: ::jack::Error) -> String {
 // call (its lazy loader panics if the name lookup fails).
 //
 // The path logic is pure (explicit inputs) so Linux pins prove the rules;
-// only the cfg(windows) leaves touch the OS. Linux never calls into here
-// (JACK is THE backend), hence the blanket dead-code allow.
+// only the cfg(windows) leaves touch the OS. On Linux the only caller is the
+// `found()` stub (ui.rs Settings paint is `cfg!(windows)`-gated at runtime) —
+// JACK is THE backend — hence the blanket dead-code allow for the pure core.
 #[allow(dead_code)] // W12f: the pure core is consumed on Windows + pinned on Linux
 pub mod dll {
     use std::path::{Path, PathBuf};

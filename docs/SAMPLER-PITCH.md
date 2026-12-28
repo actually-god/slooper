@@ -1,5 +1,14 @@
 # Sampler pitch: in-roll per-note pitch curves (sampler-pitch series)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - Drawn curves work on the bundled sampler, and widen a hosted instrument's bend range as needed.
+> - Hosted plugins receive a curve as MIDI pitch bend. One that uses the wheel for something else
+>   (Delay Lama: vowel) does not change pitch.
+> - The curve-type selector sits in the piano-roll toolbar, not at the bottom of the canvas.
+> - The right-click menu offers **Clear curve**; the numeric controls apply to legacy glide segments.
+> - The curve fit aims for 4 ¢ but can exceed it at the 16-point cap.
+
 Status: IMPLEMENTED — engine + curve data model (v101, derived-lane
 delivery), in-roll editor UI (v102), scripted-instrument delivery
 (v100 bend ABI v2, v105 poly_at ABI v3). Original spec consumers:
@@ -141,6 +150,10 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   808-style note-to-note slides one gesture.)
 - **Edit**: selecting a note reveals its control points as dots on the
   note; drag a dot (Shift = snap t to grid, Ctrl = snap cents to 100).
+  Double-click a note = add one dot at that time, at the curve's current
+  pitch (a note without a curve gets a flat one; the cap is `NB_MAX_PTS`).
+  Right-click a dot = remove it; **Delete** removes the selected dot, not
+  the note. The first and last dot stay (the curve spans its note).
   `Alt+Z` + drag on the note = whole-curve magnitude warp (mirrors
   septabee's Alt+Z curve adjust). Right-click note = menu: *clear pitch
   curve*, *numeric editor* (replaces the v52 glide numeric rows; reuse
@@ -151,14 +164,19 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   `automation::CURVE_TYPES` presets 0 / +0.75 / −0.75) pops up on a
   band at the window's bottom (canvas bottom edge, above the scrollbar
   — the strategic blank spot). The AMOUNT is the wheel over the point —
-  hover, or HOLDING it — ±0.1 per notch, clamp ±1, verbatim the
-  automation `Node::c` law (see src/automation.rs). Storage: each point
+  hover, or HOLDING it — ±0.1 per notch, clamp ±2. Up to ±1 this is the
+  automation `Node::c` law (exponent `1 + 2|c|`, see src/automation.rs);
+  from 1 to 2 the exponent of a roll pitch curve grows geometrically from
+  3 to 384, so at +2 almost the whole change happens in the first 1% of
+  the segment and at −2 in the last 1%. Automation curves stay at ±1, and
+  the stroke fit ladder stays within ±1. Storage: each point
   may carry an optional curvature `NBPt::c` shaping the segment that
   ARRIVES there; all-unshaped curves keep evaluating with the exact
   v105 PCHIP, once any point is shaped the curve evaluates as per-segment
   warp interpolation. Persistence: shapes ride the additive
   `slooper-npbc` meta — readers before v264 ignore it wholesale, so old
   projects load bit-identically and old builds simply play unshaped.
+  Builds without the wider range clamp a saved amount beyond ±1 to ±1.
 - **Visual**: note body grows a curve trail (cents ↕, note row = 0).
   v267 (card t_f6379199): ONE mapping law — the painted curve IS the
   audio. The keyboard grid IS the curve axis: px-per-cent = row_h / 100
@@ -289,3 +307,30 @@ fields; no project-format bump beyond adding them):
 - pb-3 done when: vNN_ pins drive draw/edit/land-on-target/audition
   through `frame()`, v52 lane pins re-targeted, boot probe clicks
   through, CI green incl. windows-native full suite.
+
+## 8. Key map × N-EDO tuning (v396, card t_377c8451)
+
+User report 2026-12-14 claimed the sampler plays incorrect pitches /
+samples under non-12 EDO. Audit + the contract pins (`v396_edo_sampler_*`,
+src/synth.rs) found NO engine defect — the laws are affine-invariant and
+hold at every tuning:
+
+- The ROOT key always sounds its own sample NATIVELY (rate 1.0), at any
+  EDO and any EDO root — the root cancels in
+  `semis = vnote(note) − vnote(slot_root) = (note − slot_root)·12/N`.
+- Pitch fans by 12/N semitones per physical step; N steps close exactly
+  one sounded octave (2x); the 12-EDO answer is a different frequency
+  and the pins reject it.
+- The zone law IS the 12-EDO law — nearest root wins, the exact midpoint
+  plays the LOWER sample — because `vnote` is affine in the physical key:
+  the physical midpoint is the pitch midpoint, and the crossfade fraction
+  (and every blend weight) is identical in both spaces.
+- The EDO remap (`stage_edo`: nearest 12-EDO key + residual bend) fires
+  ONLY on hosted-plugin feeds. A scripted synth always receives raw
+  physical keys and tunes itself — it can never be double-tuned.
+
+12-EDO stays bit-identical by construction (v164 pins). If a future
+report claims EDO wrongness on the sampler, suspect the INPUT surface
+first (which physical key the gesture actually sent) — the engine law
+above is pinned at 19- and 24-EDO, roots 60 and 69, cutoff + crossfade
++ velocity layers.

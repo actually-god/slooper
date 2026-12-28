@@ -1,4 +1,5 @@
-//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire).
+//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire)
+//! and Windows (native WASAPI; see the README).
 //!
 //! Sixteen tracks on a global, draggable playhead with a global loop region
 //! (area / current longest / whole song). Asset-rack drag & drop onto a
@@ -16,7 +17,10 @@
 // no-op for non-Windows targets).
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-/// Bundled application icon (placeholder for now — see assets/icon.png).
+/// Bundled application icon. assets/icon.png is the maintainer's Manim
+/// artwork (card t_b7f1c68b, 2026-12-24): a 256px wireframe sloop in
+/// #4FD1C5 on a transparent background (alpha 0, card t_66d150f3); assets/icon.ico carries the 7-size Windows pack
+/// (simplified art below 64px). Replace the FILES, not this seam.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 fn main() -> eframe::Result {
     // v42: release now compiles panic = "unwind" because the plugin FFI
@@ -33,6 +37,14 @@ fn main() -> eframe::Result {
         #[cfg(windows)]
         slooper::crash::note_panic(info);
         eprintln!("[slooper] panic: {info}");
+        // v355 (row 22) + v379 (row 12) + v830: the ONE stand-down — the
+        // theme overlay pass, the theme resolver and the MCP tool firewall
+        // run under catch_unwind, and a
+        // hook that aborts at panic START would pre-empt those guards. Only
+        // while one is active; any other panic still aborts below.
+        if slooper::theme::guarded() {
+            return;
+        }
         std::process::abort();
     }));
     // v94/MCP-01: `slooper --mcp-bridge` = stdio↔HTTP shim for stdio-only
@@ -47,6 +59,16 @@ fn main() -> eframe::Result {
                 2
             }
         });
+    }
+    // v410/SCRIPT: `slooper --run-script <file|->` = the headless script
+    // runner (docs/SCRIPTING-DESIGN.md §2). Like the bridge above it is a
+    // pure client of the LIVE instance's loopback endpoint: handled before
+    // any GL/JACK/config init, never a second DAW. Exit codes 0–6 = §4.
+    {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        if argv.iter().any(|a| a == "--run-script") {
+            std::process::exit(slooper::mcp::script_cli::main_entry(&argv));
+        }
     }
     // v45 GL policy (crash forensics attempt #4): run the WHOLE process on
     // software GL by default. Rationale in `gl_force_software`; the kill
@@ -93,11 +115,14 @@ fn main() -> eframe::Result {
     // kernel rejected the command stream, and Mesa abort()s every DRI3
     // client it served — starting with the DAW. Running the main window
     // native-Wayland moves slooper's present path to EGL/Wayland, a
-    // different driver code path, so an editor-side driver fault can
-    // only take down that plugin's own X client, never slooper itself.
+    // different driver code path — which SHRINKS the blast radius of an
+    // editor-side driver fault but does not remove it: the in-process
+    // editors still reach the kernel, which is why v45 (below, and
+    // `gl_force_software`) later made software GL the default.
     // (Plugin editors remain plain X11 windows via vstedit's own X
-    // connection; KWin stacks them over Wayland windows fine — the
-    // v10.2 seam report predates KWin 6.) On a pure-X11 session nothing
+    // connection and are raised over the Wayland window by v85's
+    // `XRaiseWindow`; the v10.2 seam report predates KWin 6.) On a
+    // pure-X11 session nothing
     // changes; SLOOPER_FORCE_X11=1 opts back into the old whole-app-on-
     // X11 world (all plugin editors included). SLOOPER_FORCE_WAYLAND is
     // kept as the legacy override: it wins over FORCE_X11, as before.
@@ -135,7 +160,7 @@ fn main() -> eframe::Result {
     let out = eframe::run_native(
         "slooper",
         options,
-        Box::new(move |_cc| Ok(Box::new(slooper::ui::App::new(backend)))),
+        Box::new(move |_cc| Ok(Box::new(slooper::ui::Startup::new(backend)))),
     );
     #[cfg(unix)]
     slooper::hush_vendor_exit_trap();

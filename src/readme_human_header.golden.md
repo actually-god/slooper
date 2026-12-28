@@ -20,10 +20,10 @@ application, either make a PR or an issue in Github.
 
 **Statement on AI:** I firmly believe that AI should not be used to create art or music; why should we want this amazing tool to replace the thing we like doing most, instead of freeing up time from menial tasks so we can do that thing more? That said, it's a fantastic tool for assisting and performing menial or repetitive tasks.
 
-With this in mind, this project contains no art or samples created by AI (icon was made by an artist friend). While it contains an MCP, I only ever built and tested it as a menial assistant (like assigning samples into the sampler, organizing assets, etc.). This project was almost exclusively coded by Qwen 3.8 Flash Next (and a bit 27B).
+With this in mind, this project contains no art or samples created by AI (icon was built in Manim). While it contains an MCP, I only ever built and tested it as a menial assistant (like assigning samples into the sampler, organizing assets, etc.). This project was almost exclusively coded by Qwen 3.8 Flash Next (and a bit 27B), with support from Claude and GPT models.
 
 Anyways, hope everyone enjoys!
 
-— actually-god
+- actually-god
 
 <!-- END AGENT-LOCKED HUMAN HEADER -->

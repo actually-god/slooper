@@ -199,7 +199,7 @@ pub fn note_name(note: u8) -> String {
 }
 
 /// Standard names for the most common CC numbers; "GENERIC" otherwise.
-pub fn cc_name(number: u8) -> &'static str {
+pub(crate) fn cc_name(number: u8) -> &'static str {
     const TABLE: [(u8, &str); 47] = [
         (0, "BANK SEL MSB"),
         (1, "MODULATION"),
@@ -472,6 +472,26 @@ pub enum MidiAction {
     ToggleLoop,
     /// v210: toggle the snap-to-grid master switch.
     ToggleSnap,
+    /// v363 (card t_07fb45bd): arrow-key nudge family — one slot per
+    /// direction, default key = the matching arrow. Context-sensitive like
+    /// every edit key: a focused piano roll nudges its selected notes
+    /// (Left/Right = one snap step, Up/Down = one semitone), else the
+    /// open automation canvas nudges its selected node (time / value),
+    /// else Left/Right nudge the selected grid clips by one snap unit.
+    /// Shift = the coarse step (bar / beat / octave / 10 %).
+    NudgeLeft,
+    /// v363: nudge later (see [`MidiAction::NudgeLeft`]).
+    NudgeRight,
+    /// v363: nudge up — roll pitch +1 semitone / automation value up.
+    NudgeUp,
+    /// v363: nudge down — roll pitch −1 semitone / automation value down.
+    NudgeDown,
+    /// v377 (card t_ab112cd0): step the project history back (default key
+    /// Z; fires with Ctrl/Cmd held — docs/UNDO-DESIGN.md).
+    Undo,
+    /// v377: step the project history forward again (default key Y;
+    /// Ctrl+Shift+<undo key> is the fixed alias).
+    Redo,
     /// Catch-all for action names this build no longer knows (see the enum
     /// doc); never bindable, never fired.
     #[serde(other)]
@@ -489,8 +509,11 @@ impl MidiAction {
     /// v255 note below.)
     ///
     /// v0.2 reshaped this table when overdub/import/dependent/undo/redo were
-    /// removed; the old positional tables (length 140 / 25 / 9) are remapped
-    /// on load (see `ui::migrate_shortcuts`). New actions must be APPENDED.
+    /// removed; the old positional tables (widths 25 / 137 / 138 / 140 / 152
+    /// and the v255..v377 widths 104 / 108) are remapped on load by
+    /// [`migrate_shortcuts`] below; any other width (e.g. the first
+    /// release's 9-slot table) is unrecognized and the caller starts from
+    /// the defaults. New actions must be APPENDED.
     /// v255 (card t_56670810): the bindings sweep REMOVED the per-track
     /// knob trio (VolLoop/GainLoop occupied old slots 73..=104 interleaved,
     /// PanLoop 105..=120), shrinking the table 152 → 104. This is the ONE
@@ -499,9 +522,9 @@ impl MidiAction {
     /// (`migrate_shortcuts` widths 152/140/138/137 → drop 73..=120, shift
     /// ≥121 by −48). The append law holds for everything still in the table:
     /// new actions APPEND at the end; nothing in 0..104 ever moves again.
-    pub const ALL: [MidiAction; 104] = {
+    pub const ALL: [MidiAction; 110] = {
         // const-friendly construction: the layout is fully arithmetic.
-        let mut a = [MidiAction::Reserved; 104];
+        let mut a = [MidiAction::Reserved; 110];
         a[0] = MidiAction::RecSelected;
         a[1] = MidiAction::ClearSelected;
         a[2] = MidiAction::PlaySelected;
@@ -538,12 +561,34 @@ impl MidiAction {
         a[101] = MidiAction::ToggleMixPage;
         a[102] = MidiAction::ToggleLoop;
         a[103] = MidiAction::ToggleSnap;
+        // v363 (card t_07fb45bd): the nudge quartet APPENDS (position law).
+        a[104] = MidiAction::NudgeLeft;
+        a[105] = MidiAction::NudgeRight;
+        a[106] = MidiAction::NudgeUp;
+        a[107] = MidiAction::NudgeDown;
+        // v377 (card t_ab112cd0): the history pair APPENDS after the v363 nudge quartet.
+        a[108] = MidiAction::Undo;
+        a[109] = MidiAction::Redo;
         a
     };
 
     /// Position of `a` in [`MidiAction::ALL`] (binding-table index).
     pub fn idx(a: MidiAction) -> usize {
         Self::ALL.iter().position(|x| *x == a).unwrap_or(0)
+    }
+
+    /// [`Self::label`] for the status line: a named track reads by name.
+    /// The settings table keeps [`Self::label`] and its numbers.
+    pub fn status_label(self, arr: &crate::arrange::Arrangement) -> String {
+        let track = |i: usize| arr.track_label(i, crate::arrange::LabelForm::Phrase("track "));
+        match self {
+            MidiAction::Select(i) => format!("select {}", track(i)),
+            MidiAction::RecLoop(i) => format!("{}: record", track(i)),
+            MidiAction::ClearLoop(i) => format!("{}: clear", track(i)),
+            MidiAction::PlayLoop(i) => format!("{}: play / stop", track(i)),
+            MidiAction::MidiRec(i) => format!("{}: MIDI record", track(i)),
+            other => other.label(),
+        }
     }
 
     /// Short label for the settings UI.
@@ -575,9 +620,15 @@ impl MidiAction {
             MidiAction::CutClips => "cut selection".into(),
             MidiAction::PasteClips => "paste at playhead".into(),
             MidiAction::CommandPalette => "command palette".into(),
-            MidiAction::ToggleMixPage => "mix page on / off".into(),
+            MidiAction::ToggleMixPage => "mixer layout flip".into(),
             MidiAction::ToggleLoop => "loop on / off".into(),
             MidiAction::ToggleSnap => "snap on / off".into(),
+            MidiAction::NudgeLeft => "nudge selection earlier / left".into(),
+            MidiAction::NudgeRight => "nudge selection later / right".into(),
+            MidiAction::NudgeUp => "nudge selection up (pitch / value)".into(),
+            MidiAction::NudgeDown => "nudge selection down (pitch / value)".into(),
+            MidiAction::Undo => "undo".into(),
+            MidiAction::Redo => "redo".into(),
             MidiAction::Reserved => String::new(),
         }
     }
@@ -599,7 +650,7 @@ pub const N_ACTIONS: usize = MidiAction::ALL.len();
 /// retired per-track knob slots (73..=120: VolLoop/GainLoop interleaved,
 /// then PanLoop). Below 73 nothing moves (the AC "live bindings' slots
 /// unchanged" law); ≥121 shifts by −48.
-pub fn drop_shift_slot(i: usize) -> Option<usize> {
+pub(crate) fn drop_shift_slot(i: usize) -> Option<usize> {
     if i < 73 {
         Some(i)
     } else if i < 121 {
@@ -632,18 +683,30 @@ pub fn migrate_axis_slot(slot: usize, shortcuts_len: usize) -> Option<usize> {
 /// shifts) and the tail shifted by −48; the 48 retired knob slots simply
 /// disappear (their keys could never fire anyway — continuous actions are
 /// keyless).
-/// Width **152** is the v210..v254 layout, **140** the v35..v209 CURRENT
-/// layout, **137** (v32) and **138** (v34) map forward the same way. Width
-/// **25** (early v0.0.x, the 1-4-loop era) predates the knob region
-/// entirely — its few globals all live below 73, so its remap table is
-/// unchanged. Any other width cannot be trusted — the caller starts from the
-/// new defaults instead.
+/// Width **152** is the v210..v254 layout, **140** the v35..v209 layout,
+/// **137** (v32) and **138** (v34) map forward the same way. Widths
+/// **104** (v255..v362) and **108** (v363..v376) are prefixes of the current
+/// table (identical slots, the new tail starts unbound). Width **25**
+/// (early v0.0.x, the 1-4-loop era) predates the knob region entirely — its
+/// few globals all live below 73, so its remap table is unchanged. Any other
+/// width cannot be trusted — the caller starts from the new defaults
+/// instead.
 ///
 /// Returns exactly `N_ACTIONS` entries.
 pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
     let mut out = vec![None; N_ACTIONS];
     match old.len() {
         n if n == N_ACTIONS => return old.to_vec(),
+        // v363: width 104 = the v255..v362 layout — every slot is the SAME
+        // action in the 108-slot table (the nudge quartet appends at
+        // 104..=107, v377's undo/redo pair at 108/109; they start
+        // unbound-then-defaulted by the loader).
+        // v377: width 108 = the v363 layout (nudge quartet shipped on the dev
+        // desktop) — identical slots 0..108; the undo/redo pair appends at
+        // 108/109. WITHOUT this arm those tables hit the unknown-width
+        // default and every user key silently reset.
+        108 => out[..108].clone_from_slice(old),
+        104 => out[..104].clone_from_slice(old),
         137 | 138 | 140 | 152 => {
             // The only difference between these widths is how far the tail
             // reaches; below the knob region every slot is the SAME action
@@ -947,7 +1010,7 @@ mod tests {
         old[139] = Some(egui::Key::End);
         let m = migrate_shortcuts(&old);
         assert_eq!(m.len(), N_ACTIONS);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 110);
         // v255 retarget of this pin: the width-140 trust law (no dead
         // remap; live region byte-identity) survives the shrink ON the new
         // slots — below 73 positions are UNCHANGED, the tail shifts −48.
@@ -972,19 +1035,31 @@ mod tests {
             .map(|i| if i == 3 { Some(egui::Key::E) } else { None })
             .collect();
         let m = migrate_shortcuts(&w137);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 110);
         assert_eq!(m[3], Some(egui::Key::E));
         let w138: Vec<Option<egui::Key>> = (0..138)
             .map(|i| if i == 71 { Some(egui::Key::Space) } else { None })
             .collect();
         let m = migrate_shortcuts(&w138);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 110);
         assert_eq!(m[71], Some(egui::Key::Space));
         assert!(m[89..].iter().all(|k| k.is_none()));
         let cur = migrate_shortcuts(&[Some(egui::Key::T); N_ACTIONS]);
         assert!(cur.iter().all(|k| *k == Some(egui::Key::T)), "current width trusted");
+        // v377: a v363-era (108-wide) table keeps EVERY key and the new pair
+        // starts empty for the loader to default.
+        let mut w108: Vec<Option<egui::Key>> = vec![None; 108];
+        w108[0] = Some(egui::Key::Q);
+        w108[104] = Some(egui::Key::ArrowLeft);
+        w108[107] = Some(egui::Key::ArrowDown);
+        let m = migrate_shortcuts(&w108);
+        assert_eq!(m.len(), 110);
+        assert_eq!(m[0], Some(egui::Key::Q));
+        assert_eq!(m[104], Some(egui::Key::ArrowLeft));
+        assert_eq!(m[107], Some(egui::Key::ArrowDown));
+        assert!(m[108..].iter().all(|k| k.is_none()), "the pair starts unbound");
         let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
-        assert_eq!(junk.len(), 104, "unknown width defaults at the NEW width");
+        assert_eq!(junk.len(), 110, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
     }
 
@@ -998,9 +1073,9 @@ mod tests {
         assert_eq!(MidiAction::ALL[92], MidiAction::SplitSelection);
         assert_eq!(MidiAction::ALL[100], MidiAction::CommandPalette);
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap);
-        assert_eq!(MidiAction::ALL.len(), 104);
+        assert_eq!(MidiAction::ALL.len(), 110);
         // None of the new actions is value-driven (keys can fire them all).
-        for a in MidiAction::ALL[92..104].iter() {
+        for a in MidiAction::ALL[92..108].iter() {
             assert!(!a.is_continuous(), "{a:?} must be a discrete action");
             assert!(!a.label().is_empty(), "{a:?} needs a settings label");
         }
@@ -1015,7 +1090,7 @@ mod tests {
     /// master-volume knob is the ONLY continuous action left.
     #[test]
     fn v255_knob_slots_retired_from_table() {
-        assert_eq!(MidiAction::ALL.len(), 104);
+        assert_eq!(MidiAction::ALL.len(), 110);
         // Spot positions across every relocated block.
         assert_eq!(MidiAction::ALL[72], MidiAction::StopAll);
         assert_eq!(MidiAction::ALL[73], MidiAction::MidiRec(0));
@@ -1068,7 +1143,7 @@ mod tests {
         old[137] = Some(egui::Key::V); // VolMaster's rebound key
         old[151] = Some(egui::Key::Z); // last
         let m = migrate_shortcuts(&old);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 110);
         assert_eq!(&m[..73], &old[..73], "live region byte-identical");
         assert!(m[73..89].iter().all(|k| *k == Some(egui::Key::K) || k.is_none()));
         assert_eq!(m[73], Some(egui::Key::K), "old 121 lands on 73");

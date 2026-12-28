@@ -3,16 +3,23 @@
 //!
 //! Stored as JSON at `$XDG_CONFIG_HOME/slooper/config.json` (falling back to
 //! `~/.config/slooper/config.json`). A missing or corrupt file yields
-//! defaults; saving is best-effort (UI keeps working if the write fails).
+//! defaults; saving is best-effort (UI keeps working if the write fails) —
+//! best-effort today means the write TRUNCATES in place (open defect
+//! t_d42f52c8) and a failure is only logged to stderr (t_2fc37f4b).
 //! Unknown fields are ignored and removed fields (root loops, the old
 //! metronome-quantize toggle) simply drop out, so configs from any older
-//! build load cleanly.
+//! build load cleanly. A wrongly-typed field in a hand-edited file no
+//! longer quarantines the whole config either: `Config::load` recovers
+//! field-by-field (the malformed field defaults, its neighbours load);
+//! only a file that is not a JSON object at all still quarantines
+//! (v1007, card t_8c372001).
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::midi::{MidiAction, MidiBind};
+use crate::quantize;
 
 /// One saved MIDI binding: an action plus its trigger (None = unbound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,13 +372,20 @@ pub enum ChainSave {
         /// feed). Additive key — old files load empty.
         #[serde(default)]
         sc_srcs: Vec<u8>,
+        /// Host wet-to-dry key amount (0–1). Old projects stay off.
+        #[serde(default, skip_serializing_if = "sc_duck_off")]
+        sc_duck_amount: f32,
+        /// Last nonzero sidechain amount, restored by the editor's toggle.
+        #[serde(default, skip_serializing_if = "sc_duck_off")]
+        sc_last_amount: f32,
     },
     /// In-process hosted plugin (VST2/VST3/CLAP).
     Vst {
         path: String,
         /// "VST2", "VST3" or "CLAP".
         kind: String,
-        /// CLAP only: plugin id inside a multi-plugin file.
+        /// Plugin id inside a multi-plugin file: CLAP descriptor id, or the
+        /// VST3 class id (absent = the bundle's first plugin).
         #[serde(default)]
         plugin_id: Option<String>,
         /// Display name (UI only; the plugin file is authoritative).
@@ -392,10 +406,16 @@ pub enum ChainSave {
         bypass: bool,
         /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
         /// (see `ChainSave::Fx::sc_srcs`). Plugin slots STORE the pick;
-        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        /// it feeds the plugin's SC input bus when the open entry exposes
+        /// one (v261) and the mixer's SC scope lists such rows (v435;
+        /// docs/SIDECHAIN.md).
         #[serde(default)]
         sc_srcs: Vec<u8>,
     },
+}
+
+fn sc_duck_off(amount: &f32) -> bool {
+    *amount == 0.0
 }
 
 /// v189 (MIX-SC-1): slot source mask → persisted sorted index list.
@@ -541,6 +561,13 @@ pub struct SideWins {
     /// body is painted. (Dynamic windows carry the same flag in `DynDock`.)
     #[serde(default)]
     pub prim_tab: [bool; 4],
+    /// v299: which edge OWNS each screen corner — the strip that runs
+    /// corner-to-corner where the left/right and top/bottom docks meet.
+    /// Index 0=TL 1=TR 2=BL 3=BR; value = the owning edge (0 left /
+    /// 1 right / 2 bottom / 3 top). Default = the side strips win every
+    /// corner (the pre-v299 behavior — `default_corners`).
+    #[serde(default = "default_corners")]
+    pub corners: [i16; 4],
 }
 
 /// v35: dock/rect state for ONE dynamic window class instance — the
@@ -595,6 +622,220 @@ impl WinLayout {
     }
 }
 
+/// v337 (card t_5c1e5f9c): per-dock-area geometry history — the
+/// "remembers the last size it was THERE" cache. Every subwindow (the
+/// four primaries and every dynamic window) keeps a bounded LRU of
+/// geometry records, one per DOCK CONTEXT, so moving a window around any
+/// number of times and bringing it back to a place it used to occupy —
+/// even days later — restores the size it last had there.
+///
+/// The bounds are COUNT-based only: NO time expiry (the report asked for
+/// entries days old to survive), eviction is LRU. The hard global cap
+/// keeps a long-running config from growing unbounded.
+pub const DOCK_HIST_PER_WINDOW: usize = 32;
+pub const DOCK_HIST_PER_EDGE: usize = 6;
+pub const DOCK_HIST_GLOBAL_CAP: usize = 512;
+pub const DOCK_HIST_MAX_PX: f32 = 16384.0;
+/// The FLOAT context's edge code (the four dock edges are 0..3) — a
+/// window's float rect is remembered as its own context, beside the
+/// per-edge dock records.
+pub const DOCK_HIST_EDGE_FLOAT: u8 = 4;
+/// Along-slot rank buckets: orders above this share the top bucket (a
+/// window deep in a long stack still finds its own place back).
+pub const DOCK_HIST_RANK_MAX: u8 = 7;
+
+/// v337: one remembered geometry for one dock context. `along`/`across`
+/// follow the window's edge orientation — edge 0/1 (left/right): along =
+/// height, across = width; edge 2/3 (bottom/top): along = width, across
+/// = height; the FLOAT context: along = float width, across = float
+/// height. `at` is the unix-ms stamp of the last commit — LRU order
+/// ONLY, never an expiry gate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockGeomRec {
+    pub along: f32,
+    pub across: f32,
+    pub at: u64,
+}
+
+impl DockGeomRec {
+    /// The ONLY write path into a record: hostile values (non-finite,
+    /// sub-8 px, past DOCK_HIST_MAX_PX) sanitize to the store's own
+    /// never-recorded convention (0.0 = "no preference") / the clamp.
+    pub fn new(along: f32, across: f32, at: u64) -> Self {
+        let clean = |v: f32| {
+            if !v.is_finite() || v < 8.0 {
+                0.0
+            } else {
+                v.min(DOCK_HIST_MAX_PX)
+            }
+        };
+        DockGeomRec {
+            along: clean(along),
+            across: clean(across),
+            at,
+        }
+    }
+}
+
+/// v337: the dock context a record belongs to — the exact edge, the
+/// along-slot rank BUCKET (0..=DOCK_HIST_RANK_MAX) and whether the window
+/// sat in a multi-member tab group. The same triple is "the same place"
+/// for the user; a context never seen has no record and the landing
+/// keeps the pre-v337 behavior.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct DockCtx {
+    pub edge: u8,
+    pub rank: u8,
+    pub tabbed: bool,
+}
+
+/// v337: one entry — a context plus the geometry last used there.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockGeomEnt {
+    pub ctx: DockCtx,
+    pub rec: DockGeomRec,
+}
+
+/// v337: window identity key → recency-ordered contexts (most recent
+/// first). The keys are the persisted dock tables' own identity keys
+/// (`PrimKind` for the four primaries, the `DynKind` key for dynamic
+/// windows), so a record can never outlive its window's address.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockHist(pub std::collections::BTreeMap<String, Vec<DockGeomEnt>>);
+
+impl DockHist {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Enforce every bound after a mutation — per-window count,
+    /// per-(window, edge) count, global count. Recency = list position
+    /// (most recent first); the global pass drops the oldest `at` stamps
+    /// first. Count-based ONLY — never a time gate.
+    pub fn trim(&mut self) {
+        for list in self.0.values_mut() {
+            list.truncate(DOCK_HIST_PER_WINDOW);
+            let mut per_edge = [0usize; 4];
+            list.retain(|e| {
+                if e.ctx.edge >= DOCK_HIST_EDGE_FLOAT {
+                    // the float context is one entry by construction
+                    return true;
+                }
+                let s = e.ctx.edge as usize;
+                per_edge[s] += 1;
+                per_edge[s] <= DOCK_HIST_PER_EDGE
+            });
+        }
+        let total: usize = self.0.values().map(|v| v.len()).sum();
+        if total > DOCK_HIST_GLOBAL_CAP {
+            let mut all: Vec<(u64, String, usize)> = Vec::new();
+            for (k, v) in self.0.iter() {
+                for (p, e) in v.iter().enumerate() {
+                    all.push((e.rec.at, k.clone(), p));
+                }
+            }
+            all.sort();
+            // Oldest stamps first. Group the doomed positions per list
+            // and remove each list newest-index-first, so an earlier
+            // removal never shifts a not-yet-removed entry's index.
+            let mut doomed: std::collections::BTreeMap<String, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for entry in all.iter().take(total - DOCK_HIST_GLOBAL_CAP) {
+                doomed.entry(entry.1.clone()).or_default().push(entry.2);
+            }
+            for (k, mut ps) in doomed {
+                ps.sort_unstable();
+                if let Some(v) = self.0.get_mut(&k) {
+                    for p in ps.iter().rev() {
+                        if *p < v.len() {
+                            v.remove(*p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sanitize values + enforce bounds — the hostile-input gate (a
+    /// hand-edited config can neither panic nor poison the store).
+    pub fn sanitize(&mut self) {
+        for list in self.0.values_mut() {
+            for e in list.iter_mut() {
+                e.rec = DockGeomRec::new(e.rec.along, e.rec.across, e.rec.at);
+            }
+        }
+        self.trim();
+    }
+}
+
+/// v337: the LENIENT loader for `dock_hist`. Config::load quarantines
+/// the WHOLE config on a serde error, so a hand-edited history must
+/// never be able to fail parsing: decode into a Value tree, keep every
+/// structurally sane entry, sanitize the rest. Garbage becomes "no
+/// record" — never a lost config, never a panic.
+fn de_dock_hist<'de, D>(de: D) -> Result<DockHist, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    let mut out = DockHist::default();
+    if let serde_json::Value::Object(map) = v {
+        for (k, val) in map {
+            let serde_json::Value::Array(entries) = val else {
+                continue;
+            };
+            let mut list = Vec::new();
+            for e in entries {
+                if let Some(ent) = dock_ent_from_value(&e) {
+                    list.push(ent);
+                }
+            }
+            if !list.is_empty() {
+                out.0.insert(k, list);
+            }
+        }
+    }
+    out.sanitize();
+    Ok(out)
+}
+
+fn dock_ent_from_value(v: &serde_json::Value) -> Option<DockGeomEnt> {
+    let serde_json::Value::Object(o) = v else {
+        return None;
+    };
+    let serde_json::Value::Object(ctx) = o.get("ctx")? else {
+        return None;
+    };
+    let serde_json::Value::Object(rec) = o.get("rec")? else {
+        return None;
+    };
+    let num = |x: Option<&serde_json::Value>| x.and_then(|v| v.as_f64());
+    let ctx = DockCtx {
+        edge: num(ctx.get("edge"))
+            .filter(|n| (0.0..=f64::from(DOCK_HIST_EDGE_FLOAT)).contains(n))
+            .unwrap_or(0.0) as u8,
+        rank: num(ctx.get("rank")).unwrap_or(0.0).clamp(0.0, 255.0) as u8,
+        tabbed: ctx.get("tabbed").and_then(|v| v.as_bool()).unwrap_or(false),
+    };
+    let at = num(rec.get("at")).filter(|n| *n >= 0.0).unwrap_or(0.0) as u64;
+    let f = |x: Option<&serde_json::Value>| -> f32 {
+        match num(x) {
+            Some(n) if n.is_finite() && n >= 8.0 => n as f32,
+            _ => 0.0,
+        }
+    };
+    Some(DockGeomEnt {
+        ctx,
+        rec: DockGeomRec {
+            along: f(rec.get("along")),
+            across: f(rec.get("across")),
+            at,
+        },
+    })
+}
+
 impl Default for SideWins {
     fn default() -> Self {
         SideWins {
@@ -606,6 +847,7 @@ impl Default for SideWins {
             // left of the mixer, monitor along the bottom — ALL DOCKED.
             dock: default_dock(),
             prim_tab: [false; 4],
+            corners: default_corners(),
         }
     }
 }
@@ -620,6 +862,58 @@ pub fn default_dock() -> [[i16; 3]; 4] {
     // and monitor share the BOTTOM edge side by side. Same-edge panels
     // stack ALONG the edge (ranks order them); the canvas keeps 348..1152.
     [[1, 0, 0], [1, 2, 1], [1, 2, 0], [1, 1, 0]]
+}
+
+/// v299: the stock corner-priority table — the SIDE strips win every
+/// corner (the pre-v299 fixed reservation order 0,1,2,3, so an untouched
+/// config lays out byte-identically). A FN, not a const: design_audit's
+/// v176 geometry tripwire rosters `const` decls, and this is dock TABLE
+/// data like `default_dock` above — same idiom.
+pub fn default_corners() -> [i16; 4] {
+    // 0=TL 1=TR 2=BL 3=BR; value = owning edge (0 left / 1 right / 2
+    // bottom / 3 top). [TL=left, TR=right, BL=left, BR=right] = sides win.
+    [0, 1, 0, 1]
+}
+
+/// v335 (card t_a4c0609e): the mixer subwindow's TWO renderings — the
+/// docked STRIP layout (one strip per track, `mixer_body`) and the
+/// COLUMN layout (one tall channel column per track — the mix-page
+/// painter reused INSIDE the window, no twin). F9 / the toolbar toggle /
+/// the rebindable action flip between them; the dock edge picks the
+/// default (see `MixerViewMemory`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum MixerView {
+    /// One horizontal strip per track (the historic docked layout).
+    #[default]
+    Strip,
+    /// One vertical channel column per track (the mix-page layout).
+    Columns,
+}
+
+/// v335 (card t_a4c0609e): the remembered view PER DOCK-EDGE CLASS — a
+/// manual flip within an edge is remembered per class, so moving back
+/// restores it. `side` (left/right docks) defaults to STRIPS,
+/// `top_bottom` to COLUMNS (the "other layout" the 2026-12-10 report
+/// asked for), and `float` tracks the LAST-USED view: the mixer's paint
+/// pass writes it every frame the window displays, so floating shows
+/// exactly what the mixer showed last (a flip while floating updates
+/// the same field through the flip seam).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixerViewMemory {
+    pub side: MixerView,
+    pub top_bottom: MixerView,
+    pub float: MixerView,
+}
+
+impl Default for MixerViewMemory {
+    fn default() -> Self {
+        Self {
+            side: MixerView::Strip,
+            top_bottom: MixerView::Columns,
+            float: MixerView::Strip,
+        }
+    }
 }
 
 /// Everything Settings persists.
@@ -691,7 +985,7 @@ pub struct Config {
     #[serde(default = "default_metro_num")]
     pub metro_num: u32,
     /// Quantize grid: evenly-spaced steps per beat (index into the UI's
-    /// SUBDIVISIONS table; see `quantize::unit_samples`).
+    /// SUBDIVISIONS table; see `quantize::unit_samples_denom`).
     #[serde(default = "default_grid_sub")]
     pub q_sub: u32,
     /// Drag/drop snap grid: evenly-spaced steps per beat.
@@ -700,6 +994,9 @@ pub struct Config {
     /// Snap freshly recorded takes' placement to the quantize grid.
     #[serde(default = "default_true")]
     pub auto_quantize: bool,
+    /// Keep the playhead in view while the transport runs.
+    #[serde(default)]
+    pub follow_playhead: bool,
     /// Timeline loop toggle: wrap the playhead at the end of the loop
     /// region (see `loop_mode` below).
     #[serde(default = "default_true")]
@@ -735,7 +1032,7 @@ pub struct Config {
     /// v96 (sc-2): the TRACKS whose instruments + mixer chains audition
     /// MIDI (piano-roll "preview through track" generalized to a set —
     /// previewing a selection of source+target finally HEARS the
-    /// sidechain). Empty = the default synth script.
+    /// sidechain). Empty = see `preview_piano`.
     #[serde(default)]
     pub preview_tracks: Vec<u32>,
     /// v96: LEGACY scalar route (`None` = default synth). Old config
@@ -743,6 +1040,10 @@ pub struct Config {
     /// `preview_set_from_cfg`). Never written anymore.
     #[serde(default, skip_serializing)]
     pub preview_track: Option<u32>,
+    /// v1660: with an empty `preview_tracks`, true = "default (piano)" was
+    /// picked; false = nothing was picked, so previews follow the selection.
+    #[serde(default)]
+    pub preview_piano: bool,
     /// Grid snap on/off (main header checkbox). True = placement snaps to
     /// the subdivision grid; false = one sample (the minimum resolution).
     #[serde(default = "default_true")]
@@ -756,6 +1057,34 @@ pub struct Config {
     /// `snap_sub`; independent of the main grid's choice).
     #[serde(default = "default_grid_sub")]
     pub auto_snap_sub: u32,
+    /// v391 (custom snap fractions 2/4, card t_d0a73f9f): the SHARED user
+    /// preset list — whole-note denominators N of the user-entered `1/N`
+    /// snap/quantize fractions (entry law: `quantize::parse_denominator`,
+    /// `1..=quantize::MAX_DENOMINATOR`). ONE list for every snap selector
+    /// (main header, quantize grid, piano roll, automation dock — the user
+    /// ask: presets are saved and SHARED). Stored law (see
+    /// [`normalize_snap_presets`]): out-of-range values dropped, deduped,
+    /// ascending, capped at [`SNAP_CUSTOM_CAP`]. Additive: configs written
+    /// before v391 load with the empty default.
+    #[serde(default)]
+    pub snap_custom_presets: Vec<u32>,
+    /// v391: the main-header snap selector's CUSTOM pick — a denominator
+    /// from [`Self::snap_custom_presets`]; `None` = the built-in `snap_sub`
+    /// row. Resolution is total ([`valid_snap_custom`]): a pick that is no
+    /// longer a preset member (deleted, hand-edited, out of range) falls
+    /// back to the built-in — it never dangles.
+    #[serde(default)]
+    pub snap_custom: Option<u32>,
+    /// v391: the quantize-button grid's custom pick (same law as
+    /// `snap_custom`, for `q_sub`).
+    #[serde(default)]
+    pub q_custom: Option<u32>,
+    /// v391: the automation dock's custom pick (same law, for
+    /// `auto_snap_sub`). Wired: `App::auto_snap_custom` is seeded from it
+    /// at boot, written back by `config_snapshot`, and edited by the
+    /// automation window's selector.
+    #[serde(default)]
+    pub auto_snap_custom: Option<u32>,
     /// v52 R6: one wheel tick over a note trims its velocity by this
     /// many points (was hard-wired 5; user asked to choose it).
     #[serde(default = "default_roll_vel_step")]
@@ -776,6 +1105,20 @@ pub struct Config {
     /// byte-identical until the user resizes.
     #[serde(default = "default_vel_lane_h")]
     pub vel_lane_h: f32,
+    /// v1114 (card t_0bd59dcb): arranger toolbar icon visibility, keyed by the
+    /// stable action IDs of `ui::main_toolbar::ACTIONS` (never labels or
+    /// order). Sparse: only a user choice that differs from the action's
+    /// default is stored, so a missing key (older config) = the initial
+    /// defaults, and an all-hidden toolbar is every ID stored `false`.
+    /// Unknown IDs are dropped on load. Separate from the sample-header
+    /// tool preferences.
+    #[serde(default)]
+    pub main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
+    /// Piano-roll toolbar icon visibility, keyed by the stable IDs of
+    /// `ui::main_toolbar::ROLL_ACTIONS`. Sparse like the arranger map above,
+    /// and stored apart from it.
+    #[serde(default)]
+    pub roll_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -784,9 +1127,37 @@ pub struct Config {
     /// stored curves.
     #[serde(default)]
     pub nb_draw_mode: u8,
-    /// False only in configs written before 0.3.0, where volume was
-    /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
+    /// v382 (card t_5acd5b6c): piano-roll VELOCITY-LANE edit mode — 0 =
+    /// bars (the per-bar drag, the pre-v382 behaviour), 1 = curve (one
+    /// freehand stroke sets every bar under it). A tool preference like
+    /// `nb_draw_mode`: it lives here, never in the Pattern; old configs
+    /// load bars.
     #[serde(default)]
+    pub vel_edit_mode: u8,
+    /// v1117 (card t_fc0c5e07): the enabled header sample tools, as the
+    /// stable IDs of `ui::sample_header_tools::TOOLS` (never labels or
+    /// order). A UI preference shared across projects - never stored in a
+    /// project or asset. A missing key (older config) and `[]` both mean
+    /// "no optional tools"; unknown IDs are dropped on load.
+    #[serde(default)]
+    pub sample_header_tools: Vec<String>,
+    /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —
+    /// 0 = continuous (the smart-fit multi-point curve, the v406 behaviour),
+    /// 1 = simple (every Z+drag stroke commits as ONE curve point: a
+    /// single segment start -> end with the best-fit curvature). The same
+    /// meaning as `nb_draw_mode`, its own switch; a tool preference that
+    /// lives here, never in the saved curve asset.
+    #[serde(default)]
+    pub auto_draw_mode: u8,
+    /// v1012 (card t_a5e89928): the MISSING-key default is `true` — the
+    /// container-level `#[serde(default)]` promises "absent fields keep
+    /// the struct defaults", and a bare field default (`bool::default()
+    /// == false`) silently overrode that, marking every sparse/hand-edited
+    /// file pre-0.3: `load` rescaled every fader (-0.86 dB on the stock
+    /// 115) and rewrote the file at first boot. Only an EXPLICIT `false`
+    /// (the genuine pre-0.3 marker) triggers the one-time legacy
+    /// migration in `load`.
+    #[serde(default = "default_true")]
     pub vol_scale_v2: bool,
     /// Where `.slooper` project files live (empty = `~/slooper-projects`).
     #[serde(default)]
@@ -828,9 +1199,10 @@ pub struct Config {
     /// separate field so older configs deserialize untouched).
     #[serde(default)]
     pub rec_prev: Vec<bool>,
-    /// v42: per-track LOOP-record ticks (parallel to rec_src, same trick).
+    /// v411: the ONE global loop-record toggle (top bar) — while on, every
+    /// record-armed audio track records in loop mode at REC start.
     #[serde(default)]
-    pub rec_loop: Vec<bool>,
+    pub rec_loop_all: bool,
     /// v29 R7: session copy of the project's MIDI-value bindings (the
     /// project file is authoritative on load; this keeps a bare session).
     #[serde(default)]
@@ -858,8 +1230,10 @@ pub struct Config {
     /// package). The folder is created and seeded on first use.
     #[serde(default)]
     pub fx_dir: String,
-    /// Per-track effect chains (legacy format, pre-VST-in-chain).
-    /// only when `track_chain` is absent; saves write `track_chain` only.
+    /// Per-track effect chains (legacy format, pre-VST-in-chain). Read
+    /// only when `track_chain` is absent (`Config::chain`); the session
+    /// save always writes an empty `track_fx` (the chain goes to
+    /// `track_chain`).
     #[serde(default)]
     pub track_fx: Vec<Vec<TrackFxSave>>,
     /// Per-track mixer chains: index = track, entries = chain slots in
@@ -933,14 +1307,27 @@ pub struct Config {
     /// pitch and the ladder fans out from it; inert at N = 12.
     #[serde(default = "default_edo_root")]
     pub edo_root: u8,
+    /// v1055 (card t_fbce4948): the A4 REFERENCE in Hz — the frequency
+    /// the tuning model calls A4 (default 440.0, the shipped standard;
+    /// 432/415/442 or any custom value). Every runtime note→frequency
+    /// conversion derives from it (`crate::tune` is the single home: the
+    /// script synths take it through the `a4_hz` host callback, hosted
+    /// plugins through the staged residual). CONTINUOUS f64, sanitized
+    /// to [tune::A4_MIN_HZ, tune::A4_MAX_HZ]. Runtime truth is the
+    /// `tune` atomic; this is persistence (Settings ▸ Tuning).
+    #[serde(default = "default_a4_ref")]
+    pub a4_ref: f64,
     /// v172 (card t_7ca820d3, edo-3): EDO -> notation font pack bindings
     /// (pack = folder or loose font under `<data_dir>/edo-fonts`; see
-    /// `crate::tune`'s pack section). Absent keys — and ALL of 12-EDO —
-    /// render the default v166 labels (Settings ▸ Tuning).
+    /// `crate::tune`'s pack section). v336 (card t_76bb6854): an ABSENT 24
+    /// falls back to the bundled `24edo-standard` pack (boot-seeded); ""
+    /// (`crate::tune::PACK_UNBOUND`) is the explicit unbind marker. Every
+    /// other absent key — and ALL of 12-EDO — renders the default v166
+    /// labels (Settings ▸ Tuning).
     #[serde(default)]
     pub edo_packs: std::collections::BTreeMap<u32, String>,
-    /// Number of tracks the program exposes (clamped 1..=16). Per-track
-    /// levels and bindings are kept for ALL 16 slots regardless, so raising
+    /// Number of tracks the program exposes (clamped 1..=`MAX_LOOPS`, 128).
+    /// Per-track levels and bindings are kept for ALL slots regardless, so raising
     /// the count again restores everything that was configured while a
     /// lower count hid the track.
     #[serde(default = "default_n_tracks")]
@@ -957,6 +1344,14 @@ pub struct Config {
     /// own their scroll even when docked — the mixer becomes its own view.
     #[serde(default = "default_true")]
     pub mixer_follow_tracks: bool,
+    /// v1490: the loading intro has played to the end once. While false the
+    /// next GUI launch plays all of it and ignores skip input.
+    #[serde(default)]
+    pub intro_seen: bool,
+    /// v1490 (Settings ▸ GUI): true (default) = every later launch plays the
+    /// intro, click/key skips it; false = plain background while loading.
+    #[serde(default = "default_true")]
+    pub intro_on_launch: bool,
     /// v163 (card t_5cf0f288): master spectrum trace mode. False
     /// (default) = the point/bars rendering per display cell; true =
     /// ONE continuous smooth curve (Catmull-Rom through the same cells).
@@ -968,7 +1363,7 @@ pub struct Config {
     /// mode. True = the spectrum paints a persistent max-hold trace of
     /// the display projection (no decay) until the user toggles it off
     /// (which clears the table). The MASTER OUT panel carries the toggle
-    /// beside "reset I" (the peak-button family); the single entry point
+    /// in the spectrum's config row; the single entry point
     /// is App::set_spec_peak_hold (one seam: state + save + echo).
     #[serde(default)]
     pub spec_peak_hold: bool,
@@ -983,6 +1378,14 @@ pub struct Config {
     /// VERTICAL scroll stays the v34 R6 / v52 R5 law (follow-tracks).
     #[serde(default = "default_true")]
     pub mixer_scroll_linked: bool,
+    /// v335 (card t_a4c0609e): the mixer subwindow's remembered view per
+    /// dock-edge class (see `MixerViewMemory`). F9 / the toolbar toggle /
+    /// the rebindable action flip the EFFECTIVE view and persist it as
+    /// the current class's choice; the dock edge picks the default. Old
+    /// configs without the key load the defaults (side=strips,
+    /// top/bottom=columns, float=strips).
+    #[serde(default)]
+    pub mixer_view: MixerViewMemory,
     /// v170 (card t_3d0dfae8): "Never warn again" for removing a NON-EMPTY
     /// child track. Set from the standard confirm dialog (kit::confirm);
     /// true = removing a child track with clips happens without the
@@ -1014,21 +1417,48 @@ pub struct Config {
     /// apply, delete. Each holds the complete dock/float/tab geometry.
     #[serde(default)]
     pub win_layouts: Vec<WinLayout>,
+    /// v337 (card t_5c1e5f9c): per-dock-area geometry history — each
+    /// subwindow remembers the size it last had in every place it was
+    /// docked (and its float rect), so re-docking to a spot restores it
+    /// even days later. Additive + default: configs without the field
+    /// load empty; the lenient loader can never quarantine a config over
+    /// it; an empty history does not serialize at all.
+    #[serde(
+        default,
+        deserialize_with = "de_dock_hist",
+        skip_serializing_if = "DockHist::is_empty"
+    )]
+    pub dock_hist: DockHist,
     /// v25: panel/window theme — "dark" (default) or "light". The
     /// arrangement canvas and piano roll keep their fixed studio palette
     /// either way (contrast for editing is intentional).
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// THEME-2 (card t_f90cff4d): the active custom-theme id — "" (or
+    /// "builtin") = the compiled-in look, byte-identical to a pre-theme
+    /// build (docs/THEMING-DESIGN.md D4: a SECOND field, never an overload
+    /// of `theme`, so old configs and downgrades stay trivially safe).
+    /// Names a `<id>.theme.jsonc` in the themes folder; an id that no
+    /// longer resolves falls back to the built-in and is KEPT here.
+    #[serde(default)]
+    pub ui_theme: String,
     /// v42/MPE: MIDI Polyphonic Expression. When set, pitch-bend (0xEx)
     /// and per-note aftertouch (0xAx) from the input port drive track
     /// instruments per channel/voice. Default OFF — classic single-channel
     /// rigs keep byte-identical behavior.
     #[serde(default)]
     pub mpe: bool,
+    /// v439: count-in before a recording starts - bars of metronome clicks
+    /// (0 = off, 1, 2 or 4) the transport plays before REC begins capturing
+    /// on the downbeat. The click sounds even when the metronome is off.
+    #[serde(default, deserialize_with = "de_count_in")]
+    pub count_in_bars: u32,
     /// W8b (Windows): open plugin editors INSIDE the main window (child
     /// HWND under the winit window, slooper-drawn chrome) instead of as
     /// free top-level windows. Ignored on Linux — editors there are always
-    /// their own windows (`x11::embed_requested` is permanently false).
+    /// their own windows (`x11::embed_requested` is permanently false and
+    /// `x11::main_thread_hwnd` is None, so `App::embed_hwnd` never fills even
+    /// when a Windows-written config carries `true`).
     /// `SLOOPER_WIN_EMBED` still forces it on without touching the config
     /// (power users / CI).
     #[serde(default)]
@@ -1076,6 +1506,13 @@ pub struct McpPending {
     pub prev: serde_json::Value,
 }
 
+impl McpPending {
+    /// Same clobber guard for next-start validation and for the actual save.
+    pub(crate) fn applies_to(&self, live: &serde_json::Value) -> bool {
+        live.get(&self.name).unwrap_or(&serde_json::Value::Null) == &self.prev
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -1100,11 +1537,21 @@ impl Default for Config {
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
+            roll_toolbar_visibility: Default::default(),
             nb_draw_mode: 0,
+            vel_edit_mode: 0,
+            sample_header_tools: Vec::new(),
+            auto_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
+            snap_custom_presets: Vec::new(),
+            snap_custom: None,
+            q_custom: None,
+            auto_snap_custom: None,
             dir_memo: Default::default(),
             auto_quantize: default_true(),
+            follow_playhead: false,
             loop_tl: default_true(),
             loop_mode: default_loop_mode(),
             loop_area_start: 0,
@@ -1116,6 +1563,7 @@ impl Default for Config {
             preview_secs: default_preview_secs(),
             preview_tracks: Vec::new(),
             preview_track: None,
+            preview_piano: false,
             snap_on: true,
             vol_scale_v2: true,
             project_dir: String::new(),
@@ -1126,7 +1574,7 @@ impl Default for Config {
             rack_group_by_dir: false,
             rec_src: vec![[true, false, false]; 8],
             rec_prev: Vec::new(),
-            rec_loop: Vec::new(),
+            rec_loop_all: false,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
@@ -1149,13 +1597,17 @@ impl Default for Config {
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             edo_packs: std::collections::BTreeMap::new(),
             show_rack: true,
             show_mixer: true,
             mixer_follow_tracks: true,
+            intro_seen: false,
+            intro_on_launch: true,
             spectrum_line: false,
             spec_peak_hold: false,
             mixer_scroll_linked: true,
+            mixer_view: MixerViewMemory::default(),
             lane_rm_never_warn: false,
             save_overwrite_never_warn: false,
             show_midi: true,
@@ -1163,8 +1615,11 @@ impl Default for Config {
             side_wins: SideWins::default(),
             dyn_docks: Vec::new(),
             win_layouts: Vec::new(),
+            dock_hist: DockHist::default(),
             theme: default_theme(),
+            ui_theme: String::new(),
             mpe: false,
+            count_in_bars: 0,
             win_editor_embed: false,
             win_midi_inputs: Vec::new(),
             win_audio_backend: default_audio_backend(),
@@ -1216,22 +1671,20 @@ fn default_n_tracks() -> usize {
     16
 }
 
-/// v164: standard 12-EDO default (see the Config field docs).
-fn default_edo_n() -> u32 {
+/// v164: standard 12-EDO serde default for Config and Project.
+pub(crate) fn default_edo_n() -> u32 {
     crate::tune::EDO_DEFAULT_N
 }
 
-/// v164: root C4 = MIDI 60 (see the Config field docs).
-fn default_edo_root() -> u8 {
+/// v164: root C4 = MIDI 60 serde default for Config and Project.
+pub(crate) fn default_edo_root() -> u8 {
     crate::tune::EDO_DEFAULT_ROOT
 }
 
-/// v164: serde-default shims so the Project twin shares ONE default.
-pub fn default_edo_n_pub() -> u32 {
-    crate::tune::EDO_DEFAULT_N
-}
-pub fn default_edo_root_pub() -> u8 {
-    crate::tune::EDO_DEFAULT_ROOT
+/// v1055 (card t_fbce4948): the 440 Hz standard serde default for
+/// Config and Project.
+pub(crate) fn default_a4_ref() -> f64 {
+    crate::tune::A4_DEFAULT_HZ
 }
 
 /// Convert a pre-0.3 MIDI-linear fader (0 = silence, 127 = 0 dB, plain
@@ -1253,6 +1706,23 @@ fn default_metro_sub() -> u32 {
     1
 }
 
+/// v439: the count-in lengths on offer (bars); anything else means off.
+pub const COUNT_IN_CHOICES: [u32; 4] = [0, 1, 2, 4];
+
+/// v439: clamp a requested count-in to the offered set (unknown = off).
+pub fn sanitize_count_in(bars: u32) -> u32 {
+    if COUNT_IN_CHOICES.contains(&bars) {
+        bars
+    } else {
+        0
+    }
+}
+
+fn de_count_in<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    use serde::Deserialize;
+    Ok(sanitize_count_in(u32::deserialize(d)?))
+}
+
 fn default_metro_num() -> u32 {
     4
 }
@@ -1263,7 +1733,8 @@ fn default_roll_vel_step() -> u8 {
 
 /// v271: the pre-v271 velocity-lane height — mirrors the `ui::VEL_LANE_H`
 /// home (config.rs owns its literal like every other default; the
-/// v271_config_vel_lane_h_serde pin freezes the pair in step).
+/// `v271_config_vel_lane_h_serde_defaults` pin + `ui::tests::
+/// v271_vel_lane_default_geometry_unchanged` freeze the pair in step).
 fn default_vel_lane_h() -> f32 {
     30.0
 }
@@ -1272,11 +1743,97 @@ fn default_grid_sub() -> u32 {
     4
 }
 
+/// v391 (custom snap fractions 2/4): cap on the shared user-preset list —
+/// the stated bound for this feature. A hand-edited config carrying more
+/// keeps its SMALLEST denominators ([`normalize_snap_presets`] sorts
+/// ascending before truncating).
+pub const SNAP_CUSTOM_CAP: usize = 32;
+
+/// v391: the stored law for the shared user preset list — drop values
+/// outside `1..=quantize::MAX_DENOMINATOR` (a hand-edited config must not
+/// be able to smuggle in a pick no consumer could honor), dedupe, sort
+/// ascending, cap at [`SNAP_CUSTOM_CAP`]. Total: never panics, never keeps
+/// an entry that could dangle at use time. Applied on BOTH persistence
+/// boundaries (boot load and save), so the file always carries the law.
+pub fn normalize_snap_presets(raw: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = raw
+        .iter()
+        .copied()
+        .filter(|n| (1..=quantize::MAX_DENOMINATOR).contains(n))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.truncate(SNAP_CUSTOM_CAP);
+    v
+}
+
+/// v391: a saved custom pick ONLY when it is a live preset member — valid
+/// range AND present in `presets`; `None` otherwise (the selector then
+/// points at its built-in row). This is the "no dangling index" law for
+/// the custom selections — the denominator-side twin of the `sub_idx`
+/// fallback. Total on every input.
+pub fn valid_snap_custom(custom: Option<u32>, presets: &[u32]) -> Option<u32> {
+    match custom {
+        Some(n) if (1..=quantize::MAX_DENOMINATOR).contains(&n) && presets.contains(&n) => Some(n),
+        _ => None,
+    }
+}
+
+/// v391: the effective whole-note denominator for a snap/quantize selector:
+/// the live custom pick ([`valid_snap_custom`]), else the built-in row's
+/// `4 * steps`. Total on EVERY input — a stored `steps` that is not a
+/// built-in row (hand-edited config) falls back to the default grid row,
+/// mirroring the `sub_idx` law, so no consumer ever resolves a dangling
+/// selection.
+pub fn resolve_snap_denom(steps: u32, custom: Option<u32>, presets: &[u32]) -> u32 {
+    if let Some(n) = valid_snap_custom(custom, presets) {
+        return n;
+    }
+    let s = if quantize::is_builtin_steps(steps) {
+        steps
+    } else {
+        default_grid_sub()
+    };
+    quantize::denom_of_steps(s)
+}
+
 fn default_true() -> bool {
     true
 }
 
+/// Sibling tmp path for [`write_atomic`]: `<name>.tmp-<pid>` beside the target.
+fn write_atomic_tmp_path(target: &std::path::Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    target.with_file_name(name)
+}
+
+/// Atomic replace: write a tmp sibling, flush it to disk, then `rename` over
+/// the target (`std::fs::rename` replaces an existing target on both OSes).
+/// A reader — or a crash — sees either the old bytes or the new bytes, never
+/// a truncated file. Same idiom as `instances::write_entry`.
+pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = write_atomic_tmp_path(target);
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 impl Config {
+    /// The saved light/dark variant. One rule for the app and the intro.
+    pub(crate) fn light_theme(&self) -> bool {
+        self.theme.trim().eq_ignore_ascii_case("light")
+    }
+
     /// `paths::config_dir()/config.json` — `$XDG_CONFIG_HOME/slooper/`
     /// (or `~/.config/...`) on Linux, `%APPDATA%\slooper\` on Windows
     /// (WINDOWS-PORT W2; resolution lives in [`crate::paths`]).
@@ -1303,6 +1860,8 @@ impl Config {
                                 // v189: legacy rows never carried a
                                 // per-slot feed (track-level only).
                                 sc_srcs: Vec::new(),
+                                sc_duck_amount: 0.0,
+                                sc_last_amount: 0.0,
                                 stem: f.stem.clone(),
                                 params: f.params.clone(),
                             })
@@ -1328,24 +1887,117 @@ impl Config {
             .collect()
     }
 
+    /// v423: the per-track LOOP-record ticks (`rec_loop`, v42) are RETIRED in
+    /// favour of the ONE global toggle `rec_loop_all`. A pre-v423 file that
+    /// still carries `rec_loop` with ANY track on loads with the global
+    /// toggle on (the field itself is no longer modelled, so the next save
+    /// drops it). Returns true when the migration turned the toggle on.
+    pub fn migrate_legacy_rec_loop(&mut self, raw: &str) -> bool {
+        let any = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.get("rec_loop")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().any(|b| b.as_bool() == Some(true)))
+            })
+            .unwrap_or(false);
+        if any {
+            self.rec_loop_all = true;
+        }
+        any
+    }
+
+    /// v1007 (card t_8c372001): recovery parse for a config the whole-file
+    /// `serde_json::from_str` rejects. Returns `None` when the file is not
+    /// a JSON object at all (the caller quarantines it); otherwise starts
+    /// from `Config::default()` and applies every key whose value parses on
+    /// its own, logging + skipping the malformed ones.
+    ///
+    /// Why per-key probes are exact: the derived `Deserialize` treats each
+    /// field independently (no cross-field validation), and the container
+    /// `#[serde(default)]` fills every ABSENT field with its default — so
+    /// `{"k": v}` alone parses ⟺ the value of `k` is well-formed for this
+    /// build. Unknown keys parse trivially (serde ignores them) and drop
+    /// out of the result exactly like on the healthy path; `skip_serializing`
+    /// legacy fields still deserialize (the probe never serializes the
+    /// defaults), so e.g. `preview_track` keeps loading.
+    ///
+    /// The recovered config is NOT written back: the hand-edited file keeps
+    /// its bytes until the next normal save persists the healed config.
+    fn recover_fieldwise(raw: &str) -> Option<(Self, Vec<String>)> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let obj = val.as_object()?;
+        let mut acc: serde_json::Map<String, serde_json::Value> =
+            serde_json::Map::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for (key, value) in obj {
+            let mut probe = acc.clone();
+            probe.insert(key.clone(), value.clone());
+            match serde_json::from_value::<Self>(serde_json::Value::Object(probe.clone())) {
+                Ok(_) => acc = probe,
+                Err(e) => skipped.push(format!("`{key}`: {e}")),
+            }
+        }
+        // Structurally guaranteed to succeed (every accepted key parsed on
+        // its own); quarantine as the last resort if that ever changes.
+        let cfg = serde_json::from_value::<Self>(serde_json::Value::Object(acc)).ok()?;
+        Some((cfg, skipped))
+    }
+
     /// Load the config, falling back to defaults on any error.
     pub fn load() -> Self {
-        let raw = std::fs::read_to_string(Self::path());
-        let mut cfg: Self = match &raw {
-            Ok(s) => match serde_json::from_str(s) {
-                Ok(c) => c,
-                Err(e) => {
-                    // A torn/invalid write must never be silently replaced:
-                    // keep it next to the config for recovery, start fresh.
-                    let _ = std::fs::rename(Self::path(), Self::path().with_extension("corrupt"));
-                    eprintln!(
-                        "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
-                    );
-                    return Self::default();
-                }
-            },
-            Err(_) => return Self::default(),
+        let path = Self::path();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
         };
+        // Strip one UTF-8 BOM, then validate all remaining bytes. A decoding
+        // failure is corrupt content, not a failed filesystem read.
+        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        // Preserve the original bytes for recovery, using the existing
+        // single backup slot for both encoding and JSON errors.
+        let quarantine = |e: &str| {
+            match std::fs::rename(&path, path.with_extension("corrupt")) {
+                Ok(()) => eprintln!(
+                    "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
+                ),
+                Err(err) => eprintln!(
+                    "[slooper] config invalid ({e}) — could not save config.corrupt ({err}), using defaults"
+                ),
+            }
+        };
+        let raw = match std::str::from_utf8(json) {
+            Ok(raw) => raw,
+            Err(e) => {
+                quarantine(&e.to_string());
+                return Self::default();
+            }
+        };
+        let mut cfg = match serde_json::from_str::<Self>(raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                // v1007 (card t_8c372001): one wrongly-typed field in a
+                // hand-edited file used to quarantine the WHOLE config (the
+                // container `#[serde(default)]` only ever tolerated MISSING
+                // keys). Recover field-by-field instead: every key whose
+                // value parses on its own loads, the malformed ones default;
+                // quarantine only when the file is not a JSON object at all.
+                match Self::recover_fieldwise(raw) {
+                    Some((recovered, skipped)) => {
+                        for s in &skipped {
+                            eprintln!(
+                                "[slooper] config: ignored malformed field ({s}) — using its default"
+                            );
+                        }
+                        recovered
+                    }
+                    None => {
+                        quarantine(&e.to_string());
+                        return Self::default();
+                    }
+                }
+            }
+        };
+        cfg.migrate_legacy_rec_loop(raw);
         if !cfg.vol_scale_v2 {
             // Pre-0.3 config: volumes were MIDI-linear (127 = 0 dB).
             cfg.master_vol = vol_midi_from_legacy(cfg.master_vol);
@@ -1353,7 +2005,17 @@ impl Config {
                 *v = vol_midi_from_legacy(*v);
             }
             cfg.vol_scale_v2 = true;
-            cfg.save().ok();
+            // v1006 (card t_2fc37f4b, class sibling): the boot-time
+            // migration save must not be dropped silently. No status line
+            // exists yet at load time, and this write SELF-HEALS — a
+            // failure leaves `vol_scale_v2` false in the file, so EVERY
+            // later load re-migrates in memory and the first in-session
+            // `save_config` persists it (whose failure DOES reach the
+            // status line). Log it so the log is never silent about a
+            // dropped save.
+            if let Err(e) = cfg.save() {
+                eprintln!("[slooper] could not persist vol-scale migration: {e}");
+            }
         }
         // W12d (WINDOWS-PORT): a config written on the other OS may carry
         // absolute paths that are legal *relative* junk here (C:\… on Linux,
@@ -1377,7 +2039,10 @@ impl Config {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&p, s).map_err(|e| e.to_string())
+        // Atomic replace: a kill / power loss / ENOSPC mid-write must leave
+        // the previous config intact, never a torn file (which the next boot
+        // would quarantine, resetting every setting to defaults).
+        write_atomic(&p, s.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Where `.slooper` files live: the configured folder, or the
@@ -1388,14 +2053,6 @@ impl Config {
         } else {
             PathBuf::from(self.project_dir.trim())
         }
-    }
-
-    /// MIDI binding for `action`, if any.
-    pub fn midi_bind(&self, a: MidiAction) -> Option<MidiBind> {
-        self.midi
-            .iter()
-            .find(|b| b.action == a)
-            .and_then(|b| b.bind)
     }
 
     /// W12d (WINDOWS-PORT): drop every user path whose syntax belongs to
@@ -1412,7 +2069,7 @@ impl Config {
     /// are deliberately NOT touched — their stale keys can never hit and
     /// dropping them would break the round trip back to the owning OS.
     /// Returns the number of dropped/blanked entries.
-    pub fn drop_foreign_paths(&mut self) -> usize {
+    fn drop_foreign_paths(&mut self) -> usize {
         let mut n = 0usize;
         for f in [&mut self.project_dir, &mut self.fx_dir] {
             if crate::paths::path_is_foreign(f) {
@@ -1436,6 +2093,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write-side pin for the atomic config save. A killed / failed write
+    /// must never leave a torn file where the old config was.
+    #[test]
+    fn v950_config_write_atomic_replaces_and_survives_failed_rename() {
+        let dir = std::env::temp_dir().join(format!("sp-cfg-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.json");
+        std::fs::write(&target, b"OLD-GOOD-CONFIG").unwrap();
+
+        // Success path: new bytes fully replace the old ones, no tmp left behind.
+        write_atomic(&target, b"{\"new\":1}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":1}");
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "tmp file must be renamed away, not left behind");
+
+        // Failure path: a tmp write that cannot be created (the target
+        // directory's tmp name is occupied by a DIRECTORY) must fail and
+        // leave the previous bytes intact — the old truncate-then-write
+        // would have destroyed them.
+        let tmp = write_atomic_tmp_path(&target);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(write_atomic(&target, b"{\"torn\":").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":1}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn legacy_volume_faders_migrate_to_db_scale() {
@@ -1599,6 +2284,248 @@ mod tests {
     }
 
     #[test]
+    fn v961_config_load_accepts_utf8_bom() {
+        let _sandbox = ConfigSandbox::new("v961-bom");
+        let path = Config::path();
+        let original = "\u{feff}{\"master_vol\":73,\"vol_scale_v2\":true,\"project_dir\":\"café\",\"rec_loop\":[false,true]}";
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 73, "BOM must not reset settings");
+        assert_eq!(cfg.project_dir, "café");
+        assert!(cfg.rec_loop_all, "legacy migration must see BOM-free JSON");
+        assert!(!path.with_extension("corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn v961_config_load_preserves_invalid_utf8_before_next_save() {
+        let _sandbox = ConfigSandbox::new("v961-invalid-utf8");
+        let path = Config::path();
+        let backup = path.with_extension("corrupt");
+        let original = b"{\"master_vol\":73,\"project_dir\":\"caf\xe9\"}";
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert_eq!(std::fs::read(&backup).expect("encoding failure must preserve the file"), original);
+        assert!(!path.exists(), "invalid file should have been moved aside");
+        cfg.save().unwrap();
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+    }
+
+    /// v1012 (card t_a5e89928): a sparse/hand-edited config that lacks the
+    /// `vol_scale_v2` key must load at CURRENT scale. The container-level
+    /// `#[serde(default)]` promises "missing fields keep the struct
+    /// defaults"; a field-level `#[serde(default)]` (bool::default() =
+    /// false) used to override it, marking every partial file pre-0.3:
+    /// `load` rescaled every fader (-0.86 dB on the stock 115) and rewrote
+    /// the file at first boot. Missing key = current scale; only an
+    /// EXPLICIT `false` is the legacy marker.
+    #[test]
+    fn v1012_empty_config_keeps_default_master_vol_no_rewrite() {
+        let _sandbox = ConfigSandbox::new("v1012-empty");
+        let path = Config::path();
+        std::fs::write(&path, b"{}").unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(
+            cfg.master_vol,
+            Config::default().master_vol,
+            "empty file keeps the default fader (the bug rescaled 115 -> 113)"
+        );
+        assert!(cfg.vol_scale_v2, "missing key loads at current scale");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{}",
+            "load must not rewrite a sparse file"
+        );
+    }
+
+    /// The card's exact repro: a tool that writes only the keys it cares
+    /// about. Same contract as the empty-file pin, with a written fader.
+    #[test]
+    fn v1012_sparse_tool_written_config_keeps_master_vol_no_rewrite() {
+        let _sandbox = ConfigSandbox::new("v1012-sparse");
+        let path = Config::path();
+        let original = br#"{"master_vol":115,"theme":"analog"}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 115, "the written fader survives load");
+        assert_eq!(cfg.theme, "analog", "the written theme survives load");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "load must not rewrite a current-scale sparse file"
+        );
+    }
+
+    /// The migration contract survives for files that EXPLICITLY carry the
+    /// pre-0.3 marker: legacy MIDI-linear faders convert once and persist.
+    #[test]
+    fn v1012_explicit_false_still_migrates_legacy_faders() {
+        use crate::ui::VOL_UNITY_MIDI;
+        let _sandbox = ConfigSandbox::new("v1012-explicit-false");
+        let path = Config::path();
+        std::fs::write(
+            &path,
+            br#"{"master_vol":127,"trk_vol":[127,0],"vol_scale_v2":false}"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, VOL_UNITY_MIDI, "old 0 dB -> new 0 dB");
+        assert_eq!(cfg.trk_vol.len(), 2);
+        assert_eq!(cfg.trk_vol[0], VOL_UNITY_MIDI);
+        assert_eq!(cfg.trk_vol[1], 0, "mute stays mute");
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["vol_scale_v2"], true, "migration persists");
+        assert_eq!(on_disk["master_vol"], VOL_UNITY_MIDI as i64);
+    }
+
+    // ---- v1007 (card t_8c372001): field-by-field recovery for hand-edited
+    // ---- configs. One wrongly-typed field used to quarantine the WHOLE
+    // ---- file (the container `#[serde(default)]` only ever tolerated
+    // ---- MISSING keys); every pin below drives `Config::load` against a
+    // ---- real file in the ConfigSandbox: bad shape → that field defaults,
+    // ---- everything else loads, no quarantine; non-object / non-JSON
+    // ---- files still quarantine.
+
+    /// Writes `raw` into a fresh sandbox config.json; returns (sandbox, path).
+    fn v1007_write_config(tag: &str, raw: &str) -> (ConfigSandbox, PathBuf) {
+        let sandbox = ConfigSandbox::new(tag);
+        let path = Config::path();
+        std::fs::write(&path, raw).unwrap();
+        (sandbox, path)
+    }
+
+    #[test]
+    fn v1007_config_stringly_u32_healed() {
+        // R1: a hand-edited STRING where Option<u32> was expected must not
+        // quarantine the file — neighbours survive, the bad field defaults.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"master_vol":100,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-stringly", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140, "neighbouring settings must survive");
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.snap_custom, None, "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists(), "no quarantine");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            raw.as_bytes(),
+            "R6: recovery must not rewrite the hand-edited file"
+        );
+    }
+
+    #[test]
+    fn v1007_config_wrong_container_healed() {
+        // R2: a NUMBER where Vec<u32> was expected (hand-edited presets).
+        let (_sb, path) = v1007_write_config(
+            "v1007-container",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_custom_presets":7}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(cfg.snap_custom_presets.is_empty(), "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_negative_u32_healed() {
+        // R3: a negative integer for a u32 field is a type failure, not a
+        // range one (the v391 range laws never even ran).
+        let (_sb, path) = v1007_write_config(
+            "v1007-negative",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_sub":-1}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_null_u32_healed() {
+        // R4: `null` for a plain u32 (a tool writing a missing value).
+        let (_sb, path) = v1007_write_config(
+            "v1007-null",
+            r#"{"vol_scale_v2":true,"metro_bpm":null,"master_vol":100}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.metro_bpm, Config::default().metro_bpm, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_multi_bad_healed() {
+        // R5: several bad fields + an unknown future-build key in ONE file:
+        // each bad field defaults independently, the unknown key is ignored
+        // exactly like on the healthy path.
+        let (_sb, path) = v1007_write_config(
+            "v1007-multi",
+            r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_sub":-1,"snap_custom_presets":7,"q_custom":"8","future_key_from_newer_build":{"x":1}}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub);
+        assert!(cfg.snap_custom_presets.is_empty());
+        assert_eq!(cfg.q_custom, None);
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_recovery_keeps_file_bytes() {
+        // R6 (explicit): the recovered file keeps its ORIGINAL bytes — the
+        // healed config persists on the next natural save, never a silent
+        // load-time rewrite of the user's hand edits.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-keeps", raw);
+        let _cfg = Config::load();
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn v1007_config_non_object_still_quarantines() {
+        // R7: the fix-sketch boundary — a file that is NOT a JSON object at
+        // all still quarantines.
+        let (_sb, path) = v1007_write_config("v1007-nonobj", r#"[1,2,3]"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(
+            path.with_extension("corrupt").exists(),
+            "non-object JSON still quarantines"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_bad_json_still_quarantines() {
+        // R8: invalid JSON text still quarantines (defaults_on_corrupt only
+        // covers from_str directly, never the file path).
+        let (_sb, path) = v1007_write_config("v1007-badjson", r#"{oops"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(path.with_extension("corrupt").exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_clean_file_fast_path_untouched() {
+        // R9: a healthy config (unknown keys included) keeps the untouched
+        // fast path — no recovery, bytes identical, no quarantine.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":132,"unknown_future":42}"#;
+        let (_sb, path) = v1007_write_config("v1007-clean", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(!path.with_extension("corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
     fn w12d_path_shape_foreign_rules() {
         // W12d: the syntax detector behind the config round trip. Every OS
         // asserts its own truth (runs in both CI lanes).
@@ -1727,6 +2654,8 @@ mod tests {
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
+            roll_toolbar_visibility: Default::default(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
@@ -1751,6 +2680,7 @@ mod tests {
             q_sub: 6,
             snap_sub: 2,
             auto_quantize: false,
+            follow_playhead: true,
             loop_tl: false,
             loop_mode: 1,
             loop_area_start: 24,
@@ -1762,6 +2692,7 @@ mod tests {
             preview_secs: 2.5,
             preview_tracks: vec![3],
             preview_track: None,
+            preview_piano: true,
             snap_on: false,
             vol_scale_v2: true,
             project_dir: "/tmp/projects".into(),
@@ -1774,7 +2705,6 @@ mod tests {
             rack_group_by_dir: true,
             rec_src: vec![[true, true, false], [false, false, true]],
             rec_prev: vec![true],
-            rec_loop: vec![true],
             value_binds: vec![ValueBind {
                 target: "track.vol".into(),
                 track: 1,
@@ -1856,6 +2786,7 @@ mod tests {
                 mixer: [5.0, 6.0, 250.0, 600.0],
                 dock: [[0, 0, 0], [1, 1, 1], [1, 2, 0], [0, 1, 0]],
                 prim_tab: [false, true, false, false],
+                corners: crate::config::default_corners(),
             },
             dyn_docks: vec![crate::config::DynDock {
                 kind: "chain:1".into(),
@@ -1883,6 +2814,7 @@ mod tests {
         assert_eq!(back.snap_sub, 2);
         assert!(!back.monitor_on, "monitoring toggle round-trips");
         assert!(!back.auto_quantize && !back.loop_tl);
+        assert!(back.follow_playhead);
         assert_eq!(back.project_dir, "/tmp/projects");
         assert_eq!(back.rack_folders, cfg.rack_folders);
         assert_eq!(back.ports_in, cfg.ports_in);
@@ -1902,6 +2834,7 @@ mod tests {
         assert!(back.win_editor_embed, "W8b embed flag round-trips");
         assert!((back.preview_secs - 2.5).abs() < f32::EPSILON);
         assert_eq!(back.preview_tracks, vec![3], "preview track set round-trips");
+        assert!(back.preview_piano, "piano pick round-trips");
         assert!(!back.snap_on, "snap toggle round-trips");
         assert_eq!(back.fx_dir, "/tmp/effects");
         // v25: panel visibility + theme ride the config file.
@@ -2011,9 +2944,6 @@ mod tests {
         assert_eq!(cfg.n_tracks, Config::default().n_tracks);
     }
 
-    /// v22 pin: plugin state chunks ride base64 through the JSON saves —
-    /// xattr storage vanished silently on vfat/external drives, which is
-    /// how plugin edits "went back to default" after closing the GUI.
     /// v51: sampler key maps ride the config session and survive old
     /// files (missing field = empty, legacy rules).
     #[test]
@@ -2037,6 +2967,9 @@ mod tests {
         assert_eq!(m.slots[0].asset, "/x/kick.wav");
     }
 
+    /// v22 pin: plugin state chunks ride base64 through the JSON saves —
+    /// xattr storage vanished silently on vfat/external drives, which is
+    /// how plugin edits "went back to default" after closing the GUI.
     #[test]
     fn v22_b64_state_roundtrip() {
         let raw: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
@@ -2237,11 +3170,28 @@ mod tests {
             params: vec![],
             bypass: true,
             sc_srcs: Vec::new(),
+            sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { bypass, .. } => assert!(bypass, "fx variant round-trips too"),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn v1214_host_key_duck_additive_chain_save() {
+        let old = serde_json::json!({"type":"fx", "stem":"overdrive", "sc_srcs":[7]});
+        let saved: ChainSave = serde_json::from_value(old.clone()).unwrap();
+        let off = serde_json::to_value(saved).unwrap();
+        assert!(off.get("sc_duck_amount").is_none(), "legacy off stays sparse");
+
+        let mut on = old;
+        on["sc_duck_amount"] = 0.625.into();
+        let saved: ChainSave = serde_json::from_value(on).unwrap();
+        let serialized = serde_json::to_value(saved).unwrap();
+        assert_eq!(serialized["sc_duck_amount"], 0.625, "preserve the slot amount");
+        assert_eq!(serialized["sc_srcs"], serde_json::json!([7]));
     }
 
     /// v189 (MIX-SC-1): the per-consumer sidechain source list persists
@@ -2280,6 +3230,8 @@ mod tests {
             params: vec![],
             bypass: false,
             sc_srcs: vec![0, 40],
+            sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { sc_srcs, .. } => assert_eq!(sc_srcs, vec![0, 40], "fx variant too"),
@@ -2338,6 +3290,29 @@ mod tests {
             (legacy.edo_n, legacy.edo_root),
             (crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT),
             "pre-v164 file defaults to standard tuning"
+        );
+    }
+
+    // v1055 (card t_fbce4948): the A4 reference round-trips through the
+    // serialized Config, and a pre-v1055 file (key stripped) defaults to
+    // the 440 standard — old files keep loading bit-identically.
+    #[test]
+    fn v1055_ref_config_roundtrip_and_legacy_default() {
+        let cfg = Config {
+            a4_ref: 432.0,
+            ..Config::default()
+        };
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(s.contains("\"a4_ref\":432.0"), "the key is written: {s}");
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.a4_ref.to_bits(), 432.0f64.to_bits());
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("a4_ref");
+        let legacy: Config = serde_json::from_str(&j.to_string()).unwrap();
+        assert_eq!(
+            legacy.a4_ref.to_bits(),
+            crate::tune::A4_DEFAULT_HZ.to_bits(),
+            "pre-v1055 file defaults to the 440 standard"
         );
     }
 
@@ -2557,5 +3532,133 @@ mod tests {
         assert_eq!(c2.vel_lane_h, 47.5, "user height round-trips exactly");
         let tree = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(tree["vel_lane_h"], 30.0, "Default writes the lane home");
+    }
+
+    // ── v391 (custom snap fractions 2/4, card t_d0a73f9f) ─────────────────
+
+    /// R1: a Config carrying presets + custom picks round-trips exactly —
+    /// serde is faithful (the stored law is applied at the App load/save
+    /// boundaries, not inside serde); the App-level quit/relaunch chain is
+    /// pinned in ui::tests::v391_custom_selection_survives_relaunch.
+    #[test]
+    fn v391_config_roundtrip_presets_and_selection() {
+        let c = Config {
+            snap_custom_presets: vec![32, 7, 16, 7, 0, 2048],
+            snap_custom: Some(32),
+            q_custom: Some(7),
+            auto_snap_custom: Some(16),
+            q_sub: 6,
+            snap_sub: 2,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.snap_custom_presets, c.snap_custom_presets, "list rides as written");
+        assert_eq!(back.snap_custom, Some(32));
+        assert_eq!(back.q_custom, Some(7));
+        assert_eq!(back.auto_snap_custom, Some(16));
+        assert_eq!(back.q_sub, 6);
+        assert_eq!(back.snap_sub, 2);
+        // Defaults carry NOTHING (additive field law).
+        let d = Config::default();
+        assert!(d.snap_custom_presets.is_empty());
+        assert_eq!(d.snap_custom, None);
+        assert_eq!(d.q_custom, None);
+        assert_eq!(d.auto_snap_custom, None);
+    }
+
+    /// R1 (golden OLD config): a file written by pre-v391 code — the
+    /// current Default minus the four new keys — loads with EMPTY presets,
+    /// NO custom picks and the SAME built-in selections. The removal is
+    /// asserted so the golden is provably the old shape.
+    #[test]
+    fn v391_config_golden_old_loads_unchanged() {
+        let base = Config {
+            q_sub: 6,
+            snap_sub: 2,
+            auto_snap_sub: 4,
+            metro_bpm: 140,
+            ..Default::default()
+        };
+        let mut tree = serde_json::to_value(&base).unwrap();
+        let obj = tree.as_object_mut().unwrap();
+        for k in [
+            "snap_custom_presets",
+            "snap_custom",
+            "q_custom",
+            "auto_snap_custom",
+        ] {
+            assert!(obj.remove(k).is_some(), "golden must carry {k} before removal");
+        }
+        let old_json = serde_json::to_string(&tree).unwrap();
+        let back: Config = serde_json::from_str(&old_json).unwrap();
+        assert!(back.snap_custom_presets.is_empty(), "old file: no presets");
+        assert_eq!(back.snap_custom, None);
+        assert_eq!(back.q_custom, None);
+        assert_eq!(back.auto_snap_custom, None);
+        // Same selection as the file carried...
+        assert_eq!(back.q_sub, 6);
+        assert_eq!(back.snap_sub, 2);
+        assert_eq!(back.auto_snap_sub, 4);
+        assert_eq!(back.metro_bpm, 140);
+        // ...resolving to the same built-in denominators (4*steps).
+        assert_eq!(resolve_snap_denom(back.q_sub, None, &[]), 24);
+        assert_eq!(resolve_snap_denom(back.snap_sub, None, &[]), 8);
+        assert_eq!(resolve_snap_denom(back.auto_snap_sub, None, &[]), 16);
+    }
+
+    /// R2: the stored law — drop out-of-range (1..=1024), dedupe, sort
+    /// ascending, cap at SNAP_CUSTOM_CAP (smallest denominators win).
+    /// Total on empty and garbage input.
+    #[test]
+    fn v391_normalize_dedupe_sort_cap() {
+        assert_eq!(SNAP_CUSTOM_CAP, 32, "the stated cap");
+        assert!(normalize_snap_presets(&[]).is_empty());
+        // invalid dropped (0, >1024, u32::MAX), dupes collapsed, ascending:
+        assert_eq!(
+            normalize_snap_presets(&[32, 4, 32, 0, 1025, 16, 1024, 9, 9, u32::MAX]),
+            vec![4, 9, 16, 32, 1024]
+        );
+        // boundary values survive:
+        assert_eq!(normalize_snap_presets(&[1, 1024]), vec![1, 1024]);
+        // cap: 40 valid distinct -> the 32 SMALLEST win, descending input too:
+        let n = normalize_snap_presets(&(1..=40).collect::<Vec<u32>>());
+        assert_eq!(n.len(), SNAP_CUSTOM_CAP);
+        assert_eq!(n, (1..=32).collect::<Vec<u32>>());
+        assert_eq!(
+            normalize_snap_presets(&(1..=40).rev().collect::<Vec<u32>>()),
+            (1..=32).collect::<Vec<u32>>()
+        );
+    }
+
+    /// R2: total resolution — built-in rows map to 4*steps; a stored
+    /// out-of-table steps (hand-edited config) falls back to the default
+    /// grid row (the sub_idx law); a custom pick resolves ONLY as a live
+    /// preset member. Nothing dangles.
+    #[test]
+    fn v391_resolve_total_no_dangling() {
+        // built-ins: steps -> whole-note denominator (the slice-a law).
+        for (steps, den) in [(1u32, 4u32), (2, 8), (3, 12), (4, 16), (6, 24), (8, 32)] {
+            assert_eq!(resolve_snap_denom(steps, None, &[]), den, "1/{den}");
+        }
+        // out-of-table stored steps -> default grid row (4 -> 1/16):
+        for bad in [0u32, 5, 7, 99, u32::MAX] {
+            assert_eq!(resolve_snap_denom(bad, None, &[]), 16, "steps {bad}");
+        }
+        // a live custom member wins:
+        let presets = vec![7, 32];
+        assert_eq!(resolve_snap_denom(4, Some(32), &presets), 32);
+        assert_eq!(resolve_snap_denom(4, Some(7), &presets), 7);
+        // dangling / invalid picks fall back to the built-in:
+        assert_eq!(resolve_snap_denom(6, Some(99), &presets), 24);
+        assert_eq!(resolve_snap_denom(6, Some(0), &presets), 24);
+        assert_eq!(resolve_snap_denom(6, Some(1025), &presets), 24);
+        assert_eq!(resolve_snap_denom(6, Some(32), &[]), 24, "empty preset list");
+        // valid_snap_custom is the same law at the Option layer:
+        assert_eq!(valid_snap_custom(Some(7), &presets), Some(7));
+        assert_eq!(valid_snap_custom(Some(8), &presets), None);
+        assert_eq!(valid_snap_custom(Some(0), &presets), None);
+        assert_eq!(valid_snap_custom(Some(1025), &presets), None);
+        assert_eq!(valid_snap_custom(None, &presets), None);
     }
 }

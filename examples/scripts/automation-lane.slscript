@@ -1,0 +1,16 @@
+# automation-lane.slscript
+# what:        draws a volume swell on one track as an automation lane (a new
+#              .slauto asset placed as a clip), reads it back, then overwrites
+#              the same asset in place with a deeper dip.
+# inputs:      vars track (0-based), name (new asset stem), start (clip start,
+#              samples), len (curve length, samples), peak (end volume,
+#              0..=2 linear; 1 = unity). Node times are fractions of len, so
+#              the shape follows the length you pass.
+# determinism: nodes are literal numbers derived from vars; the asset id the
+#              first write returns is captured and reused, never guessed.
+{"slscript":1,"mode":"write","name":"automation-lane","vars":{"track":1,"name":"swell","start":9600,"len":48000,"peak":1.5}}
+{"call":"automation.write","args":{"name":"$name","target":"track.vol","track":"$track","position":"$start","len_samples":"$len","nodes":[{"t":0,"v":0.2},{"t":24000,"v":"$peak","c":0.5},{"t":48000,"v":1.0}]},"as":"made","expect":[{"path":"overwrote","eq":false}]}
+{"call":"automation.get","args":{"asset":"$made.asset.asset"},"as":"got","expect":[{"path":"target","eq":"track.vol"},{"path":"len_samples","eq":"$len"}]}
+# overwrite the same lane in place: a dip instead of a swell
+{"call":"automation.write","args":{"asset":"$made.asset.asset","nodes":[{"t":0,"v":1.0},{"t":24000,"v":0.3},{"t":48000,"v":1.0}]},"as":"redo","expect":[{"path":"overwrote","eq":true}]}
+{"call":"automation.list","args":{},"as":"all"}

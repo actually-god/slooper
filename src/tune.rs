@@ -9,8 +9,11 @@
 //! the *fractional 12-EDO key position relative to A4*, so every consumer
 //! keeps working in the units it already knows:
 //!
-//! * pitch(k) = 440 · 2^(tune_key/12) ≡ root_freq · 2^(k/N) — the card's
-//!   model, with root_freq = 440·2^((root−69)/12);
+//! * pitch(k) = a4_ref · 2^(tune_key/12) ≡ root_freq · 2^(k/N) — the
+//!   card's model, with root_freq = a4_ref·2^((root−69)/12). v1055
+//!   (card t_fbce4948) made the A4 reference `a4_ref` a field (default
+//!   440.0 Hz — at it every formula here is bit-identical to the old
+//!   440 literal);
 //! * scripted synths fetch it through the append-only
 //!   [`crate::synth_api::SynthHostV1::tune_key`] host callback and just add
 //!   69.0 to get a "virtual note number" (`note as f64` today);
@@ -34,6 +37,14 @@
 //! lock-free (`set` clamps N into [1, 128]; 1 = octave drone, 128 ≈ 9.4 ¢).
 //! Persistence lives in Config/Project (`edo_n`/`edo_root`); whoever loads
 //! state calls [`set`] — the atomics are the single runtime truth.
+//!
+//! v1055 (card t_fbce4948): the A4 REFERENCE (`a4_ref`, Hz) rides the
+//! same law — a second process-wide atomic ([`A4_REF`]), default 440.0,
+//! sanitized by [`sanitize_ref`], published by [`set_ref`], persisted in
+//! Config/Project (`a4_ref`). Every runtime note→frequency conversion
+//! derives from it: script synths through the `a4_hz` host callback,
+//! hosted plugins through [`ref_offset_st`] folded into the staged
+//! residual. At the default nothing changes bit-for-bit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +81,64 @@ pub fn get() -> (u32, u8) {
     (p >> 8, (p & 0xFF) as u8)
 }
 
+// ---------------------------------------------------------------------------
+// v1055 (card t_fbce4948): the A4 REFERENCE — the ONE home of the note→
+// frequency standard. Every runtime conversion derives from it; nothing
+// else in the repo may hardcode the reference (the PR's grep audit).
+// ---------------------------------------------------------------------------
+
+/// The shipped default reference: the 440 Hz standard (the pre-v1055
+/// literal, one home). Also the Config/Project serde default.
+pub const A4_DEFAULT_HZ: f64 = 440.0;
+/// Sanity band for the reference: the full audible range — NOT a musical
+/// narrowing (every historical pitch standard, 415 Baroque up to 466+,
+/// sits inside it; the card's reading check demands a CONTINUOUS value,
+/// 440/432/415/442 or any custom Hz, never an enum).
+pub const A4_MIN_HZ: f64 = 16.0;
+pub const A4_MAX_HZ: f64 = 4096.0;
+
+/// The live A4 reference as f64 bits — one relaxed atomic read answers
+/// any pitch question, RT-safe on any thread (the [`TUNE`] packed
+/// atomic's pattern, widened to carry a float).
+static A4_REF: AtomicU64 = AtomicU64::new(A4_DEFAULT_HZ.to_bits());
+
+/// Sanitize a raw reference: non-finite folds to the default, everything
+/// else clamps into [A4_MIN_HZ, A4_MAX_HZ]. THE clamp authority — every
+/// publish seam (config load, project load, MCP apply, Settings widget)
+/// goes through here, so the atomic never holds a poison value.
+#[inline]
+pub fn sanitize_ref(hz: f64) -> f64 {
+    if !hz.is_finite() {
+        A4_DEFAULT_HZ
+    } else {
+        hz.clamp(A4_MIN_HZ, A4_MAX_HZ)
+    }
+}
+
+/// Publish the live A4 reference in Hz (sanitized — see [`sanitize_ref`]).
+#[inline]
+pub fn set_ref(hz: f64) {
+    A4_REF.store(sanitize_ref(hz).to_bits(), Ordering::Relaxed);
+}
+
+/// Read the live A4 reference in Hz.
+#[inline]
+pub fn get_ref() -> f64 {
+    f64::from_bits(A4_REF.load(Ordering::Relaxed))
+}
+
+/// The reference offset in SEMITONES from the 440 standard:
+/// `12·log2(ref/440)` — EXACTLY 0.0 at the default (`1.0.log2()` is
+/// bit-exact zero, so every identity path is untouched). The delivery
+/// seams add it to what they stage for a note: the plugin bend/carrier
+/// residual ([`crate::audio::stage_edo`]); the script synths take the
+/// reference itself through the `a4_hz` host callback (they multiply,
+/// they do not shift).
+#[inline]
+pub fn ref_offset_st() -> f64 {
+    12.0 * (get_ref() / A4_DEFAULT_HZ).log2()
+}
+
 /// Pure primitive (see the module doc). NOT clamped: `n` must already be
 /// within [EDO_MIN, EDO_MAX] (callers read it back through [`get`], and
 /// pins pass it directly). v168 (pbc-2) widened the row to any integer:
@@ -90,8 +159,9 @@ pub fn tune_key(k: u8) -> f64 {
 }
 
 /// Cent width of one EDO step.
+#[allow(dead_code)] // the R1 identity pin reads it (v345: was pub)
 #[inline]
-pub fn cents_per_step(n: u32) -> f64 {
+fn cents_per_step(n: u32) -> f64 {
     1200.0 / n as f64
 }
 
@@ -182,7 +252,7 @@ pub enum PackPart {
 /// 2), NOT every n — the naive `1200·s % n` test is wrong (n=16 would call
 /// every step an anchor).
 #[inline]
-pub fn is_anchor(n: u32, root: u8, k: u8) -> bool {
+pub(crate) fn is_anchor(n: u32, root: u8, k: u8) -> bool {
     ((k as i64 - root as i64) * 12) % n as i64 == 0
 }
 
@@ -253,10 +323,15 @@ fn label_direct(n: u32, root: u8, k: u8) -> NoteLabel {
 /// the plain anchor name. Shared by [`label`]'s intermediate path and the
 /// v168 continuous-pitch labelers — ONE tie law in the repo.
 fn nearest_row_label(n: u32, tk: f64) -> NoteLabel {
-    // f64 equality is safe here: a true tie is a binary-exact .5, and no
-    // true non-tie is within 1e-12 of one for n ≤ 128 (and mouse-derived
-    // curve cents are never expected to fabricate an exact .5).
-    let nearest = if tk - tk.floor() == 0.5 {
+    // A true tie is NOT binary-exact for every (n, root, k): at N=88 the
+    // product `(k − root)·(12.0/88)` carries rounding error, so `tk` lands a
+    // few ulp below the exact half (e.g. −7.499999999999999 for exact −7.5)
+    // and an `== 0.5` test round-tripped those ties to the UPPER row (16 of
+    // the 0..=127 keys at root 69..=84, 97 over the bent range; pin
+    // `v640_tune_tie_law_matches_exact_arithmetic`). Compare with a 1e-9
+    // tolerance instead: the nearest true non-tie sits ≥ 1/254 (~0.0039)
+    // from a half for every n ≤ 128, so the window cannot swallow a non-tie.
+    let nearest = if ((tk - tk.floor()) - 0.5).abs() < 1e-9 {
         tk.floor()
     } else {
         tk.round()
@@ -303,13 +378,13 @@ pub fn label_text_live(k: u8) -> String {
 /// by 0 cents is byte-identical to [`label`] (`v168_label_pitch_grid_
 /// matches_label`).
 #[inline]
-pub fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
     nearest_row_label(n, key(n, root, k) + f64::from(cents_off) / 100.0)
 }
 
 /// [`label_pitch`] at the live tuning (the packed atomic).
 #[inline]
-pub fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
     let (n, r) = get();
     label_pitch(n, r, k, cents_off)
 }
@@ -439,7 +514,9 @@ pub fn set_pack_bindings(map: BTreeMap<u32, String>) {
     PACKS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The live bindings (UI list, settings echo, pins).
+#[cfg(test)]
+/// The live bindings (test-only snapshot for the PackGuard + UI pins; no
+/// production reader — the scan/label paths read `PACK_BINDINGS` directly).
 pub fn pack_bindings() -> BTreeMap<u32, String> {
     rd(&PACK_BINDINGS).clone()
 }
@@ -512,7 +589,7 @@ pub fn scan_packs() -> PackScan {
 /// without touching env). A pack = `<root>/<name>/` with a font file +
 /// optional [`PACK_MANIFEST`], or a loose `<root>/<stem>.<ext>` font file
 /// (stem = name, whole-family mode). Hidden entries are ignored.
-pub fn scan_packs_at(root: &Path) -> PackScan {
+pub(crate) fn scan_packs_at(root: &Path) -> PackScan {
     let mut scan = PackScan::default();
     let mut map: BTreeMap<String, PackInfo> = BTreeMap::new();
     let entries = match std::fs::read_dir(root) {
@@ -705,6 +782,126 @@ fn parse_pack_manifest(
             other => notes.push(format!("line {}: unknown key {other:?}", i + 1)),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// v336 (card t_76bb6854): the BUNDLED 24-EDO notation pack.
+//
+// The edo-3 scan only ever sees `<data_dir>/edo-fonts` — so the bundled
+// pack ships IN THE BINARY (embedded below) and is SEEDED into that folder
+// at boot, following the seed_api law: stamped content is ours (refresh on
+// content difference), an unstamped file is the user's and is NEVER touched
+// (a user's own pack under the bundled name survives byte-identical). The
+// seed is idempotent and offline; every write rides the
+// `crate::paths::data_dir()` joins (the mixed-separator Windows law), and a
+// failed write is a skipped pack, never a boot failure — the scanner's
+// existing malformed-pack path degrades to default labels.
+//
+// Glyphs: the SMuFL Stein quarter-tone pair — U+E282 "half sharp (quarter-
+// tone sharp)" for the +50 residual and U+E280 "reversed flat (quarter-tone
+// flat)" for -50 — subset from Bravura 1.482 (OFL-1.1, (c) 2026 Steinberg
+// Media Technologies GmbH) and RENAMED per OFL section 3 (a Modified
+// Version may not use the Reserved Font Name "Bravura"; the subset's name
+// table reads "Slooper Edo Accidentals", the copyright + license records
+// ride verbatim). The v166 tie law makes EVERY 24-EDO intermediate read
+// (lower anchor)+50c, so +50 is the glyph 24-EDO paints; -50 is the
+// mirrored half-flat convention and fires under other EDO bindings (signed
+// residuals exist in non-tie EDOs, e.g. 19-EDO's -37).
+// ---------------------------------------------------------------------------
+
+/// Folder name of the bundled pack under [`PACKS_DIR`] — the display/binding
+/// name, listed with a "bundled" marker in the Settings combo.
+pub const BUNDLED_PACK_NAME: &str = "24edo-standard";
+/// The EDO the bundled pack binds to BY DEFAULT — only while the user has
+/// made no explicit choice (see [`ensure_bundled_default`]).
+pub const BUNDLED_PACK_EDO: u32 = 24;
+/// The EXPLICIT unbind marker stored in `Config::edo_packs`: the Settings
+/// "(default)" pick writes this instead of removing the key, so "no choice
+/// yet" (absent — the bundled default may fill it) and "user said default"
+/// (explicit — never overwritten) stay distinguishable. An empty name
+/// matches no pack, so [`pack_part_for`] degrades it to default labels.
+pub const PACK_UNBOUND: &str = "";
+/// Font file name inside the bundled pack folder (the subset).
+pub const BUNDLED_FONT_NAME: &str = "edo-accidentals.otf";
+/// License file name inside the bundled pack folder (OFL-1.1 verbatim —
+/// the packaging precedent ships the same text beside THIRD-PARTY-NOTICES).
+pub const BUNDLED_LICENSE_NAME: &str = "OFL.txt";
+/// The stamp line marking a seeded manifest as OURS (the seed_api law:
+/// stamped = bundled content, refreshed on difference; unstamped = the
+/// user's, never touched). It is a comment, so the manifest parser skips
+/// it — the stamp is echo-free.
+const BUNDLED_STAMP: &str = "# slooper-bundled-pack: 24edo-standard v1";
+
+/// The bundled subset (~16 KB: exactly U+E280 + U+E282 — the reproducible
+/// pyftsubset command rides in the manifest's header comment).
+const BUNDLED_FONT: &[u8] =
+    include_bytes!("../assets/edo-fonts/24edo-standard/edo-accidentals.otf");
+/// The bundled manifest (stamp + provenance + `edo = 24` + glyph map).
+const BUNDLED_MANIFEST: &str = include_str!("../assets/edo-fonts/24edo-standard/pack.toml");
+/// The bundled license text (OFL-1.1, verbatim from the release).
+const BUNDLED_LICENSE: &str = include_str!("../assets/edo-fonts/24edo-standard/OFL.txt");
+
+/// Seed the bundled pack into [`packs_dir`] — the boot call site, BEFORE
+/// the boot scan (App::new).
+pub fn seed_bundled_pack() {
+    seed_bundled_pack_at(&packs_dir());
+}
+
+/// The seed body over an explicit root (pins point this at a sandbox
+/// without touching env — the `scan_packs_at` idiom). Rules:
+/// * folder absent → seed font + manifest + license;
+/// * manifest carries [`BUNDLED_STAMP`] → ours: refresh on content
+///   difference ([`write_if_diff`] keeps steady boots write-free);
+/// * anything else — a manifest without the stamp, or a folder whose
+///   manifest cannot be read — is the user's: NEVER write into it.
+pub(crate) fn seed_bundled_pack_at(root: &Path) {
+    let dir = root.join(BUNDLED_PACK_NAME);
+    let mp = dir.join(PACK_MANIFEST);
+    match std::fs::read_to_string(&mp) {
+        // Ours: refresh below.
+        Ok(t) if t.lines().any(|l| l.trim() == BUNDLED_STAMP) => {}
+        // A manifest without our stamp is the user's pack — never touch.
+        Ok(_) => return,
+        // No manifest: seed only a truly absent folder; a folder we cannot
+        // read a manifest from is not ours to write into.
+        Err(_) if dir.exists() => return,
+        Err(_) => {}
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    write_if_diff(&dir.join(BUNDLED_FONT_NAME), BUNDLED_FONT);
+    write_if_diff(&mp, BUNDLED_MANIFEST.as_bytes());
+    write_if_diff(&dir.join(BUNDLED_LICENSE_NAME), BUNDLED_LICENSE.as_bytes());
+}
+
+/// Write only on content difference (the seed_api staleness law). A failed
+/// write is a skipped seed, never a panic — the next boot retries.
+fn write_if_diff(path: &Path, bytes: &[u8]) {
+    if std::fs::read(path).map(|b| b != bytes).unwrap_or(true) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// True when the published registry holds a pack under `name` (the
+/// default-binding gate — a binding to a pack that is not loadable would
+/// only ever degrade to default labels anyway).
+pub fn has_pack(name: &str) -> bool {
+    rd(&PACKS).contains_key(name)
+}
+
+/// v336: the bundled pack is EDO 24's DEFAULT binding — ONLY while the
+/// user has made no explicit choice. A missing key gets the bundled pack
+/// (when the registry holds it); [`PACK_UNBOUND`] ("") is the user's
+/// explicit unbind and is NEVER overwritten; any other name is the user's
+/// choice and is never touched. Applied at boot (App::new) and at the MCP
+/// apply seam, so a cleared binding set falls back to the same default —
+/// and the explicit unbind survives both.
+pub fn ensure_bundled_default(map: &mut BTreeMap<u32, String>) {
+    if map.contains_key(&BUNDLED_PACK_EDO) || !has_pack(BUNDLED_PACK_NAME) {
+        return;
+    }
+    map.insert(BUNDLED_PACK_EDO, BUNDLED_PACK_NAME.to_owned());
 }
 
 #[cfg(test)]
@@ -1367,5 +1564,314 @@ mod tests {
         assert!(label_live(61).pack.is_none(), "unbind repaints");
         assert_eq!(label_live(61).text, "C4+50c", "default text never rewritten");
         set(back.0, back.1);
+    }
+
+    // ---- v336 (card t_76bb6854): the bundled 24-EDO font pack ----
+
+    /// A fresh sandbox root for the seed pins (the v172 scan idiom: unique
+    /// dir, cleaned up both ends).
+    fn v336_sandbox(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("v336-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn v336_bundled_seed_scan_contract() {
+        // AC: fresh root -> seed -> the EXACT edo-3 scan the boot uses
+        // finds the bundled pack: valid (the skrifa gate passed), hint 24,
+        // the Stein half-accidental glyph map, license text beside it.
+        let root = v336_sandbox("seed");
+        seed_bundled_pack_at(&root);
+        let scan = scan_packs_at(&root);
+        assert!(scan.errors.is_empty(), "clean seed: {:?}", scan.errors);
+        assert_eq!(scan.packs.len(), 1);
+        let p = &scan.packs[0];
+        assert_eq!(p.name, BUNDLED_PACK_NAME);
+        assert_eq!(p.family, "slooper-edo-24edo-standard");
+        assert_eq!(p.edo_hint, Some(BUNDLED_PACK_EDO));
+        assert_eq!(
+            p.glyphs.get(&50).map(String::as_str),
+            Some("\u{e282}"),
+            "half-sharp (quarter-tone sharp) at +50"
+        );
+        assert_eq!(
+            p.glyphs.get(&-50).map(String::as_str),
+            Some("\u{e280}"),
+            "half-flat (reversed flat) at -50"
+        );
+        assert_eq!(p.font_bytes, BUNDLED_FONT, "bytes ride the registry");
+        // The stamped manifest is parse-clean (the stamp is a comment).
+        let t = std::fs::read_to_string(root.join(BUNDLED_PACK_NAME).join(PACK_MANIFEST)).unwrap();
+        let mut hint = None;
+        let mut glyphs = BTreeMap::new();
+        let mut notes = Vec::new();
+        parse_pack_manifest(&t, &mut hint, &mut glyphs, &mut notes);
+        assert!(notes.is_empty(), "manifest notes: {notes:?}");
+        assert_eq!(hint, Some(24));
+        assert_eq!(glyphs.len(), 2);
+        // License text ships with the pack (the packaging precedent).
+        assert!(root
+            .join(BUNDLED_PACK_NAME)
+            .join(BUNDLED_LICENSE_NAME)
+            .is_file());
+        // The decision record's cmap verification, PINNED: the embedded
+        // font's own charmap carries exactly the two mapped codepoints
+        // (skrifa — the same crate family the loader gate uses).
+        let fr = skrifa::FontRef::from_index(BUNDLED_FONT, 0).expect("valid font");
+        let cm = skrifa::charmap::Charmap::new(&fr);
+        let g_sharp = cm.map(0xE282u32).expect("U+E282 in the subset cmap");
+        let g_flat = cm.map(0xE280u32).expect("U+E280 in the subset cmap");
+        assert_ne!(g_sharp, g_flat, "distinct glyphs");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn v336_bundled_seed_never_overwrites_user_pack() {
+        // AC: a user's OWN pack under the bundled name (no stamp) survives
+        // byte-identical — the seed law never writes into it.
+        let root = v336_sandbox("user");
+        let dir = root.join(BUNDLED_PACK_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_manifest = "edo = 24\nglyph = 50 \u{3A6}\n".as_bytes().to_vec();
+        std::fs::write(dir.join("my-font.ttf"), v172_real_font()).unwrap();
+        std::fs::write(dir.join(PACK_MANIFEST), &user_manifest).unwrap();
+        seed_bundled_pack_at(&root);
+        seed_bundled_pack_at(&root); // idempotent, still theirs
+        assert_eq!(
+            std::fs::read(dir.join(PACK_MANIFEST)).unwrap(),
+            user_manifest,
+            "the user's manifest is untouched"
+        );
+        assert!(
+            !dir.join(BUNDLED_FONT_NAME).exists(),
+            "no bundled font dropped in"
+        );
+        assert!(
+            !dir.join(BUNDLED_LICENSE_NAME).exists(),
+            "no license dropped in"
+        );
+        // Their pack still scans as theirs.
+        let scan = scan_packs_at(&root);
+        assert_eq!(scan.packs.len(), 1);
+        assert_eq!(
+            scan.packs[0].glyphs.get(&50).map(String::as_str),
+            Some("\u{3A6}")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn v336_bundled_seed_refreshes_stamped_copy() {
+        // Our stamped copy with corrupted bytes refreshes to the embedded
+        // content (the seed_api staleness law); a re-seed changes nothing.
+        let root = v336_sandbox("refresh");
+        seed_bundled_pack_at(&root);
+        let dir = root.join(BUNDLED_PACK_NAME);
+        let mut bytes = BUNDLED_FONT.to_vec();
+        bytes[100] ^= 0xFF;
+        std::fs::write(dir.join(BUNDLED_FONT_NAME), &bytes).unwrap();
+        // A user edit of a STAMPED manifest is refreshed too (stamped =
+        // ours) — the edit KEEPS the stamp line (that is the seeder's
+        // rule; a stamp-less manifest is the user's and never touched,
+        // pinned by v336_bundled_seed_never_overwrites_user_pack).
+        let stamped = std::fs::read_to_string(dir.join(PACK_MANIFEST)).unwrap();
+        std::fs::write(dir.join(PACK_MANIFEST), format!("tampered\n{stamped}")).unwrap();
+        seed_bundled_pack_at(&root);
+        assert_eq!(
+            std::fs::read(dir.join(BUNDLED_FONT_NAME)).unwrap(),
+            BUNDLED_FONT,
+            "font refreshed"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(PACK_MANIFEST)).unwrap(),
+            BUNDLED_MANIFEST.as_bytes(),
+            "manifest refreshed"
+        );
+        seed_bundled_pack_at(&root); // steady state
+        assert_eq!(std::fs::read(dir.join(BUNDLED_FONT_NAME)).unwrap(), BUNDLED_FONT);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn v336_default_binding_law() {
+        // The bundled pack is 24-EDO's default ONLY while the user made no
+        // explicit choice: absent key + pack in the registry -> insert;
+        // "" (PACK_UNBOUND) and any other name -> never overwritten; no
+        // default is invented when the pack is not loadable; only 24.
+        let _g = PackGuard::new();
+        set_packs(vec![]);
+        let mut m = BTreeMap::new();
+        ensure_bundled_default(&mut m);
+        assert!(m.is_empty(), "absent pack -> no default invented");
+        set_packs(vec![v172_pack(BUNDLED_PACK_NAME, &[(50, "\u{e282}")], Some(24))]);
+        assert!(has_pack(BUNDLED_PACK_NAME));
+        ensure_bundled_default(&mut m);
+        assert_eq!(m.get(&24).map(String::as_str), Some(BUNDLED_PACK_NAME));
+        m.insert(24, PACK_UNBOUND.to_owned());
+        ensure_bundled_default(&mut m);
+        assert_eq!(m.get(&24).map(String::as_str), Some(""), "explicit unbind sticks");
+        m.insert(24, "my-pack".to_owned());
+        ensure_bundled_default(&mut m);
+        assert_eq!(m.get(&24).map(String::as_str), Some("my-pack"), "user choice sticks");
+        let mut m2 = BTreeMap::new();
+        ensure_bundled_default(&mut m2);
+        assert_eq!(m2.len(), 1, "only 24 defaults");
+    }
+
+    #[test]
+    fn v336_bundled_24edo_glyph_law() {
+        // The bundled glyph map through the label home: EVERY 24-EDO
+        // intermediate at four roots paints the Glyph part (lower-anchor
+        // base + U+E282); anchors stay free; 12-EDO never decorates. The
+        // exhaustive sweep doubles as the tie-law proof for the map: no
+        // 24-EDO row ever carries a -50 residual (the v166 lower-row law),
+        // so -50 stays the half-flat convention for other bindings.
+        let _g = PackGuard::new();
+        set_packs(vec![PackInfo {
+            name: BUNDLED_PACK_NAME.to_owned(),
+            family: pack_family_name(BUNDLED_PACK_NAME),
+            edo_hint: Some(24),
+            glyphs: [
+                (50i64, "\u{e282}".to_string()),
+                (-50, "\u{e280}".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            font_bytes: vec![7; 64],
+        }]);
+        set_pack_bindings([(24u32, BUNDLED_PACK_NAME.to_owned())].into_iter().collect());
+        for &root in &[0u8, 60, 69, 127] {
+            for k in 0u8..=127 {
+                let l = label(24, root, k);
+                if l.anchor {
+                    assert!(l.pack.is_none(), "anchor k={k} root={root}");
+                } else {
+                    // Intermediates read "<lower anchor>+50c" (v166 law) —
+                    // strip the suffix to get the composed base.
+                    let base = l.text.strip_suffix("+50c").expect("tie law: +50c suffix");
+                    assert_eq!(
+                        l.pack,
+                        Some(PackPart::Glyph {
+                            base: base.to_owned(),
+                            glyph: "\u{e282}".to_owned(),
+                            family: "slooper-edo-24edo-standard".to_owned(),
+                        }),
+                        "intermediate k={k} root={root}: {:?}",
+                        l.text
+                    );
+                }
+            }
+        }
+        // 12-EDO: all anchors, nothing decorated even with the pack bound.
+        for k in 0..=127u8 {
+            assert!(label(12, 60, k).pack.is_none(), "N=12 k={k}");
+        }
+    }
+
+    /// v640 (card t_d3bc59ad, comment sweep): the half-semitone TIE law holds
+    /// for EVERY (N, root, key), judged against EXACT integer arithmetic —
+    /// not against the f64 the labeler itself computes. The tie test used to
+    /// be `tk - tk.floor() == 0.5`, which missed the ties whose f64 product
+    /// lands a few ulp below the half (N=88, roots 69..=84: 16 keys read
+    /// `<upper>-50c` instead of `<lower>+50c`). RED on the pre-fix code.
+    #[test]
+    fn v640_tune_tie_law_matches_exact_arithmetic() {
+        let mut ties = 0usize;
+        for n in 1..=EDO_MAX {
+            for root in 0..=127u8 {
+                for k in 0..=127u8 {
+                    // tune_key = ((k-root)*12 + (root-69)*n) / n, exactly.
+                    let num = (k as i64 - root as i64) * 12 + (root as i64 - 69) * n as i64;
+                    let is_tie = (2 * num).rem_euclid(2 * n as i64) == n as i64;
+                    if !is_tie {
+                        continue;
+                    }
+                    ties += 1;
+                    let l = label(n, root, k);
+                    assert!(
+                        !l.anchor && l.text.ends_with("+50c"),
+                        "exact tie N={n} root={root} k={k} must read <lower>+50c, got {:?}",
+                        l.text
+                    );
+                    // The continuous-pitch labeler shares the one tie law.
+                    let p = label_pitch(n, root, k as i32, 0.0);
+                    assert_eq!(p.text, l.text, "label_pitch tie N={n} root={root} k={k}");
+                }
+            }
+        }
+        assert!(ties > 40_000, "the sweep must actually exercise ties, saw {ties}");
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `cents_per_step` (the
+    /// R1 1200/N identity) stays private — tested, not public API.
+    /// Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_tune() {
+        let src = include_str!("tune.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "cents_per_step(")),
+            "cents_per_step must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "cents_per_step(n: u32)")));
+    }
+
+    /// v700: `pack_bindings()` has no production caller (only the PackGuard
+    /// snapshot + ui pins read it), so it stays cfg(test)-gated.
+    #[test]
+    fn v700_tune_pack_bindings_is_test_only() {
+        let src = include_str!("tune.rs");
+        let cut = src.find(concat!("\n#[cfg(", "test)]\nmod tests")).expect("tests mod");
+        let prod: Vec<&str> = src[..cut].lines().collect();
+        let i = prod
+            .iter()
+            .position(|l| l.contains(concat!("pub fn pack_", "bindings(")))
+            .expect("def present");
+        let mut j = i;
+        while prod[j - 1].trim_start().starts_with("///") {
+            j -= 1;
+        }
+        assert_eq!(prod[j - 1].trim(), concat!("#[cfg(", "test)]"));
+    }
+
+    // ---- v1055 (card t_fbce4948): the configurable A4 reference ----
+
+    #[test]
+    fn v1055_ref_model_law() {
+        let back = get_ref();
+        // The shipped default IS the 440 standard, and at it the offset
+        // is EXACTLY zero — the identity path every consumer relied on
+        // pre-v1055 (bit-exact, not approximately).
+        assert_eq!(A4_DEFAULT_HZ, 440.0);
+        set_ref(A4_DEFAULT_HZ);
+        assert_eq!(get_ref().to_bits(), 440.0f64.to_bits());
+        assert_eq!(ref_offset_st().to_bits(), 0.0f64.to_bits());
+        // Round-trip through the atomic (continuous values, not an enum).
+        for hz in [432.0, 415.0, 442.0, 466.163, 220.5] {
+            set_ref(hz);
+            assert_eq!(get_ref().to_bits(), hz.to_bits(), "round-trip {hz}");
+        }
+        // The offset law: 440 · 2^(off/12) == ref, and the closed form
+        // 12·log2(ref/440) agrees with it.
+        for hz in [432.0, 415.0, 442.0, 466.163] {
+            set_ref(hz);
+            let off = ref_offset_st();
+            assert!(
+                (440.0 * (2.0f64).powf(off / 12.0) - hz).abs() < 1e-9,
+                "offset law {hz}: {off}"
+            );
+            assert!((off - 12.0 * (hz / 440.0).log2()).abs() < 1e-12);
+        }
+        // Sanitize: non-finite folds to the default; out-of-band clamps.
+        set_ref(f64::NAN);
+        assert_eq!(get_ref().to_bits(), A4_DEFAULT_HZ.to_bits(), "NaN -> default");
+        set_ref(f64::INFINITY);
+        assert_eq!(get_ref().to_bits(), A4_DEFAULT_HZ.to_bits(), "inf -> default");
+        set_ref(-100.0);
+        assert_eq!(get_ref().to_bits(), A4_MIN_HZ.to_bits(), "low clamp");
+        set_ref(1e9);
+        assert_eq!(get_ref().to_bits(), A4_MAX_HZ.to_bits(), "high clamp");
+        set_ref(back);
+        assert_eq!(get_ref().to_bits(), back.to_bits());
     }
 }

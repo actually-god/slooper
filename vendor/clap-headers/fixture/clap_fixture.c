@@ -62,6 +62,8 @@ typedef struct voice {
    int32_t key;    // -1 = free
    double  phase;  // 0..1
    double  amp;    // linear, velocity-scaled
+   int32_t note_id; // v400: id of the NOTE_ON that started it
+   double  tune;   // v400: CLAP_NOTE_EXPRESSION_TUNING, semitones
 } voice_t;
 
 typedef struct fixture_plugin {
@@ -90,6 +92,11 @@ typedef struct fixture_plugin {
    // roll-space pitch bends to the track range and announces RPN0; pins
    // read the results back through the hidden probe params (ids 4/5).
    double                    bend_val;  // last pitch bend, 14-bit unsigned
+   // v333 (card t_497ae33c): signed extreme of (bend - 8192) seen so far —
+   // the DIRECTION + MAGNITUDE observer for the roll-curve reach pins (the
+   // last-value probe cannot see them: a curve stream ends at its note-end
+   // recenter, 8192). Hidden probe param id 10.
+   double                    bend_extreme;
    int                       rpn_sel;   // last CC101 (RPN MSB select)
    int                       rpn_act;   // slot 0/0 currently selected
    double                    rpn_msb;   // last CC6 while slot 0/0 active
@@ -150,6 +157,8 @@ static bool fx_note_event(const clap_plugin_t *p, const clap_event_header_t *h) 
          v->key = n->key;
          v->phase = 0.0;
          v->amp = 0.5 * n->velocity;
+         v->note_id = n->note_id;
+         v->tune = 0.0;
       }
    } else {
       for (int i = 0; i < SINE_VOICES; i++)
@@ -239,6 +248,19 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
       case CLAP_EVENT_NOTE_OFF:
          if (f->is_sine) fx_note_event(p, h);
          break;
+      case CLAP_EVENT_NOTE_EXPRESSION: {
+         // v400 (card t_fa75827a): per-note TUNING (semitones). The note is
+         // addressed by id when the host sent one, else by key.
+         const clap_event_note_expression_t *ne = (const clap_event_note_expression_t *)h;
+         if (f->is_sine && ne->expression_id == CLAP_NOTE_EXPRESSION_TUNING)
+            for (int v = 0; v < SINE_VOICES; v++) {
+               voice_t *vo = &f->voices[v];
+               if (vo->key >= 0 && ((ne->note_id >= 0 && vo->note_id == ne->note_id) ||
+                                    (ne->note_id < 0 && vo->key == ne->key)))
+                  vo->tune = ne->value;
+            }
+         break;
+      }
       case CLAP_EVENT_PARAM_VALUE:
          fx_apply_param(p, (const clap_event_param_value_t *)h);
          break;
@@ -248,9 +270,12 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
          fixture_plugin_t *f2 = selfp(p);
          f2->midi_msgs++;
          int status = d[0] & 0xF0;
-         if (status == 0xE0)
+         if (status == 0xE0) {
             f2->bend_val = (double)(((d[2] << 7) | d[1]));
-         else if (status == 0xB0) {
+            // v333: signed extreme observer (never reset — cumulative).
+            double dev = f2->bend_val - 8192.0;
+            if (fabs(dev) > fabs(f2->bend_extreme)) f2->bend_extreme = dev;
+         } else if (status == 0xB0) {
             int cc = d[1], v = d[2];
             if (cc == 101)
                f2->rpn_sel = v;
@@ -297,7 +322,7 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
    for (int v = 0; v < SINE_VOICES; v++) {
       voice_t *vo = &f->voices[v];
       live[v] = vo->key >= 0;
-      double hz = 440.0 * pow(2.0, ((double)vo->key - 69.0) / 12.0);
+      double hz = 440.0 * pow(2.0, ((double)vo->key + vo->tune - 69.0) / 12.0);
       inc[v] = hz / f->sample_rate;
    }
    if (out->channel_count > 0) {
@@ -321,7 +346,7 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
 
 //////////////////////////  params  ///////////////////////////////////////
 
-#define PARAM_COUNT 9 /* +5 hidden probe params (v103 x2, v104 x3) + v259 fixclose */
+#define PARAM_COUNT 10 /* +6 hidden probe params (v103 x2, v104 x3, v333 x1) + v259 fixclose */
 
 static uint32_t pm_count(const clap_plugin_t *p) { (void)p; return PARAM_COUNT; }
 
@@ -373,12 +398,19 @@ static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t 
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-poly-p");
      info->min_value = 0.0; info->max_value = 127.0; info->default_value = 0.0;
      info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
-   } else {
+   } else if (idx == 8) {
      // v259 (card t_de9809a4): "close the gui" trigger for the closed()
      // pump pin (gui descriptor only).
      info->id = 9;
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "fixclose");
      info->min_value = 0.0; info->max_value = 1.0; info->default_value = 0.0;
+   } else {
+     // v333 (card t_497ae33c): signed extreme bend deviation (see the
+     // struct comment) — the direction + magnitude observer.
+     info->id = 10;
+     snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-bend-extreme");
+     info->min_value = -16383.0; info->max_value = 16383.0; info->default_value = 0.0;
+     info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
    }
    return true;
 }
@@ -394,6 +426,7 @@ static bool pm_get_value(const clap_plugin_t *p, clap_id id, double *out) {
    if (id == 7) { *out = (double)((f->poly_ch << 8) | f->poly_note); return true; }
    if (id == 8) { *out = (double)f->poly_press; return true; }
    if (id == 9) { *out = f->close_reported ? 1.0 : 0.0; return true; }
+   if (id == 10) { *out = f->bend_extreme; return true; }
    return false;
 }
 
@@ -427,6 +460,30 @@ static const clap_plugin_params_t s_params = {
    .text_to_value = pm_text_to_value,
    .flush = pm_flush,
 };
+
+//////////////////////////  note ports  ///////////////////////////////////
+// v400: ONLY the sine instrument advertises the CLAP note dialect (the
+// capability the host keys per-note tuning on); gain/gui are the negative
+// controls (no note-ports extension at all).
+
+static uint32_t np_count(const clap_plugin_t *p, bool is_input) {
+   (void)p;
+   return is_input ? 1 : 0;
+}
+
+static bool np_get(const clap_plugin_t *p, uint32_t idx, bool is_input,
+                   clap_note_port_info_t *info) {
+   (void)p;
+   if (idx > 0 || !is_input) return false;
+   memset(info, 0, sizeof(*info));
+   info->id = 0;
+   info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+   info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+   snprintf(info->name, CLAP_NAME_SIZE, "%s", "notes");
+   return true;
+}
+
+static const clap_plugin_note_ports_t s_note_ports = { .count = np_count, .get = np_get };
 
 //////////////////////////  audio ports  //////////////////////////////////
 
@@ -860,6 +917,7 @@ static const void *fx_get_extension(const clap_plugin_t *p, const char *id) {
    if (strcmp(id, CLAP_EXT_PARAMS) == 0) return &s_params;
    if (strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &s_audio_ports;
    if (strcmp(id, CLAP_EXT_STATE) == 0) return &s_state;
+   if (selfp(p)->is_sine && strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &s_note_ports;
    if (strcmp(id, CLAP_EXT_LATENCY) == 0) return &s_latency;
    // v79: ONLY the gain plugin implements host-commanded preset load -
    // the sine is the negative-polarity control (supports_preset_load

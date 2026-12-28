@@ -1,0 +1,375 @@
+// ===========================================================================
+// slooper theme contract — the AUTHOR-FACING API (docs/THEMING-DESIGN.md).
+// ===========================================================================
+//
+// A theme is ONE JSONC file: `<id>.theme.jsonc` in the themes folder
+//   Linux   ~/.local/share/slooper/themes
+//   Windows %LOCALAPPDATA%\slooper\themes
+//   (SLOOPER_THEMES_DIR overrides for tests; SLOOPER_NO_THEME=1 forces
+//    the built-in look at boot).
+// id = [a-z0-9_-], 1..=32 chars; reserved: builtin dark light default
+// minimal. JSONC = JSON + // and /* */ comments + trailing commas; a
+// leading BOM and CRLF line endings are accepted.
+//
+// FILE SHAPE — every key below is OPTIONAL except "slooper-theme":
+//   {
+//     "slooper-theme": 1,        // REQUIRED — the ABI major. A build
+//                                //   speaks exactly the majors it lists;
+//                                //   an unsupported major rejects the file.
+//     "name": "…",               // picker label (default: the file id)
+//     "base": "dark"|"light",    // the built-in variant patched (default dark)
+//     "vars": { "n…": value },   // named values, ≤ 512 (see EXPRESSIONS)
+//     "chrome":  { … },          // CHROME TOKENS below
+//     "visuals": { … },          // VISUALS TOKENS below
+//     "spacing": { … },          // SPACING TOKENS below
+//     "text":    { … },          // TEXT TOKENS below
+//     "layout":  { … },          // LAYOUT TOKENS below
+//     "tint":    { … },          // TINT TOKENS below
+//     "animation_time": s,       // top-level (0–0.5 s)
+//     "surfaces": { … },         // SURFACE FLAGS below
+//     "suggest": { "windows": { … } }  // window suggestions (explicit apply)
+//   }
+// Unknown keys are IGNORED WITH A WARNING (forward compatible).
+//
+// VALUES: "#rgb" | "#rrggbb" | "#rrggbbaa" hex, number, boolean,
+// [x, y] pair, one of the listed strings, or an expression:
+//   "$name"  — a vars entry (a cycle is fatal: "var cycle a → b → a")
+//   "=expr"  — a pure expression (below)
+//
+// EXPRESSIONS — small, total, pure; no loops, no I/O, no state:
+//   expr := number | #hex | $name | fn(expr,…) | expr (+|-|*|/) expr | (expr)
+//   mix(a,b,t)          lerp two colors (gamma space) or two numbers
+//   lighten(c,k)/darken(c,k)   mix toward white / black (k = 0..1)
+//   alpha(c,a)          set opacity (a = 0..1)
+//   rgb(r,g,b)/rgba(r,g,b,a)   build a color (channels 0..255, a 0..1)
+//   min(a,b)/max(a,b)/clamp(x,lo,hi)
+//   contrast(a,b)       WCAG ratio of two colors (number)
+//   ensure_contrast(fg,bg,ratio)  nudge fg toward white/black until the
+//                       ratio holds — the one-call fix for law 8
+//   sel(cond,a,b)       v338: pick `a` when `cond` (a bool) holds, else
+//                       `b` — the state-driven lamp/plate idiom
+//   and(a,b)/or(a,b)/not(a)   v358: boolean combinators over bool
+//                       bindings (the cable gates; no bool literals)
+//   Budgets (work limits, deterministic): ≤ 4096 expression nodes per
+//   theme, nesting ≤ 16, ≤ 512 vars, file ≤ 256 KiB.
+//
+// LAW 8 (contrast floor): every text/indicator token is checked ≥ 3:1
+// against BOTH surfaces it sits on (panel_fill, window_fill) at resolve
+// time. A violating tone is REJECTED with "ratio X.XX < 3.00 vs <surface>
+// (line:col)" and inherits the built-in value — never silently. Decorative
+// hairlines (chrome.sep, chrome.sep_soft, chrome.edge), the knob family and
+// chrome.sb_track are exempt. Use ensure_contrast to author floors that
+// always hold.
+//
+// ERRORS: one format everywhere — theme "<id>": <file>:<line>:<col>: <msg>.
+// Fatal (whole theme rejected, built-in stays): syntax, bad ABI/base, var
+// cycle, budget exceeded, internal error. Token-level (this token rejected,
+// theme loads): unknown key, wrong type, out-of-range value, floor violation,
+// protected surface set false. The Settings ▸ GUI picker and the status
+// echo show them; a theme can never brick the app.
+// ===========================================================================
+{
+  "slooper-theme": 1,
+  "name": "Schema (reference)",
+  "base": "dark",
+
+  // ---------------------------------------------------------------------
+  // CHROME TOKENS — the app's chrome colors (kit::Palette). Each line is
+  // one token: its key, what it paints, the built-in dark default, and the
+  // surfaces it is floored against (— = decorative/exempt).
+  // ---------------------------------------------------------------------
+  "chrome": {
+    // chrome.accent      — selection frames, drag highlights, kit readouts,
+    //                      knob needle.        default #96c8ff  floor: panel, window
+    // example: "accent": "#8fb8ff"
+    // chrome.text        — bridge captions, noninteractive text.
+    //                      default gray170      floor: panel, window, selection_bg
+    // chrome.muted       — secondary text.      default gray110  floor: panel, window, selection_bg
+    // chrome.danger      — "broken or bypassed" labels.       default (220,120,120)  floor: panel, window
+    // chrome.destroy     — irreversible-action labels.        default (255,120,120)  floor: panel, window
+    // chrome.warn        — amber warning text.                 default (220,180,120) floor: panel, window
+    // chrome.rec_on      — record / rec-arm lamp.              default (255,90,90)   floor: panel, window
+    // chrome.auto        — automation-active tint.             default (120,210,140) floor: panel, window
+    // chrome.caption     — dim master-panel captions.          default (150,150,158) floor: panel
+    // chrome.readout     — bright readout headers.             default (178,178,186) floor: panel
+    // chrome.sep         — hairline separator.   default gray64  — (decorative, exempt)
+    // chrome.sep_soft    — inner rule.           default gray48  — (decorative, exempt)
+    // chrome.edge        — canvas frame edge.    default gray58  — (decorative, exempt)
+    // chrome.sb_track    — scrollbar bed.        default black@90 — (exempt)
+    // chrome.sb_thumb    — scrollbar thumb.      default gray120  floor: vs track over panel
+    // chrome.sb_thumb_hi — thumb hover/press.    default gray155  floor: vs track over panel
+    // chrome.knob_fill      — bridge knob face.        default (48,52,60)   — (exempt)
+    // chrome.knob_fill_hover— knob face, hovered.      default (60,64,74)   — (exempt)
+    // chrome.knob_ring      — knob ring stroke.        default gray110      — (exempt)
+    // chrome.knob_ring_hover— knob ring, hovered.      default gray170      — (exempt)
+  },
+
+  // ---------------------------------------------------------------------
+  // DATA TOKENS (v390, ABI-minor additive) — the MASTER OUT spectrum + meter
+  // TONES (kit::Palette). Tones only: the equal-width bar geometry, the
+  // dB/frequency mapping and the meter band edges (-12 / -3 dB) stay
+  // engine-owned. Absent = the built-in tone, byte for byte.
+  // Floors (law 8): every tone that carries meaning is checked >= 3:1 against
+  // its bed (data.spec_bed / data.meter_bed) AND visuals.panel_fill; a failing
+  // tone is REJECTED and inherits the built-in value. Structural rules: the
+  // spectrum ramp stops must be strictly luminance-monotone
+  // (spec_lo < spec_mid < spec_hi — a theme cannot make loud look quiet) and
+  // data.spec_trace must differ from data.spec_hold. Violations reject the
+  // supplied stops/tone with a warning, never silently.
+  // ---------------------------------------------------------------------
+  "data": {
+    // data.spec_bed    — spectrum panel bed.                 default (24,24,29)    — (the surface the floors measure against)
+    // data.spec_grid   — decade / dB hairlines.              default (58,58,66)    — (decorative, exempt)
+    // data.spec_txt    — axis labels + "no audio".           default (120,120,128) floor: spec_bed, panel
+    // data.spec_lo     — level ramp, quietest stop.          default (46,130,120)  floor: spec_bed, panel
+    // data.spec_mid    — level ramp, middle stop.            default (70,220,200)  floor: spec_bed, panel
+    // data.spec_hi     — level ramp, loudest stop.           default (240,235,170) floor: spec_bed, panel
+    // data.spec_trace  — peak caps, LINE peak, cursor line.  default (220,220,220) floor: spec_bed, panel
+    // data.spec_hold   — "keep peaks" hold trace + readout.  default (255,190,80)  floor: spec_bed, panel
+    // data.meter_bed   — meter well.                         default (30,30,34)    — (surface, exempt)
+    // data.meter_track — L/R letters over the bars.          default (20,20,24)    — (exempt)
+    // data.meter_ok    — band below -12 dB.                  default (60,200,90)   floor: meter_bed, panel
+    // data.meter_warn  — band -12..-3 dB.                    default (224,204,70)  floor: meter_bed, panel
+    // data.meter_hot   — band above -3 dB.                   default (232,84,60)   floor: meter_bed, panel
+    // data.meter_hold  — dB scale ticks + numbers.           default (130,130,138) floor: meter_bed, panel
+    // data.meter_peak  — peak-hold line.                     default white         floor: meter_bed, panel
+    // example: "spec_mid": "#d9a45f"
+  },
+
+  // ---------------------------------------------------------------------
+  // VISUALS TOKENS — egui surface colors, rounding, strokes, flags.
+  // ---------------------------------------------------------------------
+  "visuals": {
+    // visuals.panel_fill   — the main panel surface.   default gray27
+    // visuals.window_fill  — floating windows.         default gray27
+    // visuals.faint_bg     — barely-visible fill.      default near-black
+    // visuals.extreme_bg   — TextEdit background.      default gray10
+    // example: "panel_fill": "#1b1c20"
+    // visuals.selection_bg / visuals.selection_stroke
+    //                      — text-selection colors.    example: "selection_bg": "#2b4a7a"
+    // visuals.widget_inactive_bg / visuals.widget_hover_bg / visuals.widget_active_bg
+    //                      — button / slider fills.    example: "widget_inactive_bg": "#26282e"
+    // visuals.widget_stroke (0–2.5 px)
+    //                      — every widget outline width. example: "widget_stroke": 0
+    // visuals.button_frame (bool) / visuals.striped (bool)
+    //                      — framed buttons / striped rows. example: "button_frame": false
+    // visuals.window_stroke (color)
+    //                      — window outline color.     example: "window_stroke": "#3a3d45"
+    // visuals.separator (color)
+    //                      — every ui.separator() line (decorative hairline, exempt
+    //                        from the contrast floor).   example: "separator": "#26282e"
+    // visuals.window_corner_radius / visuals.menu_corner_radius / visuals.widget_corner_radius
+    //                      (0–12 px) — rounding.       example: "window_corner_radius": 4
+    "window_corner_radius": 6,
+    "menu_corner_radius": 6,
+    "widget_corner_radius": 2,
+    "button_frame": true,
+    "striped": false,
+    "widget_stroke": 1.0
+  },
+
+  // ---------------------------------------------------------------------
+  // SPACING TOKENS (px). Out-of-range = token rejection (never a clamp).
+  // ---------------------------------------------------------------------
+  "spacing": {
+    // spacing.item_spacing   [x, y] 2–4    default [8, 3]   example: [4, 3]
+    //   v304 FINAL range (design § 3.1 / § 6 Wire item 5): the v30 mixer-
+    //   alignment law bounds the stacked envelope — the built-in x=8 sits
+    //   ABOVE the settable range exactly like button_padding's y=1 below
+    //   its floor; omit the token to keep the built-in.
+    // spacing.button_padding [x, y] 2–3    default [4, 1] (the floor is 2, so the
+    //                  built-in y=1 is the fallback, not settable)
+    // spacing.window_margin  0–12 px       default 6
+    // spacing.menu_margin    0–12 px       default 6
+    // spacing.indent         0–24 px       default 18
+    "item_spacing": [4, 3],
+    "window_margin": 6,
+    "menu_margin": 6,
+    "indent": 18
+  },
+
+  // ---------------------------------------------------------------------
+  // TEXT TOKENS (multiplier on the built-in sizes).
+  // ---------------------------------------------------------------------
+  "text": {
+    // text.scale       0.9–1.05 ×  — every text style size (v304 FINAL:
+    // text.mono_scale  0.9–1.05 ×  — the monospace style only   the v30 alignment law)
+    "scale": 1.0,
+    "mono_scale": 1.0
+  },
+
+  // ---------------------------------------------------------------------
+  // LAYOUT TOKENS (v327) — behavior flags, not paint. One token today:
+  // layout.scale_interactables (bool). The v327 FIXED-INTERACTABLES law
+  // keeps every mixer control a CONSTANT size at a CONSTANT position:
+  // resizing a track (or the mixer dock / mix page) grows only the blank
+  // space below/after the controls. `true` (theme opt-in) restores the
+  // pre-v327 proportional law — strip rows, mix-page faders and slider
+  // widths scale with their container again.
+  // ---------------------------------------------------------------------
+  "layout": {
+    // layout.scale_interactables (bool)   default false
+    //   false — controls fixed, blank flexes (built-in + minimal law)
+    //   true  — proportional scaling (the pre-v327 behavior)
+    // example: "scale_interactables": true
+    "scale_interactables": false
+  },
+
+  // ---------------------------------------------------------------------
+  // TINT TOKENS (v330) — the whole-track color wash. One token today:
+  // tint.track_alpha (number, 0–0.30). A track with a color set wears it
+  // on EVERY surface of the track — the arrangement lane rows, the mixer
+  // strip body / mix-page column, and the header plate (which stacks it
+  // on the wash). ABSENT (built-in + every pre-v330 theme): the built-in
+  // per-(base, surface) constants rule (built-in dark 0.055/0.09/0.06,
+  // built-in light 0.055/0.04/0.09 — lane/strip/head). The bundled minimal
+  // theme supplies a quieter explicit value — the theme FILE carries its
+  // look (no theme-id branch in painter code). Out of range = a
+  // resolve-time warning + fallback to the built-in constants.
+  // ---------------------------------------------------------------------
+  "tint": {
+    // tint.track_alpha (number 0–0.30)   default: built-in constants
+    //   the explicit base-wash alpha every tinted surface wears
+    // example: "track_alpha": 0.05
+    "track_alpha": 0.05
+  },
+
+  // animation_time (top level, 0–0.5 s): egui fade-in time. 0 disables it.
+  //   // example: "animation_time": 0.0
+
+  // ---------------------------------------------------------------------
+  // SURFACE FLAGS (T2) — "hide" only ever FOLDS: the control stays
+  // reachable elsewhere (the note below). PROTECTED surfaces refuse false
+  // with a warning ("… is protected").
+  // ---------------------------------------------------------------------
+  // surfaces: {
+  //   "topbar.tier": "auto"|"fold"|"compact"   — force the top-bar fold tier
+  //       at any width (still reachable: the More… hub)
+  //   "topbar.version_row": false              — hide the version line
+  //       (still reachable: the Settings footer)
+  //   "topbar.applied_label": false            — hide the I/O suffix
+  //       (still reachable: the status strip)
+  //   "hints.inline": false                    — hide the parenthetical hints
+  //       "(off: 1 sample)" / "(drag the ruler handles)" (still reachable: the
+  //       snap toggle + loop handles themselves, echoed in the status strip)
+  //   "mixer.strip_readout": false             — hide the strip's "0c/1L" counter
+  //       (still reachable: the arrangement's own lane rows)
+  //   "fx.preset_label": false                 — hide the plugin editor's
+  //       "user preset" caption (still reachable: the combo + Load/Save/Delete)
+  //   // PROTECTED (refuse false): topbar.xruns, topbar.status,
+  //   // topbar.transport, topbar.auto_miss, mixer.rows, mixer.master
+  // }
+
+  // ---------------------------------------------------------------------
+  // OVERLAY (T4, v331) — custom elements drawn ON TOP of the base GUI.
+  // Pure data: no code execution, no fs/net/env access beyond the theme's
+  // own asset folder. An unknown key here warns + ignores (unchanged
+  // policy); budget violations reject the WHOLE overlay block (tokens and
+  // skins survive), element-level problems drop only that element.
+  // ---------------------------------------------------------------------
+  // overlay: {
+  //   "elements": [                      // ≤ 256 elements
+  //     {
+  //       "id": "cap",                   // unique string
+  //       "layer": "surface"|"canvas",   // L1 clipped to the anchor rect /
+  //                                      // L2 foreground canvas (cables)
+  //       "when": "=expr",               // optional bool gate (v358): a BOOL
+  //                                      //   binding ($show, $hot,
+  //                                      //   $track.mute, and()/or()/not()
+  //                                      //   over them — no comparison
+  //                                      //   operators or bool literals); a
+  //                                      //   non-bool gate skips the element
+  //                                      //   + diagnoses
+  //       "for": "edges",                // optional: iterate per routing
+  //                                      // edge ($src/$dst/$kind bind) —
+  //                                      // or "cables" (v358): per edge
+  //                                      // EXCEPT the normalled master
+  //                                      // routes; also binds $is_sc/
+  //                                      // $is_slot/$is_route, $hot
+  //                                      // (selected/hovered end), $dense,
+  //                                      // $show (= not($dense) or $hot) —
+  //                                      // plus optional "clip":
+  //                                      // "mixer.view" (clip to the
+  //                                      // mixer viewport, not the union)
+  //                                      // or "tracks" (v338): one
+  //                                      // iteration per VM track; $track
+  //                                      // binds the index (anchor track
+  //                                      // bindings ride it) and
+  //                                      // $track.<field> binds any
+  //                                      // VmTrack field — the same table
+  //                                      // $vm.track[i] reads (color,
+  //                                      // flags, fader/gain/pan, rect.*)
+  //       "anchors": [                   // 1-2 anchors; $a[0]/$a[1] bind
+  //         { "surface": "mixer.fader",  // mixer.column|head|fader|gain|
+  //                                      //   pan|strip|strip_jack|
+  //                                      //   column_jack (v358 jack
+  //                                      //   plates), master.meter|fader,
+  //                                      //   param.row, topbar.status
+  //                                      //   (protected — refused)
+  //           "track": 0,                // int or "=expr" (a track index)
+  //           "point": "center"          // center|top|bottom|left|right
+  //         } ],
+  //       "primitives": [                // ≤ 64/element, ≤ 1024 total
+  //         { "kind": "rect",            // rect|circle|line|bezier|text|image
+  //           "x": "=0", "y": "=0",      // every number/color parameter
+  //           "w": 18, "h": 4,           //   takes a literal or "=expr"
+  //           "radius": 2, "stroke_width": 0,
+  //           "fill": "#ff0000", "stroke": "=ensure_contrast(#fff, #000, 3.0)" },
+  //         { "kind": "text", "x": 0, "y": 0, "text": "Track 1",
+  //           "size": 11, "color": "#e8e8e8" }  // literal text colors are
+  //                                      //   floor-checked (≥ 3:1, row 21)
+  //         // image src names a file in the theme's OWN asset folder:
+  //         // { "kind": "image", "x": 0, "y": 0, "w": 32, "h": 32,
+  //         //   "src": "wood_2.png", "fit": "stretch"|"fit"|"tile" }
+  //       ]
+  //     } ]
+  // }
+  // Bindings may read the read-only view-model $vm.* (a once-per-frame
+  // snapshot built ONLY when a binding asks — themes without $vm pay
+  // nothing): $vm.track[i].{color,flags,fader,gain,pan,column,head,fader,
+  // gain,pan,strip} (+ .x/.y/.w/.h/.cx/.cy on rects), $vm.edges[k].
+  // {src,dst,kind}, $vm.master.{level,peak,fader}. No handles/paths/names.
+  // Inside a `for: "tracks"` iteration the SAME table answers through the
+  // iteration vars: $track (index) and $track.<field> (v338).
+
+  // ---------------------------------------------------------------------
+  // SKINS (T4, v331) — paint-only recipes for the four core widgets. A
+  // skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
+  // text, keyboard/MIDI-learn behavior and cursor.
+  // Seam homes (v338 completes the design § 11.4 list): fader = the
+  // mix-page vol/gain/pan faders + the dock-strip vol/gain/pan sliders +
+  // the master fader; knob = the fx-chain param rows; toggle = the
+  // strip + column mute/solo buttons; led = the strip + column REC/STOP
+  // lamp. A toggle/led seam answers ONLY its own control's state ($mute
+  // on the mute switch, $solo on the solo switch, $rec on the REC lamp —
+  // the others read false: no cross-talk); $norm rides the slider's own
+  // value, $color the track's painted color.
+  // ---------------------------------------------------------------------
+  // skins: {
+  //   "fader": {                          // fader|knob|toggle|led
+  //     "chrome": { "fill": "#2a2c33",    // or "src": "<asset>.png" + "fit"
+  //                 "stroke": "#000", "stroke_width": 1, "radius": 3 },
+  //     "indicator": "cap"|"pointer",     // or null
+  //     // "hide_base_indicator": RETIRED v900 (no-op; accepted + ignored with
+  //     //   a deprecation diag) - use "replace": true below
+  //     "paint": [ {"kind":"rect", "x":"=$rect.x", "y":"=$rect.y",
+  //                 "w":"=$rect.w", "h":3, "fill":"#2a2c33"} ],  // v392: the
+  //                                       //   overlay primitives, <= 12/kind
+  //     "replace": true                   // v392: the base widget paints
+  //   },                                  //   NOTHING; the skin IS the control
+  //   "spectrum": {                       // v397: MASTER OUT analyzer housing -
+  //     "paint": [ ...primitives... ],    //   paint[] ONLY (<= 12, over the panel
+  //     "mask": "ladder",                 //   rect, AFTER the bars); mask = 1 px
+  //     "trace": "phosphor"               //   scan rows inside each lit bar;
+  //   },                                  //   trace = LINE-mode afterglow stroke
+  //   "meter": { "paint": [...], "mask": "ladder" }  // chrome/indicator/replace
+  // }                                     //   are rejected on these two kinds
+
+  // ---------------------------------------------------------------------
+  // SUGGEST WINDOWS — a starting point only; the Settings ▸ GUI ▸ apply theme windows button
+  // applies them through the normal toggles and saves config. Never
+  // automatic. Keys: show_rack, show_mixer, show_midi, show_binds,
+  // show_drums, show_master.
+  // ---------------------------------------------------------------------
+  // suggest: { "windows": { "show_binds": false } }
+}

@@ -1,0 +1,14 @@
+# export-stems.slscript
+# what:        renders every track that has clips to its own audio file
+#              (track-<N>.<ext>) in one folder, waits for the render to finish
+#              and checks it succeeded.
+# inputs:      vars out (an existing, writable FOLDER; override it:
+#              --var out=/path/to/stems), format (wav | flac | mp3 | ogg;
+#              mp3/ogg need ffmpeg on PATH), overwrite (true = replace files
+#              that already exist there). The project needs clips.
+# determinism: the render itself is the only asynchronous step; `poll` is one
+#              logical step, so how many attempts it took never reaches the log.
+{"slscript":1,"mode":"write","name":"export-stems","vars":{"out":"stems","format":"wav","overwrite":false}}
+{"call":"export.render","args":{"scope":"tracks","path":"$out","format":"$format","overwrite":"$overwrite"},"as":"job","expect":[{"path":"state","eq":"rendering"}]}
+{"poll":"export.status","args":{},"until":[{"path":"state","eq":"done"}],"every_ms":250,"max":240,"as":"st"}
+{"assert":[{"ref":"$st.ok","eq":true},{"ref":"$st.job","eq":"$job.job"}]}

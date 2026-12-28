@@ -1,5 +1,13 @@
 # Mixer routing graph — design (MIX-RT-0)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - Sender send gain and pan were removed; the receiving track picks sources and levels ([SIDECHAIN.md](SIDECHAIN.md)).
+> - The **Route** popup lists **None**, **Master**, then the other tracks. Click or Ctrl+click toggles one entry; Shift+click turns on a range.
+> - MCP can set routes: `mixer.set` with `control: "route"`.
+> - Preview takes record the post-effects track bus, including audio routed into the track.
+> - Projects with tempo sections or non-default follow modes are now saved as format 4.
+
 Status: **IMPLEMENTED (series closed)** — MIX-RT-1 v186 (engine),
 MIX-RT-2 v197 (mixer UI), MIX-SC-1 v189 (per-effect sidechain sources),
 MIX-SC-2 v204 (mixer-native SC UI), MIX-SC-3 v207 (per-instance sweep);
@@ -40,6 +48,12 @@ destinations as it likes, and sidechain listening decoupled from routing."*
 > chain (script-only in v272). §§ 1–12 stand unchanged: the master chain
 > is an additive stage downstream of every destination law (the 255
 > semantics, the § 4 tap law, the § 7 default route).
+
+> **AMENDED 2026-12-17 (docs reconcile, card t_e93fa8b6)** — the shipped UI
+> gained a second way to set routes: **drag-to-patch** (PR #397, v387) and
+> its Route / Sidechain / per-effect **chooser**. It adds no routing law —
+> it is another front end on the same setters. § 10 gains the
+> *Drag-to-patch* bullet; §§ 1–9 and 11–13 are unchanged.
 
 No product code in this document's PR. Every decision below is stated as a
 law ("MUST / never / exactly"), so the downstream cards implement rather
@@ -336,15 +350,61 @@ that stood here is revoked. The clauses below are the current law.)*
   (1-based, matching the popup labels) rather than `bus N`, since
   "bus" could read as bus-index — the raw-ids intent (no internal
   indices leaked) is preserved.
-* **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
-  compact `R<n>` badge beside the full Route control (ASCII, e.g. `R2`)
-  whenever the destination set is non-default, hover-text listing the
-  destinations in full. A nowhere set is non-default too: it wears
-  `R0` and its hover reads "sends to nowhere yet" (v254). No new lane
-  furniture in the arrangement — routing is a mixer concern in v1.
+  *v327 amendment (card t_ef7c20a4, FIXED-INTERACTABLES):* v218's
+  "fills the strip with NO dead band" half of the row law is
+  OVERRULED. The strip rows are now CONSTANT (the 15 pt floor token —
+  every control already paints at it on the 96pt floor) and
+  TOP-anchored, so resizing a track (or the mixer dock) grows only the
+  blank BELOW the control stack; no control ever moves or resizes.
+  v218's floor guarantee stays INTACT: below the natural stack height
+  the gaps compress exactly as the v218 law did, so the 96pt band is
+  byte-identical. A theme can opt back into the proportional law with
+  `layout.scale_interactables` (docs/THEMING.md ▸ `layout.*`).
+* **Drag-to-patch (second entry point; PR #397, `src/ui/cable_drag.rs`):**
+  with a theme that draws jack plates (the bundled **analog** theme), each
+  track shows an OUT and an IN jack. Press a jack, drag onto another track
+  — its jack plate or its strip / column body — and release: a chooser
+  opens at the drop point. The **OUT side is always the sender**, whichever
+  jack you pressed (`roles`). Esc, dropping on the same track or on empty
+  space opens nothing and changes nothing (status `patch: cancelled ·
+  nothing changed`). Dropping onto a track hidden under a floating window
+  cancels the same way (PR #642). The chooser lists:
+  * **Route (audio)** — sender → receiver, the SAME row as a Route popup
+    entry (`route_track_row`), so § 6.2 cycle refusal (disabled + reason
+    tooltip), click-toggle and the echo line are identical;
+  * **Sidechain · whole track** — the sender keys the receiver's whole
+    chain (`sc_track_row`);
+  * one **effect N · name** row per effect on the receiver that hears a
+    key (`sc_slot_row`; scripted effects with their sidechain on, the
+    vocoder, and hosted plugins that expose a sidechain bus —
+    `fx_row_sc_capable`); with none, the chooser says
+    `no effects with sidechain on in Track N`.
+
+  A row that is already on shows checked and a click removes it; a pick
+  writes through the normal seams (`route_apply_toggle`, `sc_apply_toggle`,
+  `sc_slot_apply_toggle`), echoes their one status line and closes the
+  chooser. Routing and sidechain stay decoupled (§ 9): the chooser offers
+  both but a Route pick never writes an SC table and vice versa. The
+  default track → MASTER route has no cable and no jack target — set it
+  from the Route popup (`None` / `Master`, § 7). With the built-in look
+  (no jack plates) the gesture does not exist; the Route popup and strip
+  `SC` popup (which also carries the per-effect scopes, PR #466) are the
+  whole surface. While the chooser is open, placed cables and their labels
+  step aside so they never cover its rows (PR #600). Walkthrough for
+  users: USAGE.md and themes/analog.md.
+* **Fan-out state visible at a glance (v1094):** the badge beside `Route`
+  on strips and MIX columns lists outgoing destinations as 1-based channel
+  IDs (`T2, T5`), with `Master` first when it is part of a mixed set.
+  Master-only shows no badge; nowhere shows `None` (hover: "sends to
+  nowhere yet"). When the list does not fit, `…` marks omitted entries
+  without splitting a channel ID or pushing other controls out of the row.
+  Hover the badge or `Route` for the complete set, including any stored
+  destinations outside the visible track count. Edits refresh the badge
+  immediately. No new lane furniture in the arrangement.
 * **Echo:** every toggled destination writes one status-strip line naming
-  the raw ids (`route 3 → master off`, `route 3 → bus 1 on`), ts-018
-  echo law; a `None` click echoes `route 3 → None` (v254). A no-op
+  the raw ids (`route 3 > master off`, `route 3 > track 2 on` — several
+  destinations join with ` + `; `route_apply_toggle`), ts-018
+  echo law; a `None` click echoes `route 3 > None` (v254). A no-op
   echoes nothing (clicking `None` while already nowhere changes
   nothing and says nothing — the refusal class died with the
   never-empty law).

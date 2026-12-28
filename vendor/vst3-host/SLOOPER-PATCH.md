@@ -46,3 +46,57 @@ this host's DPF (Nekobi) and bespoke-wrapper (js80p) plugins.
   `validate_midi_event` for LegacyMidiCcOut input policy first; if
   upstream fixed it properly, upstream the raw-always law as a feature
   request instead of patching.
+
+## v1570 patch (card t_73e482d2): every audio class of a bundle
+
+Patched files: `src/discovery.rs`, `src/host.rs`, `src/plugin.rs`,
+`src/internal/plugin_impl.rs`, `src/internal/module_info.rs` (search
+`SLOOPER PATCH (v1570)`). `discovery::get_audio_classes` lists a bundle's audio
+classes from the factory without instantiating any, and `Plugin::audio_classes`
+carries the same list on a loaded plugin. `load_plugin_class` no longer refuses
+an id that `moduleinfo.json` leaves out (lsp-plugins ships one without a
+`Classes` section): it asks the factory. Pins: `v1570_*` in `src/vsthost.rs`
+(fixture `tests/fixtures/v1570`).
+
+## v401 patch (card t_8497ae2e) — per-note tuning voices in the RT runner
+
+Patched file: `src/realtime.rs` (search `SLOOPER PATCH (v401)`).
+Upstream's `RtControl` carries only `MidiEvent` (note id -1), so the per-voice
+`Plugin::note_on_at` + `send_note_expression_at(Tuning)` pair that the crate
+already implements was unreachable from the lock-free runner. New commands:
+`RtControl::note_on_tuned_at(ch, note, vel, slot, tuning, offset)` (starts a voice and
+queues a `kTuningTypeID` expression at the SAME offset; the runner remembers the minted
+`NoteId` under the caller's `slot` < `TUNED_SLOTS`), `note_off_tuned_at(slot, offset)`,
+`note_off_all_tuned()`. Pins: `v401_rt_*` in src/vsthost.rs (fixture
+tests/fixtures/v401). On rebase to a newer upstream, check whether it grew an
+id-bearing RT note API first.
+
+## v1530 patch (card t_1f167fa5) — `LiveEditor` for a runner-owned plugin
+
+Patched files: `src/internal/plugin_impl.rs`, `src/plugin.rs`, `src/lib.rs`
+(search `SLOOPER PATCH (v1530)`). `Plugin::live_editor()` hands out the
+sounding instance's editor (controller + component references, plug frame,
+run loop, edit queues) before the plugin moves into the RT runner, so slooper
+opens VST3 windows on the instance that makes the audio instead of loading a
+second, silent one. The attach/detach/run-loop/resize/state bodies were moved
+into free functions that `PluginImpl` and `LiveEditor` both call. Pins:
+`v1530_*` in `src/vstedit/x11.rs`. On rebase, check whether upstream grew a
+way to open an editor on a runner-owned plugin first.
+
+## v1540 patch (card t_ab268133): editor-view probe answered once per class
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1540)`).
+Upstream builds and drops an editor view on every load just to fill
+`PluginInfo::has_gui` (180-670 ms per open for Ultra). A positive answer is now
+remembered per (binary, size, mtime, class id). Pin:
+`v1540_vst3_open_creates_one_component_and_probes_the_view_once` in
+`src/vsthost.rs` (fixture `tests/fixtures/v1540`).
+
+## v1580 patch (card t_1627cb0a): a loaded module stays loaded
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1580)`).
+Upstream calls `ModuleExit`/`ExitDll` and unloads the library when a `Plugin`
+drops. slooper now really drops removed plugins, and it never unloads plugin
+libraries (docs/AGENT-GUIDE.md, invariant 2), so the module and the host context
+it may still point at are kept. Pins: `v1580_*` in
+`src/vsthost/v1580_teardown_tests.rs`.

@@ -6,26 +6,26 @@
 # package name that only exists in some distros' repos (a bare `libjack`
 # package does not exist on CachyOS; JACK comes from pipewire-jack there).
 #
-# The PKGBUILD itself lives in the AUR package repo (not in this source
-# repo), so point the script at your AUR checkout:
+# Checks the in-repo packaging/aur/PKGBUILD by default. The AUR package repo
+# holds the same recipe with a real checksum; set PKGBUILD_PATH to check it.
 #
 # Usage:
-#   PKGBUILD_PATH=~/aur/slooper/PKGBUILD ./tests/packaging.sh
-#                                 fast checks: syntax, metadata, files, deps
-#   ... ./tests/packaging.sh --full
+#   ./tests/packaging.sh          fast checks: syntax, metadata, files, deps
+#   ./tests/packaging.sh --full
 #                                 additionally build the package in a sandbox
 #                                 and verify its contents (takes ~2 min)
-#   (PKGBUILD_PATH defaults to ./PKGBUILD for ad-hoc copies)
+#   PKGBUILD_PATH=~/aur/slooper/PKGBUILD ./tests/packaging.sh
+#                                 check another copy, e.g. an AUR checkout
 #
 # Exits non-zero if any check fails.
 
 set -u
 cd "$(dirname "$0")/.."
 
-PKG="${PKGBUILD_PATH:-PKGBUILD}"
+PKG="${PKGBUILD_PATH:-packaging/aur/PKGBUILD}"
 if [ ! -f "$PKG" ]; then
-  echo "FAIL: PKGBUILD not found at '$PKG' — the PKGBUILD lives in the AUR"
-  echo "      package repo; run with PKGBUILD_PATH=/path/to/aur/checkout/PKGBUILD"
+  echo "FAIL: PKGBUILD not found at '$PKG' (default: packaging/aur/PKGBUILD;"
+  echo "      set PKGBUILD_PATH to check another copy)"
   exit 1
 fi
 
@@ -67,6 +67,11 @@ grep -q "^Icon=slooper$" slooper.desktop \
 # --- 6. icon ------------------------------------------------------------------
 file assets/icon.png | grep -q "PNG image data, 256 x 256" \
   || err "assets/icon.png must be a 256x256 PNG (placeholder or final artwork)"
+icon_sizes="16 24 32 48 64 128 256"
+for s in $icon_sizes; do
+  file "assets/icons/hicolor/${s}x$s/apps/slooper.png" | grep -q "PNG image data, $s x $s" \
+    || err "assets/icons/hicolor/${s}x$s/apps/slooper.png must be a ${s}x$s PNG"
+done
 
 # --- 7. dependency resolvability (the `makepkg -si` failure class) ----------
 # A dep is OK if it is satisfied by an installed package (by name or via its
@@ -139,8 +144,10 @@ if [ "${1:-}" = "--full" ]; then
       || err "package missing usr/bin/slooper"
     tar -tf "$pkg" | grep -q "usr/share/applications/slooper.desktop$" \
       || err "package missing desktop entry"
-    tar -tf "$pkg" | grep -q "usr/share/icons/hicolor/256x256/apps/slooper.png$" \
-      || err "package missing icon (must install as slooper.png)"
+    for s in $icon_sizes; do
+      tar -tf "$pkg" | grep -q "usr/share/icons/hicolor/${s}x$s/apps/slooper.png$" \
+        || err "package missing the ${s}px icon (must install as slooper.png)"
+    done
     if grep -q 'reference to \$srcdir' "$tmp/proj/build.log"; then
       err "build log contains a \$srcdir path leak"
     fi

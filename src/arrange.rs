@@ -18,6 +18,8 @@
 //! take an `alen` closure (asset id → asset length in samples) so this module
 //! stays decoupled from the asset store and is trivially unit-testable.
 
+use std::borrow::Cow;
+
 use crate::audio::MAX_LOOPS;
 use crate::quantize::round_up_to;
 
@@ -35,8 +37,8 @@ pub struct Clip {
     /// Source samples skipped at the start (left trim).
     pub cut: u64,
     /// v34 R14: silent samples PREPENDED at the clip start — dragging the
-    /// LEFT edge past the beginning of the source no longer stops; it
-    /// pads with silence and delays the audio (mirrors how `play_len`
+    /// LEFT edge past the beginning of the source does not stop at the
+    /// source start: it pads with silence and delays the audio (mirrors how `play_len`
     /// past the source pads on the right). Always 0 for MIDI/automation
     /// clips, whose content has no left source edge.
     pub pre_pad: u64,
@@ -56,6 +58,11 @@ pub struct Clip {
     /// index so the model stays egui-free. Applies to all clip kinds —
     /// audio, MIDI and automation alike.
     pub color: Option<u8>,
+    /// v422 (docs/TEMPO-MAP-DESIGN.md D7): tempo-section behavior —
+    /// preserve time (default, today's) or preserve rhythm. The engine
+    /// reads it: a tempo-map edit re-warps every `Rhythm` audio clip
+    /// (`audio/mod.rs`, `set_tempo_map` / the v431 re-warp pass).
+    pub follow: crate::tempo::Follow,
 }
 
 impl Clip {
@@ -71,6 +78,7 @@ impl Clip {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         }
     }
     /// Samples of playable source left after `cut`.
@@ -100,8 +108,12 @@ impl Clip {
     /// span) into the left/right halves. `None` when `at` is not a valid
     /// cut point. Works identically for audio and MIDI clips: the right
     /// half keeps playing the same asset from the matching source offset.
-    /// Fades stay whole on the LEFT half (fading a fragment that no longer
-    /// ends where the fade lived would move it silently).
+    /// Each fade stays on the half where it lived: `fade_in` on the LEFT
+    /// half, `fade_out` on the RIGHT half; the new cut edge gets NO fade
+    /// (a fade is never re-anchored to a fragment edge it did not live
+    /// on — that would move it silently). A cut inside the left pad
+    /// leaves the silent stub fade-free. Pinned by
+    /// `v640_split_keeps_each_fade_on_its_own_half`.
     pub fn split_at(&self, at: u64, alen: u64) -> Option<(Clip, Clip)> {
         if at <= self.pos || at >= self.end(alen) {
             return None;
@@ -171,7 +183,7 @@ impl Clip {
 /// One lane: a horizontal strip of clips. Lane 0 is the track itself; lanes
 /// 1.. are the track's child tracks. Overlapping clips — within a lane or
 /// across lanes — always sum additively.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lane {
     pub clips: Vec<Clip>,
 }
@@ -192,15 +204,44 @@ impl Lane {
 }
 
 /// A track: the base lane plus any number of child lanes, index 0 = base.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub lanes: Vec<Lane>,
+    /// v1282: the user's name for this track; `None` shows the number.
+    /// It lives here so it travels with the track and with undo. Write it
+    /// through [`Arrangement::set_track_name`], read it through
+    /// [`Arrangement::track_label`].
+    pub name: Option<String>,
 }
+
+/// v1282: which spelling of a track's label a surface has room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelForm {
+    /// The whole name, or "Track 3".
+    Full,
+    /// The name cut to a few characters, or "T3".
+    Compact,
+    /// The whole name, or "T3".
+    Tag,
+    /// The whole name, or "track 3" (mid-sentence).
+    Prose,
+    /// Inside a status or hover sentence: the given prefix plus the number
+    /// ("track 3"), or the name cut so the rest of the sentence survives.
+    Phrase(&'static str),
+}
+
+/// Longest stored track name, in characters.
+const TRACK_NAME_MAX: usize = 64;
+/// Longest compact label, in characters (the cut's ellipsis included).
+const TRACK_TAG_MAX: usize = 8;
+/// Longest name inside a sentence, in characters (ellipsis included).
+const TRACK_PHRASE_MAX: usize = 24;
 
 impl Default for Track {
     fn default() -> Self {
         Track {
             lanes: vec![Lane::default()],
+            name: None,
         }
     }
 }
@@ -388,7 +429,7 @@ impl Arrangement {
 }
 
 /// The whole project's musical content: exactly `MAX_LOOPS` tracks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Arrangement {
     pub tracks: Vec<Track>,
 }
@@ -406,9 +447,62 @@ impl Arrangement {
         }
     }
 
-    /// Remove every clip and child lane from a track (back to one empty lane).
+    /// Remove every clip and child lane from a track (back to one empty
+    /// lane). The track keeps its name.
     pub fn clear_track(&mut self, t: usize) {
-        self.tracks[t] = Track::default();
+        let name = self.tracks[t].name.take();
+        self.tracks[t] = Track {
+            name,
+            ..Track::default()
+        };
+    }
+
+    /// Name track `t`. Control characters and outer blanks are dropped and
+    /// the length is capped; a blank result restores the default label.
+    pub fn set_track_name(&mut self, t: usize, raw: &str) {
+        let Some(track) = self.tracks.get_mut(t) else {
+            return;
+        };
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let capped: String = clean.trim().chars().take(TRACK_NAME_MAX).collect();
+        let name = capped.trim_end();
+        track.name = (!name.is_empty()).then(|| name.to_string());
+    }
+
+    /// THE track label: every surface that names a track reads it here.
+    /// `t` is the 0-based track index.
+    pub fn track_label(&self, t: usize, form: LabelForm) -> Cow<'_, str> {
+        let Some(name) = self.tracks.get(t).and_then(|tr| tr.name.as_deref()) else {
+            return Cow::Owned(match form {
+                LabelForm::Full => format!("Track {}", t + 1),
+                LabelForm::Compact | LabelForm::Tag => format!("T{}", t + 1),
+                LabelForm::Prose => format!("track {}", t + 1),
+                LabelForm::Phrase(prefix) => format!("{prefix}{}", t + 1),
+            });
+        };
+        let max = match form {
+            LabelForm::Full | LabelForm::Tag | LabelForm::Prose => return Cow::Borrowed(name),
+            LabelForm::Compact => TRACK_TAG_MAX,
+            LabelForm::Phrase(_) => TRACK_PHRASE_MAX,
+        };
+        if name.chars().count() <= max {
+            return Cow::Borrowed(name);
+        }
+        let head: String = name.chars().take(max - 1).collect();
+        Cow::Owned(format!("{}\u{2026}", head.trim_end()))
+    }
+
+    /// A track list in one sentence: "tracks 1, 3" while none of them is
+    /// named, otherwise their labels, "Bass, track 3".
+    pub fn tracks_phrase(&self, ts: &[usize]) -> String {
+        let named = ts.iter().any(|&t| self.tracks.get(t).is_some_and(|tr| tr.name.is_some()));
+        let (head, form) = if named {
+            ("", LabelForm::Phrase("track "))
+        } else {
+            ("tracks ", LabelForm::Phrase(""))
+        };
+        let list: Vec<_> = ts.iter().map(|&t| self.track_label(t, form)).collect();
+        format!("{head}{}", list.join(", "))
     }
 
     pub fn add_lane(&mut self, t: usize) -> usize {
@@ -546,7 +640,8 @@ impl Arrangement {
     }
 
     /// Every `(track, lane, clip)` index placing this asset.
-    pub fn clips_of(&self, asset: u32) -> Vec<(usize, usize, usize)> {
+    #[allow(dead_code)] // the arrangement-query pin reads it (v345: was pub)
+    fn clips_of(&self, asset: u32) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         for (t, tr) in self.tracks.iter().enumerate() {
             for (l, lane) in tr.lanes.iter().enumerate() {
@@ -589,6 +684,33 @@ mod tests {
     /// Every test asset is 1000 samples long.
     fn alen(_asset: u32) -> u64 {
         1000
+    }
+
+    /// v640 (card t_a481f729): the `split_at` doc used to say "fades stay
+    /// whole on the LEFT half", which the code never did — fade_in stays
+    /// left, fade_out goes right, the cut edge gets none.
+    #[test]
+    fn v640_split_keeps_each_fade_on_its_own_half() {
+        let alen = 5000;
+        let c = Clip {
+            fade_in: 100,
+            fade_out: 200,
+            ..Clip::new(3, 1000)
+        };
+        let (l, r) = c.split_at(3000, alen).unwrap();
+        assert_eq!((l.fade_in, l.fade_out), (100, 0), "left keeps the fade-in only");
+        assert_eq!((r.fade_in, r.fade_out), (0, 200), "right keeps the fade-out only");
+        // Cut inside the left pad: the silent stub carries no fade, the
+        // right half keeps the fade-out.
+        let p = Clip {
+            pre_pad: 800,
+            fade_in: 100,
+            fade_out: 200,
+            ..Clip::new(3, 1000)
+        };
+        let (l, r) = p.split_at(1300, alen).unwrap();
+        assert_eq!((l.fade_in, l.fade_out), (0, 0), "silent stub is fade-free");
+        assert_eq!((r.fade_in, r.fade_out), (0, 200), "right keeps the fade-out");
     }
 
     #[test]
@@ -818,6 +940,7 @@ mod tests {
             fade_in: 100,
             fade_out: 200,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         assert_eq!(cl.fade_at(999, alen), 0.0); // outside the clip
         assert_eq!(cl.fade_at(1000, alen), 0.0); // fade-in starts silent
@@ -975,5 +1098,18 @@ mod tests {
                 assert!(got.len() > 50, "fixture lost its overlaps? {} pairs", got.len());
             }
         }
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `clips_of` stays
+    /// private — one arrangement-query pin reads it; nothing in production
+    /// does. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_arrange() {
+        let src = include_str!("arrange.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "clips_of(")),
+            "clips_of must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "clips_of(&self")));
     }
 }

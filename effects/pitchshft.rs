@@ -136,6 +136,11 @@ struct St {
     conf_d: f64,   // smoothed confidence
     hz_d: f64,     // smoothed detected frequency (for the meter)
     shift_cents: f64, // smoothed applied auto shift
+    // v502: k_* guard — `powf`/`exp` rerun only when their input moves
+    // (tone slider / applied shift); pure functions, so bit-identical.
+    k_tone: f64,
+    k_cents: f64,
+    ratio_c: f64,
     // GUI atomics (f32 bits): cents error, confidence, Hz.
     g_cents: AtomicU32,
     g_conf: AtomicU32,
@@ -164,6 +169,9 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         conf_d: 0.0,
         hz_d: 0.0,
         shift_cents: 0.0,
+        k_tone: f64::NAN,
+        k_cents: f64::NAN,
+        ratio_c: 1.0,
         g_cents: AtomicU32::new(0),
         g_conf: AtomicU32::new(0),
         g_hz: AtomicU32::new(0),
@@ -300,20 +308,27 @@ extern "C" fn process_st(
     let dry_m = (dry_l + dry_r) * 0.5;
 
     // --- tone LP (cutoff follows the `tone` slider, 600 Hz..18 kHz) ---
-    let fc = 600.0f64 * (18000.0f64 / 600.0).powf(tone);
-    // True-Hz one-pole step (tier rule: a = 1 - exp(-2*pi*fc/sr)).
-    let a = 1.0 - (-core::f64::consts::TAU * fc / sr).exp();
-    s.lp1.a = a;
-    s.lp2.a = a;
-    s.lp1r.a = a;
-    s.lp2r.a = a;
+    if tone != s.k_tone {
+        s.k_tone = tone;
+        let fc = 600.0f64 * (18000.0f64 / 600.0).powf(tone);
+        // True-Hz one-pole step (tier rule: a = 1 - exp(-2*pi*fc/sr)).
+        let a = 1.0 - (-core::f64::consts::TAU * fc / sr).exp();
+        s.lp1.a = a;
+        s.lp2.a = a;
+        s.lp1r.a = a;
+        s.lp2r.a = a;
+    }
     let x_l = s.lp2.run(s.lp1.run(dry_l as f64)) as f32;
     let x_r = s.lp2r.run(s.lp1r.run(dry_r as f64)) as f32;
     let x_m = (x_l + x_r) * 0.5;
 
-    // --- detector feed: decimate x8 by boxcar mean (null at the Nyquist
-    // of the decimated rate — cheap anti-alias that kills the worst
-    // folding band), hop = YIN_W/2 decimated samples ---
+    // --- detector feed: decimate x8 by boxcar mean, hop = YIN_W/2
+    // decimated samples. NOT a brickwall anti-alias — measured kernel
+    // response: nulls at multiples of sr/8 (the decimated rate, 5512.5 Hz
+    // at 44.1k), the decimated Nyquist (sr/16) itself passes at -3.9 dB,
+    // first sidelobe -12.8 dB. Partial folding suppression on the YIN
+    // feed only: det[] is read solely by the YIN window (:186), never
+    // the audio path ---
     s.rms = s.rms * 0.999 + (dry_m as f64) * (dry_m as f64) * 0.001;
     s.acc += x_m as f64;
     s.dci += 1;
@@ -351,7 +366,11 @@ extern "C" fn process_st(
     s.modl.push(x_l, MOD_MASK);
     s.modr.push(x_r, MOD_MASK);
     let cents = if mode == 2 { 0.0 } else { s.shift_cents };
-    let ratio = (2.0f64).powf(cents / 1200.0);
+    if cents != s.k_cents {
+        s.k_cents = cents;
+        s.ratio_c = (2.0f64).powf(cents / 1200.0);
+    }
+    let ratio = s.ratio_c;
     let smag = (ratio - 1.0).abs();
     // Saw travel per period: delay must move `smag` samples per sample,
     // so total travel = smag*sr/fmod. Mod rate grows with |shift| so the
@@ -574,35 +593,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: c"pitch shifter".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description:
-        c"Pitch shifter / chromatic corrector / tuner meter (Pitch Shifter, Pitcher and Tuner task). Internal YIN detector; mono sources track best. ABI v3: dual delay lines, R rail modulation-phase spread.".as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"pitch shifter".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description:
-        c"Pitch shifter / chromatic corrector / tuner meter (Pitch Shifter, Pitcher and Tuner task). Internal YIN detector; mono sources track best. ABI v3: dual delay lines, R rail modulation-phase spread.".as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 // ---- ABI v4 (tier 6): param metadata (mode picker + engineering units) ---
 // True-stereo from tier 5b (declared here honestly); set_sync stays null.
 
@@ -632,7 +622,8 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     abi: SLOOPER_EFFECT_ABI_V4,
     name: c"pitch shifter".as_ptr(),
     author: c"slooper".as_ptr(),
-    description: DESC3.description,
+    description:
+        c"Pitch shifter / chromatic corrector / tuner meter (Pitch Shifter, Pitcher and Tuner task). Internal YIN detector; mono sources track best. ABI v3: dual delay lines, R rail modulation-phase spread.".as_ptr(),
     n_params: NPARAMS as u32,
     params: PARAMS.as_ptr(),
     create,
@@ -648,16 +639,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]

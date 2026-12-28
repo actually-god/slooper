@@ -689,7 +689,7 @@ solo/pair locally. Reading: the content-stamp dlopen layout SHIFTED heap
 layout and surfaced the KNOWN OPEN v20_fx script-FX heap-corruption bug
 (its abort was previously monolith-only) — the corruption is
 pre-existing, not introduced. NEXT (dedicated session, per skill plan):
-nightly ASan (`--profile asandbg`) root-cause on the v20_fx pair;
+nightly ASan (historical `asandbg` profile, since removed) root-cause on the v20_fx pair;
 meanwhile the step flips warning-only with this note if it reddens
 main again. CLOSED same session: f658ac5 windows-native = **589 pass /
 0 fail**; ci.yml flipped the step BLOCKING (continue-on-error removed)
@@ -1577,7 +1577,9 @@ distro's image and memcheck, not with ASan on a different host.
   libm.so.6 — the FIRST failure is in libm, not libc) — the matrix
   genuinely bites on build-distro drift. fedora:40 (EOL since May 2026)
   STILL installs from live dnf mirrors — image stays usable for now; if it
-  rots, bump to fedora:41+ in IMAGES (fedora is not the floor tier, the
+  rots, bump to fedora:41+ in IMAGES [DONE v346 2026-12-12: release.yml rpm job + w13b IMAGES
+  now fedora:45; w14_make_rpm.sh gained `%global debug_package %{nil}` because rpm 6
+  aborts on an empty debugsourcefiles.list] (fedora is not the floor tier, the
   floor is the 2.35 tier the ubuntu-22.04 container represents). Parsed
   the verdict wrong on the first run (asserted the JSON line ENDS in `}`;
   it is an ARRAY ending `}]` — the FAIL diag printed a perfectly good
@@ -1768,7 +1770,7 @@ distro's image and memcheck, not with ASan on a different host.
   metadata is untouched; pair-in-one-process / W14's content-stamp
   dlopen shift / the runner's glibc 2.39 turn it into
   "corrupted size vs. prev_size" SIGABRTs. Detection lore: nightly ASan
-  (--profile asandbg, build-std) was GREEN 21/21 — ASan's allocator
+  (historical `asandbg` profile, build-std; profile removed) was GREEN 21/21 — ASan's allocator
   erases the layout the bug needs AND cannot instrument the script .so
   that hosts the writing frame. VALGRIND on docker ubuntu-24.04
   (matching the runners; image = CI apt deps + stable + nightly; repo

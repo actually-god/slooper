@@ -4,6 +4,10 @@ Slooper hosts two kinds of plugin: **scripted synth plugins** (plain Rust
 files in `synths/`, compiled on first load into `~/.local/share/slooper/synths`)
 and **binary VST2/VST3/CLAP plugins** loaded from the scan folders.
 
+Restyling the app is NOT a plugin: the look is a data file, not code — see
+[THEMING.md](THEMING.md) for custom themes (colors, spacing, folding chrome)
+and the bundled `minimal` example.
+
 ## VST loading
 
 - Scan folders: `vst_dirs` in the config (default `~/.vst`, `~/.vst3`,
@@ -19,8 +23,9 @@ and **binary VST2/VST3/CLAP plugins** loaded from the scan folders.
   announcements) and program change.
 - Instrument playback keeps the plugin PROCESSING through event-free
   blocks, so sustained notes, long pads and the plugin's own release tails
-  sound fully — and StopAll/seek flush both the plugin's staging ring and
-  its voices, so nothing leaks into the next run.
+  sound fully. Stop and seek clear buffered audio and release notes already
+  delivered to the plugin. A block with a fresh note-on receives the old
+  notes' releases, but not the host's all-notes-off/all-sounds-off CC burst.
 - distrho-ports / JUCE-wrapper builds (Vitalium, SwankyAmp, …) advertise
   their audio buses as inactive, which naive hosts honour into permanent
   silence; slooper detects the zero-channel case and activates the output
@@ -57,6 +62,17 @@ re-login). The Wine bridge guard below turns a wrong loader into a named,
 greyed-out scan entry instead of a crash. Legacy plugins reporting a VST
 API version below 2.4 (VST 1.0/2.0 era) are accepted by the vendored loader
 (vendored vst2 patch #4, see `vendor/vst2/VENDOR-NOTES.md`).
+
+**Analog Lab V loads but stays silent (Linux, yabridge VST2).** Play a MIDI
+clip on the instrument’s track. If you hear the clip but not the preview
+inside the plugin editor, the silence is limited to the editor. If the clip
+is silent too, check both of these in the **same Wine prefix** that yabridge
+uses for the plugin:
+
+- In Wine Task Manager, look for `ArturiaSoftwareCenterAgent.exe` under
+  **Processes** while the plugin is loaded. Without this licensing agent,
+  you may still be able to browse presets but hear no sound.
+- In Arturia Software Center, check that Analog Lab V is activated.
 
 ### Windows (native plugins — no yabridge, no Wine)
 
@@ -98,6 +114,13 @@ callback must stay allocation-free. Step-by-step: the wiki's
 page; the effect-script twin of this guide is
 [EFFECT-SUITE.md](EFFECT-SUITE.md).
 
+## VST3 suites
+
+A `.vst3` bundle can hold several plugins (LSP Plugins has 198). Each is its own
+picker entry, and a saved chain slot or instrument binding remembers which one
+it is by its class id: `vst3:/path/to/suite.vst3#<32 hex digits>`. A reference
+without an id, as in older projects, opens the bundle's first plugin.
+
 ## CLAP plugins
 
 `.clap` files are scanned like everything else — no separate setup.
@@ -112,6 +135,31 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   advertising `instrument` / `note-effect` can bind to a track's synth
   slot and is played by that track's MIDI clips; the rest load into
   effect chains beside VSTs and scripted effects.
+- **Several audio inputs (v1570).** Every input port a CLAP declares is
+  presented at its declared channel count. slooper feeds the main port, and the
+  second one as a side-chain when there are exactly two; all other inputs are
+  silent. A plugin declaring more than 64 input ports, or more than 256
+  channels on one, is refused with an error instead of loading.
+- **Exact microtonal chords (v400).** A CLAP that advertises the CLAP note
+  dialect on its input `clap.note-ports` gets per-note tuning at non-12 EDO:
+  each note-on is followed by its own `CLAP_NOTE_EXPRESSION_TUNING` event
+  (the note's exact residual in semitones, bound to that note's id), so a
+  19-EDO chord sounds every note at its exact pitch (fixture-measured
+  worst error 0.006 cents) instead of sharing one channel pitch bend. A
+  CLAP without that dialect keeps the pitch-bend residual path (see the
+  next bullet); 12-EDO sessions emit the same bytes as before on both paths.
+- **Microtonal chords on plugins without per-note tuning (v416).** VST2 and
+  other plain-MIDI plugins can only retune with the channel pitch bend, which
+  is channel-wide. At non-12 EDO slooper therefore rotates each chord note
+  whose residual differs from the notes already sounding on its channel onto
+  a free MIDI channel (MPE style) with its own bend; the note-off, per-note
+  aftertouch, lane/curve bends, CCs and pressure follow it. Single notes,
+  mono lines and chords whose notes share one residual stay on their own
+  channel, byte-identical to before; 12-EDO is unchanged. Limits: a plugin
+  that ignores MIDI channels (omni, the usual case) sounds the exact chord; a
+  multitimbral plugin that routes by channel plays the rotated notes on other
+  parts; past 16 simultaneous channels the notes share the last bend as
+  before (no note is ever dropped).
 - **The plugin's own window opens when it has one (v259).** A CLAP that
   exposes the `clap.gui` extension with embedded windowing (X11 on
   Linux/wayland-via-XWayland, Win32 on Windows) gets its real editor
@@ -281,18 +329,20 @@ this project (v10.2):
 
 - **No-GUI plugins** (`effFlagsHasEditor` clear) keep the automatic
   parameter-slider panel — that panel is always available, GUI or not.
-- **VST3 editor windows (since v0.12)** open the plugin's own GUI, the
-  same as VST2 — but behind it sits a deliberate workaround: the sounding
-  instance lives on `vst3-host`'s realtime runner, which confines it to
-  the processing thread, so the window hosts a **shadow instance** of
-  the same plugin. The shadow never processes audio, is primed with the
-  live parameter values when it opens, and every edit it reports
-  (`IComponentHandler::performEdit`) is routed into the same parameter
-  cells the sliders and automation write — knob moves change the sound
-  through exactly the slider path. One direction is open-loop: automation
-  or slider moves update the SOUND but do not move knobs inside an
-  already-open VST3 window (close and reopen to see current values).
-  The shadow lives on the shared plugin GUI thread inside the same
+- **VST3 editor windows** open the plugin's own GUI on the **sounding
+  instance** (v1530; v0.12 to v1520 ran a second, silent "shadow" instance).
+  The realtime runner owns the `Plugin`, so the window works through
+  `vst3_host::LiveEditor`, a handle on the edit controller taken before the
+  runner does. A sample preview or on-screen keyboard inside the window is
+  heard on that track, also with the transport stopped (mute and solo still
+  apply). Knob moves the plugin reports (`IComponentHandler::performEdit`)
+  reach the same parameter cells the sliders and automation write, and
+  closing the window keeps the instance as it is: no rebuild. Slider and
+  automation moves are shown in the open window too.
+  Saving a project or track template with the window open reads the
+  instance's state at that moment (v1590), so changes the plugin never
+  reports are saved too. Between saves an idle window is not serialized.
+  The window lives on the shared plugin GUI thread inside the same
   verified-paint X11 container as VST2 editors: refused editors never
   leave a blank panel, WM close always retires the window.
 - The `effEditOpen` **return value is advisory**: the VST2 spec says 0
@@ -333,7 +383,10 @@ this project (v10.2):
 - Probe and live instances of the same plugin binary intentionally share
   one process-lifetime load (see `vst_loader_lock` / probe-leak comments):
   plugin toolkits carry process-global state that does not survive
-  terminate/dlclose cycles inside a running host.
+  dlclose inside a running host.
+- A removed or replaced VST3 instance is terminated and released on the
+  `vst2-gui` thread (v1580); before that it stayed in memory until slooper
+  quit. Its library stays loaded: no `ModuleExit`/`ExitDll`, no unload.
 
 ## v23: three window bugs users reported, and what the sweep found
 
@@ -437,6 +490,89 @@ does open viewable in normal mode) and the real-binary `v23_probe_child…` e2e.
 `drain_param_edits3` (superseded by the inline drain + model-sync); the v23
 whole-model param snapshot. `open_vst3_editor` gained a `writable` cell map;
 `harvest3` takes the edited set and filters the patch to it.
+
+## Non-12 EDO on hosted plugins (v401)
+
+Slooper plays a hosted plugin at the session's N-EDO tuning by mapping each
+physical key to the **nearest 12-EDO key** plus a residual (`audio::stage_edo`).
+How the residual reaches the plugin depends on what the plugin supports:
+
+| Plugin | Residual carrier | Chords at N != 12 |
+|---|---|---|
+| **VST3 that advertises `kTuningTypeID` note expression AND moves its pitch with it** | one VST3 voice per note (its own `noteId`) + a per-note tuning expression at the same sample offset; the pitch wheel is never touched | every note on its exact EDO pitch |
+| **CLAP with the CLAP note dialect** | a per-note tuning expression after each note-on (v400) | every note on its exact EDO pitch |
+| VST2, any other CLAP or VST3 | a pitch bend before the note-on (v164); notes that need different bends move to their own MIDI channels (v416) | exact on plugins that listen to all channels; see the limits under [CLAP plugins](#clap-plugins) |
+
+"Advertises *and* honours": at open, slooper plays a test note twice (untuned
+and +12 st) and only takes the per-note path when the sounding pitch really
+moves an octave (VST3 plain tuning = 240 x (normalized - 0.5) semitones). A
+plugin that lists the expression but ignores it (OneTrick CHONK on the
+maintainer's box) stays on the bend path — per-note routing it would strand
+every non-12 note on the nearest 12-EDO key. A silent plugin cannot be
+verified and also keeps the bend path.
+
+At 12-EDO nothing changes: the event stream is byte-identical for every plugin
+(`v164_stage_n12_is_byte_identical`, `v401_stage_n12_passthrough_with_tuned_flag`).
+Note-offs are matched to their voice by the **physical key**, because two keys
+can share one nearest 12-EDO key at N > 12 (24-EDO keys 60 and 61 both sound
+60). Transport stop / seek releases every tuned voice.
+
+Verify a plugin yourself (reports measured cents error per note, solo and as a
+chord, plus a 12-EDO control):
+
+```
+cargo run --release --example v401_note_tuning_probe -- ~/.vst3/Plugin.vst3 19 61,64,67
+FORCE_BEND=1 ...   # same plugin on the legacy channel-bend path (A/B)
+```
+
+Pins: `v401_*` in `src/vsthost.rs` (fixtures `tests/fixtures/v401`, built by
+`scripts/porting/v401_build_fixtures.sh`; the `deaf` twin advertises tuning but
+ignores it). Vendored-crate change: `vendor/vst3-host/SLOOPER-PATCH.md` § v401.
+CLAP (`clap.note-expression/tuning`) is a separate follow-up card.
+
+---
+
+## Host transport reaches hosted plugins (v520)
+
+Every hosted plugin is told the project transport before each processing
+block: tempo of the tempo-map section under the playhead, time signature,
+quarter-note position, bar start/number and the playing flag. Tempo-synced
+LFOs, delays and arps therefore follow the project (before v520 they ran at a
+fixed 120 BPM 4/4).
+
+| Format | Carrier |
+|---|---|
+| VST2 | `audioMasterGetTime` answers a `VstTimeInfo` (tempo, ppq, bar start, signature, playing) |
+| VST3 | `ProcessContext` via the runner's command ring (`set_tempo` / `set_time_signature` / `set_playing` / `set_transport_position`; steady playback pushes nothing) |
+| CLAP | `clap_process.transport` points at a `clap_event_transport` |
+
+The snapshot is `hosttransport::HostTransport`, pushed with
+`StageEntry::set_transport` (track + master chain plugin slots, the live VSTi
+arms, offline exports/bounces/audition renders). A plugin sees no time info
+until the first real push, and the pre-first-block placeholder (tempo 0) is
+never pushed. Pins: `v520_*` (per-format fixtures `tests/fixtures/v520`, the
+w6 VST2 fixture's `getTime` observer, engine seam pins in `audio::v520_tests`).
+
+## Notes a plugin generates (v1670)
+
+A VST3 plugin with a note output can play another track's instrument: mixer
+**Route ▸ Plugin notes** (see [USAGE](USAGE.md#routing)). CLAP and VST2 note
+output is still dropped.
+
+* `StageEntry::take_notes` hands over the notes that belong to the audio the
+  last `process*` call returned, so a backend block shorter than `VST_BLOCK`
+  delays both by the same amount.
+* `audio::note_route::NoteRoutes` (audio thread, preallocated) renders each
+  source before its destination and stages the notes in the same block. It
+  remembers every note still down and releases it when the source stops
+  feeding that instrument.
+* `Engine::set_note_dest` refuses loops. Tracks that share one plugin instance
+  can still form one, so the audio thread checks instances and forwards
+  nothing around such a loop.
+* Exports run the source on a private copy opened with its last known VST3
+  state, because a pattern is in no parameter.
+
+Pins: `v1670_*`, fixture `tests/fixtures/v1670`.
 
 ---
 

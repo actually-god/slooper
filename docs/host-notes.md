@@ -68,7 +68,8 @@ Verified-working notes (audit verdicts):
   `Classes`/`Compatibility` sections carry duplicate class ids for dev-only
   "A/B Tester" entries; the spec-compliant loader then rejects the WHOLE
   bundle. Fixed locally by dropping those two legacy sections (original kept
-  as `moduleinfo.json.orig`); all 198 effect classes load afterwards.
+  as `moduleinfo.json.orig`). The bundle then lists all 198 plugins, each as
+  its own picker entry (v1570).
 * **ADLplug/OPNplug**: the CachyOS znver4 rebuilds link `libfmt.so.11` but
   the distro moved to fmt 12. Fixed without root: `libfmt.so.11` extracted
   from the Arch archive into `~/AudioFOSS/lib` + `rpath` patched onto the
@@ -78,7 +79,8 @@ Verified-working notes (audit verdicts):
 * **Cardinal / CardinalSynth / CardinalFX / Stochas**: load and run but are
   intentionally SILENT until a patch/sequence is loaded — the unit tests
   skip them (`local_audio_test_drivable`), as silence is their correct
-  default state.
+  default state. Stochas only generates notes: pick the track that plays them
+  under **Route ▸ Plugin notes**.
 
 ## Legacy 32-bit Windows VSTs: AudioNerdz **Delay Lama** (the singing monk)
 
@@ -88,8 +90,8 @@ mirror of the original distribution, sha256
 `469ce87e…`) lives at `~/AudioFOSS/delaylama/win32/Delay Lama.dll`,
 registered with `yabridgectl`, and plays through slooper's normal instrument
 list. (It deliberately does NOT live under `~/wine*/drive_c/Program Files/…`
-— `default_vst_dirs` scans those VSTPlugins paths, and a raw `.dll` found
-there would get instantiated by every scan through the bridge.)
+— `default_vst_dirs` scans those VSTPlugins paths, and yabridge would wrap a raw `.dll` found there; slooper's Linux scan loads the
+wrappers, never raw DLLs.)
 
 Two infrastructure facts this uncovered (both fixed):
 
@@ -165,7 +167,8 @@ re-gates every running/loaded instance.
 login-modal SEH while the agent was dead) caches a `banned` verdict in
 `Config::editor_probe` (keyed by path+mtime) — afterwards the strip
 button opens the parameter-sliders window INSTEAD of the plugin GUI,
-forever. After fixing a GUI crash, delete that path's key from
+until the plugin file changes. (A Wine-bridged child that dies on a signal is
+treated as transient and is not cached.) After fixing a GUI crash, delete that path's key from
 `~/.config/slooper/config.json` (app closed) so the next click re-probes.
 With the agent up, AL V's editor opens cleanly under RT load (3/3 soak
 `examples/alv_editor_live`).

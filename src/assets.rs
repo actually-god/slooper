@@ -7,9 +7,11 @@
 //! engine — the realtime path only ever reads those Arcs.
 //!
 //! The rack scans *rack folders* (the first entry is the primary folder that
-//! recordings are written to). Scanning is cheap — it only lists candidate
-//! files; decoding happens once per file the first time it is needed and the
-//! data is then cached in the asset list.
+//! recordings are written to). Scanning only lists candidate files (no
+//! decode) but is NOT free: measured 2026-12-15, `scan_folder` over the
+//! 16.7k-file `~/.local/share/slooper/samples` tree takes ~260 ms cold /
+//! ~85 ms warm. Decoding happens once per file the first time it is needed
+//! and the data is then cached in the asset list.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,6 +35,21 @@ pub struct Asset {
     pub pattern: Option<Arc<Pattern>>,
     /// Automation curves live here (v0.11); audio/MIDI assets are None.
     pub automation: Option<Arc<Automation>>,
+    /// v339 (card t_5aa12cff): FIRST-CLASS project membership — this asset
+    /// was committed by THIS project (take, MIDI take, piano-roll bounce,
+    /// merge, automation bounce/render) or restored from a project file
+    /// that recorded it. The pinned "project assets" section lists these
+    /// forever: a rack rescan can NEVER drop them (t_f8d94d5c's law —
+    /// the pre-v339 filter inferred membership from `dirty` + rack
+    /// absence, so the v286 fingerprint poll silently un-pinned every
+    /// committed take ~2 s after it landed: the user's "project assets
+    /// empty themselves" report). Set at birth via [`Asset::mark_project`]
+    /// (or at load from `ProjAsset::project`); cleared only by the
+    /// explicit project-side removes (RackDeleteFile /
+    /// RemoveAssetFromProject), both of which REMOVE the asset from the
+    /// table — there is no un-pin-in-place path. Library files imported
+    /// from a rack folder keep `false` and follow the rack's membership.
+    pub project: bool,
 }
 
 impl Asset {
@@ -64,7 +81,19 @@ impl Asset {
             dirty,
             pattern: None,
             automation: None,
+            project: false,
         }
+    }
+
+    /// v339: the ONE setter for project membership — chainable so every
+    /// project-side commit site reads as `Asset::audio(...).mark_project()`
+    /// (a chain, not a stray `= true` at an arbitrary call site; the
+    /// sibling `Asset { .. }` literals are test rigs). Load-time restore
+    /// writes the field directly from `ProjAsset::project` (the one
+    /// legitimate non-birth writer — see apply_load).
+    pub fn mark_project(mut self) -> Asset {
+        self.project = true;
+        self
     }
 
     /// MIDI pattern asset (imported .mid, MIDI recording, piano roll).
@@ -77,6 +106,7 @@ impl Asset {
             dirty,
             pattern: Some(pattern),
             automation: None,
+            project: false,
         }
     }
 
@@ -96,6 +126,7 @@ impl Asset {
             dirty,
             pattern: None,
             automation: Some(curve),
+            project: false,
         }
     }
 
@@ -172,7 +203,7 @@ const MAX_DEPTH: usize = 4;
 /// silently disappearing — the folder may simply not exist right now.
 /// Unreadable SUB-folders are skipped quietly (one broken branch must not
 /// blank the whole folder's list).
-pub fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
+pub(crate) fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
     let mut files: Vec<RackFile> = Vec::new();
     let mut batch: Vec<RackFile> = Vec::new();
     scan_into(dir, "", 0, &mut files, &mut batch, None)?;

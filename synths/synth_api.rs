@@ -201,6 +201,49 @@ pub struct SynthHostV1 {
     /// selected).
     /// Valid synchronously inside any callback, like `load_asset`.
     pub load_xf: extern "C" fn(nodes: *mut XfNodeV1, max: u32) -> u32,
+    /// v442 (card t_64880107, sampler envelope series): the per-recording
+    /// amplitude ENVELOPE of rack asset `id` (the sample-edit `env_*`
+    /// fields). Fills `*out` and returns 1 when AT LEAST ONE field is set
+    /// (`out.mask != 0`); returns 0 — leaving `*out` untouched — when
+    /// every field is unset/auto, the id is unknown, or `out` is null.
+    /// Presence is a BITMASK, never a sentinel value (the v60 ABI trap:
+    /// a -1 in an integer field zero-extends on Windows x64): bit 0
+    /// attack, 1 decay, 2 sustain, 3 release, 4 curve. A field whose bit
+    /// is clear is UNSET: the script substitutes its own default and must
+    /// ignore that slot's value. The host has ALREADY clamped every SET
+    /// field (finite, `*_ms` in 0..=5000, `sustain` in 0..=1, `curve`
+    /// folded into the `XfCurve` id space, unknown ids to 0 = linear).
+    /// APPEND-ONLY: this field and [`SynthEnvV1`] were added after
+    /// `load_xf`; the ABI number stays 1. Valid synchronously inside any
+    /// callback, like `load_asset`; poll it every sync (the envelope can
+    /// change while the buffer bytes stay identical).
+    pub load_env: extern "C" fn(id: u32, out: *mut SynthEnvV1) -> u8,
+    /// v1055 (card t_fbce4948): the live A4 REFERENCE in Hz — the
+    /// frequency the tuning model calls A4 (440.0 = the shipped standard
+    /// default; the user's choice persists in Config and is published at
+    /// boot). Oscillator scripts multiply it instead of the bare 440
+    /// literal: `slooper_a4_hz() * 2^((slooper_vnote(note) - 69) / 12)`.
+    /// Bit-for-bit 440.0 at the default reference. APPEND-ONLY: added
+    /// after `load_env` (v164 `tune_key` precedent); the ABI number
+    /// stays 1 — the `SynthInfoV1` descriptor is untouched. Valid
+    /// synchronously inside any callback, like `load_asset`.
+    pub a4_hz: extern "C" fn() -> f64,
+}
+
+/// v442: per-asset envelope record served by [`SynthHostV1::load_env`].
+/// `mask` bit 0 = `attack_ms` set, 1 = `decay_ms`, 2 = `sustain`,
+/// 3 = `release_ms`, 4 = `curve`; a slot whose bit is clear is UNSET and
+/// its value is meaningless (0).
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct SynthEnvV1 {
+    pub mask: u32,
+    /// `XfCurve` id widened to u32 (valid when mask bit 4 is set).
+    pub curve: u32,
+    pub attack_ms: f32,
+    pub decay_ms: f32,
+    pub sustain: f32,
+    pub release_ms: f32,
 }
 
 /// v193: one node of a custom crossfade curve (see
@@ -241,6 +284,22 @@ pub fn slooper_tune_key(note: u8) -> f64 {
 #[allow(dead_code)]
 pub fn slooper_vnote(note: u8) -> f64 {
     slooper_tune_key(note) + 69.0
+}
+
+/// v1055 (card t_fbce4948): the live A4 reference in Hz (the
+/// [`SynthHostV1::a4_hz`] feed) — substitute it for the bare `440.0` in
+/// pitch arithmetic. Bit-for-bit 440.0 at the default reference. Safe:
+/// same host-capture law as [`slooper_tune_key`].
+#[inline]
+#[allow(dead_code)]
+pub fn slooper_a4_hz() -> f64 {
+    let h = unsafe { SLOOPER_HOST };
+    if h.is_null() {
+        // No host captured (create never ran?): the 440 standard — the
+        // same identity class as [`slooper_tune_key`]'s fallback.
+        return 440.0;
+    }
+    unsafe { ((*h).a4_hz)() }
 }
 
 #[repr(C)]
@@ -340,3 +399,72 @@ unsafe impl Sync for SynthInfoV2 {}
 unsafe impl Sync for SynthInfoV3 {}
 unsafe impl Sync for SynthHostV1 {}
 unsafe impl Sync for SynthAssetV1 {}
+
+// ---------------------------------------------------------------------
+// v445 (card t_82558bb7, sampler envelope series): the AUTO declick ramp.
+// ---------------------------------------------------------------------
+
+/// Largest AUTO attack ramp (ms). A recording that needs more than this
+/// to hide its start step still gets only this much — the transient is
+/// never softened beyond 5 ms, and a residual step is the lesser evil.
+#[allow(dead_code)]
+pub const AUTO_ATTACK_CAP_MS: f64 = 5.0;
+/// Largest AUTO tail ramp-out (ms). Looser than the attack cap: softening
+/// the last 10 ms of a decayed tail costs nothing audible.
+#[allow(dead_code)]
+pub const AUTO_RELEASE_CAP_MS: f64 = 10.0;
+/// A boundary EXCESS (|edge sample| minus the signal's own local slope)
+/// at or below this (1e-3 = -60 dBFS) is inaudible: no ramp, so a
+/// recording that already starts/ends at ~0 keeps its transient untouched.
+#[allow(dead_code)]
+pub const AUTO_CLICK_FLOOR: f64 = 1.0e-3;
+/// The gentlest ramp that still reads as click-free: the excess may be
+/// spread over time no steeper than this many full-scale units per
+/// millisecond (0.25/ms = a 0.5 start offset needs 2 ms, a full-scale
+/// one 4 ms). Sample-rate independent by construction.
+#[allow(dead_code)]
+pub const AUTO_SLOPE_MAX_PER_MS: f64 = 0.25;
+
+/// The per-recording AUTO envelope: `(attack_ms, release_ms)` for the
+/// PLAYABLE window `buf` (the trimmed slice the voice will actually
+/// sound) at sample rate `sr`. `attack_ms` ramps the note start,
+/// `release_ms` ramps out before the buffer end / tail cut.
+///
+/// Rule (pure, allocation-free, RT-safe — evaluated per note-on):
+/// the click at an edge is the part of the edge sample that the signal's
+/// OWN slope cannot explain: `excess = |x_edge| - mean(|dx|)` over the 4
+/// nearest sample pairs. A signal that is already at ~0 or that is
+/// simply rising/falling steeply through the edge (a sharp drum attack)
+/// has `excess <= AUTO_CLICK_FLOOR` (1e-3) and returns 0 ms — untouched.
+/// Otherwise the ramp is the SHORTEST that spreads the excess at no more
+/// than `AUTO_SLOPE_MAX_PER_MS` (0.25 per ms): `ms = excess / 0.25`,
+/// capped at `AUTO_ATTACK_CAP_MS` (5 ms, start) and
+/// `AUTO_RELEASE_CAP_MS` (10 ms, end). Non-finite input, fewer than 8
+/// frames or a non-positive `sr` fold to `(0, 0)`.
+#[allow(dead_code)]
+pub fn slooper_auto_env(buf: &[f32], sr: f64) -> (f64, f64) {
+    let n = buf.len();
+    if n < 8 || sr.is_nan() || sr <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let ramp = |edge: f64, slope: f64, cap: f64| -> f64 {
+        if !edge.is_finite() || !slope.is_finite() {
+            return 0.0;
+        }
+        let excess = edge.abs() - slope;
+        if excess <= AUTO_CLICK_FLOOR {
+            return 0.0;
+        }
+        (excess / AUTO_SLOPE_MAX_PER_MS).min(cap)
+    };
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    for k in 0..4 {
+        s0 += (buf[k + 1] as f64 - buf[k] as f64).abs();
+        s1 += (buf[n - 1 - k] as f64 - buf[n - 2 - k] as f64).abs();
+    }
+    (
+        ramp(buf[0] as f64, s0 * 0.25, AUTO_ATTACK_CAP_MS),
+        ramp(buf[n - 1] as f64, s1 * 0.25, AUTO_RELEASE_CAP_MS),
+    )
+}

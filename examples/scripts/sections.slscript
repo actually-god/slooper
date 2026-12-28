@@ -1,0 +1,20 @@
+# sections.slscript
+# what:        lays out a song map as bar positions - sets the grid (tempo and
+#              beats per bar), turns the loop on, then walks the playhead to the
+#              start of each section and checks it landed on that bar. slooper
+#              has no marker tool yet: a "section" here is a named bar number.
+# inputs:      vars bpm (20..=300), beats (1..=16). The section starts are the
+#              literal bars 1, 5, 9, 13 in the `in` list (intro, verse, chorus,
+#              outro); edit the list for your own song. The project needs a
+#              sample rate (any project with the audio engine up).
+# determinism: seeks only (transport.set bar), never plays, so no wall-clock
+#              state is read; the walk order is the list order.
+{"slscript":1,"mode":"write","name":"sections","vars":{"bpm":120,"beats":4}}
+{"call":"transport.set","args":{"bpm":"$bpm","beats":"$beats","loop":true},"expect":[{"path":"transport.bpm","eq":"$bpm"},{"path":"transport.beats","eq":"$beats"},{"path":"transport.loop.on","eq":true}]}
+# intro, verse, chorus, outro
+{"for":"bar","in":[1,5,9,13]}
+{"call":"transport.set","args":{"bar":"$bar"},"expect":[{"path":"transport.bar","eq":"$bar"},{"path":"transport.beat","eq":1}]}
+{"end":true}
+# leave the playhead at the top
+{"call":"transport.set","args":{"bar":1},"as":"top"}
+{"assert":[{"ref":"$top.transport.bar","eq":1}]}

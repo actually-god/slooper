@@ -16,8 +16,9 @@
 //!   visible sized child OR non-sentinel pixels on the container),
 //!   `WM_CLOSE` as the close-button protocol, a Win32 message pump run on
 //!   the shared vst2-gui thread — never the UI thread. W8b adds EMBED mode
-//!   (`SLOOPER_WIN_EMBED`): the container is a `WS_CHILD` under the winit
-//!   HWND with slooper-drawn chrome; the X11 twin carries the inert seam.
+//!   (Settings switch `win_editor_embed` or the `SLOOPER_WIN_EMBED` force-
+//!   override): the container is a `WS_CHILD` under the winit HWND with
+//!   slooper-drawn chrome; the X11 twin carries the inert seam.
 //!
 //! Everything the rest of the tree touches (`EditorWindow`, `open_editor`,
 //! `pump_editors`, `probe_child`, the shadow-edit test hooks, …) resolves
@@ -39,6 +40,229 @@ pub use x11::*;
 mod win32;
 #[cfg(windows)]
 pub use win32::*;
+
+// ------------------------------------------------ v364 shared twin scaffolds
+//
+// OS-neutral editor bookkeeping hoisted out of the x11/win32 twins (card
+// t_71119dc7): each helper had a byte-identical body in both files, so a
+// contract fix needed 2-6 edits. Only FFI leaf calls remain per twin.
+
+/// Teardown hand-off of the editor-edited parameter values:
+/// `(param id, normalized)`, harvested alongside the state chunk (see
+/// `EditorWindow::take_patch`).
+pub(crate) type SharedPatch = std::sync::Arc<std::sync::Mutex<Option<Vec<(u32, f32)>>>>;
+
+/// v85 identity-title contract: every editor window (VST2/VST3/CLAP, both
+/// OSes) is titled `slooper — <identity>`.
+pub(crate) fn identity_title(title: &str) -> String {
+    format!("slooper \u{2014} {title}")
+}
+
+/// v23 `take_patch`: chunk plus edited parameters.
+pub(crate) fn assemble_patch(
+    state: &std::sync::Mutex<Option<Vec<u8>>>,
+    params: &SharedPatch,
+) -> Option<crate::vsthost::VstPatch> {
+    let chunk = state.lock().ok().and_then(|mut c| c.take()).unwrap_or_default();
+    let params = params
+        .lock()
+        .ok()
+        .and_then(|mut p| p.take())
+        .unwrap_or_default();
+    (!chunk.is_empty() || !params.is_empty()).then_some(crate::vsthost::VstPatch {
+        chunk,
+        params,
+        program: None,
+    })
+}
+
+/// Shared `EditorWindow::close` body: raise `stop`, wake the pump, wait
+/// (bounded 5 s) for `closed`. Idempotent.
+pub(crate) fn close_handshake(
+    stop: &std::sync::atomic::AtomicBool,
+    closed: &std::sync::atomic::AtomicBool,
+    path: &str,
+) {
+    use std::sync::atomic::Ordering;
+    stop.store(true, Ordering::SeqCst);
+    // v16: wake the pump thread immediately instead of waiting a full idle
+    // tick.
+    crate::vsthost::post(move || ());
+    for _ in 0..500 {
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Only reachable if the GUI thread is wedged inside plugin code.
+    eprintln!("[vstedit] {path} close did not settle in 5 s");
+}
+
+/// How long a save waits for ALL open VST3 windows together. Below the MCP
+/// bridge's 5 s answer limit, so `project.save` still reports its result.
+pub(crate) const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(3);
+
+/// v1590: wait for the `EditorWindow::request_snapshot` answers, `patience`
+/// for all of them together. Returns the names whose state may be old: the
+/// plugin refused, threw, or its thread is busy past the deadline.
+pub(crate) fn settle_snapshots(
+    asked: Vec<(String, std::sync::mpsc::Receiver<bool>)>,
+    patience: Duration,
+) -> Vec<String> {
+    let deadline = Instant::now() + patience;
+    asked
+        .into_iter()
+        .filter(|(_, rx)| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            !rx.recv_timeout(left).unwrap_or(false)
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// v24 harvest commit: publish the chunk (when present) and ONLY the
+/// params the editor saw edited. A whole-model snapshot replants resting
+/// MIDI-CC/bender values, which can silence a synth.
+pub(crate) fn commit_harvest(
+    state: &std::sync::Mutex<Option<Vec<u8>>>,
+    params: &SharedPatch,
+    bytes: Option<Vec<u8>>,
+    all: Option<impl Iterator<Item = (u32, f64)>>,
+    edited: &std::collections::HashSet<u32>,
+) {
+    if let Some(all) = all {
+        let psnap: Vec<(u32, f32)> = all
+            .filter(|(id, _)| edited.contains(id))
+            .map(|(id, v)| (id, v as f32))
+            .collect();
+        if let Ok(mut pcell) = params.lock() {
+            *pcell = Some(psnap);
+        }
+    }
+    if let (Some(bytes), Ok(mut cell)) = (bytes, state.lock()) {
+        *cell = Some(bytes);
+    }
+}
+
+#[cfg(test)]
+mod v970_shadow_state_pins {
+    // Keep source needles' braces escaped so the geometry audit's
+    // lexical test-region scan sees only syntactic braces.
+    #[test]
+    fn v970_parameter_only_harvest_still_hands_off_edited_ids() {
+        use super::{assemble_patch, commit_harvest, SharedPatch};
+        use std::sync::{Arc, Mutex};
+
+        let state = Mutex::new(None);
+        let params: SharedPatch = Arc::new(Mutex::new(None));
+        assert!(assemble_patch(&state, &params).is_none());
+        let all = [(7, 0.25), (8, 0.75)];
+        commit_harvest(&state, &params, None, Some(all.into_iter()), &[8].into_iter().collect());
+        assert!(state.lock().unwrap().is_none());
+        let patch = assemble_patch(&state, &params).expect("parameter-only patch");
+        assert!(patch.chunk.is_empty());
+        assert_eq!(patch.params, vec![(8, 0.75)]);
+        assert!(assemble_patch(&state, &params).is_none(), "handoff is consumed once");
+    }
+
+    fn active_source(src: &str) -> String {
+        src.split("\n#[cfg(test)]").next().unwrap()
+            .lines().map(str::trim).filter(|l| !l.starts_with("//"))
+            .collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn v1530_editor_twins_never_load_a_second_instance() {
+        for os in ["x11", "win32"] {
+            let path = format!("{}/src/vstedit/{os}.rs", env!("CARGO_MANIFEST_DIR"));
+            let code = active_source(&std::fs::read_to_string(path).unwrap());
+            let editor = code.split_once("struct Editor3 \x7b").unwrap().1
+                .split_once("impl Drop for Editor3").unwrap().0;
+            for needle in [
+                concat!("load_", "plugin_with_settings"),
+                concat!("load_", "state("),
+                concat!("start_", "processing"),
+            ] {
+                assert!(!editor.contains(needle), "{os}: editor must use the sounding instance ({needle})");
+            }
+            assert!(editor.contains(concat!("take_", "live_editor()")), "{os}: live handle");
+        }
+    }
+
+    #[test]
+    fn v970_parameter_only_harvest_does_not_replace_ui_state() {
+        let path = format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR"));
+        let ui = std::fs::read_to_string(path).unwrap();
+        for name in ["harvest_chain_state", "harvest_synth_state"] {
+            let scope = ui.split_once(&format!("fn {name}(")).unwrap().1
+                .split_once("\n    \x7d\n").unwrap().0;
+            let code = active_source(scope);
+            assert!(code.contains(concat!("if !patch.chunk.", "is_empty() \x7b")),
+                "{name}: a parameter-only patch must keep the saved chunk");
+            assert!(code.contains(concat!("self.save_", "config();")), "{name}: persists");
+        }
+    }
+}
+
+#[cfg(test)]
+mod v364_scaffold_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn v364_identity_title_is_em_dash_contract() {
+        assert_eq!(identity_title("Foo \u{2014} track 2"), "slooper \u{2014} Foo \u{2014} track 2");
+    }
+
+    #[test]
+    fn v364_assemble_patch_chunk_first_then_params() {
+        let state = Mutex::new(Some(vec![1, 2, 3]));
+        let params: SharedPatch = Arc::new(Mutex::new(Some(vec![(7, 0.5)])));
+        let p = assemble_patch(&state, &params).unwrap();
+        assert_eq!(p.chunk, vec![1, 2, 3]);
+        assert_eq!(p.params, vec![(7, 0.5)]);
+        assert!(p.program.is_none());
+        assert!(state.lock().unwrap().is_none() && params.lock().unwrap().is_none(), "taken");
+    }
+
+    #[test]
+    fn v364_commit_harvest_keeps_only_edited_params() {
+        let state = Mutex::new(None);
+        let params: SharedPatch = Arc::new(Mutex::new(None));
+        let edited: std::collections::HashSet<u32> = [2u32].into_iter().collect();
+        let all = vec![(1u32, 0.25f64), (2, 0.75)];
+        commit_harvest(&state, &params, Some(vec![9]), Some(all.into_iter()), &edited);
+        assert_eq!(state.lock().unwrap().clone(), Some(vec![9]));
+        assert_eq!(params.lock().unwrap().clone(), Some(vec![(2, 0.75)]));
+        // failed get_parameters: chunk-only, params cell untouched
+        let state2 = Mutex::new(None);
+        let params2: SharedPatch = Arc::new(Mutex::new(None));
+        commit_harvest(&state2, &params2, Some(vec![4]), None::<std::vec::IntoIter<(u32, f64)>>, &edited);
+        assert_eq!(state2.lock().unwrap().clone(), Some(vec![4]));
+        assert!(params2.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn v364_close_handshake_settles_and_twins_use_shared_scaffolds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let closed = AtomicBool::new(true);
+        close_handshake(&stop, &closed, "x");
+        assert!(stop.load(Ordering::SeqCst));
+        for os in ["x11", "win32"] {
+            let path = format!("{}/src/vstedit/{}.rs", env!("CARGO_MANIFEST_DIR"), os);
+            let src = std::fs::read_to_string(&path).unwrap();
+            let body = src.split("\n#[cfg(test)]").next().unwrap();
+            let code: String = body.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            assert_eq!(code.matches("super::identity_title(&self.title)").count(), 3, "{os}: decorate x3");
+            assert_eq!(code.matches("super::assemble_patch(").count(), 1, "{os}: take_patch");
+            assert_eq!(code.matches("super::close_handshake(").count(), 1, "{os}: close");
+            assert_eq!(code.matches("super::commit_harvest(").count(), 1, "{os}: teardown harvest");
+            assert!(!code.contains("u{2014} {}\", self.title"), "{os}: inline title format regressed");
+            assert!(!code.contains("close did not settle"), "{os}: close body re-inlined");
+        }
+    }
+}
 
 // ================================================================ clap (v259)
 
@@ -79,6 +303,290 @@ pub fn editor_slot_points(size_px: (i32, i32), ppp: f32) -> (f32, f32) {
         1.0
     };
     (size_px.0.max(8) as f32 / ppp, size_px.1.max(8) as f32 / ppp)
+}
+
+/// v710: the VST3 content scale a window DPI maps to — `dpi / 96`, the
+/// Windows convention (96 dpi = 1.0, 144 = 1.5, 192 = 2.0), handed to a
+/// view's `IPlugViewContentScaleSupport`. A degenerate DPI (0 — the
+/// `GetDpiForWindow` failure value — or anything absurd) degrades to
+/// 1.0 / the clamp edges instead of an invalid factor the host library
+/// would refuse outright.
+pub fn dpi_scale_factor(dpi: u32) -> f32 {
+    if dpi == 0 {
+        return 1.0;
+    }
+    (dpi as f32 / 96.0).clamp(0.5, 8.0)
+}
+
+/// v710: the NEW DPI a `WM_DPICHANGED` carries — the X-axis DPI in the
+/// LOW word of `wParam` (the Y word equals it for every real monitor).
+pub fn dpi_from_wparam(wparam: usize) -> u32 {
+    (wparam & 0xFFFF) as u32
+}
+
+/// v456: scroll geometry for a hosted editor whose plugin-owned area is
+/// larger than the slot the chrome can offer. A native child cannot be
+/// clipped by an egui ScrollArea, so the chrome scrolls the VIEWPORT:
+/// the container stays pinned at the slot origin at viewport size and the
+/// plugin's own child window is offset by `-offset` inside it.
+/// `content`/`viewport` are in points; the result is the per-axis maximum
+/// offset (0 = that axis fits, no scrollbar).
+pub fn embed_scroll_extent(content: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
+    let ax = |c: f32, v: f32| {
+        if c.is_finite() && v.is_finite() && c > v + 0.5 {
+            c - v
+        } else {
+            0.0
+        }
+    };
+    (ax(content.0, viewport.0), ax(content.1, viewport.1))
+}
+
+/// v456: clamp a requested scroll offset into `[0, max]` per axis and
+/// convert to the PHYSICAL child offset (non-negative integers; the
+/// platform twin negates them).
+pub fn embed_scroll_offset_px(offset: (f32, f32), max: (f32, f32), ppp: f32) -> (i32, i32) {
+    let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let c = |o: f32, m: f32| {
+        if o.is_finite() {
+            (o.clamp(0.0, m.max(0.0)) * ppp).round() as i32
+        } else {
+            0
+        }
+    };
+    (c(offset.0, max.0), c(offset.1, max.1))
+}
+
+// --------------------------------------- v750 shared VST2/VST3 twin helpers
+//
+// Byte-identical in both twins before v750 (the v364 hoist missed them):
+// `edit_rect`/`ERect`/`edit_rect_locked` (VST2 `effEditGetRect` — pure
+// `Vst2Handle::dispatch`, no OS call) and `id_cell_index`/
+// `route_param_edits3` (VST3 id -> cell routing — plugin logic, no window
+// logic). One home; the twins import them.
+
+/// VST2 `effEditGetRect` opcode (aeff.h).
+const EFF_EDIT_GET_RECT: i32 = 13;
+
+/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ERect {
+    top: i16,
+    left: i16,
+    bottom: i16,
+    right: i16,
+}
+
+/// Query the plugin's preferred editor size via `effEditGetRect`.
+pub(crate) fn edit_rect(handle: &crate::vsthost::Vst2Handle) -> Option<(i32, i32)> {
+    let mut rect: *mut ERect = std::ptr::null_mut();
+    handle.dispatch(
+        EFF_EDIT_GET_RECT,
+        0,
+        0,
+        &mut rect as *mut *mut ERect as *mut std::ffi::c_void,
+        0.0,
+    );
+    if rect.is_null() {
+        return None;
+    }
+    let r = unsafe { *rect };
+    let w = (r.right as i32 - r.left as i32).max(0);
+    let h = (r.bottom as i32 - r.top as i32).max(0);
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// `edit_rect` under the loader lock (every GUI-thread AEffect call
+/// serializes with instantiation through it).
+pub(crate) fn edit_rect_locked(handle: &crate::vsthost::Vst2Handle) -> Option<(i32, i32)> {
+    let _loader = crate::vsthost::vst_loader_lock();
+    edit_rect(handle)
+}
+
+/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
+/// consults. Build ONCE per editor — `ids` never changes. Duplicate ids
+/// keep `Vec::position` semantics (FIRST occurrence wins) so a buggy
+/// plugin's repeated id never re-targets a later cell.
+pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut m = std::collections::HashMap::with_capacity(ids.len());
+    for (cell, &id) in ids.iter().enumerate() {
+        m.entry(id).or_insert(cell);
+    }
+    m
+}
+
+/// The host half of VST3 editor→sound sync: an edit reported as
+/// (parameter id, normalized value) lands in the `VstParams` CELL with
+/// that id; unknown ids are dropped. Ids and cells are separate spaces —
+/// the plugin speaks ids, automation and sliders speak cell indices.
+/// `id_cells` is the [`id_cell_index`] of the editor's `ids`: whole-model
+/// edit dumps (the vendor-UI norm) route in O(batch), not O(batch×N).
+pub(crate) fn route_param_edits3(
+    changes: Vec<(u32, f64)>,
+    id_cells: &std::collections::HashMap<u32, usize>,
+    params: &crate::vsthost::VstParams,
+) {
+    for (id, value) in changes {
+        if let Some(&cell) = id_cells.get(&id) {
+            params.set(cell, value as f32);
+        }
+    }
+}
+
+// ------------------------------------------------ v1530 live-editor sync
+//
+/// Two-way parameter sync between an open VST3 editor and the SOUNDING
+/// instance's cell mirror (card t_1f167fa5). The window belongs to the
+/// instance that makes the audio, so nothing is copied between instances;
+/// this only keeps the host's cells and the editor's model telling the
+/// same story.
+pub(crate) struct LiveSync {
+    /// VST3 parameter ids in `VstParams`-cell order.
+    ids: Vec<u32>,
+    /// v233: `id → cell` index, built once — `ids` never changes.
+    id_cells: std::collections::HashMap<u32, usize>,
+    /// Cell-order writability: read-only readouts are never synced.
+    writable: Vec<bool>,
+    params: std::sync::Arc<crate::vsthost::VstParams>,
+    /// Last cell value seen per cell: a difference is a HOST write.
+    seen_cell: Vec<f32>,
+    /// Last editor-model value seen per cell: a difference is a PLUGIN
+    /// write the plugin never reported (Surge XT, Overtonium).
+    seen_model: Vec<f64>,
+    generation: u64,
+    /// v24: the ids this window has actually seen move.
+    pub(crate) edited: std::collections::HashSet<u32>,
+}
+
+impl LiveSync {
+    /// Show the live cells in the editor model, then take that as the
+    /// baseline for both directions.
+    pub(crate) fn new(
+        editor: &mut vst3_host::LiveEditor,
+        ids: Vec<u32>,
+        writable: Vec<bool>,
+        params: std::sync::Arc<crate::vsthost::VstParams>,
+    ) -> Self {
+        editor.discard_stale_edits();
+        let generation = params.generation();
+        let mut seen_cell = Vec::with_capacity(ids.len());
+        let mut seen_model = Vec::with_capacity(ids.len());
+        for (k, &id) in ids.iter().enumerate() {
+            let v = params.get(k);
+            let mut m = editor.controller_value(id);
+            // Only a real difference is written: re-selecting a program
+            // parameter at its current value reloads the program.
+            if writable.get(k).copied().unwrap_or(false) && (m as f32 - v).abs() > 1.0 / 8192.0 {
+                editor.set_controller_value(id, v as f64);
+                m = editor.controller_value(id);
+            }
+            seen_cell.push(v);
+            seen_model.push(m);
+        }
+        Self {
+            id_cells: id_cell_index(&ids),
+            ids,
+            writable,
+            params,
+            seen_cell,
+            seen_model,
+            generation,
+            edited: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Edits the plugin's own UI reported, routed into the cells. True
+    /// when there were any.
+    pub(crate) fn drain_edits(&mut self, editor: &mut vst3_host::LiveEditor) -> bool {
+        let Self { id_cells, seen_model, .. } = self;
+        let edits = editor.take_edits(|id, value| {
+            if let Some(&cell) = id_cells.get(&id) {
+                seen_model[cell] = value;
+            }
+        });
+        if edits.is_empty() {
+            return false;
+        }
+        for &(id, value) in &edits {
+            if let Some(&cell) = self.id_cells.get(&id) {
+                self.seen_cell[cell] = value as f32;
+                self.seen_model[cell] = value;
+            }
+            self.edited.insert(id);
+        }
+        route_param_edits3(edits, &self.id_cells, &self.params);
+        true
+    }
+
+    /// Host writes (sliders, automation) shown in the open editor.
+    pub(crate) fn push_host(&mut self, editor: &mut vst3_host::LiveEditor) {
+        let generation = self.params.generation();
+        if generation == self.generation {
+            return;
+        }
+        self.generation = generation;
+        for (k, &id) in self.ids.iter().enumerate() {
+            let v = self.params.get(k);
+            if v != self.seen_cell[k] && self.writable.get(k).copied().unwrap_or(false) {
+                editor.set_controller_value(id, v as f64);
+                self.seen_cell[k] = v;
+                self.seen_model[k] = editor.controller_value(id);
+            }
+        }
+    }
+
+    /// v24 model-sync: values the plugin changed without reporting. True
+    /// when a writable one moved.
+    pub(crate) fn pull_model(&mut self, editor: &mut vst3_host::LiveEditor) -> bool {
+        let mut touched = false;
+        for (k, &id) in self.ids.iter().enumerate() {
+            let m = editor.controller_value(id);
+            if (m - self.seen_model[k]).abs() <= 1.0 / 8192.0 {
+                continue;
+            }
+            self.seen_model[k] = m;
+            if self.writable.get(k).copied().unwrap_or(false) {
+                self.edited.insert(id);
+                self.params.set(k, m as f32);
+                self.seen_cell[k] = self.params.get(k);
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    /// Test hook backing: move one cell the way the plugin's UI would.
+    pub(crate) fn inject(&mut self, editor: &mut vst3_host::LiveEditor, cell: usize, v: f32) -> bool {
+        let Some(id) = self.ids.get(cell).copied() else {
+            return false;
+        };
+        editor.set_controller_value(id, v as f64);
+        self.edited.insert(id);
+        self.params.set(cell, v);
+        self.seen_cell[cell] = self.params.get(cell);
+        self.seen_model[cell] = editor.controller_value(id);
+        true
+    }
+
+    /// Test hook backing: change the editor model and write nothing else.
+    pub(crate) fn mutate_model(&self, editor: &mut vst3_host::LiveEditor, cell: usize, v: f32) {
+        if let Some(&id) = self.ids.get(cell) {
+            editor.set_controller_value(id, v as f64);
+        }
+    }
+
+    /// `(id, value)` of everything edited, for the teardown patch.
+    pub(crate) fn edited_values(&self, editor: &vst3_host::LiveEditor) -> Vec<(u32, f64)> {
+        self.edited
+            .iter()
+            .map(|&id| (id, editor.controller_value(id)))
+            .collect()
+    }
 }
 
 // ------------------------------------------------------ v221 harvest gate
@@ -302,14 +810,12 @@ mod seam_tests {
             "set_probe_mode",
             "container_is_viewable",
             "request_wm_delete",
-            "edit_rect",
             "EditorWindow",
             "open_editor",
             "pump_editors",
             "open_vst3_editor",
             "inject_shadow_edit",
             "mutate_shadow_model",
-            "route_param_edits3",
             "x11_available",
             "probe_child",
             // W8b embed seam (win32 = machinery, x11 = documented inert).
@@ -867,16 +1373,16 @@ mod seam_tests {
             "all three decorate fns (VST2 + VST3 + CLAP) must raise the front"
         );
         // v259: declaration + 3 decorate sites + the XEmbed _XEMBED_INFO
-        // write = 5.
+        // write = 5; v1290 adds the rename retitle = 6.
         assert_eq!(
             x.matches("XChangeProperty").count(),
-            5,
+            6,
             "FFI declaration + all three decorate sites publish _NET_WM_NAME"
         );
         assert_eq!(
             x.matches("c\"_NET_WM_NAME\"").count(),
-            3,
-            "all three decorates carry the UTF-8 identity title"
+            4,
+            "all three decorates and the retitle carry the UTF-8 identity title"
         );
         let w = code_lines(&twin_path("win32"));
         // 3 decorate raises + the CLAP req_show re-raise (v259) = 4.
@@ -977,11 +1483,12 @@ mod seam_tests {
     /// v259 (card t_de9809a4) AC1 evidence pin, CROSS-OS: opens a REAL
     /// gui-bearing CLAP through the shipped flow and proves the
     /// create/parent/show/verify path paints on the OS running the test.
-    /// Path from SLOOPER_CLAP_REAL_TEST (CI windows step); default
-    /// ~/.clap/CHOWTapeModel.clap (the FOSS JUCE plugin, acquisition
-    /// recorded on the card). Skips silently when the file is absent —
-    /// the Linux lane runs it via the ignored slow-tier invocation, the
-    /// windows CI step downloads it and runs it with the env set.
+    /// Path from SLOOPER_CLAP_REAL_TEST ONLY (no default path; the windows CI
+    /// step downloads Surge XT.clap and sets it, the Linux evidence run
+    /// points it at e.g. ~/.clap/CHOWTapeModel.clap). Skips silently when the
+    /// env is unset or the file is absent — only the ignored slow-tier
+    /// invocation with the env set is evidence (the CI step greps its
+    /// `evidence: painted` line).
     #[test]
     #[ignore = "slow-tier: dlopen+desktop"]
     fn v259_real_clap_editor_paints_any_os() {
@@ -1181,16 +1688,17 @@ mod harvest_gate_tests {
         for needle in [
             concat!("if self.harvest", ".due() {"),
             concat!("self.harvest", ".commit();"),
-            concat!("if !self.harvest", ".is_changed() {"),
+            concat!("if !(self.harvest", ".is_changed() || self.shared.painted"),
         ] {
             assert!(code.contains(needle), "{os}: harvest wiring lost `{needle}`");
         }
-        // EVERY edit site routes through the gate (5 per twin: verify
-        // drain, live drain, model-sync, restartComponent, inject_edit).
+        // EVERY edit site routes through the gate (6 per twin: verify
+        // drain, live drain, model-sync, restartComponent, inject_edit,
+        // teardown pickup).
         assert_eq!(
             code.matches(concat!("self.harvest", ".mark_edit();")).count(),
-            5,
-            "{os}: 5 edit sites must feed the gate"
+            6,
+            "{os}: 6 edit sites must feed the gate"
         );
         assert!(
             !code.contains(concat!("self.changed", " = true;")),
@@ -1375,5 +1883,137 @@ mod pull_budget_tests {
     #[test]
     fn v238_win32_twin_pull_budget_wiring() {
         twin_pull_wiring("win32");
+    }
+}
+
+#[cfg(test)]
+mod v456_embed_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn v456_scroll_extent_none_when_fits() {
+        assert_eq!(embed_scroll_extent((900.0, 480.0), (900.0, 480.0)), (0.0, 0.0));
+        assert_eq!(embed_scroll_extent((900.0, 480.0), (1200.0, 700.0)), (0.0, 0.0));
+        assert_eq!(embed_scroll_extent((900.4, 480.0), (900.0, 480.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v456_scroll_extent_reaches_every_pixel() {
+        let m = embed_scroll_extent((900.0, 480.0), (600.0, 300.0));
+        assert_eq!(m, (300.0, 180.0));
+        assert_eq!(600.0 + m.0, 900.0);
+        assert_eq!(embed_scroll_extent((900.0, 200.0), (600.0, 300.0)), (300.0, 0.0));
+        assert_eq!(embed_scroll_extent((f32::NAN, 1.0), (1.0, f32::INFINITY)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v456_scroll_offset_px_clamps_and_scales() {
+        let max = (300.0, 180.0);
+        assert_eq!(embed_scroll_offset_px((-5.0, 500.0), max, 1.0), (0, 180));
+        assert_eq!(embed_scroll_offset_px((150.0, 90.0), max, 1.5), (225, 135));
+        assert_eq!(embed_scroll_offset_px((f32::NAN, 10.0), max, 0.0), (0, 10));
+        assert_eq!(embed_scroll_offset_px((40.0, 40.0), (0.0, 0.0), 1.0), (0, 0));
+    }
+
+    #[test]
+    fn v456_embed_body_wires_scroll_through_one_helper() {
+        let ui = include_str!("../ui.rs");
+        let prod = &ui[..ui.find("\nmod tests").expect("mod tests anchor")];
+        let needle_a = concat!("crate::vstedit::embed_scroll", "_extent(");
+        let needle_b = concat!("crate::vstedit::set_container", "_scroll(");
+        assert_eq!(prod.matches(needle_a).count(), 2); // offered-slot + live-viewport re-derive
+        assert_eq!(prod.matches(needle_b).count(), 2);
+    }
+}
+
+// v710: VST3 content scale (IPlugViewContentScaleSupport) on Windows.
+#[cfg(test)]
+mod v710_dpi_scale_tests {
+    use super::{dpi_from_wparam, dpi_scale_factor};
+
+    /// Active (non-comment) production lines of the win32 twin, cut at
+    /// the first test module so this pin's own needles cannot satisfy it.
+    fn win32_code() -> String {
+        let path = format!("{}/src/vstedit/win32.rs", env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(&path).expect("read win32.rs");
+        // win32.rs's test module is `#[cfg(all(test, windows))]`.
+        let body = src.split("\n#[cfg(all(test").next().unwrap_or("");
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v710_dpi_maps_to_the_windows_scale_convention() {
+        assert_eq!(dpi_scale_factor(96), 1.0);
+        assert_eq!(dpi_scale_factor(120), 1.25);
+        assert_eq!(dpi_scale_factor(144), 1.5);
+        assert_eq!(dpi_scale_factor(192), 2.0);
+        assert_eq!(dpi_scale_factor(384), 4.0);
+    }
+
+    #[test]
+    fn v710_degenerate_dpi_never_yields_an_invalid_factor() {
+        // GetDpiForWindow returns 0 on failure -> neutral 1.0.
+        assert_eq!(dpi_scale_factor(0), 1.0);
+        // Absurd values clamp inside the range vst3-host accepts (> 0, finite).
+        assert_eq!(dpi_scale_factor(1), 0.5);
+        assert_eq!(dpi_scale_factor(u32::MAX), 8.0);
+        for d in [0u32, 1, 95, 96, 97, 4000, u32::MAX] {
+            let f = dpi_scale_factor(d);
+            assert!(f.is_finite() && f > 0.0, "dpi {d} -> {f}");
+        }
+    }
+
+    #[test]
+    fn v710_wm_dpichanged_wparam_low_word_is_the_new_dpi() {
+        // wParam = MAKELONG(dpiX, dpiY); only the X word is read.
+        assert_eq!(dpi_from_wparam((144usize << 16) | 144), 144);
+        assert_eq!(dpi_from_wparam((96usize << 16) | 192), 192);
+        assert_eq!(dpi_from_wparam(0), 0);
+    }
+
+    #[test]
+    fn v710_win32_vst3_attach_offers_the_scale_before_the_view_attaches() {
+        let code = win32_code();
+        let mk = code.find("unsafe fn make_editor3(").expect("make_editor3");
+        let body = &code[mk..];
+        let offer = body
+            .find(concat!("offer_content_scale(&mut ", "plugin, win"))
+            .expect("make_editor3 must offer the container DPI to the VST3 view");
+        let open = body
+            .find(concat!("plugin.open_", "editor("))
+            .expect("open_editor call");
+        assert!(offer < open, "scale is offered BEFORE the view attaches");
+        // The offer goes through the pure helper + the host-library setter.
+        assert_eq!(code.matches(concat!("super::dpi_scale_", "factor(dpi)")).count(), 1);
+        assert_eq!(code.matches(concat!("plugin.set_scale_", "factor(factor)")).count(), 1);
+        assert_eq!(code.matches(concat!("GetDpiFor", "Window(win)")).count(), 1);
+    }
+
+    #[test]
+    fn v710_win32_dpichanged_reoffers_the_scale_on_the_editor_pump() {
+        let code = win32_code();
+        // The window procedure only RECORDS (never calls into the plugin)...
+        let proc_at = code.find("WM_DPICHANGED => {").expect("WM_DPICHANGED arm");
+        let arm = &code[proc_at..proc_at + 600];
+        assert!(arm.contains(concat!("note_dpi(win, super::dpi_from_", "wparam(wparam.0))")));
+        assert!(!arm.contains("offer_content_scale"), "never call the plugin from the wndproc");
+        // ...and the VST3 Live pump consumes it exactly once.
+        assert_eq!(code.matches(concat!("take_dpi_", "change(self.win)")).count(), 1);
+        assert_eq!(code.matches(concat!("offer_content_scale_", "dpi(plugin, dpi, self.dbg")).count(), 1);
+    }
+
+    #[test]
+    fn v710_vst2_and_x11_paths_are_untouched() {
+        let x = std::fs::read_to_string(format!(
+            "{}/src/vstedit/x11.rs",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        assert!(!x.contains(concat!("set_scale_", "factor")));
+        // Exactly ONE offer site in the win32 twin: the VST3 editor.
+        assert_eq!(win32_code().matches(concat!("set_scale_", "factor(")).count(), 1);
     }
 }

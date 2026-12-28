@@ -320,7 +320,7 @@ plugin/script params in **normalized `0.0..=1.0`** — plus a per-synth/plugin
 `plugin.describe` read tool emitting, per param: index, name, min/max,
 `x-slooper-unit` (the `SLOOPER_UNIT_*` code), enum labels (where
 `ParamMetaV1` declares steps/labels), and a **human string** produced by the
-same `fmt_param` formatter the GUI uses (v70) — one formatter, no drift;
+same `fx::fmt_param_value` formatter the GUI uses (v70) — one formatter, no drift;
 the agent can display or convert and the setter accepts both normalized
 floats (canonical) and, where meta has units, human numbers with the
 explicit unit in the arg name (`volume_db: -6.0`)? → **No.** Decision:
@@ -446,7 +446,7 @@ header — titles/assignees are the board's):
   `sampler.layers.add/remove` **decomposed** (§5) with seam-currency MIDI
   ints, drum-kit pads same spirit; MIDI note get/set rebuilds patterns and
   goes via `set_midi_assets` (`MidiAction::ALL` append-only respected);
-  `ParamMetaV1` → schema mapping per §6 (`fmt_param` human strings).
+  `ParamMetaV1` → schema mapping per §6 (`fmt_param_value` human strings).
 - **MCP-06** (t_af0fa70f, **product-services**) — docs/MCP.md derived from
   the live registry + README/USAGE/wiki + verified client configs once the
   surface is live; CHANGELOG coordinated with the REL chain (REL-3 is

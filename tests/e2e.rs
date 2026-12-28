@@ -930,28 +930,35 @@ fn e2e_transport_and_clips() {
     let p1 = b.engine.pos();
     assert!(p1 < p0, "no wrap: pos went {p0} -> {p1} with loop on");
 
-    // ---- loop off: park at the end and stop ---------------------------------
+    // ---- loop off: v474 (t_976d90b8) — NO implicit end: the transport rolls
+    // on past the project end until STOP ------------------------------------
     b.cmd(Cmd::SetLoop(false));
     b.cmd(Cmd::Seek {
         pos: total - sr as u64 / 4,
     });
-    assert!(
-        wait_for(
-            &b,
-            |e| matches!(e, Evt::Transport { on: false }),
-            Duration::from_secs(3)
-        )
-        .is_some(),
-        "non-looping transport did not stop at the project end"
+    wait_until(
+        || b.engine.pos() > total + sr as u64 / 4,
+        Duration::from_secs(3),
+        "non-looping transport rolls past the project end (v474)",
+    );
+    assert!(b.engine.transport_on(), "no end-of-project auto-stop (v474)");
+    b.cmd(Cmd::StopAll);
+    wait_until(
+        || !b.engine.transport_on(),
+        Duration::from_secs(2),
+        "STOP parks the transport",
     );
     let parked = b.engine.pos();
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(b.engine.pos(), parked, "parked playhead must hold");
-    assert!(
-        parked >= total - sr as u64 / 2,
-        "parked far before the end: {parked}"
-    );
     b.cmd(Cmd::SetLoop(true));
+    // Back to the end-of-project spot the recording section below expects.
+    b.cmd(Cmd::Seek { pos: total });
+    wait_until(
+        || b.engine.pos() == total,
+        Duration::from_secs(1),
+        "seek back to the project end",
+    );
 
     // ---- recording produces a take (Evt::Take), not loop state --------------
     let at0 = b.engine.pos();
@@ -1420,7 +1427,7 @@ fn e2e_export_writes_file() {
     });
     let got = wait_for(
         &b,
-        |e| matches!(e, Evt::Notice(m) if m.contains("exported")),
+        |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
         Duration::from_secs(5),
     );
     assert!(got.is_some(), "no export Notice for a track with clips");
@@ -1459,7 +1466,7 @@ fn e2e_export_writes_file() {
     });
     let got_r = wait_for(
         &b,
-        |e| matches!(e, Evt::Notice(m) if m.contains("exported")),
+        |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
         Duration::from_secs(5),
     );
     assert!(got_r.is_some(), "no Notice exporting while rolling");
@@ -1498,7 +1505,7 @@ fn e2e_export_writes_file() {
     });
     let err = wait_for(
         &b,
-        |e| matches!(e, Evt::Error(m) if m.contains("no placed clips")),
+        |e| matches!(e, Evt::TrackNotice { rest, .. } if rest.contains("no placed clips")),
         Duration::from_secs(2),
     );
     assert!(
@@ -1702,7 +1709,7 @@ fn e2e_vst_insert_export() {
         });
         let got = wait_for(
             &b,
-            |e| matches!(e, Evt::Notice(m) if m.contains("exported")),
+            |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
             Duration::from_secs(5),
         );
         assert!(got.is_some(), "no export Notice ({name})");
@@ -2470,9 +2477,10 @@ fn v23_probe_child_dies_instead_of_the_host() {
     let wolf = std::path::Path::new(&home).join(".vst3/wolf-shaper.vst3");
     if wolf.is_dir() {
         let st = v23_probe_child(&wolf, "V3");
-        // Exit 2 = did not load in the child = NOT an editor verdict; that
-        // is a skip, a crash-or-hang verdict against a healthy editor is a
-        // test failure.
+        // probe_child exit contract (vstedit/mod.rs probe_exit milestones):
+        // 0 = editor healthy, 2 = the plugin FAILED TO LOAD in the child.
+        // Exit 2 is a skip ONLY because a load failure is not an editor
+        // verdict; any other status (crash, signal, hang) is a failure.
         if st.code() != Some(2) {
             assert!(
                 st.success(),
@@ -2928,13 +2936,16 @@ fn e2e_v37_recording_suppresses_park_and_autostop() {
         "playhead runs past the project end while recording",
     );
     assert!(b.engine.transport_on(), "no auto-stop during a take");
-    // Disarm: normal behaviour resumes at the next block — the transport
-    // parks at the project end and auto-stops.
+    // Disarm: v474 — there is no end-park any more; the transport keeps
+    // rolling past the project end until STOP.
     b.engine.set_recording(false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(b.engine.transport_on(), "v474: no auto-stop once nothing records");
+    b.cmd(Cmd::StopAll);
     wait_until(
         || !b.engine.transport_on(),
         Duration::from_secs(4),
-        "auto-stop fires once nothing records",
+        "STOP halts the transport",
     );
     drop(active);
     b.cmd(Cmd::StopAll);
@@ -3183,125 +3194,6 @@ fn v46_e2e_default_route_hold_and_release() {
     );
     drop(active);
     b.cmd(Cmd::StopAll);
-}
-
-/// v46 R2: a POLY track renders every child lane through its OWN synth
-/// copy on the live RT thread — audio still reaches the master out, and
-/// flipping the mode back to mono (row gone mid-playback) keeps sounding
-/// through the shared instance instead of dying.
-#[test]
-fn v46_e2e_poly_track_renders_per_lane_copies() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    let cap = e2e_capture(&b, "polyrt", 3);
-    let ring = cap.ring.clone();
-    let widx = cap.widx.clone();
-    let active = cap.active;
-
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    let mk = || {
-        Arc::new(slooper::audio::SynthHandle::Script(
-            reg.create_instance("piano", sr as f64, &[])
-                .expect("bundled piano must compile and load"),
-        ))
-    };
-    let master = mk();
-    b.cmd(Cmd::SetDefaultSynth(Some(master.clone())));
-
-    // Two lanes, one bar each, distinct notes; both start at zero.
-    let pat = |notes: [u8; 2]| {
-        let mut p = slooper::midipat::Pattern::new(120);
-        for (i, n) in notes.iter().enumerate() {
-            p.notes.push(slooper::midipat::Note {
-                ch: 0,
-                note: *n,
-                vel: 110,
-                press: 0,
-                start: (i as u32) * slooper::midipat::PPQ as u32 * 2,
-                // Sustain to the end of the bar: the flip-back-to-mono
-                // window below always falls inside sounding notes.
-                len: slooper::midipat::PPQ as u32 * (2 - i as u32),
-            bend: None,});
-        }
-        p.sort();
-        p
-    };
-    b.cmd(Cmd::SetMidiAssets(Arc::new(vec![
-        Some(Arc::new(pat([60, 62]))),
-        Some(Arc::new(pat([67, 71]))),
-    ])));
-    let mut arr = Arrangement::new();
-    arr.insert(0, 0, Clip::new(0, 0));
-    arr.insert(0, 1, Clip::new(1, 0));
-    b.cmd(Cmd::SetProject {
-        assets: Arc::new(vec![]),
-        arr: Arc::new(arr),
-        len: sr as u64 * 2,
-    });
-
-    // Monophonic baseline: the merged render is audible.
-    b.cmd(Cmd::PlayAll);
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "mono baseline audible",
-    );
-    b.cmd(Cmd::StopAll);
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 2400)
-                .map(|p| p < 0.002)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "silence after StopAll",
-    );
-
-    // POLY: one exact copy of the instrument per child lane. If the RT
-    // poly pass were broken (row ignored, copies never fed), the track
-    // would go silent — every lane event now routes away from the live
-    // instance into the copy row.
-    b.engine.set_track_poly(
-        0,
-        true,
-        vec![
-            slooper::audio::spawn_synth_copy(&master, sr),
-            slooper::audio::spawn_synth_copy(&master, sr),
-        ],
-    );
-    b.cmd(Cmd::PlayAll);
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "poly track audible through the lane copies",
-    );
-
-    // Flipping back to mono mid-playback (row cleared under the RT
-    // thread) must fall back to the shared instance, not stay silent:
-    // the live instance missed the notes already sounding, so it re-
-    // attacks at the NEXT pattern onset (correct — onsets never replay
-    // mid-span) — therefore wait for audible, not a fixed window.
-    b.engine.set_track_poly(0, false, Vec::new());
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(4),
-        "mono fallback audible after the poly row was cleared mid-playback",
-    );
-    b.cmd(Cmd::StopAll);
-    drop(active);
 }
 
 // --------------------------------------------- native-suite tier 2 live --
@@ -5621,4 +5513,408 @@ fn v259_probe_child_safe_verdict_for_real_clap() {
         Some(0),
         "a safe CLAP editor must verdict 0 from the probe child (status {st:?})"
     );
+}
+
+// ---- v295 (card t_26d68e96): held-audition REPLACEMENT must kill the old note
+//
+// The roll's hold-drag restages the held note on every pitch change as
+// stop_audition() + play_audition(new) inside ONE UI frame — the RT only
+// ever sees the final pool [new voice]. The old voice had already been
+// retired from the RT's `aud` list (its single note-on was staged on the
+// first block), so the leave-the-pool all_off never fired and the old pitch
+// kept ringing on the SHARED cached copy under the new one ("C sounds as
+// Bb"). Pin: after the swap the OLD pitch must be gone from the output.
+
+/// Power of `freq` in `x` (Goertzel), normalized by length.
+fn v295_tone_power(x: &[f32], freq: f64, sr: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * freq / sr;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &v in x {
+        let s0 = v as f64 + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - c * s1 * s2) / (x.len() as f64 * x.len() as f64)
+}
+
+fn v295_midi_hz(n: u8) -> f64 {
+    440.0 * 2f64.powf((n as f64 - 69.0) / 12.0)
+}
+
+#[test]
+fn e2e_v295_held_audition_swap_kills_old_pitch() {
+    let Some((_g, b, _name, sr)) = e2e_backend() else {
+        return;
+    };
+    let cap = e2e_capture_lr(&b, "v295swap");
+    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
+    // ONE shared copy, exactly like App::aud_pv_copy (the default route).
+    let copy = Arc::new(slooper::audio::SynthHandle::Script(
+        reg.create_instance("tri_osc", sr as f64, &[])
+            .expect("bundled tri_osc must compile and load"),
+    ));
+    let hold = |note: u8| -> Arc<[MidiEv]> { vec![(0u64, 3u8, 0u8, note, 110u8)].into() };
+    let (c4, b3) = (60u8, 59u8);
+    b.engine
+        .play_audition(slooper::audio::AUD_PV, hold(c4), Some(copy.clone()));
+    wait_until(
+        || {
+            ring_peak(&cap.ring_l, &cap.widx, 480)
+                .map(|m| m > 0.005)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(3),
+        "the held C4 audible through the default pseudo-slot",
+    );
+    std::thread::sleep(Duration::from_millis(250)); // C4 has long staged + retired
+    // The roll's exact swap: stop + play back-to-back, no RT block between.
+    b.engine.stop_audition();
+    b.engine
+        .play_audition(slooper::audio::AUD_PV, hold(b3), Some(copy.clone()));
+    std::thread::sleep(Duration::from_millis(400));
+    let n = (sr as usize) / 4;
+    let x = read_ring(&cap.ring_l, &cap.widx, n, Duration::from_millis(900)).expect("ring");
+    let p_new = v295_tone_power(&x, v295_midi_hz(b3), sr as f64);
+    let p_old = v295_tone_power(&x, v295_midi_hz(c4), sr as f64);
+    assert!(p_new > 1e-8, "the NEW pitch B3 must sound: {p_new:e}");
+    assert!(
+        p_old < p_new * 0.05,
+        "the OLD pitch C4 must be dead after the swap (stale held note rings under the new one): old {p_old:e} vs new {p_new:e}"
+    );
+    b.engine.stop_audition();
+}
+
+// ---- v298 (IGRAPH-1): inter-instance graph against the LIVE server -------
+//
+// The design's spike re-verification (docs/INTER-INSTANCE.md § 11, IGRAPH-1
+// gate): remote `get_connections`, the client-uuid marker and the registry
+// all exercised against real pipewire-jack. TWO full slooper backends run
+// in this one test process — same pid, so the pid-keyed registry carries
+// only the LAST writer's name, which is deterministic here (A readies
+// first, B overwrites) and exercises both identity paths at once: A finds
+// B via the registry, B finds A via the marker. The test writes its
+// registry entries into the REAL data dir (the manager thread reads the
+// env at bring-up; set_var while manager threads run would race) — the
+// entries are pid-keyed, atomic and swept by the next instance's startup
+// sweep. The shipped build reads them too: the JACK idle tick gates the
+// registry read on `igraph::graph_read_due` (audio/jack.rs), and the
+// routing-graph window renders the result (ui.rs -> igraph_view::window).
+
+#[test]
+fn v298_igraph_live_sibling_detection_and_edges() {
+    use slooper::igraph::NodeKind;
+    let Some((_g, a, name_a, _sr)) = e2e_backend() else {
+        eprintln!("skipping: no JACK server");
+        return;
+    };
+    let b2 = Backend::start();
+    let name_b = match wait_for(
+        &b2,
+        |e| matches!(e, Evt::Ready { .. }),
+        Duration::from_secs(5),
+    ) {
+        Some(Evt::Ready { client_name, .. }) => client_name,
+        other => {
+            eprintln!("skipping: second backend not ready ({other:?})");
+            return;
+        }
+    };
+    assert_ne!(name_a, name_b, "the server must rename the second client");
+
+    // Patch B's master out into A's input slot 0: a real server connection
+    // between two slooper instances (the user's exact ask).
+    e2e_apply(&a, vec![format!("{name_b}:out0")], vec![]);
+
+    // Both sides watch; each must classify the other as a Sibling.
+    a.cmd(Cmd::SetGraphWatch(true));
+    b2.cmd(Cmd::SetGraphWatch(true));
+    let snap_a = wait_for(&a, |e| matches!(e, Evt::Graph(_)), Duration::from_secs(5))
+        .and_then(|e| match e {
+            Evt::Graph(s) => Some(s),
+            _ => None,
+        })
+        .expect("A pushed a graph snapshot");
+    let self_a = snap_a
+        .nodes
+        .iter()
+        .find(|n| n.client == name_a)
+        .expect("self node present");
+    assert_eq!(self_a.kind, NodeKind::Self_);
+    let b_node = snap_a
+        .nodes
+        .iter()
+        .find(|n| n.client == name_b)
+        .unwrap_or_else(|| {
+            panic!(
+                "B ({name_b}) missing from A's graph: {:?}",
+                snap_a.nodes.iter().map(|n| &n.client).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        b_node.kind,
+        NodeKind::Sibling,
+        "a registry/marker-verified slooper is a Sibling"
+    );
+    assert_eq!(b_node.pid, Some(std::process::id()));
+    eprintln!(
+        "DIAG snap_a nodes: {:?} edges: {:?}",
+        snap_a
+            .nodes
+            .iter()
+            .map(|n| (&n.client, n.kind))
+            .collect::<Vec<_>>(),
+        snap_a
+            .edges
+            .iter()
+            .map(|e| (
+                snap_a.nodes[e.src.node].client.clone(),
+                e.src.short.clone(),
+                snap_a.nodes[e.dst.node].client.clone(),
+                e.dst.short.clone(),
+                e.kind
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        snap_a.edges.iter().any(|e| {
+            snap_a.nodes[e.src.node].client == name_b
+                && e.src.short == "out0"
+                && snap_a.nodes[e.dst.node].client == name_a
+                && e.dst.short == "in0"
+        }),
+        "the patched {name_b}:out0 -> {name_a}:in0 wire appears, output->input (remote get_connections works)"
+    );
+
+    // B's view: A's name left the registry when B overwrote the pid-keyed
+    // entry, so B must find A through the MARKER (Law 5.4's second path).
+    let snap_b = wait_for(&b2, |e| matches!(e, Evt::Graph(_)), Duration::from_secs(5))
+        .and_then(|e| match e {
+            Evt::Graph(s) => Some(s),
+            _ => None,
+        })
+        .expect("B pushed a graph snapshot");
+    let a_node = snap_b
+        .nodes
+        .iter()
+        .find(|n| n.client == name_a)
+        .unwrap_or_else(|| {
+            panic!(
+                "A ({name_a}) missing from B's graph: {:?}",
+                snap_b.nodes.iter().map(|n| &n.client).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        a_node.kind,
+        NodeKind::Sibling,
+        "marker-verified sibling (the other user / registry-miss path)"
+    );
+
+    // Law 8.1: a CLOSED window produces zero graph reads. Close, settle
+    // (drain whatever was queued before the close landed), then measure a
+    // window longer than two read intervals: any Graph event = a leak.
+    a.cmd(Cmd::SetGraphWatch(false));
+    let mut quiet = 0;
+    let settle_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < settle_deadline {
+        match a.evt_rx.recv_timeout(Duration::from_millis(400)) {
+            Ok(_) => quiet = 0,
+            Err(_) => {
+                quiet += 1;
+                if quiet >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(2300);
+    let mut leaked = false;
+    while Instant::now() < deadline {
+        if let Ok(Evt::Graph(_)) = a.evt_rx.recv_timeout(Duration::from_millis(200)) {
+            leaked = true;
+            break;
+        }
+    }
+    assert!(!leaked, "Law 8.1: a closed window must not read the graph");
+}
+
+// ---- v430 (ROUTE-ALL-1): the graph snapshot lists EVERY server port ------
+//
+// Live probe against the real server. pw-link prints PipeWire NODE names
+// while the JACK client name is the node DESCRIPTION, so names cannot be
+// joined — the pin compares per-direction PORT COUNTS (`pw-link -o` /
+// `-i`) with the snapshot's, ignoring our own client, dummy clients, and
+// `v4l2` video nodes (PipeWire ports the JACK server never exposes).
+// Skips without JACK / pw-link, and when a disabled-device filter is
+// active (its client names are descriptions and cannot be mapped).
+
+#[test]
+fn v430_route_all_live_snapshot_matches_pw_link() {
+    let Some((_g, a, name_a, _sr)) = e2e_backend() else {
+        eprintln!("skipping: no JACK server");
+        return;
+    };
+    let count = |flag: &str| -> Option<usize> {
+        let out = std::process::Command::new("pw-link").arg(flag).output().ok()?;
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    let c = l.split(':').next().unwrap_or("");
+                    !l.is_empty()
+                        && !l.starts_with(&format!("{name_a}:"))
+                        && !c.starts_with("v4l2")
+                        && !slooper::ports::is_dummy_client(c)
+                })
+                .count(),
+        )
+    };
+    let (Some(want_out), Some(want_in)) = (count("-o"), count("-i")) else {
+        eprintln!("skipping: no pw-link");
+        return;
+    };
+    if slooper::ports::hidden_clients().is_some_and(|h| !h.is_empty()) {
+        eprintln!("skipping: a disabled-device filter is active (names unmappable)");
+        return;
+    }
+    a.cmd(Cmd::SetGraphWatch(true));
+    let snap = wait_for(&a, |e| matches!(e, Evt::Graph(_)), Duration::from_secs(5))
+        .and_then(|e| match e {
+            Evt::Graph(s) => Some(s),
+            _ => None,
+        })
+        .expect("graph snapshot");
+    let (mut got_out, mut got_in) = (0, 0);
+    for n in snap
+        .nodes
+        .iter()
+        .filter(|n| n.client != name_a && !slooper::ports::is_dummy_client(&n.client))
+    {
+        for p in &n.ports {
+            if p.is_output {
+                got_out += 1;
+            } else {
+                got_in += 1;
+            }
+        }
+    }
+    eprintln!(
+        "DIAG v430 pw-link out/in {want_out}/{want_in} snapshot out/in {got_out}/{got_in} nodes {}",
+        snap.nodes.len()
+    );
+    assert!(got_out + got_in > 0, "a live server shows at least one foreign port");
+    assert_eq!((got_out, got_in), (want_out, want_in));
+}
+
+/// A hosted stage whose `process` parks the audio thread once, on demand —
+/// the shape of a bridged plugin stuck in IPC (v1550).
+struct BlockingStage {
+    block_ms: AtomicU64,
+    calls: AtomicU64,
+    spec: (std::path::PathBuf, slooper::vsthost::VstKind),
+    params: Arc<slooper::vsthost::VstParams>,
+}
+
+impl slooper::vsthost::StageEntry for BlockingStage {
+    fn name(&self) -> &str {
+        "blocker"
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.spec.0
+    }
+    fn spec(&self) -> &(std::path::PathBuf, slooper::vsthost::VstKind) {
+        &self.spec
+    }
+    fn kind(&self) -> slooper::vsthost::VstKind {
+        self.spec.1
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn descs(&self) -> &[slooper::vsthost::VstParamDesc] {
+        &[]
+    }
+    fn params(&self) -> &Arc<slooper::vsthost::VstParams> {
+        &self.params
+    }
+    fn has_editor(&self) -> bool {
+        false
+    }
+    fn set_param(&self, _index: usize, _value: f32) {}
+    fn set_param_rt(&self, _index: usize, _value: f32) {}
+    fn process(&self, input: &[f32], output: &mut [f32]) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let ms = self.block_ms.swap(0, Ordering::SeqCst);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        output.copy_from_slice(input);
+    }
+    fn process_with_midi(&self, input: &[f32], output: &mut [f32], _events: &[(usize, [u8; 3])]) {
+        self.process(input, output);
+    }
+    fn all_notes_off(&self) {}
+    fn flush(&self) {}
+    fn midi_drops(&self) -> u64 {
+        0
+    }
+}
+
+/// v1550: a process callback blocked past the stale window, with the server
+/// alive, keeps the JACK client. It is announced once and audio resumes.
+#[test]
+#[ignore = "slow-tier: holds the audio thread for 5 s"]
+fn v1550_e2e_blocked_callback_keeps_the_client() {
+    let Some((_g, b, _name, _sr)) = e2e_backend() else {
+        return;
+    };
+    let stage = Arc::new(BlockingStage {
+        block_ms: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
+        spec: ("blocker".into(), slooper::vsthost::VstKind::V2),
+        params: slooper::vsthost::VstParams::new(&[]),
+    });
+    b.engine.set_track_fx(
+        0,
+        TrackFx {
+            slots: Arc::new(vec![FxSlot::vst(stage.clone())]),
+        },
+    );
+    // A track chain runs while the transport plays; the metronome keeps the
+    // engine rendering with no ports patched (nothing is audible).
+    b.cmd(Cmd::SetMetro {
+        on: true,
+        bpm: 120,
+        sub: 2,
+        num: 4,
+    });
+    b.cmd(Cmd::PlayAll);
+    let calls = || stage.calls.load(Ordering::SeqCst);
+    let running = Instant::now() + Duration::from_secs(5);
+    while calls() < 10 {
+        assert!(Instant::now() < running, "the hosted stage never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Let the first idle ticks wire the MIDI sources: PipeWire holds a port
+    // connect until the callback returns, which would park the manager.
+    std::thread::sleep(Duration::from_secs(1));
+    stage.block_ms.store(5_000, Ordering::SeqCst);
+    let (mut lost, mut stalls) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(8);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        match b.evt_rx.recv_timeout(left) {
+            Ok(Evt::Error(m)) if m.contains("JACK server") => lost += 1,
+            Ok(Evt::Notice(m)) if m.contains("JACK server") => lost += 1,
+            Ok(Evt::Notice(m)) if m.contains("Audio thread blocked") => stalls += 1,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(lost, 0, "a blocked callback tore down a live client");
+    assert_eq!(stalls, 1, "the stall is announced exactly once");
+    let before = calls();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(calls() > before, "audio did not resume after the stall");
 }

@@ -47,8 +47,10 @@ mkdir -p "$ROOT/DEBIAN"
 # under /usr/share/doc/<pkg>/.
 cp -a "$PKG/usr" "$ROOT/usr"
 mkdir -p "$ROOT/usr/share/doc/slooper"
+# v336 (t_76bb6854): the bundled 24-EDO font subset (Bravura, OFL-1.1) —
+# its full license text rides under the doc dir like the others.
 cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" \
-  "$ROOT/usr/share/doc/slooper/"
+  "$PKG/LICENSE-OFL-EdoAccidentals.txt" "$ROOT/usr/share/doc/slooper/"
 
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: slooper
@@ -83,6 +85,10 @@ dpkg-deb --root-owner-group -Zzstd -b "$ROOT" "$OUT" >/dev/null
 # and never silently rewrites the version we computed
 test "$(dpkg-deb -f "$OUT" Version)" = "$DEBVER"
 test "$(dpkg-deb -f "$OUT" Package)" = "slooper"
+listing="$(dpkg-deb -c "$OUT")"
+for s in 16 24 32 48 64 128 256; do
+  grep -q "usr/share/icons/hicolor/${s}x$s/apps/slooper.png$" <<<"$listing" || { echo "FATAL: deb payload missing the ${s}px icon" >&2; exit 4; }
+done
 # license-disclosure assert (t_2d1da517): read the built payload, not the
 # staging command's exit code — a deb without the GPL-2 docs is a
 # compliance defect, not a cosmetic miss.

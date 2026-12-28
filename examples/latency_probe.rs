@@ -71,10 +71,12 @@ type Delta = (u64, u64, f32);
 /// of these on two clients; via-slooper mode runs one with both sides live.
 ///
 /// State discipline: atomics + two brief mutexes (the emit-time FIFO is
-/// shared between the two clients' handlers in baseline mode — contention is
-/// impossible in practice, one pusher and one popper, but the probe still
-/// never blocks the RT thread: a lost sample is a skipped delta, not a
-/// stall). `prev_peak` is RT-thread-only state.
+/// shared between the two clients' handlers in baseline mode). JACK runs
+/// client process callbacks serialized per quantum, so the pusher (source
+/// client) and the popper (sink client) never run concurrently; should a
+/// lock ever be poisoned, the `if let Ok` guards SKIP that sample — a lost
+/// delta, never a stall (lock sites :129/:155/:157). `prev_peak` is
+/// RT-thread-only state.
 struct Probe {
     emit_raw: *mut j::jack_port_t,
     detect_raw: *mut j::jack_port_t,
@@ -517,7 +519,9 @@ fn main() {
         println!("requested={target}");
         println!("actual_buffer_size={now}");
         // The link may have been re-created; re-patch if nothing flows.
-        // (via-slooper: slooper holds its own connections; nothing to do.)
+        // (via-slooper: a quantum change ALSO drops slooper's cross-client
+        // wiring — the else-branch below re-issues Cmd::Apply to re-establish
+        // it; measured 2026-12-06: the route went dead after the change.)
         // Re-patching must happen AFTER re-activation (pipewire-jack
         // refuses connections from inactive clients — same law as startup).
         act_a = Some(ca.activate_async((), pa).expect("reactivate src"));

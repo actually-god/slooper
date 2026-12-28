@@ -15,7 +15,8 @@
 //! theme. The plugin canvas fill (`KIT_BG`) deliberately stays dark in
 //! both themes: script canvas colors are dark-authored RGBA floats handed
 //! to the host verbatim, so a light canvas would silently hide them
-//! (documented for script authors in effect_api).
+//! (contributor docs: AGENT-GUIDE + THEMING-DESIGN; the script-author
+//! docs do NOT say it yet — card t_054474bf).
 
 use egui::{
     Color32, FontId, Key, Painter, PointerButton, Rect, Response, Shape, Stroke, StrokeKind,
@@ -36,6 +37,83 @@ pub(crate) const EDGE: Color32 = Color32::from_gray(58);
 pub(crate) const SEP: Color32 = Color32::from_gray(64);
 /// v174 (TS-020): the dimmer inner rule (strip-row dividers under the band).
 pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
+/// v1450: fixed artwork line colour from the maintainer's Manim intro, not
+/// theme chrome. v1480: the background is the theme's `panel_fill`; the line
+/// stays as supplied (9.2:1 on built-in dark, 1.8:1 on built-in light).
+/// Frozen by design_audit::v1450_intro_palette_matches_the_supplied_art.
+pub(crate) const INTRO_LINE: Color32 = Color32::from_rgb(79, 209, 197); // #4FD1C5
+/// v565 (card t_380a6329, UI sweep roll-style): the ONE ruler bar-number
+/// style. The main grid ruler (`paint_grid*`) and the piano-roll ruler
+/// band both painted a numeral per bar, at different sizes and tones
+/// (roll 9 px gray150 vs main 10 px GRAY); both now read these two
+/// tokens. Value = the main ruler's long-standing look (egui GRAY =
+/// 160): 6.05:1 on the ruler bed (34,34,40) and 7.37:1 on the roll's
+/// ruler band (the canvas under `SB_TRACK`) - both clear the 3:1 floor.
+/// v599: 7.27:1 on the sample waveform bed; its light window resolves
+/// this same tone through `legible` (see the sample-editor style pin).
+pub(crate) const RULER_NUM: Color32 = Color32::GRAY;
+pub(crate) const RULER_NUM_PX: f32 = 10.0;
+/// v582 (card t_0346d1f4, UI sweep roll-align): the ONE caption-in-a-control-row
+/// helper. A `.weak().small()` label in a row of 13 px controls is centred on
+/// the row, which leaves its BASELINE 1.5 px above the controls' (123.0 vs
+/// 124.5 measured on the roll toolbar) - the label read as floating. This
+/// allocates the row's full interact height and paints the small galley so its
+/// baseline lands on the Body baseline. Same weak small look as before, only
+/// the vertical anchor changes. `truncate` = the footer-hint behaviour (clip to
+/// the room left in the row instead of widening it).
+pub(crate) fn caption(ui: &mut Ui, text: impl Into<String>, truncate: bool) -> Response {
+    caption_w(ui, text, truncate, 0.0)
+}
+/// v597 (card t_54e76c00, UI sweep automation-align): the ONE leading-caption
+/// column. A row group that opens with a caption ("target", "name", "node 1",
+/// "presets:", "save:", "search") lays the caption in a fixed-width cell so the
+/// first CONTROL of every such row starts at the same x (the captions' natural
+/// widths 22-32 px left the controls 12 px apart). Same baseline anchor as
+/// `caption`; only the allocated width is `max(galley, CAPTION_COL_W)`.
+pub(crate) fn caption_col(ui: &mut Ui, text: impl Into<String>) -> Response {
+    caption_w(ui, text, false, CAPTION_COL_W)
+}
+/// Outer arrangement space left between dock reservations. It includes
+/// panel margins and room for the scrolling toolbar, ruler and first lane.
+pub(crate) const ARRANGE_DOCK_RESERVE: egui::Vec2 = egui::vec2(176.0, 176.0);
+
+/// v597: width of the leading-caption column (widest manager caption "presets:"
+/// = 31.9 px at the small style; "node 123" = 39 px).
+pub(crate) const CAPTION_COL_W: f32 = 40.0;
+/// v1030 (card t_6ccb67dc, UI sweep sampleedit-align): leading caption in a
+/// CALLER-SIZED cell (`caption_col` is fixed at CAPTION_COL_W). The Edit
+/// sample window's six labelled rows (pitch / bend start / fade in / fade out
+/// / attack skip / save as) lay their caption in one `SE_CAPTION_COL_W` cell so
+/// every first control shares ONE x (natural widths 20-42 px left them 22 px
+/// apart). Same baseline anchor as `caption`.
+pub(crate) fn caption_cell(ui: &mut Ui, text: impl Into<String>, w: f32) -> Response {
+    caption_w(ui, text, false, w)
+}
+/// v1030: width of the Edit-sample leading-caption cell (widest caption
+/// "attack skip" = 42.5 px at the small style; 1.5 px of slack).
+pub(crate) const SE_CAPTION_COL_W: f32 = 44.0;
+/// Preferred width of the shared sample export name field.
+pub(crate) const SE_EXPORT_NAME_W: f32 = 140.0;
+fn caption_w(ui: &mut Ui, text: impl Into<String>, truncate: bool, min_w: f32) -> Response {
+    let base = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |gl| gl.pos.y));
+    let row_h = ui.spacing().interact_size.y;
+    let wrap = if truncate { egui::TextWrapMode::Truncate } else { egui::TextWrapMode::Extend };
+    let avail = ui.available_width();
+    let galley = egui::WidgetText::from(egui::RichText::new(text.into()).weak().small())
+        .into_galley(ui, Some(wrap), avail, TextStyle::Small);
+    let body = ui
+        .painter()
+        .layout_no_wrap("x".to_owned(), TextStyle::Body.resolve(ui.style()), Color32::WHITE);
+    let size = egui::vec2(galley.size().x.max(min_w), row_h.max(galley.size().y));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let y_base = rect.center().y - body.size().y * 0.5 + base(&body);
+    ui.painter().galley(
+        egui::pos2(rect.min.x, y_base - base(&galley)),
+        galley,
+        ui.visuals().weak_text_color(),
+    );
+    resp
+}
 /// v254 (card t_2408681d): the ONE manual-scrollbar chrome family — track
 /// bed + thumb. Frozen at the piano roll's manual-bar values (the only
 /// other hand-painted bars in the app), so a hand-painted bar looks the
@@ -46,11 +124,191 @@ pub(crate) const SB_THUMB: Color32 = Color32::from_gray(120);
 /// v254: hover/press highlight for the manual scrollbar thumb (the
 /// every-hover-has-feedback law; the piano-roll bars predate it).
 pub(crate) const SB_THUMB_HI: Color32 = Color32::from_gray(155);
-/// v265 (card t_0dc36e26): the floating canvas-strip bed — the curve-TYPE
-/// strips (automation manager + piano roll, one law) sit OVER the graph,
-/// so their band dims whatever paints under it. Both strips must use
-/// this token; never hand-paint a strip scrim again.
-pub(crate) const SB_STRIP_BED: Color32 = Color32::from_black_alpha(180);
+/// v1236: the main arranger's near-pointer floating scrollbar family.
+pub(crate) const SCROLLBAR_W: f32 = 10.0;
+pub(crate) const SCROLLBAR_IDLE_W: f32 = 2.0;
+
+pub(crate) fn scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: SCROLLBAR_W,
+        floating_width: SCROLLBAR_IDLE_W,
+        // Keep the whole revealed/interactive band off the contents.
+        // egui reserves this gutter only on overflowing axes, not on hover.
+        floating_allocated_width: SCROLLBAR_W,
+        ..egui::style::ScrollStyle::floating()
+    }
+}
+
+/// v1236 (2026-12-22 UX intake, item 6): replaces the v89/v505 solid
+/// chrome. Keep egui's native wheel, thumb drag and overflow detection.
+pub(crate) fn floating_scroll<R>(
+    ui: &mut Ui,
+    shape: impl FnOnce(egui::ScrollArea) -> egui::ScrollArea,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let old = ui.spacing().scroll;
+    ui.spacing_mut().scroll = scroll_style();
+    let out = shape(egui::ScrollArea::both()).show(ui, body);
+    ui.spacing_mut().scroll = old;
+    out
+}
+
+/// v1490 (card t_d8d68e31): every pop-up menu and submenu body goes through
+/// this adapter, so one that is taller than the window scrolls instead of
+/// running off screen. Short menus keep their size (no bar, no gutter).
+pub(crate) fn scrolled<R>(body: impl FnOnce(&mut Ui) -> R) -> impl FnOnce(&mut Ui) -> R {
+    move |ui: &mut Ui| {
+        let frame = egui::Frame::menu(ui.style()).total_margin().sum().y;
+        // A popup only offers last frame's size (400 px on the first one):
+        // re-open the whole window height before the ScrollArea measures.
+        ui.set_max_height(ui.ctx().content_rect().height() - frame);
+        let out = floating_scroll(ui, |a| a.hscroll(false), body);
+        let view = out.inner_rect;
+        let on_bar = out.content_size.y > view.height()
+            && ui.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        view.y_range().contains(p.y)
+                            && (view.right()..=view.right() + SCROLLBAR_W).contains(&p.x)
+                    })
+            });
+        if on_bar {
+            keep_menu_open(ui);
+        }
+        out.inner
+    }
+}
+
+/// egui's close-on-click menus treat a scrollbar click like a row pick. A
+/// menu with an open submenu ignores clicks, so post a stand-in for one pass.
+fn keep_menu_open(ui: &Ui) {
+    use egui::containers::menu::MenuState;
+    let ctx = ui.ctx();
+    let menu = MenuState::from_ui(ui, |_, stack| stack.id);
+    if MenuState::is_deepest_open_sub_menu(ctx, menu) {
+        let stand_in = menu.with("scrollbar_click");
+        MenuState::mark_shown(ctx, stand_in);
+        MenuState::from_id(ctx, menu, |state| state.open_item = Some(stand_in));
+    }
+}
+
+/// Paint-only twin of the arranger's egui floating style for drawn canvases.
+/// `thumb` supplies only the along-axis extent; the caller owns scroll math.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_floating_scrollbar(
+    ui: &Ui,
+    id: egui::Id,
+    painter: &Painter,
+    hit: Rect,
+    axis: usize,
+    thumb: std::ops::Range<f32>,
+    bar_hover: bool,
+    area_hover: bool,
+) {
+    let style = scroll_style();
+    let width_t = ui.ctx().animate_bool_responsive(id.with("bar_hover"), bar_hover);
+    let area_t = ui.ctx().animate_bool_responsive(id.with("area_hover"), area_hover);
+    let (track_a, thumb_a) = if bar_hover {
+        (style.interact_background_opacity, style.interact_handle_opacity)
+    } else if area_hover {
+        (style.active_background_opacity, style.active_handle_opacity * area_t)
+    } else {
+        return;
+    };
+    let cross = 1 - axis;
+    let width = egui::lerp(style.floating_width..=style.bar_width, width_t).min(hit.size()[cross]);
+    let mut band = hit;
+    band.min[cross] = band.max[cross] - width;
+    let pal = active_palette();
+    painter.rect_filled(band, 0.0, pal.sb_track.gamma_multiply(track_a));
+    let inset = 1.5 * (width / style.bar_width);
+    let mut handle = band;
+    handle.min[cross] += inset;
+    handle.max[cross] -= inset;
+    handle.min[axis] = thumb.start.clamp(hit.min[axis], hit.max[axis]);
+    handle.max[axis] = thumb.end.clamp(hit.min[axis], hit.max[axis]);
+    let color = if bar_hover { pal.sb_thumb_hi } else { pal.sb_thumb };
+    painter.rect_filled(handle, 3.0, color.gamma_multiply(thumb_a));
+}
+
+/// v513 (card t_44e4f08a, UI sweep main-style): the main GUI's shared
+/// control-style tokens. Reference = the top bar's METRO toggle (the
+/// bar's lit-while-on button): its sibling toggles (LOOP REC, COUNT-IN)
+/// re-spelled its 58x20 / strong+small recipe as
+/// four literals, and the count-in bars picker carried a 22 / 24 px twin
+/// pair. Frozen at the historical values (zero visual drift): one text
+/// constructor + one height + the narrow/wide/pick widths.
+pub(crate) const TB_BTN_H: f32 = 20.0;
+pub(crate) const TB_TOGGLE_W: f32 = 58.0;
+/// The wide toggle width. No control uses it since v1720; the value stays
+/// frozen (`v513_style_tokens_frozen`).
+#[allow(dead_code)]
+pub(crate) const TB_TOGGLE_WIDE_W: f32 = 84.0;
+/// The 1 / 2 / 4 bars pick buttons (inline picker AND the More... twin).
+pub(crate) const TB_PICK_W: f32 = 24.0;
+/// The ONE top-bar toggle label: 9 px (`TextStyle::Small`) bold caps.
+pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong().small()
+}
+/// Play/Stop emphasis for the main transport and the sample audition.
+/// The button itself keeps the current theme's normal padding, corners and states.
+pub(crate) fn transport_label(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
+}
+/// v513: the clip-properties strip's slider cell (gain / fade in / fade
+/// out). gain was 135 px and the fades 130 px - three twins of one slider
+/// kind, five pixels apart; all three read this size now.
+pub(crate) const CLIP_SLIDER_W: f32 = 130.0;
+pub(crate) const CLIP_SLIDER_H: f32 = 18.0;
+/// The main clip gain/fade slider's theme chrome, also used by native
+/// instrument sliders. Width, range, label and gestures belong to the caller.
+pub(crate) fn filled_slider<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> egui::Slider<'_> {
+    egui::Slider::new(value, range).trailing_fill(true)
+}
+/// The drum transport reserves enough room for both play and stop labels.
+pub(crate) const DRUM_TRANSPORT_W: f32 = 56.0;
+/// Compact track-kit velocity cell; not a full-width parameter row.
+pub(crate) const KIT_VELOCITY_W: f32 = 52.0;
+/// v1066 (card t_82fc8c0e, UI sweep native-fx-align): the FX param-row slider's
+/// value box width. egui sizes the box to its text (25..45 px), so each row's
+/// caption started where ITS box ended (convolver: 179.0 vs 183.7 px). One
+/// floor wider than the longest default readout (`14000` = 44.7 px measured)
+/// puts every caption of every row on one left edge.
+pub(crate) const FX_VALUE_BOX_W: f32 = 48.0;
+/// v514: the clip-properties strip's ONE row height (the slider cell's value
+/// box measures 18 px); `set_row_height` pins every cell's centre to one line
+/// (was a 1.75 px drift label -> gain -> fade in -> fade out -> reset).
+pub(crate) const CLIP_ROW_H: f32 = 18.0;
+/// v1140: reserve the whole sample fade label, time and curve cell before
+/// the header wraps. Uses the clip-property row's existing width scale.
+pub(crate) const SAMPLE_FADE_TOOL_W: f32 = 2.0 * CLIP_SLIDER_W;
+/// Existing sample-canvas fade grip radii, also used to keep targets separate.
+pub(crate) const SAMPLE_FADE_RING_R: f32 = 6.5;
+pub(crate) const SAMPLE_FADE_DOT_R: f32 = 3.0;
+/// v513: the timeline lane captions ("T1 track" tag, the REC take readout,
+/// the "original" length mark) were 9 / 9 / 8 px literals - one caption
+/// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)
+pub(crate) const LANE_CAPTION_PX: f32 = 9.0;
+
+/// v1292: widest a user's track name paints in a menu or dialog label. Four
+/// times "Track 16", so the default labels never cut.
+pub(crate) const TRACK_MENU_NAME_W: f32 = 160.0;
+
+/// v1292: `name` cut to one `TRACK_MENU_NAME_W` line in `style`, with an
+/// ellipsis. A name that fits comes back unchanged.
+pub(crate) fn menu_name(ui: &Ui, name: &str, style: egui::TextStyle) -> String {
+    let galley = egui::WidgetText::from(name).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        TRACK_MENU_NAME_W,
+        style,
+    );
+    galley.rows.iter().flat_map(|r| r.row.glyphs.iter().map(|g| g.chr)).collect()
+}
+
 /// Bridge caption text (dark theme). Light mode resolves through `Kit`.
 pub(crate) const TEXT: Color32 = Color32::from_gray(170);
 pub(crate) const MUTED: Color32 = Color32::from_gray(110);
@@ -77,14 +335,127 @@ pub(crate) const DESTROY: Color32 = Color32::from_rgb(255, 120, 120);
 pub(crate) const REC_ON: Color32 = Color32::from_rgb(255, 90, 90);
 pub(crate) const WARN: Color32 = Color32::from_rgb(220, 180, 120);
 pub(crate) const CLIP_LED: Color32 = Color32::from_rgb(235, 60, 50);
+/// v555 (card t_1d9ec2bf, UI sweep mixer-style): the ONE small-chip label -
+/// the 9 px (`TextStyle::Small`) text every width-budgeted mixer entry
+/// button wears (strip FX / Route / SC / lane +-, master FX chip). The mix
+/// COLUMN's FX and synth entries were 13 px `small_button`s - a twin of the
+/// strip's chips that drifted a full text step; both now read this one
+/// constructor (law 6/7). Tone = the widget's own (no colour here).
+pub(crate) fn chip(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).small()
+}
+/// v1037 (card t_7132832b, UI sweep dialogs-misc-style): the ONE small-dialog
+/// chrome. Measured on the painted frames: the file dialogs (SAVE PROJECT /
+/// EXPORT / LOAD PROJECT) and the window menu title in 18 px STRONG, while the
+/// small dialogs (Rename asset, New sub-folder, Set value, the value menu,
+/// Learn knob, the command palette, the drums notice, Instance routing) wore
+/// 18 px regular; their text boxes were 22 px tall monospace `add_sized` cells
+/// against the 19 px proportional SAVE PROJECT name box; the Learn knob's
+/// first hint was italic next to non-italic siblings.
+/// Title = the file dialogs' look (text case is the dialog's own).
+pub(crate) fn dialog_title(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
+}
+/// v1037: the ONE dialog note / hint line (weak 9 px) - the look Rename /
+/// New sub-folder / Set value / SAVE PROJECT already shared as a spelled-out
+/// `.weak().small()` recipe. Tone = `weak_text_color` UNCHANGED (no new tone):
+/// measured 2.70:1 on the dark dialog fill (pre-existing app-wide `.weak()`
+/// shortfall vs law 8's 3:1, filed as its own card; v1037 pins the number).
+pub(crate) fn dialog_note(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).weak().small()
+}
+/// v1064 (card t_b407654f, UI sweep settings-style): the monospace twin of
+/// `dialog_note` - the weak 9 px caption in the monospace family (SETTINGS port
+/// paths / disabled-card ids). Same tone and size as `dialog_note`, only the
+/// family differs; no new colour (law 8: weak tone UNCHANGED, 2.70:1 on the
+/// dark panel - the shared pre-existing shortfall pinned by v1037).
+pub(crate) fn note_mono(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).weak().small().monospace()
+}
+/// v1064: the ONE in-panel section title - 13 px (`TextStyle::Body`) STRONG.
+/// The SETTINGS section headings (`settings_sect`), the INPUTS / OUTPUTS port
+/// lists and the MIDI DEVICES list each re-spelled `RichText::new(t).strong()`;
+/// one constructor now (zero px / tone change: strong_text_color, 13 px).
+pub(crate) fn section_title(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
+}
+/// v1037: the ONE single-line text box of a small dialog - the SAVE PROJECT
+/// name box recipe (default row height 19 px, desired width only). `mono` is
+/// for exact NUMERIC entry (Set value, like the time-section boxes); names
+/// stay proportional. Replaces the 22 px `add_sized` + Monospace twins.
+pub(crate) fn dialog_field(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    mono: bool,
+    hint: Option<&str>,
+) -> Response {
+    let mut te = egui::TextEdit::singleline(text).desired_width(width);
+    if mono {
+        te = te.font(TextStyle::Monospace);
+    }
+    if let Some(h) = hint {
+        te = te.hint_text(h);
+    }
+    ui.add(te)
+}
+/// v1040 (card t_12ee2fae, UI sweep dialogs-file-style): width floor of a
+/// dialog's PRIMARY action button. `kit::confirm`'s confirm button was 90 px
+/// (strong), the Load project `Import` 110 px (strong), SAVE PROJECT `Save` and
+/// EXPORT `Export` plain natural width: one action role, three looks.
+pub(crate) const DIALOG_PRIMARY_MIN_W: f32 = 90.0;
+/// v1040: the ONE dialog primary-action button (strong label, 90 px floor, the
+/// theme's normal 13 px / 18 px-tall / 2 px-corner chrome). Callers test
+/// `.clicked()` exactly as on a plain button; the hover text is a required
+/// argument (every action says what it does - law of the v173 hover audit).
+pub(crate) fn dialog_primary(ui: &mut Ui, label: &str, hover: &str) -> Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).strong())
+            .min_size(egui::vec2(DIALOG_PRIMARY_MIN_W, 0.0)),
+    )
+    .on_hover_text(hover)
+}
+/// v1042 (card t_0b6e014d, UI sweep dialogs-file-align): the width of one
+/// dialog's LABEL COLUMN = the widest of the captions its stacked rows paint
+/// (measured with the body font, so it tracks the theme - no geometry const).
+/// EXPORT's `Destination:` row and `Format:` row each laid out their caption at
+/// natural width, so the path box began 25 px right of the format picker.
+pub(crate) fn dialog_label_col(ui: &Ui, labels: &[&str]) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    labels
+        .iter()
+        .map(|t| {
+            ui.painter()
+                .layout_no_wrap((*t).to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+}
+/// v1042: one row caption in the shared label column - LEFT-aligned at the
+/// column's left edge (`Ui::add_sized` would centre it), vertically centred in
+/// the row, advancing the cursor by exactly `col_w` so the control that follows
+/// starts on the column's right edge for every row of the group.
+pub(crate) fn dialog_label(ui: &mut Ui, text: impl Into<egui::WidgetText>, col_w: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(col_w, ui.spacing().interact_size.y),
+        egui::Sense::hover(),
+    );
+    // `new_child`, NOT `scope_builder`: a scope re-allocates its USED rect in
+    // the parent, and the left-to-right placer then rewinds the cursor to the
+    // label's own right edge - the column width would be lost (measured).
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.label(text);
+}
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
 pub(crate) const READOUT: Color32 = Color32::from_rgb(178, 178, 186);
-/// v174: automation-active label tint (mixer strips + mix columns) and
-/// the mono/poly synth-mode state text on the strip device row.
+/// v174: automation-active label tint (mixer strips + mix columns).
 pub(crate) const AUTO: Color32 = Color32::from_rgb(120, 210, 140);
-pub(crate) const MODE_ON: Color32 = Color32::from_rgb(150, 220, 150);
-pub(crate) const MODE_OFF: Color32 = Color32::from_rgb(150, 150, 150);
 /// v174: the master meter + spectrum console chrome (paint_stereo_meters
 /// and paint_spectrum — the MASTER OUT panel's painters).
 pub(crate) const METER_BG: Color32 = Color32::from_rgb(30, 30, 34);
@@ -93,6 +464,24 @@ pub(crate) const METER_YELLOW: Color32 = Color32::from_rgb(224, 204, 70);
 pub(crate) const METER_HOT: Color32 = Color32::from_rgb(232, 84, 60);
 pub(crate) const METER_TRACK: Color32 = Color32::from_rgb(20, 20, 24);
 pub(crate) const METER_HOLD: Color32 = Color32::from_rgb(130, 130, 138);
+/// v1284: the FM instrument's operator-routing diagram, above the output plots.
+pub(crate) const FM_VIEW_H: f32 = 76.0;
+/// v1302: the additive instrument's partial-level chart, in the same block.
+pub(crate) const PARTIAL_VIEW_H: f32 = FM_VIEW_H;
+/// v1303: the granular instrument's source waveform and grain window.
+pub(crate) const GRAIN_VIEW_H: f32 = FM_VIEW_H;
+/// v1304: tri_osc's oscillator-mix trace, in the same block.
+pub(crate) const TRI_VIEW_H: f32 = FM_VIEW_H;
+/// Its equal-width bars: one slot per harmonic, a 2 px gap between them.
+pub(crate) const PARTIAL_BAR_PITCH: f32 = 10.0;
+pub(crate) const PARTIAL_BAR_W: f32 = 8.0;
+/// Extra default height for a window with one of these views: the view plus its caption.
+pub(crate) const FM_BLOCK_H: f32 = FM_VIEW_H + 24.0;
+/// Compact output plots in the native instrument's scroll body.
+pub(crate) const OUTPUT_WAVE_H: f32 = 28.0;
+pub(crate) const OUTPUT_SPECTRUM_H: f32 = 60.0;
+/// Plot stack plus one Body caption and the standard inter-row spacing.
+pub(crate) const OUTPUT_PLOTS_H: f32 = OUTPUT_WAVE_H + OUTPUT_SPECTRUM_H + 24.0;
 pub(crate) const SPEC_BG: Color32 = Color32::from_rgb(24, 24, 29);
 pub(crate) const SPEC_GRID: Color32 = Color32::from_rgb(58, 58, 66);
 pub(crate) const SPEC_TXT: Color32 = Color32::from_rgb(120, 120, 128);
@@ -106,11 +495,447 @@ pub(crate) const SPEC_TRACE: Color32 = Color32::from_rgb(220, 220, 220);
 /// own diagnostic layer. Palette home per TS-028 (kit.rs is the audit-
 /// exempt color home; the design-audit tripwire never scans this file).
 pub(crate) const SPEC_PK_HOLD: Color32 = Color32::from_rgb(255, 190, 80);
+/// v390 (card t_3300c7c1, analog-overhaul S6): the built-in spectrum level
+/// ramp's three stops — hoisted VERBATIM out of `ui::spec_color` (teal →
+/// cyan → warm cream) so `Palette::BUILTIN` carries the ramp as data and
+/// the compiled-in look stays byte-identical (v390 pins).
+pub(crate) const SPEC_RAMP_LO: Color32 = Color32::from_rgb(46, 130, 120);
+pub(crate) const SPEC_RAMP_MID: Color32 = Color32::from_rgb(70, 220, 200);
+pub(crate) const SPEC_RAMP_HI: Color32 = Color32::from_rgb(240, 235, 170);
+/// v390: the master meter's peak-hold line (was a bare `Color32::WHITE`
+/// in `paint_stereo_meters`).
+pub(crate) const METER_PEAK: Color32 = Color32::WHITE;
+
+/// THEME-2 (v302): the themable CHROME palette — one field per `chrome.*`
+/// theme token (docs/THEMING-DESIGN.md § 3.1). `Palette::BUILTIN` is built
+/// FROM the consts above (no new literal anywhere but the four knob values
+/// that `Kit::of` always owned), so the compiled-in look is the default of
+/// every field and stays byte-identical when no theme is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub accent: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub danger: Color32,
+    pub destroy: Color32,
+    pub warn: Color32,
+    pub rec_on: Color32,
+    pub auto: Color32,
+    pub caption: Color32,
+    pub readout: Color32,
+    pub sep: Color32,
+    pub sep_soft: Color32,
+    pub edge: Color32,
+    pub sb_track: Color32,
+    pub sb_thumb: Color32,
+    pub sb_thumb_hi: Color32,
+    pub knob_fill: Color32,
+    pub knob_fill_hover: Color32,
+    pub knob_ring: Color32,
+    pub knob_ring_hover: Color32,
+    // v390 (card t_3300c7c1, analog-overhaul S6): the `data.*` group — the
+    // MASTER OUT spectrum + meter TONES (docs/themes/analog-overhaul.md
+    // § 3.2). Tones only: the bar geometry, the dB/frequency mapping and the
+    // band thresholds stay engine-owned.
+    pub spec_bed: Color32,
+    pub spec_grid: Color32,
+    pub spec_txt: Color32,
+    pub spec_lo: Color32,
+    pub spec_mid: Color32,
+    pub spec_hi: Color32,
+    pub spec_trace: Color32,
+    pub spec_hold: Color32,
+    pub meter_bed: Color32,
+    pub meter_track: Color32,
+    pub meter_ok: Color32,
+    pub meter_warn: Color32,
+    pub meter_hot: Color32,
+    pub meter_hold: Color32,
+    pub meter_peak: Color32,
+}
+
+impl Palette {
+    pub const BUILTIN: Palette = Palette {
+        accent: ACCENT,
+        text: TEXT,
+        muted: MUTED,
+        danger: DANGER,
+        destroy: DESTROY,
+        warn: WARN,
+        rec_on: REC_ON,
+        auto: AUTO,
+        caption: CAPTION,
+        readout: READOUT,
+        sep: SEP,
+        sep_soft: SEP_SOFT,
+        edge: EDGE,
+        sb_track: SB_TRACK,
+        sb_thumb: SB_THUMB,
+        sb_thumb_hi: SB_THUMB_HI,
+        knob_fill: Color32::from_rgb(48, 52, 60),
+        knob_fill_hover: Color32::from_rgb(60, 64, 74),
+        knob_ring: MUTED,
+        knob_ring_hover: TEXT,
+        spec_bed: SPEC_BG,
+        spec_grid: SPEC_GRID,
+        spec_txt: SPEC_TXT,
+        spec_lo: SPEC_RAMP_LO,
+        spec_mid: SPEC_RAMP_MID,
+        spec_hi: SPEC_RAMP_HI,
+        spec_trace: SPEC_TRACE,
+        spec_hold: SPEC_PK_HOLD,
+        meter_bed: METER_BG,
+        meter_track: METER_TRACK,
+        meter_ok: METER_GREEN,
+        meter_warn: METER_YELLOW,
+        meter_hot: METER_HOT,
+        meter_hold: METER_HOLD,
+        meter_peak: METER_PEAK,
+    };
+}
+
+/// The theme overlay currently installed for this (GUI) thread: the fully
+/// resolved palette plus the `chrome.*` keys the theme actually SUPPLIED.
+/// Rule (law 7): painters READ it, only `theme::install` WRITES it, and with
+/// no theme the answer is `Palette::BUILTIN`.
+struct ActivePalette {
+    palette: Palette,
+    supplied: Vec<&'static str>,
+}
+
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<ActivePalette>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (`Some`) or clear (`None`) the active theme palette. Called by
+/// the apply seam only.
+pub(crate) fn set_active_palette(p: Option<(Palette, Vec<&'static str>)>) {
+    ACTIVE.with(|a| {
+        *a.borrow_mut() = p.map(|(palette, supplied)| ActivePalette { palette, supplied });
+    });
+}
+
+/// A `Palette` = `BUILTIN` + the theme-supplied `chrome.*` / `data.*` overlay (law 7:
+/// the consts stay the defaults; a theme value never becomes a second
+/// constant anywhere). `chrome` maps token key → unmultiplied RGBA.
+pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8; 4]>) -> Palette {
+    let c = |k: &str| chrome.get(k).map(|x| Color32::from_rgba_unmultiplied(x[0], x[1], x[2], x[3]));
+    let mut p = Palette::BUILTIN;
+    if let Some(v) = c("chrome.accent") {
+        p.accent = v;
+    }
+    if let Some(v) = c("chrome.text") {
+        p.text = v;
+    }
+    if let Some(v) = c("chrome.muted") {
+        p.muted = v;
+    }
+    if let Some(v) = c("chrome.danger") {
+        p.danger = v;
+    }
+    if let Some(v) = c("chrome.destroy") {
+        p.destroy = v;
+    }
+    if let Some(v) = c("chrome.warn") {
+        p.warn = v;
+    }
+    if let Some(v) = c("chrome.rec_on") {
+        p.rec_on = v;
+    }
+    if let Some(v) = c("chrome.auto") {
+        p.auto = v;
+    }
+    if let Some(v) = c("chrome.caption") {
+        p.caption = v;
+    }
+    if let Some(v) = c("chrome.readout") {
+        p.readout = v;
+    }
+    if let Some(v) = c("chrome.sep") {
+        p.sep = v;
+    }
+    if let Some(v) = c("chrome.sep_soft") {
+        p.sep_soft = v;
+    }
+    if let Some(v) = c("chrome.edge") {
+        p.edge = v;
+    }
+    if let Some(v) = c("chrome.sb_track") {
+        p.sb_track = v;
+    }
+    if let Some(v) = c("chrome.sb_thumb") {
+        p.sb_thumb = v;
+    }
+    if let Some(v) = c("chrome.sb_thumb_hi") {
+        p.sb_thumb_hi = v;
+    }
+    if let Some(v) = c("chrome.knob_fill") {
+        p.knob_fill = v;
+    }
+    if let Some(v) = c("chrome.knob_fill_hover") {
+        p.knob_fill_hover = v;
+    }
+    if let Some(v) = c("chrome.knob_ring") {
+        p.knob_ring = v;
+    }
+    if let Some(v) = c("chrome.knob_ring_hover") {
+        p.knob_ring_hover = v;
+    }
+    // v390: the `data.*` group rides the SAME map (keys are disjoint).
+    let fields: [(&str, &mut Color32); 15] = [
+        ("data.spec_bed", &mut p.spec_bed),
+        ("data.spec_grid", &mut p.spec_grid),
+        ("data.spec_txt", &mut p.spec_txt),
+        ("data.spec_lo", &mut p.spec_lo),
+        ("data.spec_mid", &mut p.spec_mid),
+        ("data.spec_hi", &mut p.spec_hi),
+        ("data.spec_trace", &mut p.spec_trace),
+        ("data.spec_hold", &mut p.spec_hold),
+        ("data.meter_bed", &mut p.meter_bed),
+        ("data.meter_track", &mut p.meter_track),
+        ("data.meter_ok", &mut p.meter_ok),
+        ("data.meter_warn", &mut p.meter_warn),
+        ("data.meter_hot", &mut p.meter_hot),
+        ("data.meter_hold", &mut p.meter_hold),
+        ("data.meter_peak", &mut p.meter_peak),
+    ];
+    for (k, slot) in fields {
+        if let Some(v) = c(k) {
+            *slot = v;
+        }
+    }
+    p
+}
+
+/// The palette painters read: the active theme's, else `BUILTIN`.
+/// The themable painter sites (ui.rs, ui/igraph_view.rs, fxgui.rs, ...)
+/// read it; only [`set_active_palette`] writes it.
+pub fn active_palette() -> Palette {
+    ACTIVE.with(|a| a.borrow().as_ref().map_or(Palette::BUILTIN, |x| x.palette))
+}
+
+/// Did the active theme supply this `chrome.*` key itself?
+fn active_supplied(key: &str) -> Option<Palette> {
+    ACTIVE.with(|a| {
+        a.borrow()
+            .as_ref()
+            .filter(|x| x.supplied.contains(&key))
+            .map(|x| x.palette)
+    })
+}
+
+/// WCAG 2.x relative luminance (sRGB-linearized, alpha ignored) — the ONE
+/// luminance formula behind [`contrast_ratio`] and the v390 spectrum-ramp
+/// monotonicity rule (`data.spec_lo < spec_mid < spec_hi`).
+pub fn rel_luminance(c: Color32) -> f32 {
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG 2.x contrast ratio between two opaque colors
+/// ((L1+0.05)/(L2+0.05), sRGB-linearized; alpha is ignored). The ONE
+/// luminance-level formula: law 8's 3:1 floor reaches it through
+/// [`composited_contrast_ratio`] (which folds in the alpha a translucent
+/// tone actually paints with), and the v280 pins + the user-facing
+/// `contrast()` theme expression call it directly.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (l1, l2) = (rel_luminance(a), rel_luminance(b));
+    let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// The contrast ratio law 8's floor MUST measure: a translucent `fg` paints
+/// COMPOSITED over its opaque `bg`, so the floor judges the pixel the screen
+/// actually shows. egui 0.36 `Color32` stores PREMULTIPLIED alpha
+/// (`from_rgba_unmultiplied` converts at construction — ecolor 0.36.2), so
+/// the source-over blend on the stored color is `fg + bg*(1-a)` per channel
+/// (the unmultiplied-space form `fg*a + bg*(1-a)` with fg already folded in).
+/// A fully opaque `fg` (alpha 255) short-circuits to [`contrast_ratio`],
+/// byte-identical.
+///
+/// (card t_4c2d282a: law 8 was bypassed by one documented function. Color32
+/// stores PREMULTIPLIED alpha, so the alpha-blind check on stored bytes is
+/// CONSERVATIVE on dark surfaces but PERMISSIVE on light ones: dark text
+/// `alpha(#1b1c20, 0.2)` on a light panel stores (5,6,6), the raw floor passes
+/// it at ~16.9:1, yet the pixel it paints measures ~1.5:1. All THREE law-8
+/// floor sites measure through this: the resolver token pairs, the overlay
+/// row-21 text floor, and `ensure_contrast`'s acceptance check.)
+pub fn composited_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let a = fg.a() as f32 / 255.0;
+    if a >= 1.0 {
+        return contrast_ratio(fg, bg);
+    }
+    let over = |f: u8, b: u8| (f as f32 + b as f32 * (1.0 - a)).round() as u8;
+    let comp = Color32::from_rgb(
+        over(fg.r(), bg.r()),
+        over(fg.g(), bg.g()),
+        over(fg.b(), bg.b()),
+    );
+    contrast_ratio(comp, bg)
+}
+
+/// v317 (card t_ec6abdf8): the LIGHT builtin/base visuals. Identical to
+/// `Visuals::light()` except `weak_text_alpha` 0.6 -> 0.75: egui's default
+/// dims gray80 text to gray147 on the gray248 panel (2.89:1) and gray174 on
+/// the gray230 button (2.1:1) — below law 8's 3:1 floor. At 0.75 every
+/// `.weak()` caption (rack hints, strip counter, version row) measures
+/// 4.0:1 on the panel / 3.7:1 on a button / 3.5:1 on a hovered button
+/// (pin `v317_light_theme_tones_clear_the_3to1_floor`). The ONE home — the
+/// theme seam, `Base::Light` and the legacy no-theme path all call it;
+/// dark visuals are untouched (law 9).
+pub(crate) fn light_visuals() -> Visuals {
+    let mut v = Visuals::light();
+    v.weak_text_alpha = 0.75;
+    v
+}
+
+/// The DARK builtin/base visuals: identical to `Visuals::dark()` except
+/// `weak_text_alpha` 0.6 -> 0.85 (card t_6daab3c7). egui's default dims
+/// gray140 text to (84,84,84)@0.6, which composites on the dialog window fill
+/// (27,27,27) to 2.70:1 - below law 8's 3:1 floor for EVERY `.weak()` caption.
+/// At 0.85 the tone measures 4.07:1 vs window_fill AND panel_fill, >=3:1 on the 9% strip tint of every swatch (pin
+/// `v1037_dialog_note_tone_is_the_shared_weak_tone`). Paint-only; the ONE home
+/// for dark visuals (theme seam, `Base::Dark`, legacy no-theme path).
+pub(crate) const DARK_WEAK_TEXT_ALPHA: f32 = 0.85;
+pub(crate) fn dark_visuals() -> Visuals {
+    let mut v = Visuals::dark();
+    v.weak_text_alpha = DARK_WEAK_TEXT_ALPHA;
+    v
+}
+
+/// v317: the piano-roll preview button's two states, hoisted from ui.rs
+/// literals (values byte-frozen; idle green / running red). Painters read
+/// them through [`legible`] so light visuals stay >= 3:1.
+pub(crate) const PREVIEW_GO: Color32 = Color32::from_rgb(120, 220, 160);
+pub(crate) const PREVIEW_STOP: Color32 = Color32::from_rgb(240, 110, 90);
+
+/// v317: dark-mode idle tone of top-bar glyph icons (the hamburger) — moved
+/// here from a ui.rs literal, value byte-frozen (law 9).
+pub(crate) const ICON_IDLE: Color32 = Color32::from_rgb(200, 200, 205);
+
+/// v317: tone of a top-bar glyph icon (the hamburger's three bars). DARK keeps
+/// the historical pair byte-for-byte (idle `ICON_IDLE`, hover unchanged,
+/// active WHITE); LIGHT follows the visuals — idle = the normal text colour
+/// (gray80 on gray248 = 6.7:1), hover/active = the hovered/strong text
+/// colour (black, 17.5:1) — so the glyph can no longer vanish on the light
+/// panel (the old fixed gray200 measured 1.57:1).
+pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
+    if v.dark_mode {
+        if active {
+            Color32::WHITE
+        } else {
+            ICON_IDLE
+        }
+    } else if active {
+        v.strong_text_color()
+    } else if hovered {
+        v.widgets.hovered.fg_stroke.color
+    } else {
+        v.widgets.noninteractive.fg_stroke.color
+    }
+}
+
+/// A labeled vector icon in the existing button chrome, on one square
+/// interact-height cell; the caller supplies only the glyph geometry.
+/// `selected` (v1121, toggle actions such as Rack) adds the existing
+/// selected-button fill, the `icon_tone` active tone and a toggled
+/// accessibility flag - distinct from disabled and hidden.
+pub(crate) fn square_icon_toggle(
+    ui: &mut Ui, label: &str, selected: bool, hover: impl FnOnce(&mut Ui),
+    paint: impl FnOnce(&Painter, Rect, Stroke),
+) -> Response {
+    let size = egui::Vec2::splat(ui.spacing().interact_size.y);
+    let response = ui.add(egui::Button::new(()).min_size(size).selected(selected));
+    let response = if response.enabled() {
+        response.on_hover_ui(hover)
+    } else {
+        response.on_disabled_hover_ui(hover)
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), selected, label)
+    });
+    if ui.is_rect_visible(response.rect) {
+        let tone = icon_tone(ui.visuals(), response.hovered(), selected || response.is_pointer_button_down_on());
+        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
+    }
+    response
+}
+
+/// v1370: the magnifier glyph for [`square_icon_toggle`] (the default fonts
+/// have none).
+pub(crate) fn paint_search_glyph(p: &Painter, r: Rect, s: Stroke) {
+    let u = r.height() / 18.0;
+    let c = r.center() - egui::vec2(1.5, 1.5) * u;
+    p.circle_stroke(c, 4.0 * u, s);
+    p.line_segment([c + egui::vec2(2.8, 2.8) * u, c + egui::vec2(6.5, 6.5) * u], s);
+}
+
+/// v317 (card t_ec6abdf8): theme-resolve a fixed dark-tuned TONE so it
+/// clears law 8's 3:1 floor on a LIGHT surface. Dark visuals return `tone`
+/// UNCHANGED (law 9: the dark palette is byte-identical, including its known
+/// sub-3 captions). Light visuals darken the tone toward black — hue kept,
+/// bisected to the smallest step that reaches `LEGIBLE_TARGET` (3.1, a hair
+/// over the floor so rounding never lands under it) against EVERY light
+/// surface a tone can sit on: the panel, the window, a button and a hovered
+/// button. A tone that already clears the target is returned as is.
+pub(crate) fn legible(v: &Visuals, tone: Color32) -> Color32 {
+    legible_faded(v, tone, 1.0)
+}
+
+/// [`legible`] for text painted inside `ui.disable()`d scope, where egui
+/// fades the whole painter by `fade` (= `disabled_alpha`): the button fill
+/// fades toward the panel and the text toward that faded fill, so the
+/// contrast that counts is of the EFFECTIVE colours. `fade == 1.0` is plain
+/// `legible`.
+pub(crate) fn legible_faded(v: &Visuals, tone: Color32, fade: f32) -> Color32 {
+    const LEGIBLE_TARGET: f32 = 3.1;
+    if v.dark_mode {
+        return tone;
+    }
+    let panel = v.panel_fill;
+    let surfaces = [
+        v.panel_fill,
+        v.window_fill,
+        v.widgets.inactive.weak_bg_fill,
+        v.widgets.hovered.weak_bg_fill,
+    ];
+    let ok = |c: Color32| {
+        surfaces.iter().all(|&s| {
+            let eff_s = if fade < 1.0 { panel.lerp_to_gamma(s, fade) } else { s };
+            let eff_t = if fade < 1.0 { eff_s.lerp_to_gamma(c, fade) } else { c };
+            contrast_ratio(eff_t, eff_s) >= LEGIBLE_TARGET
+                && contrast_ratio(eff_t, panel) >= LEGIBLE_TARGET
+        })
+    };
+    if ok(tone) {
+        return tone;
+    }
+    let at = |t: f32| tone.lerp_to_gamma(Color32::BLACK, t);
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5;
+        if ok(at(mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    at(hi)
+}
 
 /// Theme-resolved kit chrome for the bridge widgets. Dark mode returns
 /// the historical constants byte-for-byte (pins freeze them); light mode
 /// derives from the active egui `Visuals`, so a light-themed host never
-/// paints gray-170 captions or dark knob blobs onto white panels.
+/// paints gray-170 captions or dark knob blobs onto white panels. An
+/// installed theme overlays ONLY the keys it supplied (THEME-2).
 pub(crate) struct Kit {
     /// Knob face fill, idle / hovered-or-dragged.
     pub knob_fill: Color32,
@@ -126,14 +951,15 @@ pub(crate) struct Kit {
 
 impl Kit {
     pub(crate) fn of(v: &Visuals) -> Kit {
-        if v.dark_mode {
+        let mut k = if v.dark_mode {
+            let b = Palette::BUILTIN;
             Kit {
-                knob_fill: Color32::from_rgb(48, 52, 60),
-                knob_fill_hover: Color32::from_rgb(60, 64, 74),
-                ring: MUTED,
-                ring_hover: TEXT,
-                text: TEXT,
-                accent: ACCENT,
+                knob_fill: b.knob_fill,
+                knob_fill_hover: b.knob_fill_hover,
+                ring: b.knob_ring,
+                ring_hover: b.knob_ring_hover,
+                text: b.text,
+                accent: b.accent,
             }
         } else {
             // Light theme: the knob is a slightly-shaded disc on the
@@ -148,7 +974,26 @@ impl Kit {
                 text: v.weak_text_color(),
                 accent: v.hyperlink_color,
             }
+        };
+        if let Some(p) = active_supplied("chrome.accent") {
+            k.accent = p.accent;
         }
+        if let Some(p) = active_supplied("chrome.text") {
+            k.text = p.text;
+        }
+        if let Some(p) = active_supplied("chrome.knob_fill") {
+            k.knob_fill = p.knob_fill;
+        }
+        if let Some(p) = active_supplied("chrome.knob_fill_hover") {
+            k.knob_fill_hover = p.knob_fill_hover;
+        }
+        if let Some(p) = active_supplied("chrome.knob_ring") {
+            k.ring = p.knob_ring;
+        }
+        if let Some(p) = active_supplied("chrome.knob_ring_hover") {
+            k.ring_hover = p.knob_ring_hover;
+        }
+        k
     }
 }
 
@@ -529,12 +1374,7 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new(ask.confirm_label).strong())
-                            .min_size(egui::vec2(90.0, 0.0)),
-                    )
-                    .on_hover_text("do it now \u{2014} this cannot be undone")
+                if dialog_primary(ui, ask.confirm_label, "do it now \u{2014} this cannot be undone")
                     .clicked()
                 {
                     verdict = Confirm::Yes;
@@ -651,6 +1491,235 @@ pub(crate) fn dnd_destination_os(painter: &Painter, rect: Rect) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v1320 (card t_59548fe7): tool cursors. One home for the glyph strokes, so a
+// selected tool's pointer is the same drawing as its toolbar icon. Bitmaps,
+// because the stock set cannot do it: Windows shows the plain arrow for
+// `Cell`, and no stock shape is left free for the velocity curve.
+// ---------------------------------------------------------------------------
+
+/// Polylines of one icon, around its centre, in icon points.
+pub(crate) type IconStrokes = &'static [&'static [(f32, f32)]];
+
+/// Brush (arranger Paint): handle up-right, bristle tip down-left.
+pub(crate) const BRUSH_STROKES: IconStrokes = &[
+    &[(6.0, -6.0), (0.5, -0.5)],
+    &[(-1.5, -1.5), (1.5, 1.5), (-1.5, 4.5), (-6.0, 6.0), (-4.5, 1.5), (-1.5, -1.5)],
+];
+
+/// Pencil (roll Paint notes), point down-left.
+pub(crate) const PENCIL_STROKES: IconStrokes = &[
+    &[(-5.0, 5.0), (-4.0, 1.0), (2.5, -5.5), (5.5, -2.5), (-1.0, 4.0), (-5.0, 5.0)],
+    &[(0.5, -3.5), (3.5, -0.5)],
+];
+
+/// Three velocity bars under one freehand stroke (Velocity curve).
+pub(crate) const VEL_CURVE_STROKES: IconStrokes = &[
+    &[(-4.0, 6.0), (-4.0, 1.0)],
+    &[(0.0, 6.0), (0.0, -1.0)],
+    &[(4.0, 6.0), (4.0, 1.0)],
+    &[(-6.0, -1.0), (-3.0, -4.0), (0.0, -5.0), (3.0, -4.0), (6.0, -1.0)],
+];
+
+/// Box-select corners with an arrow pointer (roll Select).
+pub(crate) const SELECT_STROKES: IconStrokes = &[
+    &[(-6.0, -3.0), (-6.0, -6.0), (-3.0, -6.0)],
+    &[(1.0, -6.0), (4.0, -6.0), (4.0, -3.0)],
+    &[(-6.0, 1.0), (-6.0, 4.0), (-3.0, 4.0)],
+    &[(0.0, 0.0), (6.0, 2.5), (3.2, 3.4), (2.2, 6.0), (0.0, 0.0)],
+];
+
+/// Tilted eraser on a base line (roll Erase), working end down-left.
+pub(crate) const ERASER_STROKES: IconStrokes = &[
+    &[(-6.0, 2.0), (1.0, -5.0), (5.0, -1.0), (-2.0, 6.0), (-6.0, 2.0)],
+    &[(-3.0, -1.0), (1.0, 3.0)],
+    &[(1.5, 6.0), (6.0, 6.0)],
+];
+
+/// A bend between two control points (roll Pitch curve).
+pub(crate) const PITCH_CURVE_STROKES: IconStrokes = &[
+    &[(-6.0, 3.0), (-3.0, 3.0), (-3.0, 6.0), (-6.0, 6.0), (-6.0, 3.0)],
+    &[(-3.0, 4.5), (-1.0, 3.5), (0.0, 0.0), (1.0, -3.5), (3.0, -4.5)],
+    &[(3.0, -6.0), (6.0, -6.0), (6.0, -3.0), (3.0, -3.0), (3.0, -6.0)],
+];
+
+/// The curve pointer's aiming cross (the hotspot is its centre).
+const AIM_STROKES: IconStrokes = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]];
+
+/// Side of the square cursor bitmap (the Windows cursor size).
+const CURSOR_SIDE: usize = 32;
+
+/// One drawing of a cursor: its strokes, where their centre lands, the scale.
+type CursorLayer = (IconStrokes, (f32, f32), f32);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ToolCursor {
+    ArrangerPaint,
+    RollPaint,
+    VelCurve,
+    RollSelect,
+    RollErase,
+    PitchCurve,
+}
+
+impl ToolCursor {
+    /// The bitmap, built once: the integration dedupes on the `Arc` pointer.
+    pub(crate) fn image(self) -> egui::CustomCursorImage {
+        static IMAGES: [std::sync::OnceLock<egui::CustomCursorImage>; 6] =
+            [const { std::sync::OnceLock::new() }; 6];
+        IMAGES[self as usize].get_or_init(|| self.draw()).clone()
+    }
+
+    fn draw(self) -> egui::CustomCursorImage {
+        let (layers, hotspot): (&[CursorLayer], [u16; 2]) = match self {
+            Self::ArrangerPaint => (&[(BRUSH_STROKES, (14.0, 17.0), 1.8)], [3, 28]),
+            Self::RollPaint => (&[(PENCIL_STROKES, (13.0, 18.0), 2.0)], [3, 28]),
+            Self::VelCurve => (
+                &[(AIM_STROKES, (8.0, 8.0), 1.2), (VEL_CURVE_STROKES, (20.5, 20.5), 1.4)],
+                [8, 8],
+            ),
+            Self::RollSelect => (
+                &[(AIM_STROKES, (8.0, 8.0), 1.2), (SELECT_STROKES, (20.5, 20.5), 1.4)],
+                [8, 8],
+            ),
+            Self::RollErase => (&[(ERASER_STROKES, (13.0, 17.0), 1.8)], [5, 24]),
+            Self::PitchCurve => (
+                &[(AIM_STROKES, (8.0, 8.0), 1.2), (PITCH_CURVE_STROKES, (20.5, 20.5), 1.4)],
+                [8, 8],
+            ),
+        };
+        let mut segments = Vec::new();
+        for &(strokes, (cx, cy), k) in layers {
+            let at = |(x, y): (f32, f32)| egui::pos2(cx + x * k, cy + y * k);
+            for line in strokes {
+                segments.extend(line.windows(2).map(|e| (at(e[0]), at(e[1]))));
+            }
+        }
+        // White ink inside a black rim reads on any surface and either theme.
+        let mut rgba = Vec::with_capacity(CURSOR_SIDE * CURSOR_SIDE * 4);
+        for y in 0..CURSOR_SIDE {
+            for x in 0..CURSOR_SIDE {
+                let p = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+                let d = segments.iter().fold(f32::MAX, |d, &(a, b)| {
+                    let ab = b - a;
+                    let t = ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0);
+                    d.min(p.distance(a + ab * t))
+                });
+                let ink = ((1.5 - d).clamp(0.0, 1.0) * 255.0) as u8;
+                let alpha = ((2.8 - d).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba.extend_from_slice(&[ink, ink, ink, alpha]);
+            }
+        }
+        egui::CustomCursorImage {
+            rgba: rgba.into(),
+            size: [CURSOR_SIDE as u16; 2],
+            hotspot,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v334 (card t_d06cda58): modifier-key cursor registry — the ONE mapping home.
+//
+// The user ask: "modifier keys which actually do something in the window the
+// user is currently selected change the cursor icon to some alternate, so the
+// user is aware that the functionality is different." This module owns the
+// surface x modifier -> icon mapping (laws 6/7: ONE registry, kit-level);
+// `ui.rs::modifier_cursor_pass` is the ONE arbiter that decides WHEN it may
+// paint (claim check + focus + drag suppression). The full inventory of every
+// modifier-conditioned handler site, the icon justifications, and the
+// exclusions live in the card comment (t_d06cda58); the user-facing table is
+// docs/USAGE.md "Modifier cursors".
+//
+// Icons (egui 0.36 CursorIcon set — no custom glyphs):
+//   ZoomIn     ctrl/cmd+wheel time zoom (arrangement + roll); alt+wheel row
+//              zoom shares it — egui has no axis-specific zoom glyph (the
+//              ZoomIn/ZoomOut pair encodes wheel DIRECTION, unknowable at
+//              hover time). Documented gap, not faked with a resize glyph
+//              (that vocabulary belongs to the law-5 separator family).
+//   AllScroll  shift+wheel horizontal pan/scroll (arrangement, mixer, mix
+//              page) — one "sideways mode" meaning on all three surfaces.
+//   Crosshair  automation-canvas alt (snap bypass = fine placement) — extends
+//              the v38 roll vocabulary (Crosshair = precision placement).
+// ---------------------------------------------------------------------------
+
+/// v334: the surface family a held-modifier hint keys on — the surface under
+/// the pointer (card req 1). Priority (most specific first) is the arbiter's:
+/// PianoRoll -> Automation -> Mixer -> MixPage -> Arrangement.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ModSurface {
+    /// The timeline lane area (grid_vis): ctrl/cmd+wheel = time zoom,
+    /// shift+wheel = horizontal pan. Alt has NO entry here — the snap
+    /// bypass lives on the curve canvas (Automation). The ruler band above
+    /// keeps its own v35 owner cursor (PointingHand / ResizeHorizontal).
+    Arrangement,
+    /// The roll canvas (canvas_rect): ctrl/cmd+wheel = time zoom, alt+wheel
+    /// = row zoom. The v38 hover modes own the grid cursor and keep winning.
+    PianoRoll,
+    /// The docked/floating mixer strip (mix_panel_rect): shift+wheel =
+    /// horizontal scroll (the v184 MIX-SCR-1 law).
+    Mixer,
+    /// The mixer window's column view (v335, card t_a4c0609e):
+    /// shift+wheel = horizontal scroll. The strip view shares the
+    /// mapping below (the arbiter keys the view inside the panel rect).
+    MixPage,
+    /// The automation curve canvas (auto_canvas_rect): alt = snap bypass
+    /// (freehand placement) — the precision vocabulary.
+    Automation,
+}
+
+/// v334: THE registry — the only home of the surface x modifier -> cursor
+/// mapping. `None` = the modifier does nothing on this surface (the arbiter
+/// then leaves the cursor alone: the negative controls fall out of this).
+/// Mirrors the real handlers' modifier tests: the wheel routers use
+/// `(modifiers.command || modifiers.ctrl)` (`ui_root`'s wheel router and
+/// `roll_pass`'s wheel loop), the mix laws use `modifiers.shift`
+/// (`mixer_body` / `mix_page` wheel readers), and the automation canvas'
+/// snap bypass is `modifiers.alt` (`auto_inner`'s `snap_beat`). No line
+/// numbers are cited (ui.rs moves); the pins are the `v334_*` family.
+pub fn modifier_cursor(
+    surface: ModSurface,
+    modifiers: egui::Modifiers,
+) -> Option<egui::CursorIcon> {
+    use egui::CursorIcon as C;
+    match surface {
+        ModSurface::Arrangement => {
+            if modifiers.command || modifiers.ctrl {
+                Some(C::ZoomIn) // wheel = timeline time zoom (ui_root router)
+            } else if modifiers.shift {
+                Some(C::AllScroll) // wheel = horizontal pan (ui_root router)
+            } else {
+                None
+            }
+        }
+        ModSurface::PianoRoll => {
+            if modifiers.command || modifiers.ctrl {
+                Some(C::ZoomIn) // wheel = time zoom (roll_pass, v305 pointer-anchored)
+            } else if modifiers.alt {
+                // wheel = row zoom (roll_pass) — one glyph for both zoom axes;
+                // egui's gap, documented above (not faked).
+                Some(C::ZoomIn)
+            } else {
+                None
+            }
+        }
+        ModSurface::Mixer | ModSurface::MixPage => {
+            if modifiers.shift {
+                Some(C::AllScroll) // wheel = horizontal scroll (mixer_body / mix_page)
+            } else {
+                None
+            }
+        }
+        ModSurface::Automation => {
+            if modifiers.alt {
+                Some(C::Crosshair) // snap bypass = fine placement (auto_inner snap_beat)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +1746,57 @@ mod tests {
     }
 
     #[test]
+    fn v1018_composited_contrast_ratio_measures_the_painted_pixel() {
+        // card t_4c2d282a (law 8): a translucent tone paints COMPOSITED over
+        // its surface, so the floor must judge `fg*a + bg*(1-a)`, not raw RGB.
+        // The hello palette: fg #d6d8de on panel #1b1c20.
+        let fg = Color32::from_rgb(0xd6, 0xd8, 0xde);
+        let bg = Color32::from_rgb(0x1b, 0x1c, 0x20);
+        // Opaque is byte-identical to the raw WCAG ratio (~11.95): the fix is
+        // not over-broad.
+        let opaque = Color32::from_rgba_unmultiplied(0xd6, 0xd8, 0xde, 255);
+        let v_opaque = composited_contrast_ratio(opaque, bg);
+        let v_raw = contrast_ratio(fg, bg);
+        assert!(
+            (v_opaque - v_raw).abs() < f32::EPSILON,
+            "opaque short-circuit must be exact: {v_opaque} != {v_raw}"
+        );
+        assert!((v_raw - 11.95).abs() < 0.02, "raw ratio drifted: {v_raw}");
+        // alpha 0.2 paints at ~1.69:1 — under the floor. (The raw check on
+        // these stored premultiplied bytes judges 1.21 here: on DARK surfaces
+        // the alpha-blind check is already conservative; the bypass lives on
+        // LIGHT surfaces, asserted below.)
+        let a20 = Color32::from_rgba_unmultiplied(0xd6, 0xd8, 0xde, 51);
+        let v20 = composited_contrast_ratio(a20, bg);
+        assert!((v20 - 1.69).abs() < 0.02, "alpha-0.2 composited: {v20}");
+        assert!(v20 < 3.0, "the 20%-alpha tone must fall under the floor");
+        // alpha 0.5 paints at ~3.97:1 — above the floor, kept.
+        let a50 = Color32::from_rgba_unmultiplied(0xd6, 0xd8, 0xde, 128);
+        let v50 = composited_contrast_ratio(a50, bg);
+        assert!((v50 - 3.97).abs() < 0.03, "alpha-0.5 composited: {v50}");
+        assert!(v50 >= 3.0, "the 50%-alpha tone clears the floor");
+        // The REAL bypass (light surfaces): dark text `alpha(#1b1c20, 0.2)`
+        // stores premultiplied (5,6,6); the alpha-blind check PASSES it at
+        // ~16.9:1 on the light panel, while the composited pixel measures
+        // ~1.5:1. The floor must reject what the raw check misses.
+        let dark_txt = Color32::from_rgba_unmultiplied(0x1b, 0x1c, 0x20, 51);
+        let light_panel = Color32::from_rgb(0xe8, 0xea, 0xef);
+        let v_raw_light = contrast_ratio(dark_txt, light_panel);
+        let v_comp_light = composited_contrast_ratio(dark_txt, light_panel);
+        assert!(
+            v_raw_light >= 3.0,
+            "the alpha-blind check must PASS this tone (that is the bypass): {v_raw_light}"
+        );
+        assert!(
+            (v_comp_light - 1.5).abs() < 0.06,
+            "light-surface composited ratio: {v_comp_light}"
+        );
+        assert!(v_comp_light < 3.0, "the floor must REJECT what the raw check passed");
+        // Monotone in alpha: more transparency -> lower painted contrast.
+        assert!(v20 < v50 && v50 < v_opaque, "{v20} < {v50} < {v_opaque}");
+    }
+
+    #[test]
     fn v176_kit_destroy_trace_tokens_frozen() {
         // v176 (TS-028): DESTROY frozen at the rack's pre-v176 delete-
         // label red, SPEC_TRACE at the pre-v174 trace line — adopting a
@@ -689,15 +1809,14 @@ mod tests {
     fn v174_kit_signal_tokens_frozen() {
         // v174 (TS-020): the trio's indicator + console chrome tokens are
         // frozen at the pre-v174 literals (zero visual drift); v174's
-        // ui.rs scans pin the old local literals out of the surfaces.
+        // ui.rs scans (v174_surface_kit_only_scan) pin the old local literals
+        // out of the surfaces.
         assert_eq!(REC_ON, Color32::from_rgb(255, 90, 90));
         assert_eq!(WARN, Color32::from_rgb(220, 180, 120));
         assert_eq!(CLIP_LED, Color32::from_rgb(235, 60, 50));
         assert_eq!(CAPTION, Color32::from_rgb(150, 150, 158));
         assert_eq!(READOUT, Color32::from_rgb(178, 178, 186));
         assert_eq!(AUTO, Color32::from_rgb(120, 210, 140));
-        assert_eq!(MODE_ON, Color32::from_rgb(150, 220, 150));
-        assert_eq!(MODE_OFF, Color32::from_rgb(150, 150, 150));
         assert_eq!(METER_BG, Color32::from_rgb(30, 30, 34));
         assert_eq!(METER_GREEN, Color32::from_rgb(60, 200, 90));
         assert_eq!(METER_YELLOW, Color32::from_rgb(224, 204, 70));
@@ -735,6 +1854,44 @@ mod tests {
         let v = Visuals::light();
         assert_eq!(light.text, v.weak_text_color());
         assert_eq!(light.accent, v.hyperlink_color);
+    }
+
+    /// v317 (card t_ec6abdf8): `legible` is the identity on dark visuals
+    /// (law 9) and lifts EVERY dark-tuned tone to >= 3:1 on all four light
+    /// surfaces; `icon_tone`'s dark pair is frozen; `light_visuals` only
+    /// changes weak_text_alpha.
+    #[test]
+    fn v317_legible_identity_dark_and_floor_light() {
+        let (dark, light) = (Visuals::dark(), light_visuals());
+        let tones = [
+            WARN, REC_ON, DANGER, DESTROY, ACCENT, AUTO, CAPTION, PREVIEW_GO, PREVIEW_STOP,
+            Color32::from_rgb(210, 175, 120),
+            Color32::from_rgb(190, 150, 255),
+            Color32::from_rgb(255, 120, 120),
+        ];
+        for t in tones {
+            assert_eq!(legible(&dark, t), t, "dark tone {t:?} must be untouched");
+            let l = legible(&light, t);
+            for (n, s) in [
+                ("panel", light.panel_fill),
+                ("window", light.window_fill),
+                ("button", light.widgets.inactive.weak_bg_fill),
+                ("hovered", light.widgets.hovered.weak_bg_fill),
+            ] {
+                let r = contrast_ratio(l, s);
+                assert!(r >= 3.0, "{t:?} -> {l:?} on {n} {s:?} = {r:.2} < 3:1");
+            }
+        }
+        assert_eq!(icon_tone(&dark, false, false), Color32::from_rgb(200, 200, 205));
+        assert_eq!(icon_tone(&dark, true, false), Color32::from_rgb(200, 200, 205));
+        assert_eq!(icon_tone(&dark, false, true), Color32::WHITE);
+        for (h, a) in [(false, false), (true, false), (false, true)] {
+            assert!(contrast_ratio(icon_tone(&light, h, a), light.panel_fill) >= 3.0);
+        }
+        let mut stock = Visuals::light();
+        stock.weak_text_alpha = light.weak_text_alpha;
+        assert_eq!(format!("{stock:?}"), format!("{light:?}"), "only weak_text_alpha differs");
+        assert_eq!(light.weak_text_alpha, 0.75);
     }
 
     // ---- v152: the ONE armed-popup dismissal predicate (t_5bd4fc33) ----

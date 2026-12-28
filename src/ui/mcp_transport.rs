@@ -7,9 +7,10 @@
 //! write rides the exact seam the mouse path uses —
 //!
 //! - play / stop  → the engine's direct transport atomics + `transport_evt`
-//!   (the SAME mirror body `Evt::Transport` runs; PlayAll semantics: at or
-//!   past the end restarts at the top, auditions clear before a real run),
-//! - position     → `Engine::seek_to` (clamped by SEEK_SLACK, the echo names
+//!   (the SAME mirror body `Evt::Transport` runs; PlayAll semantics: play
+//!   starts AT the playhead and rolls past the project end until STOP
+//!   (v474); auditions clear before a real run),
+//! - position     → `Engine::seek_to` (clamped only by SEEK_MAX (v456), the echo names
 //!   the OBSERVED position),
 //! - loop         → `set_loop_tl` (v210 ONE home),
 //! - metronome    → `toggle_metro` (v182 ONE home),
@@ -47,8 +48,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "transport.get",
         description: "The live transport: playing, recording (+ which tracks are \
                       record-armed), playhead position (samples, seconds, 1-based bar.beat), \
-                      project length, loop on/region, grid tempo (bpm) and beats per \
-                      measure, metronome on/off, engine sample rate. Read-only.",
+                      project length (the CONTENT length - end of the last clip/asset; the \
+                      playhead is not capped there), loop on/region, grid tempo (bpm) and \
+                      beats per measure, metronome on/off, engine sample rate. Read-only.",
         schema: json!({"type": "object", "properties": {}}),
         read: true,
         destructive: false,
@@ -62,8 +64,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       the bpm/beat boxes). Every field is optional but at least one is \
                       required; all are validated BEFORE any is applied, and applied in \
                       the order tempo, loop, metronome, position, playing (so a seek + \
-                      play starts from the new position). `playing:true` at/past the \
-                      project end restarts from the top (the PLAY button's rule). \
+                      play starts from the new position). `playing:true` starts AT the \
+                      playhead and rolls on past the project end until STOP (v474: no \
+                      restart at the top; loop still wraps at the loop region). \
                       Position is ONE of `position` (engine samples), `seconds` or \
                       `bar` (1-based bar number, seeks to its start). Echoes the \
                       observed post-change transport.",
@@ -71,7 +74,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
             "type": "object",
             "properties": {
                 "playing": {"type": "boolean", "description": "true = PLAY (from the playhead), false = STOP (the playhead holds)"},
-                "position": {"type": "integer", "description": "playhead in engine samples (>= 0; clamped a little past the project end)"},
+                "position": {"type": "integer", "description": "playhead in engine samples (>= 0; no project-end cap - only the SEEK_MAX sanity bound applies (v456/v561))"},
                 "seconds": {"type": "number", "description": "playhead in seconds (alternative to position)"},
                 "bar": {"type": "integer", "description": "playhead to the start of this 1-based bar of the grid (alternative to position)"},
                 "loop": {"type": "boolean", "description": "loop checkbox: the playhead wraps at the loop region end"},
@@ -154,7 +157,7 @@ fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
     }
 }
 
-fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+pub(super) fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -164,7 +167,7 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
     }
 }
 
-fn ranged(args: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u32>, ToolError> {
+pub(super) fn ranged(args: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u32>, ToolError> {
     match opt_u64(args, key)? {
         None => Ok(None),
         Some(n) if (lo..=hi).contains(&n) => Ok(Some(n as u32)),
@@ -182,9 +185,7 @@ fn transport_row(app: &App) -> Value {
     let e = &app.backend.engine;
     let sr = app.sample_rate;
     let pos = e.pos();
-    let beat_len = crate::quantize::beat_samples(sr, app.bpm()).max(1.0);
-    let total_beats = pos as f64 / beat_len;
-    let num = app.beats().max(1) as f64;
+    let (bar, beat) = super::transport_bar_beat(app, pos);
     let (ls, le) = app.loop_region_eff();
     let armed: Vec<usize> = (0..app.n_tracks.min(MAX_LOOPS))
         .filter(|&t| {
@@ -199,8 +200,8 @@ fn transport_row(app: &App) -> Value {
         "armed_tracks": armed,
         "position": pos,
         "seconds": if sr > 0 { pos as f64 / sr as f64 } else { 0.0 },
-        "bar": (total_beats / num).floor() as u64 + 1,
-        "beat": (total_beats % num).floor() as u64 + 1,
+        "bar": bar,
+        "beat": beat,
         "project_len": e.proj_len(),
         "loop": {"on": app.loop_tl, "start": ls, "end": le},
         "bpm": app.metro_bpm_parsed(),
@@ -268,7 +269,10 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
              loop | bpm | beats | metronome",
         ));
     }
-    if playing == Some(true) && app.sample_rate == 0 {
+    // seconds/bar convert through the engine rate (bar_samples clamps a 0-rate
+    // beat length up to 1): at sr==0 they would seek to sample 0/N-1 and the ack
+    // would echo that as observed. Refuse like clips.pos_trio, BEFORE any apply.
+    if (playing == Some(true) || pos_secs.is_some() || bar.is_some()) && app.sample_rate == 0 {
         return Err(ToolError::busy(
             "the audio engine is not ready yet (sample rate unknown) \u{2014} retry shortly",
         ));
@@ -307,7 +311,7 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
     } else if let Some(s) = pos_secs {
         Some((s * app.sample_rate as f64).round() as u64)
     } else {
-        bar.map(|b| (b - 1).saturating_mul(app.bar_samples()))
+        bar.map(|b| super::transport_bar_start(app, b))
     };
     if let Some(p) = target {
         app.backend.engine.seek_to(p);
@@ -320,9 +324,7 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
                 // Cmd::PlayAll's engine semantics, applied directly (the
                 // v169 start_transport_now precedent): the engine atomics
                 // are the single transport truth the GUI mirrors.
-                if e.pos() >= e.proj_len() {
-                    e.seek_to(0);
-                }
+                // v474: play starts where the playhead is (no restart-at-0).
                 e.stop_preview();
                 e.stop_audition();
                 e.set_transport(true);
@@ -425,10 +427,8 @@ fn project_save(app: &mut App, args: &Value) -> ToolResult {
             path.display()
         ))
     })?;
-    app.status = format!(
-        "MCP: saved project \u{201c}{name}\u{201d} \u{b7} {}",
-        path.display()
-    );
+    // Preserve the file path and any plugin snapshot warning from do_save_now.
+    app.status.insert_str(0, "MCP: ");
     Ok(json!({
         "name": pr.name,
         "path": path.to_string_lossy(),

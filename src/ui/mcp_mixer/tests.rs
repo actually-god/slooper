@@ -501,7 +501,7 @@ fn v110_mcp_assets_assign_sampler_keymap_pad() {
     let map = app.sampler_maps[1].clone().expect("map seeded");
     assert_eq!(map.slots[0].root, 48, "the Empty zone creates the C3 layer");
 
-    // target=pad: the per-pad "wav" button seam (kit take-put flow).
+    // target=pad: the pad-row file-drop seam (kit take-put flow).
     let pads = app.kit(0).len();
     assert!(pads > 0, "the default kit has pads");
     let a = structured(
@@ -667,6 +667,47 @@ fn v289_pick_until_settled(app: &mut App, args: serde_json::Value, secs: u64) ->
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// v310 (card t_5a939624): chain.pick by NAME with several DISTINCT copies
+/// resolves deterministically (first scan root wins) and ECHOES the rule +
+/// the chosen/other paths. Pre-fix: `invalid_params` "matches 2 plugins".
+#[test]
+fn v310_chain_pick_ambiguous_name_first_wins_echoed() {
+    let mut app = headless_app("v310pick");
+    let a = v289_scan_folder("v310a");
+    let b = v289_scan_folder("v310b");
+    app.vst_dirs = vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()];
+    let t0 = std::time::Instant::now();
+    loop {
+        let c = structured(&mut app, "chain.catalog", json!({}));
+        if c["scanning"] == json!(false) && c["scanned"] == json!(true) {
+            break;
+        }
+        assert!(t0.elapsed().as_secs() < 60, "scan never landed");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let cat = structured(&mut app, "chain.catalog", json!({}));
+    let rows: Vec<&serde_json::Value> = cat["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["id"].as_str().is_some_and(|i| i.contains("v289fx")))
+        .collect();
+    assert_eq!(rows.len(), 2, "two distinct copies stay listed: {cat}");
+    let name = rows[0]["name"].as_str().unwrap().to_string();
+    assert_eq!(rows[1]["name"], json!(name), "same plugin name on both copies");
+    let ids: Vec<String> = rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+    let pick = structured(&mut app, "chain.pick", json!({"track":0,"plugin":name}));
+    assert_eq!(pick["status"], "loading", "{pick}");
+    assert_eq!(pick["name_match"]["chosen"], json!(ids[0]), "first scan root wins: {pick}");
+    assert_eq!(pick["name_match"]["others"], json!([ids[1].clone()]), "{pick}");
+    assert!(pick["name_match"]["rule"].as_str().is_some_and(|r| r.contains("first")), "{pick}");
+    // Exact path id still addresses the second copy, with no ambiguity echo.
+    let pick2 = structured(&mut app, "chain.pick", json!({"track":0,"plugin":ids[1].clone()}));
+    assert!(pick2.get("name_match").is_none(), "{pick2}");
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
 }
 
 /// AC1+AC3: no window ever opened -> chain.catalog starts the scan itself
@@ -909,7 +950,6 @@ fn v292_mcp_arm_guards() {
     let src3 = &mut app.rec_src[3];
     src3.audio = false;
     src3.preview = false;
-    src3.loop_rec = false;
     src3.midi = false;
     src3.auto = false;
     let s4 = structured(&mut app, "mixer.set", json!({"track": 3, "control": "arm", "value": true}));
@@ -1032,4 +1072,228 @@ fn v292_mcp_gates_persist_project() {
         "solo restored through the load seam"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── v313 (card t_5dfd74f9): chain.* addresses the MASTER OUT chain ────────
+
+/// chain.list/pick/remove accept track:"master": the SAME ack/observed-echo
+/// contract as a track chain, riding the master row table + its persist seam.
+#[test]
+fn v313_chain_master_roundtrip_list_pick_remove() {
+    let mut app = headless_app("v313rt");
+    let empty = structured(&mut app, "chain.list", json!({"track":"master"}));
+    assert_eq!(empty["track"], json!("master"), "the echo names the address: {empty}");
+    assert_eq!(empty["count"], json!(0));
+
+    let pick = structured(&mut app, "chain.pick", json!({"track":"master","plugin":"chorus"}));
+    assert_eq!(pick["track"], json!("master"), "{pick}");
+    assert_eq!(pick["status"], "added", "{pick}");
+    assert_eq!(pick["rows"][0]["id"], "chorus");
+    assert_eq!(pick["rows"][0]["status"], "ready");
+    assert_eq!(app.master_fx_rows.len(), 1, "the master add seam ran");
+    assert!(app.fx_rows.iter().all(|r| r.is_empty()), "no TRACK chain was touched");
+    assert!(
+        pick["status_line"].as_str().is_some_and(|s| s.contains("MASTER chain")),
+        "the GUI echo rides along: {pick}"
+    );
+    let cfg: Config = serde_json::from_str(&cfg_text()).unwrap();
+    assert_eq!(cfg.master_chain.len(), 1, "master chain persisted on pick");
+
+    let l = structured(&mut app, "chain.list", json!({"track":"master"}));
+    assert_eq!(l["count"], json!(1));
+    assert_eq!(l["rows"][0]["kind"], "script");
+    let t0 = structured(&mut app, "chain.list", json!({"track":0}));
+    assert_eq!(t0["count"], json!(0), "master rows never leak into track 0: {t0}");
+    assert_eq!(t0["track"], json!(0), "integer addresses echo as integers");
+
+    let e = is_error(&mut app, "chain.remove", json!({"track":"master","slot":5}));
+    assert_eq!(e["error"], "out_of_range");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("MASTER OUT")), "{e}");
+    assert_eq!(app.master_fx_rows.len(), 1, "refusal changed nothing");
+
+    let rm = structured(&mut app, "chain.remove", json!({"track":"master","slot":0}));
+    assert_eq!(rm["track"], json!("master"));
+    assert_eq!(rm["removed"], "chorus");
+    assert_eq!(rm["rows"].as_array().unwrap().len(), 0);
+    assert!(app.master_fx_rows.is_empty());
+    let cfg: Config = serde_json::from_str(&cfg_text()).unwrap();
+    assert!(cfg.master_chain.is_empty(), "removal persisted");
+}
+
+/// `slot` relocation works on the master table (insert semantics, order
+/// observed through the echoed rows).
+#[test]
+fn v313_chain_master_pick_slot_relocates() {
+    let mut app = headless_app("v313slot");
+    structured(&mut app, "chain.pick", json!({"track":"master","plugin":"chorus"}));
+    structured(&mut app, "chain.pick", json!({"track":"master","plugin":"parametric_eq"}));
+    let p = structured(
+        &mut app,
+        "chain.pick",
+        json!({"track":"master","plugin":"flanger","slot":0}),
+    );
+    let ids: Vec<&str> =
+        p["rows"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["flanger", "chorus", "parametric_eq"], "{p}");
+    let e = is_error(&mut app, "chain.pick", json!({"track":"master","plugin":"chorus","slot":9}));
+    assert_eq!(e["error"], "out_of_range");
+    assert_eq!(app.master_fx_rows.len(), 3);
+}
+
+/// The master bus is script-only (v272): a plugin needle is refused up
+/// front with wrong_kind naming the supported route, nothing added.
+#[test]
+fn v313_chain_master_refuses_plugin_naming_the_route() {
+    let mut app = headless_app("v313plug");
+    app.vst_scan.push(crate::vsthost::VstEntry {
+        path: std::path::PathBuf::from("/fake/fx.vst3"),
+        kind: crate::vsthost::VstKind::V3,
+        name: "FakeFx".into(),
+        vendor: "test".into(),
+        instrument: false,
+        plugin_id: None,
+        error: None,
+    });
+    let e = is_error(&mut app, "chain.pick", json!({"track":"master","plugin":"FakeFx"}));
+    assert_eq!(e["error"], "wrong_kind", "{e}");
+    let m = e["message"].as_str().unwrap();
+    assert!(m.contains("MASTER OUT") && m.contains("script") && m.contains("track chain"), "{m}");
+    assert!(app.master_fx_rows.is_empty());
+}
+
+/// Refusals name the supported address; track chains are unchanged.
+#[test]
+fn v313_chain_address_refusals_name_master() {
+    let mut app = headless_app("v313ref");
+    let n = app.n_tracks;
+    let e = is_error(&mut app, "chain.list", json!({"track": n}));
+    assert_eq!(e["error"], "out_of_range");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("\"master\"")), "{e}");
+    for bad in [json!({"track":"mastr"}), json!({"track":-1}), json!({}), json!({"track":true})] {
+        let e = is_error(&mut app, "chain.list", bad.clone());
+        assert_eq!(e["error"], "invalid_params", "{bad}: {e}");
+        assert!(e["message"].as_str().is_some_and(|m| m.contains("master")), "{bad}: {e}");
+    }
+    let ok = structured(&mut app, "chain.list", json!({"track":"Master"}));
+    assert_eq!(ok["track"], json!("master"));
+    let pick = structured(&mut app, "chain.pick", json!({"track":1,"plugin":"chorus"}));
+    assert_eq!(pick["track"], json!(1));
+    assert_eq!(app.fx_rows[1].len(), 1);
+    assert!(app.master_fx_rows.is_empty());
+}
+
+/// Docs pin: docs/MCP.md's chain.* section documents the master address.
+#[test]
+fn v313_docs_mcp_md_documents_master_address() {
+    let md = include_str!("../../../docs/MCP.md");
+    let at = md.find("### chain.* \u{2014} FX chains").expect("chain section");
+    let end = md[at..].find("### assets.*").map(|e| at + e).expect("section end");
+    let sec = &md[at..end];
+    assert!(sec.contains("track:\"master\""), "section documents the master address");
+    assert!(sec.contains("script effects only"), "and its script-only law");
+    let tool = crate::mcp::tools::table();
+    let pick = tool.iter().find(|t| t.name == "chain.pick").unwrap();
+    assert!(pick.description.contains("master"), "the tool description names it too");
+}
+
+// ── v403 (card t_e8cd1e20): the per-track whole-chain FX toggle ──────────
+//
+// Pins drive the REAL dispatcher and read back through the same tools the
+// agent uses (observed-then-ack). The flag is the v402 engine atomic
+// (Engine::set_chain_enabled, off-RT like solo), observable headless.
+
+/// Row shape + default (on), set/get/list round-trip, per-track isolation,
+/// and the PROJECT save carrying the flag (like the GUI toggle will).
+#[test]
+fn v403_mcp_chain_on_roundtrip() {
+    let mut app = headless_app("v403chain");
+    let l = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l["tracks"][0]["chain_on"], json!(true), "fresh: chain on");
+    let g = structured(&mut app, "mixer.get", json!({"track": 1}));
+    assert_eq!(g["chain_on"], json!(true), "get carries chain_on: {g}");
+
+    let s = structured(&mut app, "mixer.set", json!({"track": 1, "control": "chain_on", "value": false}));
+    assert_eq!(s["row"]["chain_on"], json!(false), "ack carries the OBSERVED row");
+    assert!(!app.backend.engine.chain_enabled(1), "the v402 atomic really flipped");
+    assert!(app.backend.engine.chain_enabled(0), "other tracks untouched");
+    let g = structured(&mut app, "mixer.get", json!({"track": 1}));
+    assert_eq!(g["chain_on"], json!(false));
+    let l = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l["tracks"][0]["chain_on"], json!(true));
+    assert_eq!(l["tracks"][1]["chain_on"], json!(false));
+
+    let proj = app.build_project("v403".into());
+    assert!(!proj.tracks[1].chain_on && proj.tracks[0].chain_on, "project save carries the flag");
+
+    let s = structured(&mut app, "mixer.set", json!({"track": 1, "control": "chain_on", "value": true}));
+    assert_eq!(s["row"]["chain_on"], json!(true));
+    assert!(app.backend.engine.chain_enabled(1));
+}
+
+/// Guards: a non-boolean value and a missing/out-of-range track are refused
+/// without touching the flag.
+#[test]
+fn v403_mcp_chain_on_guards() {
+    let mut app = headless_app("v403guard");
+    for bad in [json!(0), json!(1), json!("off"), json!(null)] {
+        let e = is_error(&mut app, "mixer.set", json!({"track": 0, "control": "chain_on", "value": bad}));
+        assert_eq!(e["error"], "invalid_params", "non-bool {bad} must be refused: {e}");
+    }
+    assert!(app.backend.engine.chain_enabled(0), "refusals never touch the flag");
+    let e = is_error(&mut app, "mixer.set", json!({"control": "chain_on", "value": false}));
+    assert_eq!(e["error"], "invalid_params", "needs a track: {e}");
+    let e = is_error(&mut app, "mixer.set", json!({"track": 999, "control": "chain_on", "value": false}));
+    assert_eq!(e["error"], "out_of_range", "{e}");
+}
+
+/// v710 (card t_473f1089): `chain.list` reports each slot's plugin latency.
+/// A loaded fixture-latency plugin reports its 100 samples; a script slot
+/// and a still-loading plugin row report 0 (negative controls).
+#[test]
+fn v710_chain_list_reports_slot_latency() {
+    let mut app = headless_app("v710lat");
+    let fx = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/v710")
+        .join(if cfg!(windows) { "v710-lat-vst2.dll" } else { "v710-lat-vst2.so" });
+    assert!(fx.is_file(), "v710 fixture missing: {}", fx.display());
+    let entry = crate::vsthost::open(&fx, crate::vsthost::VstKind::V2, 48_000, None)
+        .expect("fixture opens")
+        .entry;
+    app.fx_rows[0].push(crate::ui::ChainRow::Vst {
+        state: None,
+        path: fx.to_string_lossy().into_owned(),
+        kind: crate::vsthost::VstKind::V2,
+        plugin_id: None,
+        name: "Lat".into(),
+        params: Vec::new(),
+        entry: Some(entry),
+        open_rx: None,
+        program: None,
+        bypass: false,
+        sc_srcs: 0,
+    });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.fx_rows[0].push(crate::ui::ChainRow::Vst {
+        state: None,
+        path: "/fake/held.vst3".into(),
+        kind: crate::vsthost::VstKind::V3,
+        plugin_id: None,
+        name: "Held".into(),
+        params: Vec::new(),
+        entry: None,
+        open_rx: Some(rx),
+        program: None,
+        bypass: false,
+        sc_srcs: 0,
+    });
+    let pick = structured(&mut app, "chain.pick", json!({"track":0,"plugin":"chorus"}));
+    assert_eq!(pick["status"], "added");
+    let l = structured(&mut app, "chain.list", json!({"track":0}));
+    let rows = l["rows"].as_array().expect("rows array");
+    assert_eq!(rows.len(), 3, "{l}");
+    let by_name = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap_or_else(|| panic!("{n} in {l}"));
+    assert_eq!(by_name("Lat")["latency_samples"], json!(100), "loaded plugin reports its latency");
+    assert_eq!(by_name("Held")["latency_samples"], json!(0), "loading row reports 0");
+    let script = rows.iter().find(|r| r["kind"] == "script").expect("script row");
+    assert_eq!(script["latency_samples"], json!(0), "script slot reports 0");
 }

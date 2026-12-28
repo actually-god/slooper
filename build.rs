@@ -1,7 +1,8 @@
 //! v42 build script: compiles the C++ exception-firewall shim
 //! (`src/ffiguard/ffiguard.cpp`) into a static lib linked against the crate.
-//! Skipped on Windows: native VST hosting there has no yabridge — and the
-//! gnullvm cross-check gate stays free of a target C++ toolchain.
+//! v790: also compiled on Windows MSVC (with an explicit /EHsc); skipped only
+//! on the gnullvm cross-check target, which stays free of a target C++
+//! toolchain.
 
 fn main() {
     println!("cargo:rerun-if-changed=src/ffiguard/ffiguard.cpp");
@@ -50,20 +51,56 @@ fn main() {
                  this target) — slooper.exe ships without the embedded icon"
             );
         }
+        // v790 (t_9502ab25): native-Windows MSVC ships the C++ catch shim
+        // too (v770 measured the no-shim build dying 0xc0000409 on a plugin
+        // throw). EXPLICIT /EHsc: C++ exceptions only - catch(...) must NOT
+        // swallow an SEH access violation (that keeps going to crash.rs'
+        // minidump). The gnullvm cross-check (target_env gnu) stays free of
+        // a target C++ toolchain and keeps the no-shim fallback.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            build_shim(true);
+        }
         return;
     }
-    cc::Build::new()
-        .cpp(true)
-        .file("src/ffiguard/ffiguard.cpp")
-        .opt_level(2)
-        .warnings(false)
-        .compile("slooper_ffiguard");
+    build_shim(false);
 }
 
-/// v217 (card t_e894ae51): bake `git describe --always --dirty --abbrev=7`
-/// of the checkout being built into `SLOOPER_BUILD_SHA` (read at compile
-/// time as `crate::BUILD_STAMP`, painted by the settings footer). A fixed
-/// `--abbrev` length keeps releases byte-deterministic per commit — a
+/// Compile the ffiguard shim (+ the test-only throw fixtures archive). `msvc`
+/// adds the explicit `/EHsc` (see the call site).
+fn build_shim(msvc: bool) {
+    let mk = || {
+        let mut b = cc::Build::new();
+        b.cpp(true).warnings(false);
+        if msvc {
+            b.flag("/EHsc");
+        } else {
+            b.opt_level(2);
+        }
+        b
+    };
+    mk().file("src/ffiguard/ffiguard.cpp").compile("slooper_ffiguard");
+    // v362: throw fixtures live in their own archive; cargo_metadata(false) =
+    // no unconditional link-lib (only cfg(test) #[link]s it).
+    mk()
+        .file("src/ffiguard/ffiguard_test.cpp")
+        .cargo_metadata(false)
+        .compile("slooper_ffiguard_test");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        std::env::var("OUT_DIR").unwrap()
+    );
+    println!("cargo:rerun-if-changed=src/ffiguard/ffiguard_test.cpp");
+}
+
+/// v217 (card t_e894ae51): bake `git describe` of the checkout being built
+/// into `SLOOPER_BUILD_SHA` (read at compile time as `crate::BUILD_STAMP`,
+/// painted by the settings footer). v325 (card t_3b671b9d): `--tags --match
+/// 'v[0-9]*'` — the base is the latest RELEASE tag (v0.24.0), not the only
+/// annotated tag the plain invocation saw (v0.8.0 — 29 of the 30 release
+/// tags are lightweight), and non-release tags (rollback markers like
+/// `pre-v311-backmerge`, measured CLOSER to HEAD than v0.24.0) never become
+/// the base. A fixed `--abbrev` length keeps releases byte-deterministic
+/// per commit — a
 /// byte-identical checkout must produce a byte-identical binary, that is
 /// exactly how the desktop-freshness triage (skill Triage-1) proves a
 /// rebuild matches an install. ANY failure (no git binary, not a repo,
@@ -103,7 +140,7 @@ fn emit_build_stamp() {
         }
     }
     let stamp = match std::process::Command::new("git")
-        .args(["describe", "--always", "--dirty", "--abbrev=7"])
+        .args(["describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty", "--abbrev=7"])
         .current_dir(&dir)
         .output()
     {

@@ -128,6 +128,8 @@ pub use plugin::{
     WindowHandle,
 };
 pub use realtime::{RealtimePluginRunner, RtControl};
+// SLOOPER PATCH (v1530)
+pub use internal::plugin_impl::LiveEditor;
 pub use transport::{AutomationLane, BlockEvents, MidiClip, Timeline};
 pub use window::PluginWindow;
 

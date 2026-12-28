@@ -4,8 +4,9 @@
 //! (contract: [`effect_api.rs`], embedded below and also written next to the
 //! scripts as `effect_api.rs`, which the scripts `include!`). The registry
 //! enumerates the folder, compiles each script with `rustc --crate-type
-//! cdylib` into a `.build/` cache (recompiling only when the source is newer
-//! than its artifact), loads the result with libloading and validates the
+//! cdylib` into a `.build/` cache (recompiling only when the artifact stamped
+//! with the source's size+mtime hash is absent), loads the result with
+//! libloading and validates the
 //! exported `slooper_effect_info` description.
 //!
 //! Instances ([`Instance`]) are created on the GUI thread, ref-counted with
@@ -36,8 +37,10 @@ pub use api::{
     SLOOPER_EFFECT_ABI_V3, SLOOPER_EFFECT_ABI_V4, SLOOPER_EFFECT_GUI_ABI, SLOOPER_MAX_PARAMS,
     SLOOPER_SYNC_ABI, SLOOPER_UNIT_BEATS, SLOOPER_UNIT_DB, SLOOPER_UNIT_HZ, SLOOPER_UNIT_MS,
     SLOOPER_UNIT_PERCENT, SLOOPER_UNIT_SAMPLES, SLOOPER_UNIT_SEMITONES, SLOOPER_UNIT_SECONDS,
-    SLOOPER_UNIT_TIMES,
+    SLOOPER_UNIT_TIMES, SLOOPER_GUI_HOST_WHEEL,
 };
+#[cfg(test)]
+pub(crate) use api::{gui_use_wheel, gui_wheel};
 
 /// Param count cap mirrors the ABI (RT param snapshots are fixed-size).
 pub const MAX_PARAMS: usize = SLOOPER_MAX_PARAMS;
@@ -68,6 +71,21 @@ impl SyncInfoV1 {
             pos_samples: 0,
             pos_beats: 0.0,
         }
+    }
+    /// v420: the tempo-map push — `pos_beats` is the map's CONTINUOUS
+    /// quarter position (`CompiledMap::samples_to_q`), `bpm` the playing
+    /// section's tempo and `beats_per_bar` its bar length in quarters.
+    pub fn block_at(
+        pos_samples: i64,
+        playing: bool,
+        bpm: f64,
+        beats_per_bar: f64,
+        sample_rate: f64,
+        pos_beats: f64,
+    ) -> Self {
+        let mut s = Self::block(pos_samples, playing, bpm, beats_per_bar, sample_rate);
+        s.pos_beats = if pos_samples >= 0 { pos_beats.max(0.0) } else { 0.0 };
+        s
     }
     /// One block push. `pos_samples` is the block/pass start on the
     /// timeline; beats derive from it exactly as documented in the ABI.
@@ -156,6 +174,7 @@ const ENTRY_V4: &[u8] = b"slooper_effect_info_v4\0";
 /// Optional symbol exporting the custom child-GUI vtable. Absent = the
 /// effect gets the auto slider window; the audio ABI does not care.
 const GUI_ENTRY: &[u8] = b"slooper_effect_gui\0";
+const VIZ_ENTRY: &[u8] = b"slooper_effect_viz\0";
 
 // ---------------------------------------------------------------------------
 // Directory handling
@@ -347,18 +366,27 @@ pub fn list_user_presets(fx_dir: &Path, stem: &str) -> Vec<String> {
 pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)>)> {
     // EQ band order: type 0 off, 1 low shelf, 2 high shelf, 3 peak,
     // 4 low pass, 5 high pass, 6 notch, 7 band pass.
+    // v550: the band labels are a static table. This function used to
+    // leak a fresh String per label per CALL, and the MCP
+    // `plugin.preset.list` tool calls it on every request (measured: 6000
+    // calls leaked 20.5 MB).
+    const EQ_LABELS: [[&str; 4]; 6] = [
+        ["B1 type", "B1 freq", "B1 gain", "B1 Q"],
+        ["B2 type", "B2 freq", "B2 gain", "B2 Q"],
+        ["B3 type", "B3 freq", "B3 gain", "B3 Q"],
+        ["B4 type", "B4 freq", "B4 gain", "B4 Q"],
+        ["B5 type", "B5 freq", "B5 gain", "B5 Q"],
+        ["B6 type", "B6 freq", "B6 gain", "B6 Q"],
+    ];
     fn eq(b: &[[f32; 4]], mix: f32, out: f32) -> Vec<(&'static str, f32)> {
         let mut v = Vec::with_capacity(26);
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        for (i, band) in b.iter().enumerate() {
-            let n = (i + 1).to_string();
-            for (suf, val) in [("type", 0usize), ("freq", 1), ("gain", 2), ("Q", 3)] {
-                let s = leak(format!("B{n} {suf}"));
-                v.push((s, band[val]));
+        for (band, labels) in b.iter().zip(EQ_LABELS) {
+            for (label, val) in labels.into_iter().zip(*band) {
+                v.push((label, val));
             }
         }
-        v.push((leak("mix".into()), mix));
-        v.push((leak("out".into()), out));
+        v.push(("mix", mix));
+        v.push(("out", out));
         v
     }
     // space_echo params in PARAMS order; labels are the script's:
@@ -369,10 +397,7 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
             "time", "feedback", "tone", "wobble", "rate", "decay", "damp", "mix", "out", "echo",
             "verb", "width",
         ];
-        L.iter().zip(v).map(|(l, x)| (leak_str(l), x)).collect()
-    }
-    fn leak_str(s: &str) -> &'static str {
-        Box::leak(s.to_string().into_boxed_str())
+        L.into_iter().zip(v).collect()
     }
     match stem {
         // ---------------------------------------------------------------- EQ
@@ -496,7 +521,10 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
         // the script copy lives in effects/space_echo.rs `PRESETS`.)
         "space_echo" => vec![
             // The classic dub-style echo: 380 ms slap, moderate feedback,
-            // no wobble; verb barely open. This is the old default sound.
+            // no wobble; verb barely open. This was the pre-tier-5 default
+            // tuning; today's descriptor defaults open verb (1.0) and width
+            // (1.0) wider than this preset (0.5 / 0.6), so loading it is NOT
+            // a reset-to-defaults.
             (
                 "Echo",
                 se([
@@ -534,12 +562,34 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
                 ]),
             ),
         ],
+        // v349: the compressor's drop-in for the deprecated Sidechain
+        // Compressor script — key-only detector (ext sc 100%), that
+        // script's defaults (-24 dB key threshold, 4:1, 5/180 ms) and its
+        // 0.8 duck amount, unity makeup, full wet. KNEE 0: the two scripts
+        // use different soft-knee laws (Compressor = W3C slope*(over-k/2),
+        // the old script = over*slope), so a hard knee is the one setting
+        // where the fold is numerically exact. Every param is set so
+        // loading is deterministic from any start.
+        "compressor" => vec![(
+            "Sidechain duck",
+            vec![
+                ("threshold", -24.0),
+                ("ratio", 4.0),
+                ("attack ms", 5.0),
+                ("release ms", 180.0),
+                ("knee dB", 0.0),
+                ("makeup", 1.0),
+                ("mix", 1.0),
+                ("ext sc", 1.0),
+                ("duck", 0.8),
+            ],
+        )],
         _ => Vec::new(),
     }
 }
 
 /// Every stem that ships factory presets.
-pub const BUILTIN_PRESET_STEMS: [&str; 2] = ["parametric_eq", "space_echo"];
+pub const BUILTIN_PRESET_STEMS: [&str; 3] = ["parametric_eq", "space_echo", "compressor"];
 
 /// Marker file (inside the user-preset folder) recording that the factory
 /// presets have already been seeded once. Its presence means "this folder
@@ -739,6 +789,14 @@ pub fn preset_from_json(text: &str) -> Result<Vec<(String, f64)>, String> {
 /// purges OUR copies of these names (and their `.build` artifacts).
 const RETIRED_EXAMPLES: &[&str] = &["echo3", "panmatic", "goodizer"];
 
+/// v349: stock effects that are DEPRECATED, not retired. They stay in
+/// `EXAMPLES` (seeded + compiled + loadable, so every saved chain and
+/// project that stores the stem keeps working — removal would break
+/// them), but the new-effect pickers no longer OFFER them: the stock
+/// Compressor covers the role (`ext sc` + `duck`). Contrast
+/// `RETIRED_EXAMPLES`, which are purged from the data dir outright.
+pub const DEPRECATED_EXAMPLES: &[&str] = &["sidechain_comp"];
+
 /// True when script content is one of OUR copies: every bundled script
 /// (and every copy the seeder ever wrote) opens with the `slooper ==`
 /// header banner; an unstamped file with a stock name is a user edit
@@ -807,9 +865,8 @@ fn seed_api(dir: &Path) {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("rs.bak"));
         if let Ok(rd) = std::fs::read_dir(dir.join(".build")) {
-            let prefix = format!("{retired}-");
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                if is_artifact_of(&e.file_name().to_string_lossy(), retired) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -926,6 +983,30 @@ pub struct ParamDesc {
     pub labels: Vec<String>,
 }
 
+impl ParamDesc {
+    /// v500: automation / value-bind domain -> declared native units.
+    /// Curves, value-binds and the Set-value dialog speak NORMALIZED
+    /// 0..=1 for every `fx:<row>:<param>` target (what
+    /// `automation::target_range` publishes); a script's param is stored in
+    /// its declared units (Hz / dB / ms), so this maps `n` linearly onto
+    /// `min..=max` (clamped; a degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        if !n.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return self.min;
+        }
+        self.min + (self.max - self.min) * n.clamp(0.0, 1.0)
+    }
+
+    /// v500: inverse of [`ParamDesc::denorm`] - a native value to the
+    /// normalized 0..=1 position a curve / value menu carries.
+    pub fn norm(&self, v: f32) -> f32 {
+        if !v.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return 0.0;
+        }
+        ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
 /// Safe copy of the effect description shown in the GUI.
 #[derive(Clone, Debug)]
 pub struct EffectDesc {
@@ -942,10 +1023,13 @@ pub struct EffectDesc {
     pub stereo: bool,
 }
 
-/// The three live callbacks, copied out of the library (plain fn pointers —
+/// The live callbacks, copied out of the library (plain fn pointers —
 /// Send + Sync by construction).
 #[derive(Clone, Copy)]
 struct EffectFns {
+    /// Whether the script owns its key behavior, distinct from the exact-v2
+    /// UI flag in `EffectDesc` (e.g. delay and vocoder read the stereo key).
+    has_native_key: bool,
     create: extern "C" fn(sample_rate: f64) -> *mut core::ffi::c_void,
     destroy: extern "C" fn(state: *mut core::ffi::c_void),
     process: extern "C" fn(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32,
@@ -992,21 +1076,81 @@ pub struct ParamMetaView<'a> {
 
 /// Owning wrapper for a loaded library (raw handle inside ⇒ manual impls;
 /// only ever touched while building instances or dropping them).
-struct LibHandle(std::mem::ManuallyDrop<libloading::Library>);
+struct LibHandle {
+    _image: std::mem::ManuallyDrop<libloading::Library>,
+    desc: Arc<EffectDesc>,
+    gui: Option<GuiExport>,
+}
 // Intentional leak: dropping libloading::Library calls dlclose, and closing
 // a plugin that embeds its own Rust std runtime frees that runtime's TLS
 // entries and lazy pool bookkeeping while the process's own teardown
 // destructors are still running — dangling references land as
 // `corrupted size vs. prev_size` heap aborts at shutdown (reproduced in the
-// headless EQ test). Effects are few and small; keep them mapped for good.
+// headless EQ test). So every loaded artifact stays mapped until exit:
+// re-scanning an UNCHANGED folder re-opens the same paths and adds nothing
+// (pin `v461_rescan_unchanged_adds_no_mappings`), but each recompile of an
+// EDITED script adds a new stamped artifact (measured 2026-12-14: +4
+// mappings, ~324 KB per edit of one script) that lives for the session.
 unsafe impl Send for LibHandle {}
 unsafe impl Sync for LibHandle {}
+
+/// The amount's shared wire/control range. Treat invalid values as off.
+pub(crate) fn normalize_sc_duck_amount(amount: f32) -> f32 {
+    if !amount.is_finite() || amount <= 0.0 { 0.0 } else { amount.min(1.0) }
+}
+
+/// Host-owned setting for keyless scripts (not a script parameter).
+/// The amount is shared with the UI, but only the audio owner advances
+/// the envelope, under the same safety contract as the script's state.
+struct KeyDuck {
+    amount: AtomicU32,
+    env: std::cell::UnsafeCell<f32>,
+    attack: f32,
+    release: f32,
+}
+
+impl KeyDuck {
+    fn new(sample_rate: f64) -> Self {
+        let coeff = |seconds: f64| -(-1.0 / (sample_rate.max(1.0) * seconds)).exp_m1() as f32;
+        Self {
+            amount: AtomicU32::new(0),
+            env: std::cell::UnsafeCell::new(0.0),
+            attack: coeff(0.005),
+            release: coeff(0.140),
+        }
+    }
+
+    /// SAFETY: only the thread that owns the effect's DSP calls this.
+    #[inline]
+    unsafe fn mix(&self, dry: (f32, f32), wet: (f32, f32), key: f32) -> (f32, f32) {
+        let amount = f32::from_bits(self.amount.load(Ordering::Relaxed));
+        // SAFETY: same single-owner DSP contract as `call_sample_st`.
+        let env = &mut *self.env.get();
+        if amount == 0.0 {
+            if *env != 0.0 {
+                *env = 0.0;
+            }
+            return wet; // No arithmetic on the default output.
+        }
+        let target = if key.is_finite() { key.abs().min(1.0) } else { 0.0 };
+        if target == 0.0 && *env < 1e-8 {
+            *env = 0.0; // Stop processing the inaudible tail before denormals.
+            return wet;
+        }
+        let k = if target > *env { self.attack } else { self.release };
+        *env += (target - *env) * k;
+        let mix = *env * amount;
+        let lerp = |d, w| w * (1.0 - mix) + d * mix;
+        (lerp(dry.0, wet.0), lerp(dry.1, wet.1))
+    }
+}
 
 /// One live effect instance: created per (loop, chain slot), destroyed when
 /// the last Arc drops. Slider values are atomics so the GUI can ride them
 /// while the audio thread reads generation-stamped snapshots of them.
 pub struct Instance {
     fns: EffectFns,
+    key_duck: Option<KeyDuck>,
     state: *mut core::ffi::c_void,
     sample_rate: f64,
     n_params: usize,
@@ -1077,6 +1221,7 @@ impl Instance {
         });
         Some(Arc::new(Self {
             fns,
+            key_duck: (!fns.has_native_key).then(|| KeyDuck::new(sample_rate)),
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
@@ -1090,6 +1235,28 @@ impl Instance {
 
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// Set the host wet-to-dry sidechain amount without replacing the
+    /// instance or touching its script parameter generation.
+    pub fn set_sc_duck_amount(&self, amount: f32) -> bool {
+        let Some(duck) = &self.key_duck else { return false };
+        duck.amount.store(normalize_sc_duck_amount(amount).to_bits(), Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) fn sc_duck_amount(&self) -> Option<f32> {
+        self.key_duck.as_ref().map(|duck| f32::from_bits(duck.amount.load(Ordering::Relaxed)))
+    }
+
+    pub(crate) fn editor_desc(&self) -> &EffectDesc {
+        &self._lib.desc
+    }
+
+    /// Use the image that created this instance, not the registry's latest
+    /// image for the same stem. After a rescan an instance can still be live.
+    pub(crate) fn editor_gui(&self) -> Option<EffectGuiRef> {
+        EffectGuiRef::from_image(&self._lib)
     }
 
     /// Raw pointer to the effect's per-instance state (what `create`
@@ -1111,10 +1278,17 @@ impl Instance {
             .unwrap_or(0.0)
     }
 
-    /// Ride one slider (GUI thread; audio picks it up next block).
+    /// Ride one slider (GUI thread; audio picks it up next block). Takes the
+    /// param's NATIVE declared unit (Hz / dB / ms) - the automation and
+    /// value-bind routes speak normalized 0..=1 and must go through
+    /// `ParamDesc::denorm` first (v500; the RT route and the GUI apply seam
+    /// both do).
     /// Values keep their sign — many params are bipolar (EQ band gain runs
     /// -24..+24 dB) — only non-finite writes are ignored. Range clamping is
-    /// the caller's job (fxgui clamps by the declared param bounds).
+    /// the caller's job: fxgui, `apply_preset_pairs` and the MCP
+    /// `validate_value` clamp/validate to the declared bounds; the value-
+    /// bind and automation routes (`apply_target_value`, `route_plugin_param`)
+    /// write their value as-is.
     pub fn set_param(&self, k: usize, v: f32) {
         if let Some(p) = self.params.get(k) {
             if !v.is_finite() {
@@ -1123,6 +1297,17 @@ impl Instance {
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// v500: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// `desc.params[k]` first. THE one seam the RT route and any
+    /// automation-domain writer share; returns the native value written
+    /// (None = param not declared in `desc`, nothing written).
+    pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
+        let v = desc.params.get(k)?.denorm(n);
+        self.set_param(k, v);
+        Some(v)
     }
 
     pub fn param_gen(&self) -> u64 {
@@ -1156,6 +1341,7 @@ impl Instance {
     /// FFI into a loaded scripted-effect library: `self.state`/`self.fns`
     /// must come from a successfully opened effect whose owner lock is
     /// held by the caller, and `params` is the caller's frozen param set.
+    #[cfg(test)] // v550: test-only (the live + offline paths ride call_sample_st)
     #[inline]
     pub unsafe fn call_sample_sc(&self, input: f32, params: &[f32; MAX_PARAMS], sc: f32) -> f32 {
         match self.fns.process_sc {
@@ -1167,6 +1353,7 @@ impl Instance {
     /// Tier-3: true when this script exports the v3 stereo entry (the
     /// audio path may feed it a real L/R pair; every other slot is fed
     /// the mid sample and replaces both sides with its output).
+    #[cfg(test)] // v550: test-only (prod reads `EffectDesc::stereo`)
     #[inline]
     pub fn is_stereo(&self) -> bool {
         self.fns.process_st.is_some()
@@ -1223,6 +1410,7 @@ impl Instance {
     /// label; declared units -> engineering value; plain -> 3 decimals.
     /// Declared dB ranges are read as absolute dB (scripts map to gain
     /// internally), Hz/ms ranges as physical values.
+    #[cfg(test)] // v550: test-only; production formats through `fmt_param_value`
     pub fn fmt_param(&self, k: usize, norm: f32, lo: f32, hi: f32) -> String {
         let m = self.param_meta(k);
         if !m.labels.is_empty() {
@@ -1248,7 +1436,7 @@ impl Instance {
         params: &[f32; MAX_PARAMS],
         sc: f32,
     ) -> (f32, f32) {
-        match self.fns.process_st {
+        let wet = match self.fns.process_st {
             Some(f) => {
                 let mut or = 0.0f32;
                 let ol = f(self.state, l, r, params.as_ptr(), sc, &mut or);
@@ -1261,6 +1449,11 @@ impl Instance {
                 };
                 (y, y)
             }
+        };
+        if let Some(duck) = &self.key_duck {
+            duck.mix((l, r), wet, sc)
+        } else {
+            wet
         }
     }
 
@@ -1268,27 +1461,35 @@ impl Instance {
     /// this instance's current slider values. For offline renders, which
     /// must never share mutable state with the live audio thread.
     pub fn spawn_fresh(&self, desc: &EffectDesc) -> Option<Arc<Self>> {
-        Self::new(
+        let fresh = Self::new(
             self.fns,
             self._lib.clone(),
             desc,
             self.sample_rate,
             &self.snapshot_params(),
-        )
+        )?;
+        if let (Some(src), Some(dst)) = (&self.key_duck, &fresh.key_duck) {
+            dst.amount.store(src.amount.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        Some(fresh)
     }
 
     /// Process one sample with this instance's own current slider values.
     /// Call only from a single thread that owns the instance (offline
     /// renders); the live audio path uses the generation-stamped snapshot.
-    pub fn process_private(&self, input: f32) -> f32 {
+    #[cfg(test)] // v550: offline-DSP pin driver only (was allow(dead_code))
+    fn process_private(&self, input: f32) -> f32 {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
         unsafe { self.call_sample(input, &p) }
     }
 
-    /// `process_private` on the (typically mid, mid) pair — used by the
-    /// offline chain pass for v3 scripts, whose REAL processing lives in
-    /// `process_st` (the v1 `process` of a v3 script is only a fallback).
+    /// `process_private` on the (typically mid, mid) pair for v3 scripts,
+    /// whose REAL processing lives in `process_st` (the v1 `process` of a
+    /// v3 script is only a fallback). No production caller: the offline
+    /// chain pass uses `process_private_st_sc_frozen`; only the MCP plugin
+    /// pins drive this one.
+    #[cfg(test)] // v550: test-only (MCP plugin pins)
     pub fn process_private_st(&self, l: f32, r: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1299,6 +1500,7 @@ impl Instance {
     /// Offline chain passes that carry a routed send use this so v2+ scripts
     /// duck in the export exactly like on the live bus; `sc = 0.0` is the
     /// documented "no send routed" rule (identical to `process_private_st`).
+    #[cfg(test)] // v550: test-only (the v239 bit-parity oracle)
     pub fn process_private_st_sc(&self, l: f32, r: f32, sc: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1318,8 +1520,10 @@ impl Instance {
     }
 
     /// `process_private_st_sc` driven by the pass's frozen row (see
-    /// [`Self::frozen_params`]) — the offline chain hot loop. The legacy
-    /// helper stays for one-shot private calls (tests, MCP probes).
+    /// [`Self::frozen_params`]) — the offline chain hot loop. The
+    /// per-call-read helper `process_private_st_sc` has no production
+    /// caller left; it survives as the bit-parity oracle of
+    /// `audio::tests::v239_frozen_params_snapshot_law`.
     ///
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: this thread owns the
@@ -1344,8 +1548,9 @@ impl Instance {
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: a live instance whose
     /// owner lock is held, caller-frozen params.
+    #[cfg(test)] // v550: raw-stereo pin driver only (was allow(dead_code))
     #[inline]
-    pub unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
+    unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
         self.call_sample_st(input.0, input.1, params, sc)
     }
 
@@ -1364,11 +1569,17 @@ impl Drop for Instance {
 // Custom child GUI handles
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct GuiExport {
+    v: &'static EffectGuiV1,
+    visualizer: bool,
+}
+
 /// A validated child-GUI vtable from a loaded effect, plus the library ref
 /// that keeps its code mapped. Cheap to clone; the editor window owns one.
 #[derive(Clone)]
 pub struct EffectGuiRef {
-    v: &'static EffectGuiV1,
+    export: GuiExport,
     _lib: Arc<LibHandle>,
 }
 // Same reasoning as LibHandle: the Arc keeps the dlopen'd library mapped
@@ -1377,10 +1588,18 @@ unsafe impl Send for EffectGuiRef {}
 unsafe impl Sync for EffectGuiRef {}
 
 impl EffectGuiRef {
+    fn from_image(lib: &Arc<LibHandle>) -> Option<Self> {
+        Some(Self { export: lib.gui?, _lib: lib.clone() })
+    }
+
+    pub(crate) fn is_visualizer(&self) -> bool {
+        self.export.visualizer
+    }
+
     /// Preferred canvas size (0/NaN hints fall back to a sane default).
     pub fn size_hint(&self) -> (f32, f32) {
-        let w = self.v.want_width;
-        let h = self.v.want_height;
+        let w = self.export.v.want_width;
+        let h = self.export.v.want_height;
         let w = if w.is_finite() && w >= 120.0 {
             w
         } else {
@@ -1392,7 +1611,7 @@ impl EffectGuiRef {
 
     /// Open a per-window GUI state. Null = effect declined (auto window).
     pub fn create(&self, sample_rate: f64) -> *mut core::ffi::c_void {
-        (self.v.create)(sample_rate)
+        (self.export.v.create)(sample_rate)
     }
 
     /// Draw one frame. `state` is the audio instance state (valid while
@@ -1409,12 +1628,12 @@ impl EffectGuiRef {
         frame: &GuiFrameV1,
         api: &GuiApiV1,
     ) {
-        (self.v.draw)(gs, state, frame, api)
+        (self.export.v.draw)(gs, state, frame, api)
     }
 
     /// Close the window's GUI state. The instance must still be alive.
     pub fn destroy(&self, gs: *mut core::ffi::c_void) {
-        (self.v.destroy)(gs)
+        (self.export.v.destroy)(gs)
     }
 }
 
@@ -1428,25 +1647,28 @@ impl EffectGuiRef {
 pub struct EffectEntry {
     /// File stem (display id + persistence key).
     pub stem: String,
-    pub desc: Option<EffectDesc>,
+    pub desc: Option<Arc<EffectDesc>>,
     fns: Option<EffectFns>,
-    /// Custom child GUI exported by this effect (None = auto slider window).
-    gui: Option<&'static EffectGuiV1>,
     pub error: Option<String>,
     /// Keep the library mapped while instances may exist.
     _lib: Option<Arc<LibHandle>>,
 }
 
 /// The effects folder plus everything loaded from it. Lives on the GUI
-/// thread; Send/Sync is asserted for the engine handoff of its Arcs (the
-/// registry itself is not shared across threads in practice, but the
-/// wrapper types must be Send for the Arcs it produces).
+/// thread only; the engine receives clones of its `Arc<Instance>`s, never
+/// the registry (it carries no Send/Sync impl, and everything compiles
+/// without one — checked 2026-12-14 with `cargo check --all-targets`).
 pub struct Registry {
     dir: PathBuf,
     items: Vec<EffectEntry>,
 }
-unsafe impl Send for Registry {}
-unsafe impl Sync for Registry {}
+
+/// v1450: only paths and build results cross the startup thread boundary.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    planned: Vec<(String, PathBuf, Result<PathBuf, String>)>,
+    done: std::collections::HashMap<usize, Result<(), String>>,
+}
 
 impl Registry {
     pub fn open(dir: PathBuf) -> Self {
@@ -1474,6 +1696,16 @@ impl Registry {
             .collect()
     }
 
+    /// v349: the stems the new-effect pickers OFFER — [`Self::stems`]
+    /// minus [`DEPRECATED_EXAMPLES`]. Deprecated scripts still load
+    /// (`desc`/`create_instance`/saved chains are unaffected).
+    pub fn pickable_stems(&self) -> Vec<String> {
+        self.stems()
+            .into_iter()
+            .filter(|s| !DEPRECATED_EXAMPLES.contains(&s.as_str()))
+            .collect()
+    }
+
     /// Loadable entry by stem.
     fn find(&self, stem: &str) -> Option<&EffectEntry> {
         self.items
@@ -1482,7 +1714,13 @@ impl Registry {
     }
 
     pub fn desc(&self, stem: &str) -> Option<&EffectDesc> {
-        self.find(stem).and_then(|e| e.desc.as_ref())
+        self.find(stem).and_then(|e| e.desc.as_deref())
+    }
+
+    /// True for a loaded script that owns its key path. Unlike the older
+    /// exact-v2 UI flag, this includes stereo key readers.
+    pub fn has_native_key(&self, stem: &str) -> bool {
+        self.find(stem).and_then(|e| e.fns).is_some_and(|f| f.has_native_key)
     }
 
     pub fn has_template(&self) -> bool {
@@ -1513,7 +1751,12 @@ impl Registry {
     /// bounded `scriptbuild` pool (v248, OPT-R2 #7) while loading stays
     /// sequential here. A warm folder pays no rustc at all (stamp reuse).
     pub fn rescan(&mut self) {
-        self.items.clear();
+        self.install(self.prepare());
+    }
+
+    /// Only file I/O and the existing bounded rustc pool. At startup the
+    /// worker uses an empty registry, never the live GUI registry.
+    pub(crate) fn prepare(&self) -> Prepared {
         seed_api(&self.dir);
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -1542,7 +1785,7 @@ impl Registry {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         if files.is_empty() {
-            return;
+            return Prepared::default();
         }
         // v248: rustc availability is ONE cached probe per rescan instead
         // of a per-file re-decision — same message, same entry order.
@@ -1551,15 +1794,15 @@ impl Registry {
                 "rustc not found — {} to compile effects",
                 rustc_install_hint()
             );
-            for (stem, _) in files {
-                self.items.push(rejected_effect(stem, e.clone()));
-            }
-            return;
+            return Prepared {
+                planned: files.into_iter().map(|(stem, path)| (stem, path, Err(e.clone()))).collect(),
+                ..Default::default()
+            };
         }
         // Plan every artifact, then compile the MISSING ones on the bounded
         // pool. Stamped artifacts make the jobs independent; each artifact's
         // `.tmp` sidecar is guarded per-artifact inside compile_effect, so
-        // no global serialization is needed (and loads stay on this thread).
+        // no global serialization is needed. Only install() loads libraries.
         let mut planned: Vec<(String, PathBuf, Result<PathBuf, String>)> = Vec::new();
         for (stem, path) in files {
             let so = self.stamped_artifact(&stem, &path);
@@ -1581,8 +1824,13 @@ impl Registry {
                 Err(e) => Err(e.clone()),
             }
         });
-        let mut done: std::collections::HashMap<usize, Result<(), String>> =
-            jobs.into_iter().zip(built).collect();
+        Prepared { planned, done: jobs.into_iter().zip(built).collect() }
+    }
+
+    /// Only the GUI thread maps and validates the compiled libraries.
+    pub(crate) fn install(&mut self, scan: Prepared) {
+        self.items.clear();
+        let Prepared { planned, mut done } = scan;
         for (i, (stem, src, so)) in planned.into_iter().enumerate() {
             let item = match so {
                 Err(e) => rejected_effect(stem, e),
@@ -1612,28 +1860,32 @@ impl Registry {
 
     /// Map/validate an already-built artifact into a registry entry.
     fn load_effect(&self, stem: &str, so: &Path) -> EffectEntry {
-        let mk = |error: String| EffectEntry {
-            stem: stem.to_string(),
-            desc: None,
-            fns: None,
-            gui: None,
-            error: Some(error),
-            _lib: None,
+        let reject = |error| rejected_effect(stem.to_string(), error);
+        let image = match unsafe { libloading::Library::new(so) } {
+            Ok(l) => std::mem::ManuallyDrop::new(l),
+            Err(e) => return reject(format!("could not load {}: {e}", so.display())),
         };
-        let lib = match unsafe { libloading::Library::new(so) } {
-            Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
-            Err(e) => return mk(format!("could not load {}: {e}", so.display())),
-        };
-        match unsafe { validate(&lib.0) } {
-            Ok((desc, fns, gui)) => EffectEntry {
-                stem: stem.to_string(),
-                desc: Some(desc),
-                fns: Some(fns),
-                gui,
-                error: None,
-                _lib: Some(lib),
-            },
-            Err(e) => mk(e),
+        match unsafe { validate(&image) } {
+            Ok((desc, mut fns, gui)) => {
+                // These bundled stereo effects export compatibility hooks
+                // but ignore the key in their DSP. The registry seeds these
+                // files by stem; a renamed/custom script uses the
+                // conservative ABI-based default from validate().
+                if matches!(stem, "autopan" | "chorus" | "enhancer" | "flanger" | "gater"
+                    | "overdrive" | "phaser" | "pitchshft" | "shifter" | "space_echo" | "spread")
+                {
+                    fns.has_native_key = false;
+                }
+                let desc = Arc::new(desc);
+                EffectEntry {
+                    stem: stem.to_string(),
+                    desc: Some(desc.clone()),
+                    fns: Some(fns),
+                    error: None,
+                    _lib: Some(Arc::new(LibHandle { _image: image, desc, gui })),
+                }
+            }
+            Err(e) => reject(e),
         }
     }
 
@@ -1659,11 +1911,14 @@ impl Registry {
     /// Delete older artifacts of the same stem (best-effort; deleting a
     /// still-mapped file is safe on Linux; on Windows the remove simply
     /// fails while the dll is still loaded and the stale file lingers
-    /// until it unmaps — harmless, nothing looks it up by name).
+    /// until it unmaps — nothing looks it up by name). Matching is EXACT
+    /// (`{stem}-{16 hex}.{ext}[.sidecar]`): a bare `{stem}-` prefix also
+    /// matched the artifacts of a sibling stem `{stem}-b`, deleting its
+    /// fresh build before it loaded (pin
+    /// `v461_prune_stale_spares_hyphen_sibling_stem`).
     fn prune_stale(&self, stem: &str, keep: &Path) {
         let Some(dir) = keep.parent() else { return };
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let prefix = format!("{stem}-");
             for ent in rd.flatten() {
                 let p = ent.path();
                 let name = p
@@ -1671,7 +1926,7 @@ impl Registry {
                     .unwrap_or_else(|| OsStr::new(""))
                     .to_string_lossy()
                     .into_owned();
-                if name.starts_with(&prefix) && p != keep {
+                if is_artifact_of(&name, stem) && p != keep {
                     let _ = std::fs::remove_file(p);
                 }
             }
@@ -1687,20 +1942,15 @@ impl Registry {
     ) -> Option<Arc<Instance>> {
         let e = self.find(stem)?;
         let fns = e.fns?;
-        let desc = e.desc.as_ref()?;
+        let desc = e.desc.as_deref()?;
         let lib = e._lib.as_ref()?.clone();
         Instance::new(fns, lib, desc, sample_rate, values)
     }
 
-    /// The effect's custom child GUI, if it exported a valid one. The
-    /// handle keeps the library mapped independently of the registry.
+    /// Test probe for the legacy full-custom export (not an inline viz).
+    #[cfg(test)]
     pub fn gui(&self, stem: &str) -> Option<EffectGuiRef> {
-        let e = self.find(stem)?;
-        let v = e.gui?;
-        Some(EffectGuiRef {
-            v,
-            _lib: e._lib.as_ref()?.clone(),
-        })
+        EffectGuiRef::from_image(self.find(stem)?._lib.as_ref()?).filter(|g| !g.is_visualizer())
     }
 }
 
@@ -1771,10 +2021,24 @@ fn rejected_effect(stem: String, error: String) -> EffectEntry {
         stem,
         desc: None,
         fns: None,
-        gui: None,
         error: Some(error),
         _lib: None,
     }
+}
+
+/// True when `name` is a stamped build artifact (or its `.tmp`/`.failed`
+/// sidecar) of EXACTLY this stem: `{stem}-{16 hex}.{dylib ext}[.tag]`.
+fn is_artifact_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((stamp, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    let dy = crate::paths::dylib_ext();
+    stamp.len() == 16
+        && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        && (ext == dy || ext.strip_prefix(dy).is_some_and(|t| t.starts_with('.')))
 }
 
 /// rustc crate names are `[a-z0-9_]`, cannot be empty or a keyword prefix
@@ -1792,13 +2056,10 @@ fn sanitize_crate_name(stem: &str) -> String {
     s
 }
 
-/// Read + validate the exported description from a loaded library. Also
-/// picks up the optional custom child-GUI vtable (an effect that exports a
-/// broken one is rejected outright — silent auto-fallback would hide the
-/// very bug the author needs to see in the effects window).
+/// Read + validate the exported description and optional editor vtable.
 unsafe fn validate(
     lib: &libloading::Library,
-) -> Result<(EffectDesc, EffectFns, Option<&'static EffectGuiV1>), String> {
+) -> Result<(EffectDesc, EffectFns, Option<GuiExport>), String> {
     // v32 R5: v2 side symbol first (sidechain-capable scripts). A script
     // exporting both symbols lands here; v1-only scripts are unchanged.
     // The v2 struct's prefix is bit-identical to v1 (validated in the ABI
@@ -1966,28 +2227,30 @@ unsafe fn validate(
             }
         }
     }
-    let gui = match lib.get(GUI_ENTRY) {
-        Ok(gsym) => {
-            let gsym: libloading::Symbol<extern "C" fn() -> *const EffectGuiV1> = gsym;
-            let g = gsym();
-            if g.is_null() {
-                return Err("slooper_effect_gui returned null".into());
-            }
-            let g = &*g;
-            if g.abi != GUI_ABI_VERSION {
-                return Err(format!(
-                    "child GUI ABI version {} (this slooper speaks {GUI_ABI_VERSION})",
-                    g.abi
-                ));
-            }
-            // create/draw/destroy are non-nullable fn types in the shared
-            // ABI file — a script cannot put null in them and compile, so
-            // (like EffectInfoV1) there is nothing to null-check.
-            Some(g)
+    // Full custom takes precedence. A malformed selected export rejects
+    // the script instead of silently hiding the author's error.
+    let mut gui = None;
+    for (symbol, name, visualizer) in [
+        (GUI_ENTRY, "slooper_effect_gui", false),
+        (VIZ_ENTRY, "slooper_effect_viz", true),
+    ] {
+        let Ok(entry) = lib.get::<extern "C" fn() -> *const EffectGuiV1>(symbol) else {
+            continue;
+        };
+        let v = entry();
+        if v.is_null() {
+            return Err(format!("{name} returned null"));
         }
-        // No GUI symbol: the auto slider window handles this effect.
-        Err(_) => None,
-    };
+        // Read only the version prefix before accessing the V1 table.
+        let abi = v.cast::<u32>().read();
+        if abi != GUI_ABI_VERSION {
+            return Err(format!(
+                "{name}: child GUI ABI version {abi} (this slooper speaks {GUI_ABI_VERSION})"
+            ));
+        }
+        gui = Some(GuiExport { v: &*v, visualizer });
+        break;
+    }
     Ok((
         EffectDesc {
             name,
@@ -2005,6 +2268,7 @@ unsafe fn validate(
             stereo: stereo_decl.unwrap_or(process_st.is_some()),
         },
         EffectFns {
+            has_native_key: process_sc.is_some() || process_st.is_some(),
             create: d.create,
             destroy: d.destroy,
             process: d.process,
@@ -2051,132 +2315,9 @@ fn trim_head(s: &str, max: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// GUI-facing chain model (plain data; ordering lives here, audio is fed
-// Arc<Instance> snapshots from the UI layer)
+// GUI-facing chain model (v550: only `seed_values` is left - the UiEntry /
+// merge_entries list model had zero callers anywhere)
 // ---------------------------------------------------------------------------
-
-/// One row of the effects window: a script, whether this loop runs it, and
-/// the current slider values (empty = not yet seeded; the UI fills defaults
-/// from the descriptor).
-#[derive(Clone, Debug)]
-pub struct UiEntry {
-    pub stem: String,
-    pub enabled: bool,
-    pub params: Vec<f32>,
-}
-
-/// Merge the folder contents into a loop's window list:
-/// - enabled effects first, keeping their previous signal order (and dropping
-///   ones whose script disappeared or failed to compile),
-/// - then the disabled ones, alphabetically.
-///
-/// `saved` is the persisted chain for this loop (enabled order + values);
-/// pass an empty slice on rescan (the live list already carries state).
-pub fn merge_entries(
-    existing: &[UiEntry],
-    stems: &[String],
-    saved: &[(String, Vec<f32>)],
-) -> Vec<UiEntry> {
-    let mut out: Vec<UiEntry> = Vec::new();
-    // Enabled block, in chain order: previous GUI list first (rescan), else
-    // the saved config order (startup).
-    let order: Vec<String> = if existing.iter().any(|e| e.enabled) {
-        existing
-            .iter()
-            .filter(|e| e.enabled)
-            .map(|e| e.stem.clone())
-            .collect()
-    } else {
-        saved.iter().map(|(s, _)| s.clone()).collect()
-    };
-    for stem in order {
-        if !stems.iter().any(|s| s == &stem) {
-            continue; // script gone or now broken: silently dropped
-        }
-        let params = existing
-            .iter()
-            .find(|e| e.stem == stem)
-            .map(|e| e.params.clone())
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                saved
-                    .iter()
-                    .find(|(s, _)| *s == stem)
-                    .map(|(_, p)| p.clone())
-            })
-            .unwrap_or_default();
-        out.push(UiEntry {
-            stem,
-            enabled: true,
-            params,
-        });
-    }
-    // Disabled block: everything valid that is not enabled, alphabetical
-    // (`stems` arrives alphabetical).
-    for s in stems {
-        if !out.iter().any(|e| e.stem == *s) {
-            let keep = existing
-                .iter()
-                .find(|e| &e.stem == s)
-                .map(|e| e.params.clone())
-                .unwrap_or_default();
-            out.push(UiEntry {
-                stem: s.clone(),
-                enabled: false,
-                params: keep,
-            });
-        }
-    }
-    out
-}
-
-/// GUI order after a toggle: enable → snap to the end of the enabled block,
-/// disable → drop into the alphabetical disabled block.
-pub fn resort_entries(entries: &mut Vec<UiEntry>, stems: &[String]) {
-    let enabled: Vec<UiEntry> = entries.iter().filter(|e| e.enabled).cloned().collect();
-    let mut v = merge_entries(&enabled, stems, &[]);
-    // merge_entries starts from `enabled` (all enabled) and appends nothing;
-    // the disabled half must come from `stems` fresh:
-    for s in stems {
-        if !v.iter().any(|e| e.stem == *s) {
-            v.push(UiEntry {
-                stem: s.clone(),
-                enabled: false,
-                params: Vec::new(),
-            });
-        }
-    }
-    *entries = v;
-}
-
-/// Swap `k` with the neighbouring enabled entry (chain reordering in the
-/// window). Returns true when the list changed.
-pub fn move_enabled(entries: &mut [UiEntry], k: usize, up: bool) -> bool {
-    let mut idx: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.enabled)
-        .map(|(i, _)| i)
-        .collect();
-    let pos = match idx.iter().position(|&i| i == k) {
-        Some(p) => p,
-        None => return false,
-    };
-    let new_pos = if up {
-        if pos == 0 {
-            return false;
-        }
-        pos - 1
-    } else {
-        if pos + 1 >= idx.len() {
-            return false;
-        }
-        pos + 1
-    };
-    idx.swap(pos, new_pos);
-    entries.swap(idx[pos], idx[new_pos]);
-    true
-}
 
 /// Values a chain slot should use: stored ones, padded with the descriptor
 /// defaults.
@@ -2255,7 +2396,10 @@ mod tests {
             std::fs::write(dir.join(format!("{r}.rs")), v88_banner_copy(r)).unwrap();
             std::fs::write(dir.join(format!("{r}.rs.bak")), v88_banner_copy(r)).unwrap();
             std::fs::write(
-                dir.join(".build").join(format!("{r}-00000000000000ff.so")),
+                dir.join(".build").join(format!(
+                    "{r}-00000000000000ff.{}",
+                    crate::paths::dylib_ext()
+                )),
                 b"stub",
             )
             .unwrap();
@@ -2298,14 +2442,15 @@ mod tests {
         std::fs::write(&mine, mine_txt).unwrap();
         let foreign = dir.join("mydelay.rs");
         std::fs::write(&foreign, "// a user effect under its own name\n").unwrap();
-        std::fs::write(dir.join(".build").join("echo3-00000000000000aa.so"), b"stub").unwrap();
+        let user_art = format!("echo3-00000000000000aa.{}", crate::paths::dylib_ext());
+        std::fs::write(dir.join(".build").join(&user_art), b"stub").unwrap();
         seed_api(&dir);
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), mine_txt);
         assert_eq!(
             std::fs::read_to_string(&foreign).unwrap(),
             "// a user effect under its own name\n"
         );
-        assert!(dir.join(".build").join("echo3-00000000000000aa.so").exists());
+        assert!(dir.join(".build").join(&user_art).exists());
         assert!(!dir.join("echo3.rs.bak").exists(), "user file must not be backed up");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2338,6 +2483,47 @@ mod tests {
                 *src,
                 "{name} out of sync"
             );
+        }
+    }
+
+    #[test]
+    fn v354_bundled_scripts_export_lean_desc_ladder() {
+        // v354 (card t_76b8df67): the bundled scripts retired the dead
+        // middle rungs. validate() probes ENTRY_V4 FIRST and reads
+        // process_sc/process_st/set_sync/stereo/param_meta from the v4
+        // table, so DESC2/DESC3 + slooper_effect_info_v2/_v3 were never
+        // read by any current host: ~200 duplicated descriptor lines of
+        // dead weight inside every shipped dylib — and worse, agents
+        // copying a bundled script kept teaching the 3-table ladder.
+        // The lean convention (crush.rs and friends) is DESC (v1
+        // fallback for pre-v4 hosts) + DESC4 + the v1/v4 entry points.
+        // THIRD-PARTY scripts may still export any rung: the host keeps
+        // the v2/v3 probe legs + EffectInfoV2/V3 types, and effect_api.rs
+        // still documents them. This pin binds the BUNDLED set only
+        // (fx::EXAMPLES; template.rs is covered by the v144 family).
+        for (name, src) in EXAMPLES {
+            for dead in [
+                "static DESC2",
+                "static DESC3",
+                "slooper_effect_info_v2",
+                "slooper_effect_info_v3",
+            ] {
+                assert!(
+                    !src.contains(dead),
+                    "{name} still exports the dead {dead:?} rung — the loader probes v4 first and never reads it (v354 lean convention; third-party scripts keep the right to export it)"
+                );
+            }
+            for need in [
+                "static DESC:",
+                "static DESC4:",
+                "fn slooper_effect_info()",
+                "fn slooper_effect_info_v4()",
+            ] {
+                assert!(
+                    src.contains(need),
+                    "{name} lacks {need:?} — every bundled script keeps the v1 fallback + the v4 table (v354 lean convention)"
+                );
+            }
         }
     }
 
@@ -2419,7 +2605,7 @@ mod tests {
                 assert!(d.sidechain, "{stem} must ride the per-instance SC feed (v207)");
                 assert!(!d.stereo, "{stem} keeps the pure-v2 SC shape (v207)");
             }
-            assert_eq!(reg.desc("compressor").unwrap().params.len(), 8);
+            assert_eq!(reg.desc("compressor").unwrap().params.len(), 9);
             assert_eq!(reg.desc("limiter").unwrap().params.len(), 7);
             assert_eq!(reg.desc("multiband").unwrap().params.len(), 15);
             assert_eq!(reg.desc("vfilter").unwrap().params.len(), 11);
@@ -2661,7 +2847,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: diagnostic probe, not a gate"]
     fn diag_whine_probe() {
-        // TEMPORARY diagnostic — high-pitched whine report. Removed before ship.
+        // Hand-run diagnostic from the v0.1.1 whine report: prints SUSTAIN /
+        // LATE / TONE numbers, asserts nothing, never a gate (slow-tier
+        // ignored). The v0.1.1 fix is pinned by the asserting tests below.
         if !rustc_available() {
             return;
         }
@@ -2807,8 +2995,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: diagnostic probe, not a gate"]
     fn diag_sine_adds_nothing() {
-        // TEMPORARY diagnostic - sine in, anything else out? A whine is energy
-        // the plugin invents away from the input. Removed before ship.
+        // Hand-run diagnostic from the v0.1.1 whine report: sine in, anything
+        // else out? (A whine is energy the plugin invents away from the
+        // input.) Prints only, asserts nothing, never a gate.
         if !rustc_available() {
             return;
         }
@@ -3057,83 +3246,6 @@ mod tests {
         assert!(sanitize_crate_name("")
             .chars()
             .all(|c| c == '_' || c.is_alphanumeric()));
-    }
-
-    #[test]
-    fn merge_and_resort_rules() {
-        let stems: Vec<String> = ["clean", "fuzz", "trem"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        // Startup: saved order wins for the enabled block.
-        let saved = vec![
-            ("trem".to_string(), vec![0.5]),
-            ("fuzz".to_string(), vec![]),
-        ];
-        let mut v = merge_entries(&[], &stems, &saved);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
-        // Rescan keeps the live order and drops dead scripts.
-        v.push(UiEntry {
-            stem: "gone".into(),
-            enabled: true,
-            params: vec![],
-        });
-        let mut v = merge_entries(&v, &stems, &[]);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
-        // Toggle a disabled one on: snaps to the end of the enabled block.
-        v.iter_mut().find(|e| e.stem == "clean").unwrap().enabled = true;
-        resort_entries(&mut v, &stems);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", true)]
-        );
-        // Disable the head of the chain: it drops to the disabled block,
-        // the rest keeps its order.
-        v[0].enabled = false;
-        resort_entries(&mut v, &stems);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("fuzz", true), ("clean", true), ("trem", false)]
-        );
-    }
-
-    #[test]
-    fn move_enabled_walks_the_chain_order() {
-        let mut v: Vec<UiEntry> = ["a", "b", "c", "d"]
-            .iter()
-            .map(|s| UiEntry {
-                stem: s.to_string(),
-                enabled: *s != "c",
-                params: vec![],
-            })
-            .collect();
-        // v order: a(on) b(on) c(off) d(on) — enabled chain is a,b,d.
-        assert!(move_enabled(&mut v, 3, true), "d moves up past b");
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("a", true), ("d", true), ("c", false), ("b", true)]
-        );
-        assert!(!move_enabled(&mut v, 0, true), "head cannot go up");
-        assert!(
-            !move_enabled(&mut v, 2, true),
-            "disabled entries never move"
-        );
     }
 
     #[test]
@@ -4035,8 +4147,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         .unwrap();
         assert_eq!(
             seed_builtin_presets(&dir2),
-            10,
-            "11 factory presets minus the hand-written one"
+            11,
+            "12 factory presets minus the hand-written one"
         );
         assert_eq!(
             std::fs::read_to_string(user_preset_path(&dir2, "parametric_eq", "Bass boost"))
@@ -6005,11 +6117,20 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             assert!(d.stereo, "gater: still an ABI-v4 stereo script");
             assert!(!d.sidechain, "gater: sidechain flag is exact-v2-only");
         }
-        freeze!("vocoder", [
-            "attack ms" => 5.0, "release ms" => 60.0, "peakiness" => 1.3,
-            "freq low" => 220.0, "freq high" => 7500.0, "brightness" => 0.0,
-            "mix" => 1.0, "out" => 1.1
-        ], "spread");
+        // v1234 appends the modulator level; the original nine indices
+        // (including spread) remain frozen for projects and automation.
+        let voc = reg.desc("vocoder").unwrap();
+        let want = [
+            ("attack ms", 5.0), ("release ms", 60.0), ("peakiness", 1.3),
+            ("freq low", 220.0), ("freq high", 7500.0), ("brightness", 0.0),
+            ("mix", 1.0), ("out", 1.1), ("spread", 0.5), ("modulator level", 1.0),
+        ];
+        assert_eq!(voc.params.len(), want.len());
+        for (param, (label, default)) in voc.params.iter().zip(want) {
+            assert_eq!(param.label, label);
+            assert!((param.default - default).abs() < 1e-6, "{label} default changed");
+        }
+        assert!(voc.stereo && !voc.sidechain, "vocoder keeps its stereo ABI");
         freeze!("pitchshft", [
             "mode" => 0.0, "semitones" => 0.0, "fine cents" => 0.0,
             "strength" => 0.7, "slew ms" => 15.0, "tone" => 0.8, "wet" => 1.0,
@@ -6889,7 +7010,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // Compressor: 19.5 dB over a -30 threshold at ratio 24 = ~-18.7 dB.
         let [base, duck, back] = probe(
             "compressor",
-            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0],
+            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0, 1.0],
             &quiet,
             0.3,
         );
@@ -6897,7 +7018,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(back > base * 0.7, "compressor: recovery {back} vs {base}");
         let [b0, d0, _] = probe(
             "compressor",
-            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0],
+            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0, 1.0],
             &quiet,
             0.3,
         );
@@ -7356,7 +7477,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
     /// Anchored from PRE-v230 HEAD (main @ 1e42082) by the capture run.
     const V230_GOLDS: &[(&str, V230Golden)] = &[
-        ("compressor", V230Golden { win: [-10.991, -13.692, -4.357, -4.133, -13.864, -14.012], sil: -240.000 }),
+        // v349: re-captured — the fleet program sweeps EVERY param incl. the new duck (idx 8), so the windows moved by design.
+        ("compressor", V230Golden { win: [-9.856, -11.285, -4.232, -3.985, -12.770, -12.922], sil: -240.000 }),
         ("sidechain_comp", V230Golden { win: [-16.050, -20.087, -12.832, -12.711, -19.231, -19.454], sil: -240.000 }),
         ("transient", V230Golden { win: [-10.792, -10.500, -3.936, -3.591, -18.357, -18.502], sil: -240.000 }),
         ("enhancer", V230Golden { win: [-7.219, -5.966, -1.368, -1.075, -12.803, -14.035], sil: -240.000 }),
@@ -7843,6 +7965,475 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ===================================================================
+    // v349: Sidechain Compressor folded into Compressor (card t_68eb44c0).
+    // Compressor gains `duck`; sidechain_comp is DEPRECATED — still in
+    // EXAMPLES (loadable for saved chains) but not pickable.
+    // ===================================================================
+
+    fn v349_run(reg: &Registry, stem: &str, params: &[f32], n: usize, x: f32, key: f32) -> Vec<f32> {
+        let inst = reg.create_instance(stem, 48000.0, &[]).unwrap_or_else(|| panic!("{stem}"));
+        let mut p = [0.0f32; MAX_PARAMS];
+        p[..params.len()].copy_from_slice(params);
+        (0..n).map(|_| unsafe { inst.call_sample_sc(x, &p, key) }).collect()
+    }
+
+    /// Absolute-window dBFS (dsp-audio-probe.md) of the last 2400 samples.
+    fn v349_tail_db(v: &[f32]) -> f64 {
+        let a = &v[v.len() - 2400..];
+        let rms = (a.iter().map(|y| (*y as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+        20.0 * rms.max(1e-12).log10()
+    }
+
+    #[test]
+    fn v349_compressor_duck_param_shape_and_default() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v349shape");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let d = reg.desc("compressor").expect("compressor");
+        assert_eq!(d.params.len(), 9, "ext sc stays idx 7; duck appended at idx 8");
+        assert_eq!(d.params[7].label, "ext sc");
+        assert_eq!(d.params[8].label, "duck");
+        assert!((d.params[8].default - 1.0).abs() < 1e-6, "default 1 = pre-v349 sound");
+        assert!(d.params[8].min == 0.0 && d.params[8].max == 1.0);
+        let inst = reg.create_instance("compressor", 48000.0, &[]).unwrap();
+        assert_eq!(inst.param_meta(8).unit, SLOOPER_UNIT_PERCENT, "duck shows as %");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// duck = 1 must be BIT-identical to the 8-param (pre-v349) law; a
+    /// stale saved chain pads param 8 with its default (1.0).
+    #[test]
+    fn v349_compressor_duck_one_is_bit_exact_and_padded_chains_match() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v349exact");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let base = [-30.0f32, 6.0, 2.0, 80.0, 6.0, 1.3, 1.0, 0.0];
+        let mut with = base.to_vec();
+        with.push(1.0);
+        let a = v349_run(&reg, "compressor", &base, 4800, 0.5, 0.0); // slot 8 = 0 (raw zero pad)
+        let b = v349_run(&reg, "compressor", &with, 4800, 0.5, 0.0);
+        let da = v349_tail_db(&a);
+        let db_ = v349_tail_db(&b);
+        // ABSOLUTE law (DC 0.5 = -6.02 dB, 23.98 over -30, 6:1, 6 dB knee:
+        // gr = -0.8333*(23.98-3) = -17.48 dB, +2.28 dB makeup 1.3 on 0.5)
+        // -> 20log10(0.5*10^(-17.48/20)*1.3) = -21.2 dBFS, so duck=1 is the
+        // untouched pre-v349 gain law, not merely "different from duck 0".
+        assert!((db_ - (-21.2)).abs() < 0.3, "duck 1 absolute {db_:.2} dBFS");
+        // duck=0 (raw zero pad) is a pure pass-through of the gain law:
+        assert!(da > -8.0, "duck 0 applies no reduction (tail {da:.2} dBFS)");
+        // duck=1 compresses: -30 thr, 6:1 on a 0.5 sine-free DC ≈ clearly lower
+        assert!(db_ < da - 6.0, "duck 1 applies the full reduction: {db_:.2} vs {da:.2}");
+        // Same input through two fresh instances = identical bits (determinism control).
+        let b2 = v349_run(&reg, "compressor", &with, 4800, 0.5, 0.0);
+        assert_eq!(b, b2);
+        // Seed-padding law: Instance::new with the 8 stored values pads duck with its default.
+        let inst = reg.create_instance("compressor", 48000.0, &base).unwrap();
+        let mut p = [0.0f32; MAX_PARAMS];
+        p[..8].copy_from_slice(&base);
+        p[8] = reg.desc("compressor").unwrap().params[8].default;
+        let c: Vec<f32> = (0..4800).map(|_| unsafe { inst.call_sample_sc(0.5, &p, 0.0) }).collect();
+        assert_eq!(c, b, "an 8-value saved chain padded with duck's default is bit-identical to duck=1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fold: Compressor(ext sc 1, duck 0.8, sidechain_comp defaults)
+    /// tracks the old script — key-only detection, same reduction law —
+    /// with ABSOLUTE-window dBFS pins and negative controls.
+    #[test]
+    fn v349_compressor_sidechain_duck_tracks_old_script() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v349fold");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        // (-24 key thr, 4:1, 5 ms, 180 ms, HARD knee, duck .8): the two
+        // scripts' soft-knee laws differ (see the knee pin below), so exact
+        // parity is a knee-0 property.
+        let old = [-24.0f32, 4.0, 5.0, 180.0, 0.0, 0.8];
+        let newp = [-24.0f32, 4.0, 5.0, 180.0, 0.0, 1.0, 1.0, 1.0, 0.8];
+        let (x, key, n) = (0.25f32, 0.5f32, 24000usize);
+        let o = v349_run(&reg, "sidechain_comp", &old, n, x, key);
+        let c = v349_run(&reg, "compressor", &newp, n, x, key);
+        let (od, cd) = (v349_tail_db(&o), v349_tail_db(&c));
+        // Key 0.5 = -6.02 dB, 17.98 dB over -24; reduction = .75*17.98*.8
+        // = 10.79 dB on input 0.25 (-12.04 dBFS) -> -22.83 dBFS absolute.
+        assert!((od - (-22.83)).abs() < 0.1, "old script absolute {od:.3}");
+        assert!((cd - (-22.83)).abs() < 0.1, "folded compressor absolute {cd:.3}");
+        assert!((od - cd).abs() < 0.05, "fold must track the old script: old {od:.3} vs new {cd:.3}");
+        assert!(od < -12.04 - 3.0 && od > -12.04 - 12.0, "ducked window absolute {od:.2} dBFS");
+        // Negative control 1: no key -> NO ducking on either.
+        let o0 = v349_tail_db(&v349_run(&reg, "sidechain_comp", &old, n, x, 0.0));
+        let c0 = v349_tail_db(&v349_run(&reg, "compressor", &newp, n, x, 0.0));
+        assert!((o0 - (-12.04)).abs() < 0.05 && (c0 - (-12.04)).abs() < 0.05, "silent key: {o0:.2}/{c0:.2}");
+        // Negative control 2: ext sc 0 -> DEAF to the key. The detector then
+        // hears the input itself (-12.04 dB = 11.96 over -24): reduction
+        // .75*11.96*.8 = 7.18 dB -> -19.22 dBFS absolute; the key-driven
+        // run above (-22.83) is clearly deeper, and a key of 0 gives the
+        // SAME -19.22 (proof the key is ignored, not merely quieter).
+        let mut deaf = newp;
+        deaf[7] = 0.0;
+        let dd = v349_tail_db(&v349_run(&reg, "compressor", &deaf, n, x, key));
+        let dd0 = v349_tail_db(&v349_run(&reg, "compressor", &deaf, n, x, 0.0));
+        assert!((dd - (-19.22)).abs() < 0.1, "ext sc 0 absolute {dd:.2}");
+        assert!((dd - dd0).abs() < 1e-4, "ext sc 0 must ignore the key: {dd:.4} vs {dd0:.4}");
+        assert!(dd > cd + 3.0, "key-only detection ducks deeper: {cd:.2} vs {dd:.2}");
+        // Duck scaling is monotone: duck 0.4 sits between no-duck and duck 0.8.
+        let mut half = newp;
+        half[8] = 0.4;
+        let hd = v349_tail_db(&v349_run(&reg, "compressor", &half, n, x, key));
+        assert!(hd > cd + 1.0 && hd < -12.04 - 0.5, "duck 0.4 mid-way: {hd:.2} (0.8 → {cd:.2})");
+        // Honest delta pin: with a 6 dB soft knee the two laws DIFFER by
+        // duck*(1-1/R)*knee/2 = 1.8 dB (Compressor's W3C offset law is
+        // shallower). Pinned so nobody "fixes" one side silently, and so the
+        // docs' knee-0 caveat stays true.
+        let (mut o6, mut c6) = (old, newp);
+        o6[4] = 6.0;
+        c6[4] = 6.0;
+        let (od6, cd6) = (
+            v349_tail_db(&v349_run(&reg, "sidechain_comp", &o6, n, x, key)),
+            v349_tail_db(&v349_run(&reg, "compressor", &c6, n, x, key)),
+        );
+        assert!(((cd6 - od6) - 1.8).abs() < 0.1, "knee-6 law delta {:.3} dB, want 1.8", cd6 - od6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v448 (t_1340f2ac comment sweep): bundled scripts must not describe a
+    /// removed chain-row SC surface ("chain window: listen", "Sidechain in"
+    /// row, CHAIN-window SC). Per-effect picks live in the mixer SC popup
+    /// (docs/SIDECHAIN.md ruling, v441). Source-scan over the shipped scripts.
+    #[test]
+    fn v448_bundled_scripts_name_mixer_sc_popup_not_chain_window() {
+        let scripts = [
+            include_str!("../effects/compressor.rs"),
+            include_str!("../effects/effect_api.rs"),
+            include_str!("../effects/limiter.rs"),
+            include_str!("../effects/multiband.rs"),
+            include_str!("../effects/vfilter.rs"),
+            include_str!("../effects/sidechain_comp.rs"),
+        ];
+        let stale = [
+            concat!("chain ", "window"),
+            concat!("\"Sidechain ", "in\" row"),
+            concat!("mixer ", "CHAIN"),
+        ];
+        for src in scripts {
+            for needle in stale {
+                assert!(
+                    !src.contains(needle),
+                    "stale SC wording {needle:?} in a bundled script"
+                );
+            }
+        }
+        // Positive polarity: the replacement wording is present (the concat!
+        // split keeps this needle from matching its own literal).
+        assert!(include_str!("../effects/compressor.rs")
+            .contains(concat!("mixer SC ", "popup")));
+    }
+
+    #[test]
+    fn v448_bundled_scripts_excuse_wording_replaced_with_invariants() {
+        // Card t_1340f2ac comment sweep: each EXCUSE-class phrase below was
+        // replaced by a measured-invariant rewrite (ctypes probe M1-M6, the
+        // plugin-designer scratch dir). Forbidden phrase GONE + invariant
+        // phrase PRESENT per file; the positive needles were verified ABSENT
+        // before the rewrite, so the pin cannot pass vacuously on the old
+        // text, and the scan targets are other files than this one (no
+        // self-needle match).
+        let autopan = include_str!("../effects/autopan.rs");
+        assert!(!autopan.contains("musically harmless"), "autopan: excuse wording survived");
+        assert!(autopan.contains("never a dropout"), "autopan: invariant rewrite missing");
+        let pitchshft = include_str!("../effects/pitchshft.rs");
+        assert!(!pitchshft.contains("kills the worst"), "pitchshft: excuse wording survived");
+        assert!(pitchshft.contains("sidelobe"), "pitchshft: invariant rewrite missing");
+        let granular = include_str!("../synths/granular.rs");
+        assert!(!granular.contains("granularity is fine"), "granular: excuse wording survived");
+        assert!(granular.contains("block-size invariant"), "granular: invariant rewrite missing");
+        let drums = include_str!("../synths/drums.rs");
+        assert!(!drums.contains("provably inaudible"), "drums: excuse wording survived");
+        assert!(drums.contains("-100.9"), "drums: measured invariant missing");
+        let tri = include_str!("../synths/tri_osc.rs");
+        assert!(!tri.contains("6 partials max"), "tri_osc: stale partial count survived");
+        assert!(tri.contains("folded"), "tri_osc: aliasing invariant missing");
+        let additive = include_str!("../synths/additive.rs");
+        assert!(!additive.contains("band-clean enough"), "additive: excuse wording survived");
+        assert!(additive.contains("folds"), "additive: folding invariant missing");
+        let probe = include_str!("../examples/latency_probe.rs");
+        assert!(!probe.contains("impossible in practice"), "latency_probe: excuse wording survived");
+        assert!(!probe.contains("nothing to do"), "latency_probe: hidden no-op claim survived");
+        assert!(probe.contains("serialized"), "latency_probe: thread-model invariant missing");
+        let v266 = include_str!("../examples/v266_remove_midopen.rs");
+        assert!(!v266.contains("v264_remove_midopen"), "v266: stale example name survived");
+        assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
+    }
+
+    /// v502 (t_92cdb109 plugin debt sweep): windowed-RMS goldens (dBFS, the
+    /// v230 idiom) from the PRE-v502 scripts (origin/staging 20a66af):
+    /// overdrive's ~35 Hz DC pole moved from a per-sample exp() to create(),
+    /// pitchshft's tone powf/exp and shift-ratio powf moved behind k_*
+    /// guards — pure functions of unchanged inputs. Locally the raw f32 bits
+    /// were IDENTICAL before/after (bench sumbits equal; FNV hashes of the
+    /// 14400-frame drive equal) — the pin uses RMS windows with a 0.05 dB
+    /// tolerance because Windows libm differs from glibc in the last ulp
+    /// (a bit-hash golden FAILED on the windows-native runner). A stale-cache
+    /// bug in either guard moves these windows by whole dB.
+    /// Measured (taskset -c 2, 9 interleaved runs, bench dlopen rig):
+    /// overdrive 26.2 -> 20.3 ns/sample, pitchshft 215 -> 204 (mode 0) and
+    /// 222 -> 205 (mode 1) ns/sample.
+    #[test]
+    fn v502_hoisted_coefficients_match_pre_change_goldens() {
+        if !rustc_available() {
+            return;
+        }
+        let capture = std::env::var("SLOOPER_V502_CAPTURE").is_ok();
+        let dir = temp_dir("v502hoist");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut report = String::new();
+        let cases: [(&str, Option<f32>); 4] = [
+            ("overdrive", None),
+            ("pitchshft", Some(0.0)),
+            ("pitchshft", Some(1.0)),
+            ("pitchshft", Some(2.0)),
+        ];
+        for (stem, mode) in cases {
+            let inst = reg
+                .create_instance(stem, 48000.0, &[])
+                .unwrap_or_else(|| panic!("{stem}: instance"));
+            let d = reg.desc(stem).expect("desc");
+            let mut out = Vec::with_capacity(14400);
+            let mut prev = 0.0f32;
+            let mut sd = 0x5DEECE66u64;
+            for i in 0..14400usize {
+                let ns = {
+                    sd = sd
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((sd >> 40) as f32) / 8388608.0 - 1.0
+                };
+                let x = 0.35 * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
+                    + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
+                let mut p = v230_program(d, i);
+                if let Some(m) = mode {
+                    p[0] = m;
+                }
+                let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
+                prev = x;
+                out.push([l, r]);
+            }
+            let win = v230_windows(&out);
+            if capture {
+                report.push_str(&format!(
+                    "        (\"{stem}\", {mode:?}, [{}]),\n",
+                    win.map(|v| format!("{v:.3}")).join(", ")
+                ));
+                continue;
+            }
+            let gold = &V502_GOLDS
+                .iter()
+                .find(|(n, m, _)| *n == stem && *m == mode)
+                .unwrap_or_else(|| panic!("no v502 golden for {stem} {mode:?}"))
+                .2;
+            for (w, (&got, &want)) in win.iter().zip(gold.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.05,
+                    "{stem} mode {mode:?} window {w}: {got:+.3} dBFS vs pre-v502 golden {want:+.3}"
+                );
+            }
+        }
+        if capture {
+            println!("=== V502_GOLDS paste ===\n{report}=== END ===");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const V502_GOLDS: &[(&str, Option<f32>, [f64; 6])] = &[
+        ("overdrive", None, [-12.696, -12.705, -8.365, -8.345, -16.310, -16.446]),
+        ("pitchshft", Some(0.0), [-17.376, -17.095, -13.380, -12.885, -19.346, -19.407]),
+        ("pitchshft", Some(1.0), [-17.377, -17.094, -13.379, -12.891, -19.302, -19.321]),
+        ("pitchshft", Some(2.0), [-11.369, -11.078, -7.840, -7.528, -17.056, -17.202]),
+    ];
+
+    /// v502 source law: dead state / redundant `unsafe` stay gone, the
+    /// hoists stay hoisted. Needles are concat!-split so this literal does
+    /// not match its own text.
+    #[test]
+    fn v502_plugin_debt_stays_retired() {
+        let enh = include_str!("../effects/enhancer.rs");
+        assert!(!enh.contains(concat!("    pre", ": f64,")), "enhancer: dead `pre` field back");
+        assert!(!enh.contains(concat!("struct St {\n    sr", ": f64,")), "enhancer: dead `sr` field back");
+        let od = include_str!("../effects/overdrive.rs");
+        assert!(od.contains(concat!("let a = s.c", "_dc;")), "overdrive: DC pole not read from state");
+        assert!(!od.contains(concat!("one_c(35.0, s", ".sr)")), "overdrive: per-sample DC exp() back");
+        assert!(od.contains(concat!("c_dc: one_c(35.0, ", "sr),")), "overdrive: create-time DC pole missing");
+        let ps = include_str!("../effects/pitchshft.rs");
+        assert!(ps.contains(concat!("if tone != s.k", "_tone")), "pitchshft: tone guard missing");
+        assert!(ps.contains(concat!("if cents != s.k", "_cents")), "pitchshft: ratio guard missing");
+        for (name, src) in [
+            ("waveshaper", include_str!("../effects/waveshaper.rs")),
+            ("space_echo", include_str!("../effects/space_echo.rs")),
+            ("parametric_eq", include_str!("../effects/parametric_eq.rs")),
+        ] {
+            // The GuiApiV1 fn-pointers are safe to call, so wrapping them in
+            // `unsafe` was dead (rustc -W unused-unsafe: 3 + 3 + 11 sites
+            // pre-v502).
+            for needle in [
+                concat!("unsafe { (api.get_param", ")"),
+                concat!("unsafe { (api.set_param", ")"),
+                concat!("unsafe { (api.text_width", ")"),
+            ] {
+                assert!(!src.contains(needle), "{name}: redundant unsafe around {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn v349_sidechain_duck_preset_matches_old_defaults() {
+        let ps = builtin_presets("compressor");
+        let (name, pairs) = ps.iter().find(|(n, _)| *n == "Sidechain duck").expect("preset");
+        assert_eq!(*name, "Sidechain duck");
+        let get = |l: &str| pairs.iter().find(|(k, _)| *k == l).unwrap_or_else(|| panic!("{l}")).1;
+        assert_eq!(pairs.len(), 9, "all nine compressor params set");
+        assert_eq!(get("ext sc"), 1.0, "key-only detector");
+        assert_eq!(get("duck"), 0.8);
+        // Mirrors sidechain_comp.rs PARAMS defaults.
+        let sc_src = include_str!("../effects/sidechain_comp.rs");
+        for (needle, v) in [
+            ("min: -60.0, max: 0.0, default: -24.0", get("threshold")),
+            ("min: 1.0, max: 24.0, default: 4.0", get("ratio")),
+            ("min: 0.1, max: 50.0, default: 5.0", get("attack ms")),
+            ("min: 10.0, max: 800.0, default: 180.0", get("release ms")),
+        ] {
+            assert!(sc_src.contains(needle), "{needle}");
+            let d: f32 = needle.rsplit("default: ").next().unwrap().parse().unwrap();
+            assert_eq!(d, v, "{needle}");
+        }
+        // Knee is the one DELIBERATE departure (different soft-knee laws; the
+        // fold test pins the 1.8 dB delta): hard knee = exact parity.
+        assert_eq!(get("knee dB"), 0.0);
+        // Every label maps onto a real compressor param.
+        let c_src = include_str!("../effects/compressor.rs");
+        for (l, _) in pairs {
+            assert!(c_src.contains(&format!("label: c\"{l}\"")), "label {l} not in compressor PARAMS");
+        }
+        assert!(BUILTIN_PRESET_STEMS.contains(&"compressor"));
+    }
+
+    /// Deprecation contract: still bundled + loadable (saved chains),
+    /// but absent from the picker list.
+    #[test]
+    fn v349_sidechain_comp_deprecated_loadable_not_pickable() {
+        if !rustc_available() {
+            return;
+        }
+        assert!(DEPRECATED_EXAMPLES.contains(&"sidechain_comp"));
+        assert!(
+            EXAMPLES.iter().any(|(n, _)| *n == "sidechain_comp.rs"),
+            "must stay seeded so saved chains load (no removal)"
+        );
+        for d in DEPRECATED_EXAMPLES {
+            assert!(
+                EXAMPLES.iter().any(|(n, _)| n.trim_end_matches(".rs") == *d),
+                "{d}: deprecated names must be real EXAMPLES entries (retire = RETIRED_EXAMPLES)"
+            );
+        }
+        let dir = temp_dir("v349dep");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        assert!(reg.stems().contains(&"sidechain_comp".to_string()), "still loads");
+        assert!(reg.desc("sidechain_comp").is_some_and(|d| d.sidechain));
+        assert!(reg.create_instance("sidechain_comp", 48000.0, &[]).is_some());
+        let pick = reg.pickable_stems();
+        assert!(!pick.contains(&"sidechain_comp".to_string()), "hidden from the picker");
+        assert!(pick.contains(&"compressor".to_string()), "negative control: others stay offered");
+        assert_eq!(pick.len() + DEPRECATED_EXAMPLES.len(), reg.stems().len());
+        let d = reg.desc("sidechain_comp").unwrap();
+        assert!(d.description.as_deref().unwrap_or("").contains("DEPRECATED"), "the hover text says so");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- v461 (t_e835ca38): FX comment sweep pins ----------------------
+
+    /// `prune_stale` / the retired-name purge match EXACT artifact names.
+    /// The old bare `{stem}-` prefix deleted a hyphen-sibling stem's fresh
+    /// build (`crush-b-<stamp>.so` when pruning stem `crush`), so the
+    /// sibling failed with "cannot open shared object file". Sabotage:
+    /// revert `is_artifact_of` to `name.starts_with(&format!("{stem}-"))`
+    /// and the sibling assert goes red.
+    #[test]
+    fn v461_prune_stale_spares_hyphen_sibling_stem() {
+        let dir = temp_dir("v461prune");
+        let b = dir.join(".build");
+        std::fs::create_dir_all(&b).unwrap();
+        let ext = crate::paths::dylib_ext();
+        let old = b.join(format!("a-0000000000000001.{ext}"));
+        let keep = b.join(format!("a-0000000000000002.{ext}"));
+        let side = b.join(format!("a-0000000000000001.{ext}.failed"));
+        let sib = b.join(format!("a-b-0000000000000003.{ext}"));
+        let other = b.join(format!("ab-0000000000000004.{ext}"));
+        for f in [&old, &keep, &side, &sib, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        Registry::open(dir.clone()).prune_stale("a", &keep);
+        assert!(!old.exists(), "own older stamp is pruned");
+        assert!(!side.exists(), "own older stamp's sidecar is pruned");
+        assert!(keep.exists(), "the kept artifact survives");
+        assert!(sib.exists(), "stem `a-b` artifact must survive pruning stem `a`");
+        assert!(other.exists(), "stem `ab` artifact must survive pruning stem `a`");
+        assert!(is_artifact_of(&format!("a-00000000000000ff.{ext}"), "a"));
+        assert!(!is_artifact_of(&format!("a-b-00000000000000ff.{ext}"), "a"));
+        assert!(!is_artifact_of(&format!("a-xyz.{ext}"), "a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The leaked-library note in `LibHandle`: re-scanning an UNCHANGED
+    /// folder re-opens the same stamped paths (dlopen refcount), so the
+    /// process's `.build` mapping count must not grow; an EDIT adds a new
+    /// artifact. Linux-only (`/proc/self/maps`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v461_rescan_unchanged_adds_no_mappings() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v461maps");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
+        std::fs::copy(root.join("crush.rs"), dir.join("crush.rs")).unwrap();
+        let mine = dir.join(".build").to_string_lossy().into_owned();
+        let maps = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains(&mine))
+                .count()
+        };
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        assert!(reg.desc("crush").is_some(), "crush must load");
+        let n1 = maps();
+        assert!(n1 > 0, "the loaded artifact is mapped");
+        reg.rescan();
+        reg.rescan();
+        assert_eq!(maps(), n1, "an unchanged rescan must not add mappings");
+        let p = dir.join("crush.rs");
+        let mut t = std::fs::read_to_string(&p).unwrap();
+        t.push_str("\n// v461 edit\n");
+        std::fs::write(&p, t).unwrap();
+        reg.rescan();
+        assert!(maps() > n1, "an edited script maps a new stamped artifact");
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
 
 #[cfg(test)]
@@ -8066,4 +8657,336 @@ mod v248_pool_tests {
             "compile_effect must take the per-artifact lock exactly once; found {n}"
         );
     }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `process_private` /
+    /// `process_raw` are the offline-DSP pin drivers and stay PRIVATE; the
+    /// vestigial UiEntry reorder helpers are GONE (v550 also retired
+    /// `UiEntry` + `merge_entries` themselves: zero callers). Needles concat!-split (vacuity doctrine) — this
+    /// scan reads the whole file, pin literals included.
+    #[test]
+    fn v345_dead_surface_fx() {
+        let src = include_str!("fx.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "process_private(")),
+            "process_private must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "process_private(&self")));
+        assert!(
+            !src.contains(concat!("pub unsafe fn ", "process_raw(")),
+            "process_raw must stay private (v345)"
+        );
+        assert!(src.contains(concat!("unsafe fn ", "process_raw(&self")));
+        assert!(
+            !src.contains(concat!("fn ", "resort_entries(")),
+            "resort_entries retired (v345)"
+        );
+        assert!(
+            !src.contains(concat!("fn ", "move_enabled(")),
+            "move_enabled retired (v345)"
+        );
+    }
+
+    // ---- v352 (card t_2b65e141): shared dsp:: helpers in effect_api.rs ----
+    // The FINDING was drift risk: the same one-pole/biquad/dB/allpass math
+    // copy-pasted across sibling scripts, so a fix lands in 1 of 7 copies.
+    // The helper laws in effects/effect_api.rs are the EXACT expressions the
+    // migrated scripts already ran — the math pin holds that contract on the
+    // host side (mod api compiles the same file), so retuning a law now has
+    // to touch the reference expression here too, deliberately.
+
+    #[test]
+    #[allow(clippy::excessive_precision)] // the 8.685889638 reference is the scripts' load-bearing f32 literal
+    fn v352_dsp_helper_math_is_bit_exact() {
+        // One-pole laws vs the inline expressions the migrated scripts ran
+        // (same operand order => bit-equality, not tolerance).
+        for &sr in &[8000.0f64, 44100.0, 48000.0, 96000.0, 192000.0] {
+            for &ms in &[0.05f64, 0.1, 1.0, 3.0, 5.0, 60.0, 120.0, 800.0] {
+                assert_eq!(
+                    crate::fx::api::dsp::one_pole_ms(ms, sr),
+                    (-(1.0 / (ms * 0.001 * sr))).exp(),
+                    "one_pole_ms {ms}@{sr}"
+                );
+            }
+            for &tau in &[0.35f64, 1.0, 48.0, 0.08 * sr, 1.0e9] {
+                assert_eq!(
+                    crate::fx::api::dsp::one_pole_tau(tau),
+                    (-(1.0 / tau)).exp(),
+                    "one_pole_tau {tau}"
+                );
+            }
+            for &fc in &[20.0f64, 110.0, 1000.0, 3000.0, 6000.0, 20000.0] {
+                assert_eq!(
+                    crate::fx::api::dsp::one_pole_hz(fc, sr),
+                    (-(core::f64::consts::TAU * fc / sr)).exp(),
+                    "one_pole_hz {fc}@{sr}"
+                );
+            }
+            let (sw, _cw) = (0.7 * core::f64::consts::PI).sin_cos();
+            for &q in &[0.05f64, 0.5, core::f64::consts::FRAC_1_SQRT_2, 2.0, 40.0] {
+                assert_eq!(
+                    crate::fx::api::dsp::rbj_alpha(sw, q),
+                    sw / (2.0 * q),
+                    "rbj_alpha {q}"
+                );
+            }
+        }
+        // dB law + the silence floor.
+        for &x in &[1.0f32, 0.5, 0.1, 1.0e-7, 2.0] {
+            assert_eq!(
+                crate::fx::api::dsp::db(x),
+                (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
+            );
+        }
+        assert_eq!(
+            crate::fx::api::dsp::db(0.0),
+            crate::fx::api::dsp::db(1.0e-9),
+            "silence must clamp to the 1e-7 floor"
+        );
+
+        // DspBiquad: BYPASS is exact pass-through; the DF1 step equation
+        // matches an inline reference; the NaN law zeroes state -> 0.0.
+        let mut b = crate::fx::api::dsp::DspBiquad::BYPASS;
+        for &x in &[0.3f64, -1.2, 0.0, 0.9] {
+            assert_eq!(b.run(x), x, "BYPASS must be y == x");
+        }
+        let mut b = crate::fx::api::dsp::DspBiquad {
+            b0: 0.41,
+            b1: 0.82,
+            b2: 0.41,
+            a1: -0.6,
+            a2: 0.3,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        };
+        let (mut r0, mut r1, mut s0, mut s1) = (0.0f64, 0.0, 0.0, 0.0);
+        let mut t = 0.123456f64;
+        for _ in 0..64 {
+            t = t * 1.1 - 0.3; // deterministic drive
+            let y = b.run(t);
+            // The law the vocoder/multiband Biquad ran, inline:
+            let ry = 0.41 * t + 0.82 * r0 + 0.41 * r1 - (-0.6) * s0 - 0.3 * s1;
+            r1 = r0;
+            r0 = t;
+            s1 = s0;
+            s0 = ry;
+            assert_eq!(y, ry, "DF1 step equation");
+        }
+        assert_eq!(b.run(f64::NAN), 0.0, "NaN containment returns 0.0");
+        assert_eq!(
+            b.run(1.0),
+            0.41,
+            "NaN reset must clear the delay states (next y == b0*x)"
+        );
+
+        // DspAllpass1: step equation + NaN law (shifter's Ap, byte-identical).
+        let mut ap = crate::fx::api::dsp::DspAllpass1::new(0.7706);
+        let (mut ax1, mut ay1) = (0.0f64, 0.0);
+        let mut t = 0.654321f64;
+        for _ in 0..64 {
+            t = t * 0.9 + 0.2;
+            let y = ap.run(t);
+            let ry = 0.7706 * (t - ay1) + ax1;
+            ax1 = t;
+            ay1 = ry;
+            assert_eq!(y, ry, "allpass step equation");
+        }
+        assert_eq!(ap.run(f64::NAN), 0.0);
+        assert_eq!(ap.run(1.0), 0.7706, "allpass NaN reset must clear state");
+    }
+
+    /// Source law: the migrated scripts call the shared `dsp::` helpers and
+    /// no longer carry their own copies of the migrated math. Both
+    /// polarities are counted on ACTIVE lines (comment lines stripped — the
+    /// v352 notes and the phaser pointer comment must not satisfy or mask
+    /// anything). Sabotage-proven both ways: restoring an inline form
+    /// reddens a gone-check, deleting a `dsp::` call reddens a count.
+    #[test]
+    fn v352_migrated_scripts_use_shared_dsp() {
+        let active = |src: &str| -> String {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let src_of = |name: &str| -> String {
+            active(
+                EXAMPLES
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| *s)
+                    .unwrap_or_else(|| panic!("{name} ships in EXAMPLES")),
+            )
+        };
+        // (file, [(needle, expected active-line occurrence count)])
+        let laws: &[(&str, &[(&str, usize)])] = &[
+            ("compressor.rs", &[
+                ("fn db(x: f32) -> f32", 0),
+                ("(-(1.0 / (attack as f64 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (release as f64 * 0.001 * sr)))", 0),
+                ("dsp::db(st.env)", 1),
+                ("dsp::one_pole_ms(attack as f64, sr)", 1),
+                ("dsp::one_pole_ms(release as f64, sr)", 1),
+            ]),
+            ("sidechain_comp.rs", &[
+                ("fn db(x: f32) -> f32", 0),
+                ("(-(1.0 / (attack as f64 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (release as f64 * 0.001 * sr)))", 0),
+                ("dsp::db(st.env)", 1),
+                ("dsp::one_pole_ms(attack as f64, sr)", 1),
+                ("dsp::one_pole_ms(release as f64, sr)", 1),
+            ]),
+            ("vfilter.rs", &[
+                ("(-(1.0 / (1.0 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (120.0 * 0.001 * sr)))", 0),
+                ("((-1.0) / ((ms.max(0.05) * 0.001) * sr))", 0),
+                ("dsp::one_pole_ms(1.0, sr)", 1),
+                ("dsp::one_pole_ms(120.0, sr)", 1),
+                ("dsp::one_pole_ms(ms.max(0.05), sr)", 1),
+            ]),
+            ("vocoder.rs", &[
+                ("struct Biquad {", 0),
+                ("impl Biquad {", 0),
+                ("let alpha = sw / (2.0 * q);", 0),
+                ("(-(1.0 / (5.0 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (60.0 * 0.001 * sr)))", 0),
+                ("(-(1.0 / ((att.max(0.1) as f64) * 0.001 * s.sr)))", 0),
+                ("(-(1.0 / ((rel.max(1.0) as f64) * 0.001 * s.sr)))", 0),
+                ("(-(core::f64::consts::TAU * 3000.0 / sr))", 0),
+                ("type Biquad = dsp::DspBiquad;", 1),
+                ("dsp::rbj_alpha(sw, q)", 1),
+                ("dsp::one_pole_ms(5.0, sr)", 1),
+                ("dsp::one_pole_ms(60.0, sr)", 1),
+                // Both process paths (mono SC + stereo) carry the guard.
+                ("dsp::one_pole_ms(att.max(0.1) as f64, s.sr)", 2),
+                ("dsp::one_pole_ms(rel.max(1.0) as f64, s.sr)", 2),
+                ("dsp::one_pole_hz(3000.0, sr)", 1),
+            ]),
+            ("gater.rs", &[
+                ("(-(1.0 / (tau * 0.35)))", 0),
+                ("(-(1.0 / tau))", 0),
+                ("dsp::one_pole_tau(tau * 0.35)", 1),
+                ("dsp::one_pole_tau(tau)", 1),
+            ]),
+            ("parametric_eq.rs", &[
+                ("let alpha = sw / (2.0 * q);", 0),
+                ("(-(1.0 / (sr * 0.08)))", 0),
+                ("dsp::rbj_alpha(sw, q)", 1),
+                ("dsp::one_pole_tau(sr * 0.08)", 1),
+                // parametric_eq KEEPS its DF2T-transposed glide Biquad — a
+                // different topology (glide + cache), not a dup of DspBiquad.
+                ("struct Biquad {", 1),
+            ]),
+            ("multiband.rs", &[
+                ("struct Biquad {", 0),
+                ("impl Biquad {", 0),
+                ("let alpha = sn / (2.0 * q);", 0),
+                ("((-1.0) * (ms.max(0.01) * 0.001) * sr).recip()", 0),
+                ("type Biquad = dsp::DspBiquad;", 1),
+                ("dsp::rbj_alpha(sn, q)", 2),
+                ("dsp::one_pole_ms(ms.max(0.01), sr)", 1),
+            ]),
+            ("shifter.rs", &[
+                ("struct Ap {", 0),
+                ("impl Ap {", 0),
+                ("type Ap = dsp::DspAllpass1;", 1),
+            ]),
+        ];
+        for (name, needles) in laws {
+            let src = src_of(name);
+            for (needle, want) in *needles {
+                let got = src.matches(needle).count();
+                assert_eq!(got, *want, "{name}: active-line count for {needle:?}");
+            }
+        }
+        // The contract file carries the helper section (code lines only —
+        // the banner comment lists the names as prose).
+        let api = active(API_SRC);
+        for needle in [
+            "pub mod dsp {",
+            "pub fn db(",
+            "pub fn one_pole_ms(",
+            "pub fn one_pole_tau(",
+            "pub fn one_pole_hz(",
+            "pub fn rbj_alpha(",
+            "pub struct DspBiquad",
+            "pub struct DspAllpass1",
+            "pub const BYPASS: Self",
+        ] {
+            assert_eq!(api.matches(needle).count(), 1, "API_SRC: {needle:?}");
+        }
+        // The template points new scripts at the helpers (comment-only, so
+        // the tremolo itself is unchanged — v230_trem still renders it).
+        assert!(
+            TEMPLATE_SRC.contains("OPTIONAL SHARED DSP HELPERS"),
+            "template must document the dsp:: helpers"
+        );
+        assert!(
+            TEMPLATE_SRC.contains("dsp::one_pole_ms"),
+            "template must show the helper call shape"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v550_tests {
+    use super::*;
+
+    /// v550: `builtin_presets` hands out STATIC labels. The old EQ/space-echo
+    /// builders `Box::leak`ed a fresh String per label per call (the MCP
+    /// `plugin.preset.list` tool calls this on every request: 6000 calls
+    /// leaked 20.5 MB RSS). Pointer identity across two calls is the
+    /// leak-free signature: a leaking builder returns new addresses each time.
+    #[test]
+    fn v550_builtin_presets_labels_are_static_not_leaked() {
+        for stem in BUILTIN_PRESET_STEMS {
+            let a = builtin_presets(stem);
+            let b = builtin_presets(stem);
+            assert!(!a.is_empty(), "{stem}: no presets");
+            for ((na, pa), (nb, pb)) in a.iter().zip(&b) {
+                assert_eq!(na, nb);
+                assert_eq!(pa.len(), pb.len());
+                for ((la, va), (lb, vb)) in pa.iter().zip(pb) {
+                    assert_eq!(la, lb);
+                    assert_eq!(va, vb);
+                    assert_eq!(
+                        la.as_ptr(),
+                        lb.as_ptr(),
+                        "{stem}/{na}/{la}: label re-allocated per call (leak)"
+                    );
+                }
+            }
+        }
+        // Contract kept: EQ presets set 6 bands x {type,freq,gain,Q} then mix, out.
+        let eq = builtin_presets("parametric_eq");
+        let (_, first) = &eq[0];
+        assert_eq!(first.len(), 26);
+        assert_eq!(first[0].0, "B1 type");
+        assert_eq!(first[3].0, "B1 Q");
+        assert_eq!(first[22].0, "B6 gain");
+        assert_eq!(first[23].0, "B6 Q");
+        assert_eq!((first[24].0, first[25].0), ("mix", "out"));
+    }
+
+    /// v550: UiEntry / merge_entries had zero callers and are gone; the
+    /// leaking label builders stay gone. Needles concat!-split (vacuity).
+    #[test]
+    fn v550_dead_ui_entry_model_is_gone() {
+        let src = include_str!("fx.rs");
+        let cut = src.find("\n#[cfg(test)]\nmod tests {").expect("tests mod");
+        let prod = &src[..cut];
+        for needle in [
+            concat!("pub struct ", "UiEntry"),
+            concat!("pub fn ", "merge_entries"),
+            concat!("Box", "::leak"),
+        ] {
+            assert!(!prod.contains(needle), "{needle} must not return (v550)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod v1215_level_history_tests {
+    include!("fx/v1215_level_history_tests.inc");
 }

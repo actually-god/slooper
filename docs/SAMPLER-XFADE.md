@@ -1,5 +1,11 @@
 # Sampler crossfade curves — design (SAMP-XF-0)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - Loop seams and clip overlaps default to equal-power sine; zone blends still default to linear.
+> - A Custom loop seam uses the track's selected custom curve, or linear if none is active.
+> - Projects with tempo sections or non-default follow modes are now saved as format 4.
+
 Status: **IMPLEMENTED (series closed)** — SAMP-XF-1 v188 (engine curves),
 SAMP-XF-3 v193 (custom curve presets: eval, transport, persistence),
 SAMP-XF-2 v194 (picker + live shape preview), SAMP-LP-3 v195 (loop-seam
@@ -38,7 +44,7 @@ that turns it into the two voice weights.
 * Map plumbing (all existing, all reused here): the per-track map lives
   in `config::SamplerMapSave { slots, mode }` inside `Config.sampler_maps`
   (project JSON, `src/config.rs`); the UI pushes it through
-  `SynthHandle::set_map(slots, mode)` → `map_mode: AtomicU32` whose low
+  `Instance::set_map_curve(slots, mode, curve)` → `map_mode: AtomicU32` whose low
   8 bits are the mode and bit 31 (`MAP_EXISTS`) means "a map exists"
   (`src/synth.rs`); the script reads it in `sync_map` via
   `SynthHostV1::load_map(_, _, bits)` (`mode = bits & 0xFF`).

@@ -35,7 +35,7 @@ use crate::automation::TARGET_TRACK_MUTE;
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 
 use super::{
-    App, ChainRow, CLIP_PALETTE_NAMES, MAX_LOOPS, SmapDrop, chain_row_label,
+    App, ChainRow, CLIP_PALETTE_NAMES, FX_MASTER, MAX_LOOPS, SmapDrop, chain_row_label,
 };
 
 #[cfg(test)]
@@ -48,7 +48,8 @@ const UNITS: &str = "mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=
                      route = array of destinations (\"master\", 255, or track index; \
                      empty = master-only), persists with the PROJECT save; \
                      solo / mute / arm are booleans (mute = the track_on inverse; \
-                     arm = the REC/STOP button state)";
+                     arm = the REC/STOP button state); chain_on is a boolean (the track's \
+                     WHOLE effect chain on/off, default true; per-slot bypass is separate)";
 
 // ── registration ──────────────────────────────────────────────────────────
 
@@ -83,7 +84,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "mixer.set",
         description: "Write one mixer control through the GUI's own setter seams. \
              Controls: vol | gain | pan | color | sc_send | route | solo | mute | \
-             arm (need track) and master_vol (no track). \
+             arm | chain_on (need track) and master_vol (no track). \
              Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: \
              80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = \
              array of destination track indices; route = array of destinations \
@@ -95,13 +96,16 @@ pub fn register(v: &mut Vec<ToolDef>) {
              transport (v169) and arms the track's ticked sources, the audio-take \
              flag lands on the audio manager thread (a fraction of a second) while \
              MIDI/auto arming is immediate \u{2014} poll mixer.get to confirm. \
-             Echoes the observed post-change state.",
+             chain_on takes a BOOLEAN: the track's whole mixer FX chain on/off (v402; \
+             false = every slot is skipped and the dry signal passes, crossfaded \
+             click-free; plugin state and per-slot bypass untouched; persists in the \
+             project save). Echoes the observed post-change state.",
         schema: json!({
             "type": "object",
             "properties": {
                 "track": {"type": "integer", "description": "0-based track index (omit only for master_vol)"},
-                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | solo | mute | arm | master_vol"},
-                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries; solo/mute/arm: boolean"},
+                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | solo | mute | arm | chain_on | master_vol"},
+                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries; solo/mute/arm/chain_on: boolean"},
             },
             "required": ["control", "value"],
         }),
@@ -127,12 +131,15 @@ pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "chain.list",
         description: "One track's live effect chain: every slot with kind, name, id, \
-                      status (loading | ready | failed | dead), bypass and editor_open. \
-                      Read-only.",
+                      status (loading | ready | failed | dead), bypass, latency_samples \
+                      (the plugin's reported latency; 0 for scripts and loading rows) \
+                      and editor_open. \
+                      track:\"master\" addresses the MASTER OUT chain (script effects \
+                      only). Read-only.",
         schema: json!({
             "type": "object",
             "properties": {
-                "track": {"type": "integer", "description": "0-based track index"},
+                "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
             },
             "required": ["track"],
         }),
@@ -149,16 +156,18 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       plugins ack status=\u{201c}loading\u{201d} (async probe on the plugin \
                       thread \u{2014} poll chain.list until status=\u{201c}ready\u{201d}). \
                       Optional `slot` relocates the new row (insert semantics). \
-                      Instruments are refused \u{2014} they bind via \u{266a}. A plugin \
+                      Instruments are refused \u{2014} they bind via instrument.bind (the \u{266a} picker's seam). A plugin \
                       needle starts the plugin scan itself when none has run; while it is \
                       still in flight the answer is the retryable `busy` (never \
-                      `not_found`) \u{2014} retry in a few seconds."
+                      `not_found`) \u{2014} retry in a few seconds. track:\"master\" \
+                      addresses the MASTER OUT chain, which hosts script effects only \
+                      (a plugin needle is refused with wrong_kind)."
         ,
         schema: json!({
             "type": "object",
             "properties": {
-                "track": {"type": "integer", "description": "0-based track index"},
-                "plugin": {"type": "string", "description": "script stem or plugin path/name from chain.catalog"},
+                "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
+                "plugin": {"type": "string", "description": "script stem or plugin path/name from chain.catalog; `path#plugin_id` picks one plugin of a multi-plugin file"},
                 "slot": {"type": "integer", "description": "optional final slot index (default: append)"},
             },
             "required": ["track", "plugin"],
@@ -171,12 +180,13 @@ pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "chain.remove",
         description: "Remove one chain slot (the row's \u{2715} button seam: rebuild + \
-                      persist + echo; a hosted plugin instance is held and reaped on the \
-                      UI thread exactly as the GUI path does).",
+                      persist + echo; a hosted plugin instance is held, then destroyed on the \
+                      plugin thread exactly as the GUI path does). track:\"master\" \
+                      removes from the MASTER OUT chain.",
         schema: json!({
             "type": "object",
             "properties": {
-                "track": {"type": "integer", "description": "0-based track index"},
+                "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
                 "slot": {"type": "integer", "description": "slot index from chain.list"},
             },
             "required": ["track", "slot"],
@@ -239,7 +249,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
              becomes the bound script synth's asset (needs a script synth on the track). \
              target=\u{201c}keymap\u{201d}: adds a sampler key-map slot (C3, the \u{201c}no \
              samples mapped\u{201d} drop zone). target=\u{201c}pad\u{201d} (+ pad: N): the drum \
-             kit pad sound (the per-pad \u{201c}wav\u{201d} button seam). \
+             kit pad sound (the pad-row file-drop seam). \
              target=\u{201c}channel\u{201d} (+ optional lane, pos in samples): places the \
              asset as a clip on the arrange grid (the lane-strip drop contract). \
              Source = `asset` (table id) or `path` (imported first via the same seam). \
@@ -266,7 +276,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
 
 // ── shared arg helpers ────────────────────────────────────────────────────
 
-fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
+pub(super) fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
     let t = args
         .get("track")
         .and_then(|t| t.as_u64())
@@ -343,6 +353,16 @@ fn sc_dests(m: u128) -> Vec<u32> {
         .filter(|s| m & (1u128 << s) != 0)
         .map(|s| s as u32)
         .collect()
+}
+
+/// v1294: a destination list for the top-bar echo — the 0-based indices,
+/// or the labels once any destination is named.
+fn echo_dests(app: &App, dests: &[u32]) -> String {
+    if dests.iter().all(|&d| app.arr.tracks[d as usize].name.is_none()) {
+        return format!("{dests:?}");
+    }
+    let names: Vec<_> = dests.iter().map(|&d| app.trk_phrase(d as usize)).collect();
+    format!("[{}]", names.join(", "))
 }
 
 /// v197 (MIX-RT-2): route array -> (mask, master). Accepts "master", 255
@@ -447,6 +467,8 @@ fn mixer_row(app: &App, t: usize) -> Value {
         "mute": !app.backend.engine.track_on(t),
         "solo": app.backend.engine.track_solo(t),
         "arm": track_armed(app, t),
+        // v403: the v402 whole-chain enable (default true).
+        "chain_on": app.backend.engine.chain_enabled(t),
     })
 }
 
@@ -508,7 +530,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 "pan" => app.set_trk_pan(t, v),
                 _ => unreachable!(),
             }
-            app.status = format!("MCP: track {} {control} = {v}", t + 1);
+            app.status = format!("MCP: {} {control} = {v}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "color" => {
@@ -529,8 +551,8 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             };
             app.set_trk_color(t, col);
             app.status = format!(
-                "MCP: track {} color = {}",
-                t + 1,
+                "MCP: {} color = {}",
+                app.trk_phrase(t),
                 col.map(|i| CLIP_PALETTE_NAMES[i as usize].to_string())
                     .unwrap_or_else(|| "default".into())
             );
@@ -540,7 +562,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             let t = want_track(app, args)?;
             let m = sc_mask(app, t, value)?;
             app.set_sc_send_mask(t, m);
-            app.status = format!("MCP: track {} sidechain send -> {:?}", t + 1, sc_dests(m));
+            app.status = format!("MCP: {} sidechain send -> {}", app.trk_phrase(t), echo_dests(app, &sc_dests(m)));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "route" => {
@@ -551,8 +573,8 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             app.set_track_route(t, m, master);
             let (rm, rt) = route_row_json(app, t);
             app.status = format!(
-                "MCP: track {} route -> {}{:?}",
-                t + 1,
+                "MCP: {} route -> {}{}",
+                app.trk_phrase(t),
                 if rm {
                     "master"
                 } else if rt.is_empty() {
@@ -560,7 +582,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 } else {
                     "(buses only)"
                 },
-                rt
+                echo_dests(app, &rt)
             );
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
@@ -574,7 +596,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // are engine-side). No save_config — solo rides the PROJECT
             // save (build_project reads the atomic), like the button.
             app.backend.engine.set_track_solo(t, want);
-            app.status = format!("MCP: track {} solo = {want}", t + 1);
+            app.status = format!("MCP: {} solo = {want}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "mute" => {
@@ -588,7 +610,18 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // observable — the v215 solo lesson.
             app.note_auto(t, TARGET_TRACK_MUTE, if want { 1.0 } else { 0.0 });
             app.backend.engine.set_track_on(t, !want);
-            app.status = format!("MCP: track {} mute = {want}", t + 1);
+            app.status = format!("MCP: {} mute = {want}", app.trk_phrase(t));
+            json!({"control": control, "track": t, "row": mixer_row(app, t)})
+        }
+        // ── v403 (card t_e8cd1e20): the per-track whole-chain FX toggle ──
+        "chain_on" => {
+            let t = want_track(app, args)?;
+            let want = want_bool(value, control)?;
+            // The v402 seam verbatim (Engine::set_chain_enabled — off-RT
+            // like set_track_solo; the RT crossfades wet<->dry). No
+            // save_config: it rides the PROJECT save (ProjTrack.chain_on).
+            app.backend.engine.set_chain_enabled(t, want);
+            app.status = format!("MCP: {} fx chain = {}", app.trk_phrase(t), if want { "on" } else { "off" });
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "arm" => {
@@ -606,11 +639,14 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 // transport. The seam's own status echo ("recording…" /
                 // "recording stopped" / the "tick a source" refusal)
                 // gets the last word — v72 contract.
-                app.toggle_record_all(t);
+                // Per track: an API arm never fans out to the selection.
+                if want {
+                    app.record_start(&[t]);
+                } else {
+                    app.record_stop(&[t]);
+                }
                 if want
-                    && (app.rec_src[t].audio
-                        || app.rec_src[t].preview
-                        || app.rec_src[t].loop_rec)
+                    && (app.rec_src[t].audio || app.rec_src[t].preview)
                 {
                     note = Some(
                         "the audio-take flag lands on the audio manager thread \
@@ -621,9 +657,9 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 }
             } else {
                 app.status = if want {
-                    format!("MCP: track {} already recording", t + 1)
+                    format!("MCP: {} already recording", app.trk_phrase(t))
                 } else {
-                    format!("MCP: track {} not recording", t + 1)
+                    format!("MCP: {} not recording", app.trk_phrase(t))
                 };
             }
             let mut out =
@@ -636,7 +672,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
         other => {
             return Err(ToolError::invalid(format!(
                 "unknown mixer control \"{other}\" \u{2014} valid: vol, gain, pan, \
-                 color, sc_send, route, solo, mute, arm (with track) and master_vol \
+                 color, sc_send, route, solo, mute, arm, chain_on (with track) and master_vol \
                  (no track)"
             )));
         }
@@ -647,7 +683,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
     // — solo/mute ride the PROJECT save (build_project reads the engine
     // atomics) and arm changes no persisted field, so the buttons' own
     // no-save contract holds here too.
-    if !matches!(control, "solo" | "mute" | "arm") {
+    if !matches!(control, "solo" | "mute" | "arm" | "chain_on") {
         app.save_config();
     }
     let mut out = echo;
@@ -658,8 +694,55 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
 
 // ── chain.* ───────────────────────────────────────────────────────────────
 
+/// v313: the row table a chain address (track index OR `FX_MASTER`) owns.
+fn chain_table(app: &App, t: usize) -> &Vec<ChainRow> {
+    if t == FX_MASTER {
+        &app.master_fx_rows
+    } else {
+        &app.fx_rows[t]
+    }
+}
+
+/// v313: how a chain address is echoed — the track index, or \"master\".
+fn chain_addr_json(t: usize) -> Value {
+    if t == FX_MASTER {
+        json!("master")
+    } else {
+        json!(t)
+    }
+}
+
+/// v313 (card t_5dfd74f9): the chain.* address. An integer is a 0-based
+/// track (unchanged); the string \"master\" is the MASTER OUT bus chain
+/// (the FX_MASTER sentinel every GUI seam already speaks). Any other
+/// value is refused with the supported spellings named.
+fn want_chain_target(app: &App, args: &Value) -> Result<usize, ToolError> {
+    match args.get("track") {
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("master") => Ok(FX_MASTER),
+        Some(Value::String(s)) => Err(ToolError::invalid(format!(
+            "track \"{s}\" is not a chain address — use a 0-based track integer, \
+             or \"master\" for the MASTER OUT chain"
+        ))),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(t) if t < app.n_tracks as u64 => Ok(t as usize),
+            Some(t) => Err(ToolError::out_of_range(format!(
+                "track {t} does not exist \u{2014} this project has {} track(s): 0..{} \
+                 (the MASTER OUT chain is addressed as track:\"master\")",
+                app.n_tracks,
+                app.n_tracks - 1
+            ))),
+            None => Err(ToolError::invalid(
+                "needs a 0-based integer \"track\" (or \"master\" for the MASTER OUT chain)",
+            )),
+        },
+        _ => Err(ToolError::invalid(
+            "needs an integer \"track\" (0-based) or \"master\" for the MASTER OUT chain",
+        )),
+    }
+}
+
 fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
-    let row = match app.fx_rows[t].get(k) {
+    let row = match chain_table(app, t).get(k) {
         Some(r) => r,
         None => return Value::Null,
     };
@@ -680,6 +763,10 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
             ..
         } => ("plugin", vk.tag(), name.clone(), path.clone()),
     };
+    let plugin_id = match row {
+        ChainRow::Script { .. } => None,
+        ChainRow::Vst { plugin_id, .. } => plugin_id.clone(),
+    };
     let (loaded, dead, loading) = match row {
         ChainRow::Script { stem, .. } => (app.fx_registry.desc(stem).is_some(), false, false),
         ChainRow::Vst { entry, open_rx, .. } => (
@@ -690,6 +777,12 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
     };
     let bypass = match row {
         ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => *bypass,
+    };
+    // v710 (card t_473f1089): the slot's REPORTED plugin latency in samples
+    // (0 for scripts and for a plugin still loading / reporting none).
+    let latency_samples = match row {
+        ChainRow::Vst { entry: Some(e), .. } => e.latency_samples(),
+        _ => 0,
     };
     let editor_open = match row {
         ChainRow::Script { .. } => app
@@ -716,14 +809,16 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
         "tag": tag,
         "name": name,
         "id": id,
+        "plugin_id": plugin_id,
         "status": status,
         "bypass": bypass,
+        "latency_samples": latency_samples,
         "editor_open": editor_open,
     })
 }
 
 fn chain_rows(app: &App, t: usize) -> Vec<Value> {
-    (0..app.fx_rows[t].len())
+    (0..chain_table(app, t).len())
         .map(|k| chain_row_json(app, t, k))
         .collect()
 }
@@ -759,7 +854,7 @@ fn chain_catalog_json(app: &App) -> (Vec<Value>, Vec<Value>) {
 
 /// v289: the catalog's TRUE scan state (it used to echo `vst_note`, the
 /// last unrelated status line — "MVerb: loaded" forever on a fresh boot).
-fn scan_state_json(app: &App) -> Value {
+pub(super) fn scan_state_json(app: &App) -> Value {
     let scanning = app.vst_scan_rx.is_some();
     let ready = app.vst_scan.iter().filter(|e| e.error.is_none()).count();
     let failed = app.vst_scan.len() - ready;
@@ -780,7 +875,7 @@ fn scan_state_json(app: &App) -> Value {
 /// `vst_scan` stayed empty forever and chain.pick answered not_found for
 /// an installed plugin. Idempotent: starts the async scan when none has
 /// landed and none is in flight (the one seam the windows also use).
-fn ensure_plugin_scan(app: &mut App) {
+pub(super) fn ensure_plugin_scan(app: &mut App) {
     if !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
@@ -791,7 +886,7 @@ fn ensure_plugin_scan(app: &mut App) {
 /// safe; the budget stays well under the 5 s -32002 worker wait and a
 /// cold ~70-plugin scan outlasts it by design — the caller then answers
 /// the retryable `busy`, never `not_found`.
-fn wait_plugin_scan(app: &mut App, budget: std::time::Duration) {
+pub(super) fn wait_plugin_scan(app: &mut App, budget: std::time::Duration) {
     let t0 = std::time::Instant::now();
     while app.vst_scan_rx.is_some() {
         app.poll_vst_opens();
@@ -812,8 +907,8 @@ fn chain_catalog(app: &mut App, _args: &Value) -> ToolResult {
         "scripts": scripts,
         "plugins": plugins,
         "note": "chain.pick accepts a script id or a plugin id/name; entries with an \
-                 error or instrument=true are refused (instruments bind via the \u{266a} \
-                 synth picker). The plugin scan starts on the first catalog/pick call \
+                 error or instrument=true are refused (instruments bind via instrument.bind, the \u{266a} \
+                 synth picker's seam). The plugin scan starts on the first catalog/pick call \
                  (no window needed): while scanning=true the plugin list is still filling.",
     });
     if let (Some(o), Some(st)) = (out.as_object_mut(), scan_state_json(app).as_object()) {
@@ -825,16 +920,26 @@ fn chain_catalog(app: &mut App, _args: &Value) -> ToolResult {
 }
 
 fn chain_list(app: &mut App, args: &Value) -> ToolResult {
-    let t = want_track(app, args)?;
+    let t = want_chain_target(app, args)?;
     Ok(json!({
-        "track": t,
+        "track": chain_addr_json(t),
         "rows": chain_rows(app, t),
-        "count": app.fx_rows[t].len(),
+        "count": chain_table(app, t).len(),
     }))
 }
 
+/// v1570: `path#plugin_id`, the exact id of one plugin in a multi-plugin
+/// file (the bare path when the file holds one plugin).
+fn in_file_id(e: &crate::vsthost::VstEntry) -> String {
+    let path = e.path.to_string_lossy();
+    match &e.plugin_id {
+        Some(id) => format!("{path}#{id}"),
+        None => path.into_owned(),
+    }
+}
+
 fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
-    let t = want_track(app, args)?;
+    let t = want_chain_target(app, args)?;
     let needle = want_str(args, "plugin")?;
     let slot = match args.get("slot") {
         Some(s) => Some(s.as_u64().ok_or_else(|| {
@@ -844,12 +949,23 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     };
     // v289: a plugin needle needs the scan; a script stem never does.
     let wants_plugin = !app.fx_registry.stems().iter().any(|s| s == needle);
+    // v313: the MASTER bus is script-only (v272 law) — refuse a plugin
+    // needle BEFORE any scan work, naming the way forward.
+    if t == FX_MASTER && wants_plugin {
+        return Err(ToolError::wrong_kind(format!(
+            "\"{needle}\" is not an effect script \u{2014} the MASTER OUT chain hosts script \
+             effects only (chain.catalog `scripts`); plugins go on a track chain \
+             (track: 0-based integer)"
+        )));
+    }
     if wants_plugin {
         ensure_plugin_scan(app);
         let known = |app: &App| {
             app.vst_scan
                 .iter()
-                .any(|e| e.path.to_string_lossy() == needle || e.name == needle)
+                .any(|e| {
+                    e.name == needle || e.path.to_string_lossy() == needle || in_file_id(e) == needle
+                })
         };
         if !known(app) {
             wait_plugin_scan(app, std::time::Duration::from_millis(2000));
@@ -871,9 +987,19 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         .any(|s| s == needle);
     // 2) otherwise resolve against the scan list exactly as the plugin combo
     //    offers them (path id wins; unique-name match as the ergonomic alias).
+    let mut ambiguous: Option<Value> = None;
     let entry = if is_script {
         None
-    } else if let Some(e) = app.vst_scan.iter().find(|e| e.path.to_string_lossy() == needle) {
+    } else if let Some(e) = app
+        .vst_scan
+        .iter()
+        .find(|e| in_file_id(e) == needle)
+        .or_else(|| {
+            // A bare path in a multi-plugin file: its first usable effect.
+            let in_file = || app.vst_scan.iter().filter(|e| e.path.to_string_lossy() == needle);
+            in_file().find(|e| e.error.is_none() && !e.instrument).or_else(|| in_file().next())
+        })
+    {
         Some(e.clone())
     } else {
         let hits: Vec<_> = app.vst_scan.iter().filter(|e| e.name == needle).collect();
@@ -887,10 +1013,28 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             1 => Some(hits[0].clone()),
-            n => {
-                return Err(ToolError::invalid(format!(
-                    "\"{needle}\" matches {n} plugins \u{2014} give the exact path id from chain.catalog"
-                )));
+            _ => {
+                // v310: several DISTINCT copies of one plugin (the same
+                // bundle behind symlinked roots was already collapsed by
+                // the scan). Deterministic rule, echoed in the ack: the
+                // first USABLE copy (no scan error, not an instrument) in
+                // scan-root order wins; else the first copy (its own
+                // refusal then explains itself).
+                let pick = hits
+                    .iter()
+                    .find(|e| e.error.is_none() && !e.instrument)
+                    .unwrap_or(&hits[0]);
+                ambiguous = Some(json!({
+                    "rule": "name matched several copies: first usable copy in scan-root \
+                             order wins (pass the exact path id to choose another)",
+                    "chosen": pick.path.to_string_lossy(),
+                    "others": hits
+                        .iter()
+                        .filter(|e| e.path != pick.path)
+                        .map(|e| e.path.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                }));
+                Some((*pick).clone())
             }
         }
     };
@@ -903,14 +1047,14 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         }
         if e.instrument {
             return Err(ToolError::invalid(format!(
-                "{} is an instrument \u{2014} bind it with the \u{266a} synth picker \
-                 (the mixer chain never hosts instruments)",
+                "{} is an instrument \u{2014} bind it with instrument.bind \
+                 (the \u{266a} synth picker's seam; the mixer chain never hosts instruments)",
                 e.name
             )));
         }
     }
     // The final slot position must exist AFTER the append.
-    let len_after = app.fx_rows[t].len() + 1;
+    let len_after = chain_table(app, t).len() + 1;
     if let Some(s) = slot {
         if s >= len_after as u64 {
             return Err(ToolError::out_of_range(format!(
@@ -926,7 +1070,7 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         app.add_fx_plugin(t, entry.as_ref().expect("resolved entry"));
         // An instrument can sneak past only via the entry check above;
         // add_fx_plugin guards too (belt-and-braces echo, no row added).
-        if app.fx_rows[t].len() < len_after {
+        if chain_table(app, t).len() < len_after {
             return Err(ToolError::wrong_kind(
                 app.vst_note.clone(),
             ));
@@ -938,7 +1082,15 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     let from = len_after - 1;
     if let Some(s) = slot {
         let to = s as usize;
-        if to != from {
+        if to != from && t == FX_MASTER {
+            // v313: the master table has no per-track bindings/curves to
+            // remap (value binds + automation are track-owned) — a plain
+            // move, then the master rebuild + persist seams.
+            let row = app.master_fx_rows.remove(from);
+            app.master_fx_rows.insert(to, row);
+            app.rebuild_master_fx();
+            app.save_config();
+        } else if to != from {
             let rows = &mut app.fx_rows[t];
             let row = rows.remove(from);
             rows.insert(to, row);
@@ -960,7 +1112,7 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         }
     }
     let mut out = json!({
-        "track": t,
+        "track": chain_addr_json(t),
         "status": ack_status,
         "note": if ack_status == "loading" {
             "async load on the plugin thread \u{2014} poll chain.list until the row's status is \"ready\""
@@ -974,26 +1126,33 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         // v108 echo-inventory contract: the started-echo lives in the seam.
         out["loading_note"] = json!(app.vst_note);
     }
+    if let Some(a) = ambiguous {
+        out["name_match"] = a;
+    }
     Ok(out)
 }
 
 fn chain_remove(app: &mut App, args: &Value) -> ToolResult {
-    let t = want_track(app, args)?;
+    let t = want_chain_target(app, args)?;
     let k = args
         .get("slot")
         .and_then(|s| s.as_u64())
         .ok_or_else(|| ToolError::invalid("chain.remove needs an integer \"slot\""))? as usize;
-    let n = app.fx_rows[t].len();
+    let n = chain_table(app, t).len();
     if k >= n {
+        let who = if t == FX_MASTER {
+            "MASTER OUT".to_string()
+        } else {
+            format!("track {}", t + 1)
+        };
         return Err(ToolError::out_of_range(format!(
-            "slot {k} \u{2014} the track {} chain has {n} slot(s)",
-            t + 1
+            "slot {k} \u{2014} the {who} chain has {n} slot(s)"
         )));
     }
-    let label = chain_row_label(&app.fx_rows[t][k]);
+    let label = chain_row_label(&chain_table(app, t)[k]);
     app.remove_fx_row(t, k);
     Ok(json!({
-        "track": t,
+        "track": chain_addr_json(t),
         "removed": label,
         "rows": chain_rows(app, t),
         "status": app.status,
@@ -1255,12 +1414,12 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             if !scripted {
                 return Err(ToolError::wrong_kind(format!(
                     "track {} has no script synth bound \u{2014} the sampler assignment \
-                     needs the sampler/drum script synth (bind it with the \u{266a} picker)",
+                     needs the sampler/drum script synth (bind it with instrument.bind)",
                     t + 1
                 )));
             }
             app.sampler_set_asset(t, a);
-            app.status = format!("MCP: track {} sampler -> \u{201c}{asset_name}\u{201d}", t + 1);
+            app.status = format!("MCP: {} sampler -> \u{201c}{asset_name}\u{201d}", app.trk_phrase(t));
             out["slot0_asset"] = json!(app
                 .sampler_maps
                 .get(t)
@@ -1316,7 +1475,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             let src = app.assets[a].path.clone();
-            // The per-pad \u{201c}wav\u{201d} button / OS-drop flow verbatim
+            // The pad-row OS-drop flow
             // (kit take-put, ensure_rows, persist, echo).
             let mut kit = std::mem::take(app.kit_mut(t));
             let ok = app.assign_pad_file(&mut kit, p, &src).is_some();
@@ -1330,7 +1489,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             }
             app.drum.ensure_rows(app.kit(t).len());
             app.save_config();
-            app.status = format!("MCP: drum kit track {} pad {} -> \u{201c}{asset_name}\u{201d}", t + 1, p + 1);
+            app.status = format!("MCP: drum kit {} pad {} -> \u{201c}{asset_name}\u{201d}", app.trk_phrase(t), p + 1);
             out["pad"] = json!(p);
             out["pad_asset_path"] = json!(app.kit(t)[p].asset_path.clone());
         }
@@ -1345,13 +1504,14 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             // The lane-strip rack-drop contract (27049+): insert, select,
             // persist, echo — only the pointer-snapped pos becomes an
             // explicit sample position.
-            app.arr.insert(t, lane, crate::arrange::Clip::new(a as u32, pos));
+            let nc = app.new_clip(a as u32, pos);
+            app.arr.insert(t, lane, nc);
             let li = app.arr.tracks[t].lanes[lane].clips.len() - 1;
             app.select_one((t, lane, li));
             app.push_project();
             app.status = format!(
-                "MCP: clip placed on track {} \u{b7} {}",
-                t + 1,
+                "MCP: clip placed on {} \u{b7} {}",
+                app.trk_phrase(t),
                 if lane == 0 { "track" } else { "child lane" }
             );
             out["lane"] = json!(lane);

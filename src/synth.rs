@@ -19,14 +19,15 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
+    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
     SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
 };
 
 pub const MAX_PARAMS: usize = SLOOPER_MAX_SYNTH_PARAMS;
 
-/// Bundled scripts. `synth_api.rs` is rewritten (and version-pinned) on
-/// every start; the synths themselves are seeded when missing or stale.
+/// Bundled scripts. `synth_api.rs` is rewritten on every start when its
+/// content differs from the embedded copy; the synths themselves are
+/// seeded when missing or stale.
 /// The repo copy under synths/ is the single source (v149): embedded from
 /// there, so this text, the crate module (lib.rs `#[path]`) and the
 /// author-facing file can never drift
@@ -57,7 +58,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
 /// `v12_seed_stale_stamp_updates_despite_version_skew`), so it lives only
 /// for the tests that assert the shipped scripts stay stamped.
 #[cfg(test)]
-const BUNDLED_VERSION: &str = "9";
+const BUNDLED_VERSION: &str = "11";
 
 /// Default synths folder (overridable with `SLOOPER_SYNTHS_DIR` for tests).
 pub fn default_dir() -> PathBuf {
@@ -74,22 +75,26 @@ fn cache_dir() -> PathBuf {
     crate::paths::cache_home().join("slooper-synth")
 }
 
-/// Write the ABI contract + bundled scripts into the folder. Bundled scripts
-/// present in the folder but stamped with an older `// slooper-synth-version`
-/// are replaced (backup `<name>.rs.bak`) — the same anti-freeze rule that
-/// keeps effect-script fixes visible.
+/// Write the ABI contract + bundled scripts into the folder. A bundled
+/// script already present that still carries OUR `// slooper-synth-version`
+/// stamp in its header and DIFFERS in content from the embedded copy is
+/// replaced (backup `<name>.bak`); an unstamped copy is the user's and is
+/// never touched — the same content-diff anti-freeze rule that keeps
+/// effect-script fixes visible.
 pub fn seed_folder(dir: &Path) {
     if std::fs::create_dir_all(dir).is_err() {
         return; // read-only folder: the registry just lists fewer synths
     }
     let api = dir.join("synth_api.rs");
-    // The shipped API file already carries the current version marker.
+    // The ABI contract is rewritten whenever its CONTENT differs from the
+    // embedded copy; scripts then recompile on the next rescan because the
+    // artifact name folds the script's content hash (W14 `stamped_artifact`).
     let want_api = API_SRC.to_string();
     let stale_api = std::fs::read_to_string(&api)
         .map(|s| s != want_api)
         .unwrap_or(true);
-    if stale_api && std::fs::write(&api, &want_api).is_ok() {
-        // Version note only; scripts recompile on next rescan by mtime.
+    if stale_api {
+        let _ = std::fs::write(&api, &want_api);
     }
     for (name, src) in BUNDLED {
         let p = dir.join(name);
@@ -140,6 +145,7 @@ static HOST_TABLE: RwLock<Option<(Arc<Vec<crate::assets::AssetData>>, u32)>> = R
 thread_local! {
     static HOST_KEEP: std::cell::RefCell<Option<Arc<Vec<crate::assets::AssetData>>>> =
         const { std::cell::RefCell::new(None) };
+    static OFFLINE_RACK: std::cell::RefCell<Option<OfflineRack>> = const { std::cell::RefCell::new(None) };
     // The instance the host is currently INSIDE (set by the entry guards on
     // Instance). host_load_map reads it: the map is per track, and this is
     // the only way a bare fn-pointer host call can find "its" instance.
@@ -161,10 +167,80 @@ impl Drop for InstGuard {
     }
 }
 
-pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
-    if let Ok(mut t) = HOST_TABLE.write() {
-        *t = Some((assets, rate));
+/// Sample settings indexed in lockstep with the rack PCM.
+#[derive(Clone)]
+pub(crate) struct SamplerAssetEdits {
+    pub loops: Arc<Vec<HostLoop>>,
+    pub trims: Arc<Vec<HostTrim>>,
+    pub envs: Arc<Vec<HostEnv>>,
+}
+
+struct OfflineRack {
+    assets: Arc<Vec<crate::assets::AssetData>>,
+    rate: u32,
+    edits: SamplerAssetEdits,
+}
+
+/// Private script instances run synchronously on the export worker. Their
+/// host callbacks must read that job's rack, not the manager's live table.
+pub(crate) fn with_offline_rack<R>(
+    assets: Arc<Vec<crate::assets::AssetData>>,
+    rate: u32,
+    edits: SamplerAssetEdits,
+    render: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<OfflineRack>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OFFLINE_RACK.with(|rack| rack.replace(self.0.take()));
+        }
     }
+    let _restore = Restore(OFFLINE_RACK.with(|rack| rack.replace(Some(OfflineRack { assets, rate, edits }))));
+    render()
+}
+
+fn with_asset_table<R>(f: impl FnOnce(&Arc<Vec<crate::assets::AssetData>>, u32) -> R) -> Option<R> {
+    OFFLINE_RACK.with(|rack| {
+        if let Some(rack) = rack.borrow().as_ref() {
+            return Some(f(&rack.assets, rack.rate));
+        }
+        let live = HOST_TABLE.read().ok()?;
+        live.as_ref().map(|(assets, rate)| f(assets, *rate))
+    })
+}
+
+fn host_edit<T: Copy>(
+    id: u32,
+    offline: impl FnOnce(&SamplerAssetEdits) -> &[T],
+    live: &RwLock<Option<Arc<Vec<T>>>>,
+) -> Option<T> {
+    OFFLINE_RACK.with(|rack| {
+        if let Some(rack) = rack.borrow().as_ref() {
+            return offline(&rack.edits).get(id as usize).copied();
+        }
+        let table = live.read().ok()?;
+        table.as_ref()?.get(id as usize).copied()
+    })
+}
+
+fn host_asset_len(id: u32) -> usize {
+    with_asset_table(|assets, _| assets.get(id as usize).map_or(0, |d| d.len())).unwrap_or(0)
+}
+
+/// The published asset table's sample rate in Hz (>= 1), 48 kHz before the
+/// first publish. v454: the single home of the lookup `host_load_loop` and
+/// [`trim_window`] each carried as a private copy.
+fn host_rate() -> f64 {
+    with_asset_table(|_, rate| rate).unwrap_or(48_000).max(1) as f64
+}
+
+pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
+    // The OUTGOING table may hold the last reference to large sample
+    // buffers; freeing them while the write guard is held blocks the
+    // audio thread's `host_load_asset` read (measured 18 ms vs 0.18 ms
+    // for a 256 MiB table), so take it out and drop after the guard.
+    let old = HOST_TABLE.write().ok().and_then(|mut t| t.replace((assets, rate)));
+    drop(old);
 }
 
 /// v187 (card t_d1583352, SAMP-LP-1): per-asset loop region as stored in
@@ -218,6 +294,83 @@ pub fn set_host_trims(trims: Arc<Vec<HostTrim>>) {
     }
 }
 
+/// v442 (card t_64880107): per-asset amplitude envelope (sampler
+/// declick series), published by the UI in the same push as
+/// [`HostLoop`]/[`HostTrim`] (same id-indexing rule). `None` = UNSET/auto.
+/// ALL interpretation and clamping lives in [`env_params`] (single
+/// authority, unit-tested); this carries the raw `SampleEdit::env_*`.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct HostEnv {
+    pub attack_ms: Option<f32>,
+    pub decay_ms: Option<f32>,
+    pub sustain: Option<f32>,
+    pub release_ms: Option<f32>,
+    pub curve: Option<u8>,
+}
+
+/// Largest env time the host hands out (ms) — a 5 s ramp is already far
+/// past any declick; the cap keeps a typo from muting a voice forever.
+pub const ENV_MAX_MS: f32 = 5000.0;
+
+static HOST_ENVS: RwLock<Option<Arc<Vec<HostEnv>>>> = RwLock::new(None);
+
+pub fn set_host_envs(envs: Arc<Vec<HostEnv>>) {
+    if let Ok(mut t) = HOST_ENVS.write() {
+        *t = Some(envs);
+    }
+}
+
+/// The clamped envelope record of asset `id`; `None` when the table has
+/// no entry or EVERY field is unset (all-auto = the script's own
+/// defaults). Clamp law: a non-finite value is UNSET (never NaN into a
+/// voice), a negative time folds to 0, times cap at [`ENV_MAX_MS`],
+/// sustain clamps into 0..=1, an unknown curve id folds to linear (0).
+pub fn env_params(id: u32) -> Option<SynthEnvV1> {
+    let h = host_edit(id, |edits| &edits.envs, &HOST_ENVS)?;
+    let time = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, ENV_MAX_MS));
+    let mut o = SynthEnvV1::default();
+    if let Some(v) = time(h.attack_ms) {
+        o.mask |= 1;
+        o.attack_ms = v;
+    }
+    if let Some(v) = time(h.decay_ms) {
+        o.mask |= 2;
+        o.decay_ms = v;
+    }
+    if let Some(v) = h.sustain.filter(|x| x.is_finite()) {
+        o.mask |= 4;
+        o.sustain = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = time(h.release_ms) {
+        o.mask |= 8;
+        o.release_ms = v;
+    }
+    if let Some(c) = h.curve {
+        o.mask |= 16;
+        o.curve = crate::xfcurve::XfCurve::from_id(c).id() as u32;
+    }
+    if o.mask == 0 {
+        None
+    } else {
+        Some(o)
+    }
+}
+
+/// Script-facing query ([`SynthHostV1::load_env`]): 1 + the clamped
+/// record, 0 = every field unset/unknown (`*out` untouched).
+extern "C" fn host_load_env(id: u32, out: *mut SynthEnvV1) -> u8 {
+    if out.is_null() {
+        return 0;
+    }
+    match env_params(id) {
+        Some(e) => {
+            unsafe { *out = e };
+            1
+        }
+        None => 0,
+    }
+}
+
 /// Fill `start`/`end` with the loop region of asset `id` in FRAMES into
 /// the exact buffer `load_asset` serves, end EXCLUSIVE; 1 = loop, 0 =
 /// off/unknown/unloopable. All clamping lives here (single authority,
@@ -230,32 +383,13 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     if start.is_null() || end.is_null() {
         return 0;
     }
-    let len = {
-        let Ok(t) = HOST_TABLE.read() else {
-            return 0;
-        };
-        let Some((table, _)) = t.as_ref() else {
-            return 0;
-        };
-        match table.get(id as usize) {
-            Some(d) if (d.len() as f64) >= MIN_LOOP_FRAMES + 1.0 => d.len(),
-            _ => return 0,
-        }
-    };
-    let rate = HOST_TABLE
-        .read()
-        .ok()
-        .and_then(|t| t.as_ref().map(|(_, r)| *r))
-        .unwrap_or(48_000)
-        .max(1) as f64;
-    let h = {
-        let Ok(l) = HOST_LOOPS.read() else {
-            return 0;
-        };
-        match l.as_ref().and_then(|v| v.get(id as usize)).copied() {
-            Some(h) if h.on => h,
-            _ => return 0,
-        }
+    let len = host_asset_len(id);
+    if (len as f64) < MIN_LOOP_FRAMES + 1.0 {
+        return 0;
+    }
+    let rate = host_rate();
+    let Some(h) = host_edit(id, |edits| &edits.loops, &HOST_LOOPS).filter(|h| h.on) else {
+        return 0;
     };
     let fpm = rate / 1000.0; // frames per millisecond
     let n1 = len as f64 - 1.0; // inclusive last addressable start frame
@@ -297,45 +431,45 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
 /// looping is off, the id is unknown, or the table is missing — the
 /// value is only meaningful when `load_loop` answers 1 for the same
 /// id, and 0 = linear is the safest answer anyway. The host does NOT
-/// resolve `loop_xf_name` — the custom NODE table reaches scripts
-/// through a future library transport; until then the script's 255
-/// fallback (linear) is the § 4 dangling law, never a panic, never
-/// silence. Append-only vtable field: old scripts never touch it
+/// resolve `loop_xf_name`: a 255 seam evaluates the TRACK's selected
+/// custom table (the v193 `load_xf` feed, pin
+/// `v449_seam_255_evaluates_the_track_custom_table`); per-seam NAMED
+/// selection is unimplemented, and an empty table degrades to linear —
+/// the § 4 dangling law, never a panic, never silence. Append-only
+/// vtable field: old scripts never touch it
 /// (`synth_api.rs` APPEND-ONLY law).
 extern "C" fn host_load_loop_xf(id: u32) -> u32 {
-    let l = HOST_LOOPS.read().ok();
-    match l.as_ref().and_then(|t| t.as_ref()).and_then(|v| v.get(id as usize)) {
+    match host_edit(id, |edits| &edits.loops, &HOST_LOOPS) {
         Some(h) if h.on => h.xf_curve as u32,
         _ => 0,
     }
 }
 
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
-    let Ok(t) = HOST_TABLE.read() else {
-        return 0;
-    };
-    let Some((table, rate)) = t.as_ref() else {
-        return 0;
-    };
-    let Some(data) = table.get(id as usize) else {
-        return 0;
-    };
-    if data.is_empty() {
-        return 0;
-    }
-    HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
-    unsafe {
-        (*out).data = data.as_ptr();
-        (*out).len = data.len() as u32;
-        (*out).sample_rate = *rate;
-    }
-    1
+    with_asset_table(|table, rate| {
+        let Some(data) = table.get(id as usize).filter(|d| !d.is_empty()) else {
+            return 0;
+        };
+        HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
+        unsafe {
+            (*out).data = data.as_ptr();
+            (*out).len = data.len() as u32;
+            (*out).sample_rate = rate;
+        }
+        1
+    }).unwrap_or(0)
 }
 
 /// v164 (card t_0c73850c): host trampoline for the live N-EDO tuning —
 /// lock-free read of the process-wide atomic (see [`crate::tune`]).
 extern "C" fn host_tune_key(note: u8) -> f64 {
     crate::tune::tune_key(note)
+}
+
+/// v1055 (card t_fbce4948): host trampoline for the live A4 reference —
+/// lock-free read of the process-wide atomic (see [`crate::tune`]).
+extern "C" fn host_a4_hz() -> f64 {
+    crate::tune::get_ref()
 }
 
 /// v190 (card t_22ddd221): the EFFECTIVE attack/tail trim window of
@@ -349,38 +483,40 @@ extern "C" fn host_tune_key(note: u8) -> f64 {
 /// Callers substitute `(0.0, len - 1.0)` — `host_load_loop` does exactly
 /// that to fold the loop region into the window.
 pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
-    let h = {
-        let Ok(t) = HOST_TRIMS.read() else {
-            return None;
-        };
-        match t.as_ref().and_then(|v| v.get(id as usize)).copied() {
-            Some(h) if h.attack_ms != 0.0 || h.tail_ms != 0.0 => h,
-            _ => return None,
+    let h = host_edit(id, |edits| &edits.trims, &HOST_TRIMS)
+        .filter(|h| h.attack_ms != 0.0 || h.tail_ms != 0.0)?;
+    h.window(len, host_rate())
+}
+
+impl HostTrim {
+    fn window(self, len: usize, rate: f64) -> Option<(f64, f64)> {
+        let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+        if n1 < MIN_LOOP_FRAMES {
+            return None; // cannot hold the floor window at all
         }
-    };
-    let rate = HOST_TABLE
-        .read()
-        .ok()
-        .and_then(|t| t.as_ref().map(|(_, r)| *r))
-        .unwrap_or(48_000)
-        .max(1) as f64;
-    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
-    if n1 < MIN_LOOP_FRAMES {
-        return None; // cannot hold the floor window at all
+        let fpm = rate / 1000.0;
+        let tail = if self.tail_ms.is_finite() {
+            (self.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+        } else {
+            0.0
+        };
+        let e = n1 - tail;
+        let atk = if self.attack_ms.is_finite() { (self.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+        let s = atk.min(e - MIN_LOOP_FRAMES);
+        if s == 0.0 && e == n1 {
+            return None; // the trims folded away: the asset plays untouched
+        }
+        Some((s, e))
     }
-    let fpm = rate / 1000.0;
-    let tail = if h.tail_ms.is_finite() {
-        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
-    } else {
-        0.0
-    };
-    let e = n1 - tail;
-    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
-    let s = atk.min(e - MIN_LOOP_FRAMES);
-    if s == 0.0 && e == n1 {
-        return None; // the trims folded away: the asset plays untouched
+
+    /// Effective (attack skip, tail cut) in ms for the rendered buffer.
+    /// Use the same clamp as the host without waiting for SetProject to
+    /// publish the new buffer on the engine side.
+    pub(crate) fn effective_ms(self, len: usize, rate: f64) -> (f64, f64) {
+        let Some((start, end)) = self.window(len, rate) else { return (0.0, 0.0) };
+        let fpm = rate / 1000.0;
+        (start / fpm, (len as f64 - 1.0 - end) / fpm)
     }
-    Some((s, e))
 }
 
 /// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
@@ -390,18 +526,10 @@ extern "C" fn host_load_trim(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     if start.is_null() || end.is_null() {
         return 0;
     }
-    let len = {
-        let Ok(t) = HOST_TABLE.read() else {
-            return 0;
-        };
-        let Some((table, _)) = t.as_ref() else {
-            return 0;
-        };
-        match table.get(id as usize) {
-            Some(d) if !d.is_empty() => d.len(),
-            _ => return 0,
-        }
-    };
+    let len = host_asset_len(id);
+    if len == 0 {
+        return 0;
+    }
     match trim_window(id, len) {
         Some((s, e)) => {
             unsafe {
@@ -424,6 +552,8 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_trim: host_load_trim,
     load_xf: host_load_xf,
     load_loop_xf: host_load_loop_xf,
+    load_env: host_load_env,
+    a4_hz: host_a4_hz,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -475,6 +605,34 @@ pub struct SynthParamDesc {
     pub default: f32,
 }
 
+impl SynthParamDesc {
+    /// v507: automation / value-bind domain (NORMALIZED 0..=1) -> the
+    /// param's declared native units. Twin of `fx::ParamDesc::denorm`
+    /// (clamped; non-finite or degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        denorm_range(self.min, self.max, n)
+    }
+
+    /// v507: inverse of [`SynthParamDesc::denorm`] (native -> 0..=1).
+    pub fn norm(&self, v: f32) -> f32 {
+        norm_range(self.min, self.max, v)
+    }
+}
+
+fn denorm_range(min: f32, max: f32, n: f32) -> f32 {
+    if !n.is_finite() || max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+        return min;
+    }
+    min + (max - min) * n.clamp(0.0, 1.0)
+}
+
+fn norm_range(min: f32, max: f32, v: f32) -> f32 {
+    if !v.is_finite() || max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+        return 0.0;
+    }
+    ((v - min) / (max - min)).clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Debug)]
 pub struct SynthDesc {
     pub name: String,
@@ -524,6 +682,10 @@ pub struct Instance {
     state: *mut core::ffi::c_void,
     sample_rate: f64,
     n_params: usize,
+    /// v507: declared `(min, max)` per param, so the RT automation route
+    /// (which has no `SynthDesc`) can map the normalized 0..=1 curve domain
+    /// onto native units (`set_param_norm`). Immutable after `new`.
+    ranges: Box<[(f32, f32)]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
@@ -544,7 +706,10 @@ pub struct Instance {
     /// Empty = no custom table. Written by the GUI thread
     /// (`set_map_nodes`), read by the audio thread through
     /// `host_load_xf` — the same RwLock-read-on-RT pattern as
-    /// HOST_TABLE/HOST_LOOPS (writers are UI-rare).
+    /// HOST_TABLE/HOST_LOOPS (writers run on the UI/manager thread once
+    /// per edit, and this payload is <= 64 small nodes, so the write
+    /// guard is held for nanoseconds; the LARGE payload, the asset
+    /// table, swaps old-out-under-guard-free-after: `set_host_assets`).
     map_xf: RwLock<Arc<[crate::xfcurve::XfNode]>>,
     _lib: Arc<LibHandle>,
 }
@@ -568,6 +733,7 @@ impl Instance {
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
+            ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
             params: Box::new(core::array::from_fn(|k| {
                 let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
                 AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
@@ -591,12 +757,16 @@ impl Instance {
             name: String::new(),
             author: None,
             description: None,
+            // v507: keep the DECLARED range (the fresh copy must still map
+            // normalized automation onto native units); the value itself
+            // rides `values` below.
             params: vals
                 .iter()
-                .map(|v| SynthParamDesc {
+                .enumerate()
+                .map(|(k, v)| SynthParamDesc {
                     label: String::new(),
-                    min: *v,
-                    max: *v,
+                    min: self.ranges.get(k).map_or(*v, |r| r.0),
+                    max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
                 })
                 .collect(),
@@ -628,19 +798,33 @@ impl Instance {
         }
     }
 
+    /// v507: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// param `k` first. The ONE seam the RT route and the GUI apply share
+    /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
+    /// native value written (None = param not declared, nothing written).
+    pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
+        let &(min, max) = self.ranges.get(k)?;
+        let v = denorm_range(min, max, n);
+        self.set_param(k, v);
+        Some(v)
+    }
+
+    /// v507: param `k`'s native value as its normalized 0..=1 position
+    /// (the read seam for curve / value-menu "current"). None = undeclared.
+    pub fn norm_of(&self, k: usize, v: f32) -> Option<f32> {
+        self.ranges.get(k).map(|&(min, max)| norm_range(min, max, v))
+    }
+
     /// v51: publish this instance's multi-sample key map. Slots beyond
     /// `slots.len()` are erased. Calling this marks the instance as
     /// HAVING a map (even with zero slots = deliberately silent);
     /// instances that never had one fall back to the legacy single-asset
     /// params. The GUI thread owns the map; the audio thread only ever
     /// reads it (through `host_load_map`).
-    /// v188: the crossfade curve rides the same word — this entry point
-    /// publishes `linear` (id 0), the bit-exact default.
-    pub fn set_map(&self, slots: &[(u32, u8, u8)], mode: u8) {
-        self.set_map_curve(slots, mode, 0)
-    }
-
-    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id. The
+    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id (curve 0
+    /// = `linear`, the bit-exact default; v454 retired the curve-less
+    /// `set_map` wrapper — production only ever called this entry). The
     /// curve id occupies bits 8..15 of the map-mode word
     /// (docs/SAMPLER-XFADE.md § 3: `curve = (bits >> 8) & 0xFF`; ids
     /// 0..=4 + 255, see `crate::xfcurve::XfCurve::from_id`); bits 16..30
@@ -655,8 +839,9 @@ impl Instance {
     }
 
     /// v188: the FULL published map-mode word (mode | curve << 8 |
-    /// MAP_EXISTS) — pins and debug readback; the script receives the
-    /// same word through `host_load_map`.
+    /// MAP_EXISTS) — pins only (v454: test-gated, no production reader);
+    /// the script receives the same word through `host_load_map`.
+    #[cfg(test)]
     pub fn map_bits(&self) -> u32 {
         self.map_mode.load(Ordering::Relaxed)
     }
@@ -679,9 +864,11 @@ impl Instance {
         }
     }
 
-    /// Readback of the published (normalized) custom-curve table —
-    /// pins, the map-window preview, and `spawn_fresh` carry-over.
-    pub fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
+    /// Readback of the published (normalized) custom-curve table — the pin
+    /// suite verifies `set_map_nodes` normalization and the `spawn_fresh`
+    /// carry-over through it.
+    #[allow(dead_code)] // the v193 normalization pin reads it (v345: was pub)
+    fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
         self.map_xf.read().map(|t| t.to_vec()).unwrap_or_default()
     }
 
@@ -707,8 +894,10 @@ impl Instance {
         self.map_mode.store(mode_bits, Ordering::Relaxed);
     }
 
-    /// Readback of the published map (pins + the map editor mirror).
+    /// Readback of the published map — pins only (v454: test-gated; the
+    /// map editor reads its own `config::SamplerMapSave`, never this).
     /// `mode` is the low-bits mode; `exists` = a map was published.
+    #[cfg(test)]
     pub fn map_snapshot(&self) -> (Vec<(u32, u8, u8)>, u8, bool) {
         let n = (self.map_n.load(Ordering::Acquire) as usize).min(MAX_MAP_SLOTS);
         let bits = self.map_mode.load(Ordering::Relaxed);
@@ -766,14 +955,20 @@ impl Instance {
     }
 
     pub fn note_on(&self, ch: u8, note: u8, vel: u8) {
+        #[cfg(test)]
+        test_calls::note("on");
         let _g = InstGuard::enter(self);
         (self.fns.note_on)(self.state, ch, note, vel)
     }
     pub fn note_off(&self, ch: u8, note: u8) {
+        #[cfg(test)]
+        test_calls::note("off");
         let _g = InstGuard::enter(self);
         (self.fns.note_off)(self.state, ch, note)
     }
     pub fn all_off(&self) {
+        #[cfg(test)]
+        test_calls::note("all");
         let _g = InstGuard::enter(self);
         (self.fns.all_off)(self.state)
     }
@@ -844,19 +1039,34 @@ pub struct Registry {
 unsafe impl Send for Registry {}
 unsafe impl Sync for Registry {}
 
+/// v1450: the script scan, before loading any dynamic libraries.
+pub(crate) struct Prepared {
+    build: PathBuf,
+    planned: Vec<(String, PathBuf, PathBuf)>,
+    rejected: Vec<(String, String)>,
+    done: HashMap<usize, Result<(), String>>,
+}
+
 impl Registry {
     pub fn open(dir: PathBuf) -> Self {
-        seed_folder(&dir);
-        let mut r = Registry {
-            dir,
-            items: Vec::new(),
-        };
-        r.rescan();
+        let scan = Self::prepare(&dir);
+        Self::from_prepared(dir, scan)
+    }
+
+    pub(crate) fn from_prepared(dir: PathBuf, scan: Prepared) -> Self {
+        let mut r = Registry { dir, items: Vec::new() };
+        r.install(scan);
         r
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Set the directory label for a layout-only pin without seeding or rescanning.
+    #[cfg(test)]
+    pub(crate) fn set_dir_for_layout_test(&mut self, dir: PathBuf) {
+        self.dir = dir;
     }
 
     pub fn stems(&self) -> Vec<String> {
@@ -902,12 +1112,16 @@ impl Registry {
     /// Recompile what changed and reload. Never panics on bad scripts —
     /// rejections land in `error` for the GUI.
     pub fn rescan(&mut self) {
-        seed_folder(&self.dir);
+        self.install(Self::prepare(&self.dir));
+    }
+
+    /// Compile without loading any code; startup can do this behind the intro.
+    pub(crate) fn prepare(dir: &Path) -> Prepared {
+        seed_folder(dir);
         let build = cache_dir();
-        let mut out = Vec::new();
-        let mut ok: HashMap<String, SynthEntry> = HashMap::new();
+        let mut rejected = Vec::new();
         let mut files: Vec<PathBuf> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
             for f in rd.flatten().map(|e| e.path()) {
                 let is_script = f.extension().and_then(|e| e.to_str()) == Some("rs")
                     && f.file_name().map(|n| n != "synth_api.rs").unwrap_or(false);
@@ -930,7 +1144,7 @@ impl Registry {
                 .unwrap_or_default();
             match stamped_artifact(&build, &stem, &src) {
                 Ok(lib) => planned.push((stem, src, lib)),
-                Err(e) => out.push(rejected_synth(&stem, e)),
+                Err(e) => rejected.push((stem, e)),
             }
         }
         let mut jobs: Vec<usize> = Vec::new();
@@ -943,7 +1157,13 @@ impl Registry {
             let (_, src, lib) = &planned[i];
             compile_synth(src, lib)
         });
-        let mut done: HashMap<usize, Result<(), String>> = jobs.into_iter().zip(built).collect();
+        Prepared { build, planned, rejected, done: jobs.into_iter().zip(built).collect() }
+    }
+
+    fn install(&mut self, scan: Prepared) {
+        let Prepared { build, planned, rejected, mut done } = scan;
+        let mut out: Vec<_> = rejected.into_iter().map(|(stem, err)| rejected_synth(&stem, err)).collect();
+        let mut ok: HashMap<String, SynthEntry> = HashMap::new();
         for (i, (stem, src, lib)) in planned.into_iter().enumerate() {
             let entry = match done.remove(&i) {
                 Some(r) => match r {
@@ -1011,13 +1231,30 @@ fn stamped_artifact(build: &Path, stem: &str, src: &Path) -> Result<PathBuf, Str
     Ok(build.join(format!("{stem}-{stamp:016x}.{}", crate::paths::dylib_ext())))
 }
 
+/// True when `name` is a stamped build artifact (or its `.tmp`/`.failed`
+/// sidecar) of EXACTLY this stem: `{stem}-{16 hex}.{dylib ext}[.tag]`.
+/// Twin of `fx::is_artifact_of` (v485, t_6df255ae).
+fn is_artifact_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((stamp, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    let dy = crate::paths::dylib_ext();
+    stamp.len() == 16
+        && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        && (ext == dy || ext.strip_prefix(dy).is_some_and(|t| t.starts_with('.')))
+}
+
 /// Delete older artifacts of the same stem — extra stamps from edits and
 /// the pre-W14 fixed-name file (which nothing looks up anymore).
-/// Best-effort by design: deleting a still-mapped dll fails on Windows and
-/// the file lingers until it unmaps — harmless.
+/// Best-effort: deleting a still-mapped dll fails on Windows and the file
+/// lingers (disk only, one artifact) until the next successful compile of
+/// the SAME stem re-runs this prune — it is never loaded again, since
+/// lookups key on the current content stamp.
 fn prune_stale(build: &Path, stem: &str, keep: &Path) {
     if let Ok(rd) = std::fs::read_dir(build) {
-        let prefix = format!("{stem}-");
         let legacy = format!("{stem}.{}", crate::paths::dylib_ext());
         for ent in rd.flatten() {
             let p = ent.path();
@@ -1025,7 +1262,10 @@ fn prune_stale(build: &Path, stem: &str, keep: &Path) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if (name.starts_with(&prefix) || name == legacy) && p != keep {
+            // v485: EXACT stem match — a bare `{stem}-` prefix also caught a
+            // hyphenated sibling stem (`piano` vs `piano-2`) and deleted its
+            // fresh artifact.
+            if (is_artifact_of(&name, stem) || name == legacy) && p != keep {
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -1256,6 +1496,18 @@ pub fn seed_values(saved: &[f32], desc: &SynthDesc) -> Vec<f32> {
         .collect()
 }
 
+/// v1630 pins: the note calls scripts received on this thread.
+#[cfg(test)]
+pub(crate) mod test_calls {
+    thread_local!(static LOG: std::cell::RefCell<Vec<&'static str>> = Default::default());
+    pub(crate) fn note(call: &'static str) {
+        LOG.with(|l| l.borrow_mut().push(call));
+    }
+    pub(crate) fn take() -> Vec<&'static str> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,7 +1684,7 @@ mod tests {
         // One sync block, then (re)set the map and sync again.
         let mut out = vec![0.0f32; 2048];
         unsafe { inst.process_into(&mut out, &p) };
-        inst.set_map(&[(0, 60, 64)], 0);
+        inst.set_map_curve(&[(0, 60, 64)], 0, 0);
         unsafe { inst.process_into(&mut out, &p) };
         let peak_at = |vel: u8| -> f32 {
             inst.all_off();
@@ -1466,7 +1718,7 @@ mod tests {
             "note 32 over a vel-64 layer = x0.5, got {down}"
         );
         // Default (127) layers keep the historic note/127 curve exactly.
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         unsafe { inst.process_into(&mut out, &p) };
         let r = peak_at(100) / peak_at(50);
         assert!(
@@ -1474,7 +1726,7 @@ mod tests {
             "vel-127 layer must follow note/127 (old behavior), got {r}"
         );
         // Boost cap: vel-16 layer at note 127 would be x7.9 uncapped.
-        inst.set_map(&[(0, 60, 16)], 0);
+        inst.set_map_curve(&[(0, 60, 16)], 0, 0);
         unsafe { inst.process_into(&mut out, &p) };
         let cap = peak_at(127) / peak_at(16);
         assert!(
@@ -1711,6 +1963,707 @@ mod tests {
             "damper must stop the note, tail peak {quiet}"
         );
         inst.all_off();
+    }
+
+    // ---- v332 (card t_a4500f4a): the default piano must sound EVERY key
+    // at its PLAYED pitch. User report: "Above D6, the default piano synth
+    // suddenly jumps multiple octaves up incorrectly." The shipped blob's
+    // top-zone sample (notes 87..127) carried a bogus natural pitch
+    // (-2104 cents vs the true +3468) because tools/build_piano.py's
+    // candidate scan capped at 2400 Hz — below that sample's 3262 Hz
+    // fundamental — so its harmonic comb locked onto a -36 dB noise
+    // component near 138 Hz. The player's rate law then transposed every
+    // affected note ~4.6 octaves sharp. These pins render through the
+    // REAL player and demand output pitch == played pitch across the
+    // boundary, plus a blob-integrity gate on the shipped artifact.
+
+    /// Rectangular-window Goertzel |X(f)|² over `x[a..b]` via the
+    /// two-pole recurrence (O(1) state per sample — the pins scan hundreds
+    /// of candidates; the transcendental `tone_power` above is too slow).
+    fn v332_tone_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
+        let w = std::f64::consts::TAU * f / sr;
+        let cw = w.cos();
+        let coeff = 2.0 * cw;
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for s in x.iter().take(b).skip(a) {
+            let s0 = *s as f64 + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let re = s1 - s2 * cw;
+        let im = s2 * w.sin();
+        re * re + im * im
+    }
+
+    /// Incoherent band power: SUM of |X(f')|² over the ±0.6 % stretch band
+    /// around `f` (stiff-string partial tolerance, same band as the v08
+    /// pin's `line_power`). Powers, NOT a max: rectangular-window Goertzel
+    /// phases cancel destructively between the close partials of a
+    /// resampled piano, which made a max-based estimator read phantom
+    /// peaks ~10 cents off the real line (found while tuning this pin —
+    /// the player was never at fault).
+    fn v332_band_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
+        let mut s = 0.0;
+        for k in -3..=3 {
+            s += v332_tone_power(x, sr, a, b, f * (1.0 + 0.002 * k as f64));
+        }
+        s
+    }
+
+    /// Dominant line within ±1 % of `f_target`: the strongest incoherent
+    /// band power on a 200-step grid. Returns (cents rel A4, band power).
+    fn v332_dominant_cents(x: &[f32], sr: f64, a: usize, b: usize, f_target: f64) -> (f64, f64) {
+        let lo = f_target * 0.99;
+        let hi = f_target * 1.01;
+        let step = (hi - lo) / 200.0;
+        let mut best_f = lo;
+        let mut best_s = 0.0f64;
+        let mut f = lo;
+        for _ in 0..=200 {
+            let s = v332_band_power(x, sr, a, b, f);
+            if s > best_s {
+                best_s = s;
+                best_f = f;
+            }
+            f += step;
+        }
+        (1200.0 * (best_f / 440.0).log2(), best_s)
+    }
+
+    /// Strongest center-frequency line ANYWHERE in [45 Hz, 0.48·sr] outside
+    /// the target band — the presence denominator. A correct render has its
+    /// fundamental dominating the spectrum (post-fix target/floor ratios
+    /// measured 6.7..18209 on the player twin); the v332 bug's aliased
+    /// output put ~0.2 at the target band and inverted the dominance
+    /// (ratios 0.0-0.2), which is what makes this pin RED pre-fix even
+    /// though the noise-floor argmax happens to land near the target.
+    fn v332_floor_power(x: &[f32], sr: f64, a: usize, b: usize, f_target: f64) -> f64 {
+        let mut floor = 0.0f64;
+        let hi = 0.48 * sr;
+        let mut f = 45.0f64;
+        while f <= hi {
+            if !(f_target * 0.98..=f_target * 1.02).contains(&f) {
+                let s = v332_tone_power(x, sr, a, b, f);
+                if s > floor {
+                    floor = s;
+                }
+            }
+            f *= 1.01;
+        }
+        floor
+    }
+
+    #[test]
+    fn v332_piano_plays_every_key_at_the_played_pitch() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        // Default shipping tuning (12-EDO, root C4): guards against
+        // cross-test atomic drift (the suite is single-threaded).
+        crate::tune::set(12, 60);
+        let reg = test_registry("v332piano");
+        let inst = reg
+            .create_instance("piano", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("piano instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("piano").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        let sr = 48_000.0f64;
+        // 57/61: at/below-D6 controls (their samples were always honest);
+        // 86 = the boundary note itself (D6, last key of the pre-fix-
+        // correct zone); 87 = the first broken key; 91/103 mid-top; 108
+        // the recorded top; 127 the top-zone "extends past its hi" case.
+        for note in [57u8, 61, 86, 87, 91, 103, 108, 127] {
+            inst.all_off();
+            inst.note_on(0, note, 110);
+            let n = (0.30 * sr) as usize;
+            let mut out = vec![0.0f32; n];
+            let mut at = 0usize;
+            while at < n {
+                let end = (at + 1024).min(n);
+                let mut blk = vec![0.0f32; end - at];
+                unsafe { inst.process_into(&mut blk, &p) };
+                out[at..end].copy_from_slice(&blk);
+                at = end;
+            }
+            inst.note_off(0, note);
+            let a = (0.04 * sr) as usize;
+            let b = (0.22 * sr) as usize;
+            let rms = (a..b)
+                .map(|i| out[i] as f64 * out[i] as f64)
+                .sum::<f64>()
+                / (b - a) as f64;
+            assert!(rms > 1e-6, "note {note}: piano must make sound (rms {rms})");
+            let target = (note as f64 - 69.0) * 100.0;
+            let f_target = 440.0f64 * 2f64.powf(target / 1200.0);
+            let (est, score) = v332_dominant_cents(&out, sr, a, b, f_target);
+            let floor = v332_floor_power(&out, sr, a, b, f_target);
+            eprintln!(
+                "v332 note {note}: target {target:.0}c dom {est:.1}c err {:.1}c ratio {:.1}",
+                est - target,
+                score / floor.max(1e-30)
+            );
+            assert!(
+                (est - target).abs() <= 10.0,
+                "note {note}: output pitch {est:.1} cents is off the played pitch \
+                 {target:.0} cents by {:.1} cents",
+                est - target
+            );
+            assert!(
+                score >= 3.0 * floor,
+                "note {note}: no dominant line at the played pitch (band {score:.3e} \
+                 vs floor {floor:.3e}) — the v332 bug aliased every note >= 87 \
+                 multiple octaves off"
+            );
+        }
+        inst.all_off();
+    }
+
+    // ---- v1055 (card t_fbce4948): the A4 reference through the script ABI ----
+
+    /// Guard: the reference atomic is process state — every pin restores it.
+    struct V1055RefGuard(f64);
+    impl V1055RefGuard {
+        fn new() -> Self {
+            Self(crate::tune::get_ref())
+        }
+    }
+    impl Drop for V1055RefGuard {
+        fn drop(&mut self) {
+            crate::tune::set_ref(self.0);
+        }
+    }
+
+    #[test]
+    fn v1055_ref_host_a4hz() {
+        let _g = V1055RefGuard::new();
+        // The vtable answers the live atomic (lock-free, RT-safe).
+        crate::tune::set_ref(432.0);
+        assert_eq!((HOST.a4_hz)().to_bits(), 432.0f64.to_bits());
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        assert_eq!((HOST.a4_hz)().to_bits(), 440.0f64.to_bits());
+        // The field is a plain extern "C" fn pointer — callable as one.
+        let f: extern "C" fn() -> f64 = HOST.a4_hz;
+        crate::tune::set_ref(415.0);
+        assert_eq!(f().to_bits(), 415.0f64.to_bits());
+    }
+
+    /// v1055 (card t_fbce4948): every bundled oscillator formula takes
+    /// the reference from the host vtable — no bare 440 in a runtime
+    /// pitch path. Positive needle AND the old shape's absence per file
+    /// (needles concat!-split; both polarities sabotage-proved).
+    #[test]
+    fn v1055_ref_script_formula_sites() {
+        let pad = include_str!("../synths/pad.rs");
+        assert!(
+            pad.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "pad formula rewired"
+        );
+        assert!(
+            !pad.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "pad kept a bare 440 base"
+        );
+        let fm = include_str!("../synths/fm.rs");
+        assert!(
+            fm.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "fm formula rewired"
+        );
+        assert!(
+            !fm.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "fm kept a bare 440 base"
+        );
+        let additive = include_str!("../synths/additive.rs");
+        assert!(
+            additive.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "additive formula rewired"
+        );
+        assert!(
+            additive.contains(concat!("k as f64 * slooper_", "a4_hz()")),
+            "additive formant reference follows the A4 reference"
+        );
+        assert!(
+            !additive.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "additive kept a bare 440 base"
+        );
+        assert!(
+            !additive.contains(concat!("k as f64 * ", "440.0")),
+            "additive formant kept 440"
+        );
+        let pluck = include_str!("../synths/pluck.rs");
+        assert!(
+            pluck.contains(concat!("let f = slooper_", "a4_hz()")),
+            "pluck formula rewired"
+        );
+        assert!(
+            !pluck.contains(concat!("let f = ", "440.0f64")),
+            "pluck kept a bare 440 base"
+        );
+        let drums = include_str!("../synths/drums.rs");
+        assert!(
+            drums.contains(concat!(
+                "slooper_a4_hz() ",
+                "* (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0)"
+            )),
+            "drums tom formula rewired"
+        );
+        assert!(
+            !drums.contains(concat!("(440.0 ", "* (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0)")),
+            "drums kept a bare 440 base"
+        );
+        let tri = include_str!("../synths/tri_osc.rs");
+        assert!(
+            tri.contains(concat!("last_freq: slooper_", "a4_hz()")),
+            "tri_osc glide origin rewired"
+        );
+        assert!(
+            tri.contains(concat!("v.target = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "tri_osc target rewired"
+        );
+        assert!(
+            !tri.contains(concat!("last_freq: ", "440.0")),
+            "tri_osc kept 440 glide origin"
+        );
+        assert!(
+            !tri.contains(concat!("v.target = ", "440.0 * (2.0f64).powf((slooper_vnote")),
+            "tri_osc kept a bare 440 base"
+        );
+    }
+
+    /// v1055 (card t_fbce4948, AC): a non-default reference measurably
+    /// shifts pitch — the native synth's MIDI-69 fundamental lands at
+    /// the configured A4 (432 Hz here), NOT the 440 grid. Measured with
+    /// the v332 Goertzel tooling on a real rendered note.
+    #[test]
+    fn v1055_ref_native_synth_432hz() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let _g = V1055RefGuard::new();
+        let tune_back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v1055ref");
+        let inst = reg
+            .create_instance("pad", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("pad instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("pad").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        let sr = 48_000.0f64;
+        let render = |note: u8| -> Vec<f32> {
+            inst.all_off();
+            inst.note_on(0, note, 110);
+            let n = (0.30 * sr) as usize;
+            let mut out = vec![0.0f32; n];
+            let mut at = 0usize;
+            while at < n {
+                let end = (at + 1024).min(n);
+                let mut blk = vec![0.0f32; end - at];
+                unsafe { inst.process_into(&mut blk, &p) };
+                out[at..end].copy_from_slice(&blk);
+                at = end;
+            }
+            inst.note_off(0, note);
+            out
+        };
+        let a = (0.06 * sr) as usize;
+        let b = (0.28 * sr) as usize;
+        let rms_of = |out: &Vec<f32>| -> f64 {
+            (a..b).map(|i| out[i] as f64 * out[i] as f64).sum::<f64>() / (b - a) as f64
+        };
+        // CONTROL at the default reference: MIDI 69 reads ~0 cents rel A4.
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let out = render(69);
+        assert!(rms_of(&out) > 1e-6, "default ref: pad must make sound");
+        let (est, score) = v332_dominant_cents(&out, sr, a, b, 440.0);
+        let floor = v332_floor_power(&out, sr, a, b, 440.0);
+        assert!(score >= 3.0 * floor, "default ref: no dominant line at 440");
+        assert!(est.abs() <= 15.0, "default ref: MIDI 69 read {est:.1} c rel 440");
+        // THE AC: reference 432 -> the same key sounds 432 Hz
+        // (= 12·log2(432/440) ≈ -31.77 cents relative to the 440 grid).
+        crate::tune::set_ref(432.0);
+        let want = 1200.0 * (432.0f64 / 440.0).log2();
+        let out = render(69);
+        assert!(rms_of(&out) > 1e-6, "ref 432: pad must make sound");
+        let (est, score) = v332_dominant_cents(&out, sr, a, b, 432.0);
+        let floor = v332_floor_power(&out, sr, a, b, 432.0);
+        eprintln!(
+            "v1055 ref432 note 69: dom {est:.1} c (want {want:.1} rel 440) ratio {:.1}",
+            score / floor.max(1e-30)
+        );
+        assert!(score >= 3.0 * floor, "ref 432: no dominant line at 432 Hz");
+        assert!(
+            (est - want).abs() <= 15.0,
+            "ref 432: MIDI 69 fundamental {est:.1} c rel 440 = {:.1} Hz, \
+             want 432 Hz ({want:.1} c)",
+            440.0 * (2.0f64).powf(est / 1200.0)
+        );
+        assert!(
+            est.abs() > 15.0,
+            "ref 432: the render must NOT sit on the 440 grid (read {est:.1} c)"
+        );
+        crate::tune::set(tune_back.0, tune_back.1);
+    }
+
+    /// v1301 (card t_16666bbb): 0.4 s of one fm note at velocity 127 with a
+    /// flat mod envelope (instant attack, hold 1), then the
+    /// amplitude of each of `freqs` over 0.1..0.4 s (Hann-windowed DFT).
+    fn v1301_fm_amps(
+        reg: &Registry,
+        sr: f64,
+        note: u8,
+        index: f32,
+        [feedback, sub, bright]: [f32; 3],
+        freqs: &[f64],
+    ) -> Vec<f64> {
+        let inst = reg
+            .create_instance("fm", sr, &[])
+            .unwrap_or_else(|| panic!("fm instance — errors: {:?}", reg.errors()));
+        let mut p = [0.0f32; MAX_PARAMS];
+        // gain, ratio, index, mod a/d/hold, car decay, feedback, sub, bright
+        p[..10].copy_from_slice(&[1.0, 2.0, index, 0.0, 1.0, 1.0, 0.0, feedback, sub, bright]);
+        inst.note_on(0, note, 127);
+        let mut out = vec![0.0f32; (0.4 * sr) as usize];
+        for blk in out.chunks_mut(1024) {
+            unsafe { inst.process_into(blk, &p) };
+        }
+        let x = &out[(0.1 * sr) as usize..];
+        freqs
+            .iter()
+            .map(|f| {
+                let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+                for (i, s) in x.iter().enumerate() {
+                    let t = i as f64 / (x.len() - 1) as f64;
+                    let w = 0.5 - 0.5 * (std::f64::consts::TAU * t).cos();
+                    let a = std::f64::consts::TAU * f * i as f64 / sr;
+                    re += *s as f64 * w * a.cos();
+                    im += *s as f64 * w * a.sin();
+                    ws += w;
+                }
+                2.0 * re.hypot(im) / ws
+            })
+            .collect()
+    }
+
+    /// Bessel J_n(x) by its power series (converges fast for x <= 12).
+    fn v1301_bessel(n: u32, x: f64) -> f64 {
+        let mut term = (1..=n).fold(1.0, |t, k| t * x / 2.0 / k as f64);
+        let mut sum = term;
+        for k in 1..40u32 {
+            term *= -(x * x / 4.0) / (k as f64 * (k + n) as f64);
+            sum += term;
+        }
+        sum
+    }
+
+    #[test]
+    fn v1301_fm_index_is_a_modulation_index() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let reg = test_registry("v1301idx");
+        for sr in [44_100.0, 48_000.0, 96_000.0] {
+            for (note, f) in [(45u8, 110.0), (57, 220.0), (69, 440.0)] {
+                for index in [1.0f32, 3.0] {
+                    // Ratio 2: line k sits at (2k+1)f and the reflected
+                    // negative sideband folds onto it.
+                    let freqs: Vec<f64> = (0..5).map(|k| (2 * k + 1) as f64 * f).collect();
+                    let got = v1301_fm_amps(&reg, sr, note, index, [0.0, 0.0, 1.0], &freqs);
+                    for (k, got) in got.iter().enumerate() {
+                        let k = k as u32;
+                        let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+                        let want = 0.35
+                            * (v1301_bessel(k, index as f64)
+                                + sign * v1301_bessel(k + 1, index as f64))
+                            .abs();
+                        assert!(
+                            (got - want).abs() < 0.003,
+                            "sr {sr} f {f} index {index}: line {}f = {got:.4}, want {want:.4}",
+                            2 * k + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v1301_fm_dark_patch_same_spectrum_across_rates() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = test_registry("v1301dark");
+        let freqs: Vec<f64> = (0..8).map(|k| (2 * k + 1) as f64 * 220.0).collect();
+        let at = |sr| v1301_fm_amps(&reg, sr, 57, 3.0, [0.2, 0.0, 0.0], &freqs);
+        let base = at(48_000.0);
+        let peak = base.iter().cloned().fold(0.0, f64::max);
+        assert!(peak > 0.02, "dark patch must sound, peak {peak}");
+        for sr in [44_100.0, 96_000.0] {
+            for (k, (got, want)) in at(sr).iter().zip(&base).enumerate() {
+                assert!(
+                    (got - want).abs() < 0.03 * peak,
+                    "sr {sr}: line {}f = {got:.4}, 48 kHz {want:.4}",
+                    2 * k + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v1301_fm_sub_sounds_an_octave_below() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = test_registry("v1301sub");
+        let got = v1301_fm_amps(&reg, 48_000.0, 57, 0.0, [0.0, 1.0, 1.0], &[110.0, 220.0]);
+        assert!((got[0] - 0.28).abs() < 0.003, "sub at 110 Hz = {:.4}", got[0]);
+        assert!((got[1] - 0.35).abs() < 0.003, "carrier at 220 Hz = {:.4}", got[1]);
+    }
+
+    /// v404 (card t_e2e79ccf): one piano note rendered to 0.30 s.
+    fn v404_piano_render(inst: &Arc<Instance>, p: &[f32; MAX_PARAMS], note: u8) -> Vec<f32> {
+        inst.all_off();
+        inst.note_on(0, note, 110);
+        let n = (0.30 * 48_000.0) as usize;
+        let mut out = vec![0.0f32; n];
+        let mut at = 0usize;
+        while at < n {
+            let end = (at + 1024).min(n);
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        out
+    }
+
+    /// The piano's sample ZONE follows the tuned key: at 19-EDO root 62,
+    /// key 62+19m (sounding pitch 62+12m) must render bit-identical to the
+    /// 12-EDO engine's note 62+12m. Pre-fix the physical-key zone pick
+    /// fails this for m != 0 (negative control: m=-1,1,2).
+    #[test]
+    fn v404_piano_zone_follows_tuned_key_19edo() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let back = crate::tune::get();
+        let reg = test_registry("v404piano");
+        let inst = reg
+            .create_instance("piano", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("piano — errors: {:?}", reg.errors()));
+        let desc = reg.desc("piano").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        for m in -3i32..=2 {
+            crate::tune::set(12, 60);
+            let want = v404_piano_render(&inst, &p, (62 + 12 * m) as u8);
+            crate::tune::set(19, 62);
+            let got = v404_piano_render(&inst, &p, (62 + 19 * m) as u8);
+            crate::tune::set(back.0, back.1);
+            let peak = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+            assert!(peak > 0.01, "m={m}: 12-EDO control must sound (peak {peak})");
+            let diff = want
+                .iter()
+                .zip(&got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                diff,
+                0,
+                "m={m}: 19-EDO key {} != 12-EDO note {} ({diff} samples differ)",
+                62 + 19 * m,
+                62 + 12 * m
+            );
+        }
+        crate::tune::set(back.0, back.1);
+    }
+
+    /// Minimal base64 decoder (test-side twin of the script's own; the
+    /// crate carries no base64 dep).
+    fn v332_b64_decode(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
+        let mut buf: u32 = 0;
+        let mut bits = 0u32;
+        for c in s.bytes() {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            };
+            buf = (buf << 6) | v as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v332_piano_blob_top_zone_pitch_is_root_honest() {
+        // Mirror of tools/build_piano.py's v332 sanity gate on the SHIPPED
+        // artifact (BUNDLED embeds synths/piano.rs): every sample's stored
+        // natural pitch must sit within two octaves of the root key(s) the
+        // soundfont assigns to its zones. Pre-fix this is RED for the
+        // top-zone sample: stored -2104 cents vs root 104 (+3500 nominal)
+        // — and the player sounded every note >= 87 ~4.6 octaves sharp.
+        // Also pins the zone-table contract the player relies on:
+        // contiguous coverage from key 0 to the recorded top.
+        let src = BUNDLED
+            .iter()
+            .find(|(n, _)| *n == "piano.rs")
+            .expect("piano bundled")
+            .1;
+        let b64 = src
+            .split_once("BLOB_B64: &str = \"")
+            .and_then(|(_, r)| r.split_once('"'))
+            .expect("BLOB_B64 literal")
+            .0;
+        let blob = v332_b64_decode(b64);
+        assert_eq!(&blob[0..4], b"SLPZ", "SLPZ magic");
+        let rd32 = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
+        let rd16 = |i: usize| u16::from_le_bytes(blob[i..i + 2].try_into().unwrap());
+        let (ver, nz, ns) = (rd32(4), rd32(8) as usize, rd32(12) as usize);
+        assert_eq!(ver, 2, "SLPZ version");
+        assert!(blob.len() >= 16 + nz * 24 + ns * 16, "blob size");
+        // zones at 16, 24 B each: lo=b[0] hi=b[1] sample=u16@2 root=b[4];
+        // sample table after: off=u32 len=u32 cents=i32@8 (+ sr side table).
+        let zbase = 16usize;
+        let sbase = zbase + nz * 24;
+        let mut prev_hi: Option<u8> = None;
+        let mut top_hi = 0u8;
+        for i in 0..nz {
+            let p = zbase + i * 24;
+            let lo = blob[p];
+            let hi = blob[p + 1];
+            let samp = rd16(p + 2) as usize;
+            let root = blob[p + 4];
+            assert!(samp < ns, "zone {i} sample {samp} < ns {ns}");
+            match prev_hi {
+                Some(ph) => assert_eq!(lo, ph.wrapping_add(1), "zone {i} contiguous (lo {lo} after hi {ph})"),
+                None => assert_eq!(lo, 0, "first zone starts at 0"),
+            }
+            prev_hi = Some(hi);
+            top_hi = hi;
+            let cents = i32::from_le_bytes(
+                blob[sbase + samp * 12 + 8..sbase + samp * 12 + 12]
+                    .try_into()
+                    .unwrap(),
+            );
+            let nominal = (root as i32 - 69) * 100;
+            assert!(
+                (cents - nominal).abs() <= 2400,
+                "zone {i} (notes {lo}..{hi}, root {root}): sample {samp} cents {cents} is \
+                 more than two octaves from nominal {nominal} — the v332 measurement bug"
+            );
+        }
+        assert!(top_hi >= 108, "recorded coverage reaches the top (hi {top_hi})");
+        // The regression story in one needle: the sample covering note 87
+        // (the first key above D6) must carry a natural pitch in the top
+        // register — the v332 bug stored -2104 cents (B2) for it.
+        let z87 = (0..nz)
+            .find(|&i| {
+                let p = zbase + i * 24;
+                blob[p] <= 87 && 87 <= blob[p + 1]
+            })
+            .expect("a zone covers note 87");
+        let samp87 = rd16(zbase + z87 * 24 + 2) as usize;
+        let cents87 = i32::from_le_bytes(
+            blob[sbase + samp87 * 12 + 8..sbase + samp87 * 12 + 12]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            cents87 > 0,
+            "the above-D6 sample's natural pitch must sit above A4 (got {cents87} cents)"
+        );
+    }
+
+    // ============ v343 piano build-pipeline hygiene (card t_83917989) ============
+    // synths/piano.rs.template drifted four stamps behind synths/piano.rs
+    // (stamp 5 vs 9, pre-v332) while tools/build_piano.py still rewrote the
+    // shipped piano wholesale from it — any piano.rs edit not mirrored into
+    // the template was one regeneration away from a silent revert (the
+    // v105/v106/v164 + stamp-6..9 fixes were missing from it). v343 retired
+    // the template; these pins keep that state: no shadow source, one gated
+    // in-place splice, and a live anchor in exactly the shape the splice
+    // requires (single-line `const BLOB_B64: &str = "<base64>";`).
+
+    const BUILD_PIANO_PY: &str = include_str!("../tools/build_piano.py");
+
+    #[test]
+    fn v343_piano_build_template_retired_no_shadow_copy() {
+        // The template file must stay OUT of the tree, and the build tool
+        // must stay free of the template-splice marker. Sabotage classes:
+        // re-adding the file, or re-wiring a %%BLOB%%-style substitution.
+        let tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("synths")
+            .join("piano.rs.template");
+        assert!(
+            !tpl.exists(),
+            "synths/piano.rs.template is retired (v343, card t_83917989): \
+             a mirror template of piano.rs silently reverted the v164 + \
+             stamp-6..9 fixes when build_piano.py regenerated from it. \
+             Regenerate by splicing into the live file (tools/build_piano.py)."
+        );
+        assert!(
+            !BUILD_PIANO_PY.contains("%%BLOB%%"),
+            "build_piano.py must not consume a template blob marker"
+        );
+    }
+
+    #[test]
+    fn v343_piano_build_tool_splices_in_place_with_gate() {
+        // The only write path: find the single BLOB_B64 anchor in the LIVE
+        // piano.rs and refuse to write unless exactly one is found.
+        assert!(
+            BUILD_PIANO_PY.contains(r#"const BLOB_B64: &str = ""#),
+            "build_piano.py lost its BLOB_B64 splice anchor"
+        );
+        assert!(
+            BUILD_PIANO_PY.contains("splice refused"),
+            "build_piano.py lost its unique-anchor refusal gate"
+        );
+        assert!(
+            !BUILD_PIANO_PY.contains("TEMPLATE = "),
+            "build_piano.py must not read a template file (v343 retired it)"
+        );
+    }
+
+    #[test]
+    fn v343_piano_blob_anchor_is_single_line_base64() {
+        // The shipped piano must keep the anchor the splice requires:
+        // exactly one `const BLOB_B64: &str = "<base64>";` on ONE line.
+        // A reformat (wrapped value, second const, rename) breaks the
+        // regeneration path silently — this pin goes red first.
+        let src = BUNDLED
+            .iter()
+            .find(|(n, _)| *n == "piano.rs")
+            .expect("piano bundled")
+            .1;
+        let hits: Vec<&str> = src.lines().filter(|l| l.starts_with("const BLOB_B64")).collect();
+        assert_eq!(hits.len(), 1, "exactly one BLOB_B64 const line, got {}", hits.len());
+        let rest = hits[0]
+            .strip_prefix("const BLOB_B64: &str = \"")
+            .and_then(|r| r.strip_suffix("\";"))
+            .expect("anchor shape: const BLOB_B64: &str = \"...\";");
+        assert!(!rest.is_empty(), "blob anchor is empty");
+        assert!(
+            rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='),
+            "blob anchor must be pure base64 for the in-place splice"
+        );
     }
 
     #[test]
@@ -2085,7 +3038,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 127), (1, 54, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127), (1, 54, 127)], 0, 0);
         assert_eq!(inst.map_snapshot(), (vec![(0u32, 48u8, 127u8), (1, 54, 127)], 0, true));
         // A mapped sample plays at its ROOT pitch when the note equals the
         // root, so each case measures the TRANSPOSED frequency.
@@ -2116,7 +3069,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 127), (1, 48, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127), (1, 48, 127)], 0, 0);
         let x = v51_render(&inst, 48);
         let a = tone_power(&x, 200.0, 48000.0, 512, 7680);
         let b = tone_power(&x, 800.0, 48000.0, 512, 7680);
@@ -2132,7 +3085,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let x = v51_render(&inst, 48);
         let f_lo = 200.0 * (2.0f64).powf(3.0 / 12.0);
         let f_hi = 800.0 * (2.0f64).powf(-4.0 / 12.0);
@@ -2161,7 +3114,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let x = v51_render(&inst, 45); // exact low root
         let a = tone_power(&x, 200.0, 48000.0, 512, 7680);
         let b = tone_power(&x, 800.0 * (2.0f64).powf(-7.0 / 12.0), 48000.0, 512, 7680);
@@ -2195,13 +3148,13 @@ mod tests {
         );
         assert!(!inst.map_snapshot().2, "no map yet -> exists=false");
 
-        inst.set_map(&[(1, 60, 127)], 0); // map up -> params ignored
+        inst.set_map_curve(&[(1, 60, 127)], 0, 0); // map up -> params ignored
         let x = v51_render(&inst, 60);
         let a = tone_power(&x, 800.0, 48000.0, 512, 7680);
         let b = tone_power(&x, 400.0, 48000.0, 512, 7680);
         assert!(a > 25.0 * b, "map must override the params: {a} vs {b}");
 
-        inst.set_map(&[], 0); // map exists, zero slots -> silence
+        inst.set_map_curve(&[], 0, 0); // map exists, zero slots -> silence
         let x = v51_render(&inst, 60);
         let peak = x.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak < 1e-5, "cleared map must be silent, peak {peak}");
@@ -2214,14 +3167,14 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127)], 0, 0);
         let x = v51_render(&inst, 48);
         assert!(
             tone_power(&x, 200.0, 48000.0, 512, 7680)
                 > 25.0 * tone_power(&x, 800.0, 48000.0, 512, 7680),
             "first map must sound"
         );
-        inst.set_map(&[(1, 48, 127)], 0); // swap sample on the fly
+        inst.set_map_curve(&[(1, 48, 127)], 0, 0); // swap sample on the fly
         let x = v51_render(&inst, 48);
         assert!(
             tone_power(&x, 800.0, 48000.0, 512, 7680)
@@ -2229,7 +3182,7 @@ mod tests {
             "live map edit must change the NEXT render with no rebind"
         );
         // Spawn a fresh copy (audition/offline path) — map + mode ride.
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let fresh = inst.spawn_fresh().expect("spawn_fresh");
         assert_eq!(
             fresh.map_snapshot(),
@@ -2263,7 +3216,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(1, 48, 100), (0, 48, 40)], 0); // unsorted on purpose
+        inst.set_map_curve(&[(1, 48, 100), (0, 48, 40)], 0, 0); // unsorted on purpose
         let dom = |x: &[f32], want: f64, off: f64| {
             let a = tone_power(x, want, 48000.0, 512, 7680);
             let b = tone_power(x, off, 48000.0, 512, 7680);
@@ -2288,7 +3241,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 40), (1, 48, 100)], 1);
+        inst.set_map_curve(&[(0, 48, 40), (1, 48, 100)], 1, 0);
         let x = v52_render(&inst, 48, 70);
         let p0 = tone_power(&x, 200.0, 48000.0, 512, 3800);
         let p1 = tone_power(&x, 800.0, 48000.0, 512, 3800);
@@ -2302,6 +3255,270 @@ mod tests {
         let p0 = tone_power(&x, 200.0, 48000.0, 512, 7680);
         let p1 = tone_power(&x, 800.0, 48000.0, 512, 7680);
         assert!(p0 > 25.0 * p1, "under all layers -> lowest only: {p0} {p1}");
+    }
+
+    // ---- v396 (card t_377c8451): the EDO sampler contract ----
+    //
+    // User report 2026-12-14: the sampler "doesn't play nicely with non-12
+    // EDO at all, and plays incorrect pitches, samples, or both." These pins
+    // pin the contract at 24- and 19-EDO through the REAL bundled script:
+    //   * the ROOT key sounds its own sample natively (rate 1.0, any EDO);
+    //   * one EDO octave (N steps) closes at exactly +12 st (2x);
+    //   * a one-step offset fans by 12/N semitones — the 12-EDO answer is
+    //     an OFF frequency the pin rejects;
+    //   * zone law is the 12-EDO law: nearest root wins, the exact midpoint
+    //     plays the LOWER sample (affine-invariant: the physical midpoint
+    //     IS the pitch midpoint under any EDO).
+    // 12-EDO bit-identity stays owned by v164_tune_n12_bitexact + the
+    // v51/v52 pins above (they run at the default tuning).
+
+    /// 1-second 200/800 Hz tones — the long buffer keeps the Goertzel
+    /// window narrow enough to resolve one 19-EDO step (~7.4 Hz at 200 Hz).
+    fn v396_tones() {
+        let mk = |f: f64| -> Arc<[f32]> {
+            (0..96_000)
+                .map(|i| (i as f64 * std::f64::consts::TAU * f / 48_000.0).sin() as f32 * 0.5)
+                .collect()
+        };
+        set_host_assets(Arc::new(vec![mk(200.0), mk(800.0)]), 48_000);
+    }
+
+    /// One held note (vel 110) over 48k samples; the measure window
+    /// [512, 40_000) sits inside the sustain, before the release ramp.
+    fn v396_render(inst: &Arc<Instance>, note: u8) -> Vec<f32> {
+        let mut ev = vec![(0u64, 3u8, 0u8, note, 110u8), (40_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 48_000];
+        crate::audio::render_midi_events(inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    /// The render must be DOMINATED by `want` Hz: an absolute floor (a
+    /// silent render can never pass vacuously) plus a 25x power margin
+    /// against every off frequency (the v51 law, wide window).
+    fn v396_dom(x: &[f32], want: f64, offs: &[f64], ctx: &str) {
+        let a = tone_power(x, want, 48000.0, 512, 40_000);
+        assert!(a > 1e4, "{ctx}: {want:.2} Hz must SOUND (p {a:.3e})");
+        for &off in offs {
+            let b = tone_power(x, off, 48000.0, 512, 40_000);
+            assert!(
+                a > 25.0 * b,
+                "{ctx}: wanted {want:.2} Hz (p {a:.3e}), off {off:.2} leaked (p {b:.3e})"
+            );
+        }
+    }
+
+    #[test]
+    fn v396_edo_sampler_24edo_root_native_and_zone_laws() {
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        // The v51 map: roots 48 (200 Hz) and 54 (800 Hz), hard cutoff.
+        inst.set_map_curve(&[(0, 48, 127), (1, 54, 127)], 0, 0);
+        // LAW 1 — the root key sounds its OWN sample natively, any EDO.
+        v396_dom(&v396_render(&inst, 48), 200.0, &[800.0], "24-EDO note 48 = root");
+        v396_dom(&v396_render(&inst, 54), 800.0, &[200.0], "24-EDO note 54 = root");
+        // LAW 2 — one step = half a semitone at 24-EDO (2 steps = 1 st):
+        // key 46 (2 below root 48) plays the 200 Hz sample at -1 st.
+        // The 12-EDO answer (-2 st = 178.17) and the wrong slot (599.03)
+        // are both rejected.
+        v396_dom(
+            &v396_render(&inst, 46),
+            200.0 * 2.0f64.powf(-1.0 / 12.0),
+            &[178.1746, 599.0333],
+            "24-EDO note 46 = -1 st, lower root",
+        );
+        // Key 56 (2 above root 54): 847.70; 12-EDO answer 898.09.
+        v396_dom(
+            &v396_render(&inst, 56),
+            800.0 * 2.0f64.powf(1.0 / 12.0),
+            &[898.0895, 251.9809],
+            "24-EDO note 56 = +1 st, upper root",
+        );
+        // LAW 3 — the exact midpoint (51) plays the LOWER sample at
+        // +1.5 st (3 steps): 218.10. The 12-EDO midpoint answer (3 st =
+        // 237.84) and the wrong slot (733.60) are both rejected.
+        v396_dom(
+            &v396_render(&inst, 51),
+            200.0 * 2.0f64.powf(1.5 / 12.0),
+            &[237.8414, 733.6034],
+            "24-EDO midpoint -> lower",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_24edo_octave_closes_and_steps_fan() {
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        // Single slot at root 60: the fan is unambiguous.
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        v396_dom(&v396_render(&inst, 60), 200.0, &[400.0], "24-EDO root native");
+        // One EDO octave (24 steps) = exactly +12 st = 2x — the octave
+        // closes where the 12-EDO keyboard would still be a 9th below.
+        v396_dom(&v396_render(&inst, 84), 400.0, &[800.0], "24-EDO EDO octave = 2x");
+        // One step above the root: +50c = 205.95. The 12-EDO answer
+        // (+100c = 211.86) and native (200) are both rejected.
+        v396_dom(
+            &v396_render(&inst, 61),
+            200.0 * 2.0f64.powf(0.5 / 12.0),
+            &[211.8649, 200.0],
+            "24-EDO one step = +50c",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_19edo_steps_fan_and_zones() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        // Single slot at root 60: 19 steps = one EDO octave = exactly 2x
+        // (the 12-EDO answer would be 19 st = 599.32).
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        v396_dom(&v396_render(&inst, 60), 200.0, &[400.0], "19-EDO root native");
+        v396_dom(&v396_render(&inst, 79), 400.0, &[599.3241], "19-EDO EDO octave = 2x");
+        // One step: +63.16c = 207.43. The 12-EDO answer (211.86) and
+        // native (200) are both rejected — the tightest discrimination
+        // the pin makes (4.4 Hz / 7.4 Hz at a 39.5k-sample window).
+        v396_dom(
+            &v396_render(&inst, 61),
+            200.0 * 2.0f64.powf((12.0 / 19.0) / 12.0),
+            &[211.8649, 200.0],
+            "19-EDO one step = +63c",
+        );
+        // Two-slot zone law: roots 60 (200) / 72 (800). The physical
+        // midpoint 66 IS the pitch midpoint (affine) -> LOWER sample at
+        // +3.79 st = 248.94; wrong slot 642.73 and the 12-EDO answer
+        // (6 st = 282.84) are both rejected.
+        let inst2 = v51_sampler(&reg);
+        inst2.set_map_curve(&[(0, 60, 127), (1, 72, 127)], 0, 0);
+        v396_dom(&v396_render(&inst2, 60), 200.0, &[800.0], "19-EDO low root native");
+        v396_dom(&v396_render(&inst2, 72), 800.0, &[200.0], "19-EDO high root native");
+        v396_dom(
+            &v396_render(&inst2, 66),
+            200.0 * 2.0f64.powf((6.0 * 12.0 / 19.0) / 12.0),
+            &[642.7289, 282.8427],
+            "19-EDO midpoint -> lower",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_crossfade_weights_are_affine_invariant() {
+        // Crossfade under 24-EDO: roots 45 (200) / 52 (800), note 48
+        // sits at physical fraction 3/7 — the SAME fraction in pitch space
+        // (vnote is affine), so the v51 mix law (4/7 : 3/7 amplitude,
+        // power 16:9) must hold with the EDO pitches: lo at +1.5 st
+        // (218.10), hi at -2 st (712.72).
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
+        let x = v396_render(&inst, 48);
+        let f_lo = 200.0 * 2.0f64.powf(1.5 / 12.0);
+        let f_hi = 800.0 * 2.0f64.powf(-2.0 / 12.0);
+        // The 2-second tone buffers outlast the whole render, so the
+        // WIDE window is valid here (the v51 pin's 3800 cap exists only
+        // for its 100 ms buffers) — and the wide window is what makes
+        // the 12-EDO discrimination below resolvable: the lo EDO pitch
+        // (218.10) sits 19.7 Hz from the 12-EDO answer (237.84), which
+        // is 1.35 Goertzel bins at 3288 samples but 16 bins here.
+        let plo = tone_power(&x, f_lo, 48000.0, 512, 40_000);
+        let phi = tone_power(&x, f_hi, 48000.0, 512, 40_000);
+        assert!(plo > 5e4 && phi > 5e4, "both samples must sound: {plo} {phi}");
+        let r = plo / phi;
+        assert!(
+            (r - 16.0 / 9.0).abs() < 0.5,
+            "24-EDO crossfade mix must equal the 12-EDO law: power ratio {r}, wanted ~1.78"
+        );
+        // The 12-EDO pitches must NOT be what sounds: a sampler that
+        // ignored EDO would put the energy there (lo: +3 st = 237.84;
+        // hi: -4 st = 634.96 — both far from the EDO answers).
+        let p_lo_12 = tone_power(&x, 237.8414, 48000.0, 512, 40_000);
+        let p_hi_12 = tone_power(&x, 634.9632, 48000.0, 512, 40_000);
+        assert!(plo > 25.0 * p_lo_12, "lo must be the EDO pitch: {plo} vs {p_lo_12}");
+        assert!(phi > 25.0 * p_hi_12, "hi must be the EDO pitch: {phi} vs {p_hi_12}");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_velocity_layers_at_a_non_default_edo_root() {
+        // The card's explicit ask: EDO ROOT != 60 (here A4 = 69) AND
+        // velocity layers. The EDO root CANCELS in the sampler's pitch
+        // law — semis = vnote(note) - vnote(slot_root) = (note -
+        // slot_root)·12/N — so the root only re-anchors the LABELS,
+        // never the sample pitch; the layer law (velocity axis) is
+        // tuning-free by construction. Both halves pinned together:
+        // 24-EDO root 69, layers vel 40 (200 Hz) / 100 (800 Hz) on root
+        // 60, hard cutoff.
+        let back = crate::tune::get();
+        crate::tune::set(24, 69);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 0, 0);
+        // Layer choice on the velocity axis (the 12-EDO law, untouched):
+        // cutoff picks the HIGHEST layer at/below the note velocity —
+        // vel 30 is under every layer -> the lowest (40); vel 110 -> the
+        // 100 layer (the v52 cutoff law, verbatim).
+        let ev = |note: u8, vel: u8| {
+            let mut e = vec![(0u64, 3u8, 0u8, note, vel), (40_000, 0, 0, note, 0)];
+            let mut o = vec![0f32; 48_000];
+            crate::audio::render_midi_events(&inst, &mut e, 0, o.len(), &mut o);
+            o
+        };
+        // Root key at vel 30: the 200 Hz layer, NATIVE (rate 1.0 — the
+        // root always sounds its sample natively, any EDO, any root).
+        v396_dom(&ev(60, 30), 200.0, &[800.0, 211.8649], "root69 vel30 = 200 native");
+        // Root key at vel 110: the 800 Hz layer, native.
+        v396_dom(&ev(60, 110), 800.0, &[200.0, 898.0895], "root69 vel110 = 800 native");
+        // One step above the root at vel 30: +50c on the 200 layer
+        // (205.95); the 12-EDO answer (211.86) and the other layer are
+        // both rejected.
+        v396_dom(
+            &ev(61, 30),
+            200.0 * 2.0f64.powf(0.5 / 12.0),
+            &[211.8649, 800.0],
+            "root69 one step = +50c on the soft layer",
+        );
+        // Two steps above at vel 110: +1 st on the 800 layer (847.70);
+        // the 12-EDO answer (+2 st = 898.09) rejected.
+        v396_dom(
+            &ev(62, 110),
+            800.0 * 2.0f64.powf(1.0 / 12.0),
+            &[898.0895, 200.0],
+            "root69 two steps = +1 st on the loud layer",
+        );
+        crate::tune::set(back.0, back.1);
     }
 
     // ---- v100 (card t_52aa65b1): scripted synths must HEAR glide bends ----
@@ -3600,6 +4817,276 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
         );
     }
 
+    // ---- v399 (card t_c0136f03): granular keys follow the EDO tuning ----
+    // The bundled granular maps each held key to a playhead position in
+    // the clip; it used the raw MIDI number, so at non-12 EDO the keys
+    // landed on the wrong pitch slots. Now `slooper_vnote(note)`.
+
+    /// Granular render of ONE held key at the live tuning: ramp asset
+    /// (value = position in the clip, so the cloud's level IS the
+    /// playhead), scan 0 / spray 0 / scatter 0 so nothing but the key
+    /// moves the read position. FRESH instance => same RNG stream.
+    fn v399_render(reg: &Registry, note: u8) -> Vec<f32> {
+        let ramp: Arc<[f32]> = (0..120_000).map(|i| 0.05 + 0.9 * i as f32 / 120_000.0).collect();
+        set_host_assets(Arc::new(vec![ramp]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let params = [0.0, 0.8, 40.0, 30.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let inst = reg.create_instance("granular", 48_000.0, &params).expect("granular instance");
+        let mut ev: Vec<(u64, u8, u8, u8, u8)> =
+            vec![(0u64, 3u8, 0u8, note, 110u8), (47_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 48_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    #[test]
+    fn v399_granular_playhead_follows_edo_tuning() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let n79_12 = v399_render(&reg, 79);
+        let n72_12 = v399_render(&reg, 72);
+        crate::tune::set(19, 60);
+        // 19-EDO, root C4: 19 steps = one octave = +12 st over the root,
+        // so key 79 sits on 12-EDO slot 72.
+        let n79_19 = v399_render(&reg, 79);
+        crate::tune::set(back.0, back.1);
+        let pw = |x: &[f32]| v134_power(x, 14_400, 48_000);
+        let (p72, p79, p79e) = (pw(&n72_12), pw(&n79_12), pw(&n79_19));
+        eprintln!("v399 granular power: 12edo@72 {p72:.6} 12edo@79 {p79:.6} 19edo@79 {p79e:.6}");
+        assert!(p72 > 1e-4 && p79 > 1e-4, "ramp control renders must sound");
+        // negative control: the ramp makes the two 12-EDO playheads differ.
+        assert!(
+            (p79 / p72 - 1.0).abs() > 0.05,
+            "control: keys 72 and 79 must sit at distinguishable clip positions"
+        );
+        let dmax = n79_19
+            .iter()
+            .zip(&n72_12)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            dmax < 1e-4,
+            "19-EDO key 79 must read the clip where 12-EDO key 72 does (max diff {dmax})"
+        );
+        assert!(
+            (p79e / p79 - 1.0).abs() > 0.05,
+            "19-EDO key 79 must NOT read the raw-note position (p {p79e} vs raw {p79})"
+        );
+    }
+
+    #[test]
+    fn v399_granular_header_states_edo_behavior() {
+        let src = include_str!("../synths/granular.rs");
+        assert!(src.contains("EDO (v399)"), "header lost the EDO behavior paragraph");
+        assert!(
+            src.lines()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains("slooper_vnote(v.note)")),
+            "the playhead map must call slooper_vnote on an active line"
+        );
+    }
+
+    // ---- v490 (card t_22b41d99): granular grain scheduling is block-size
+    // invariant. The v448 comment sweep measured "lag 0 / RMS 0.5%" on the
+    // MIXED cloud, which conflated spawn timing with what the grains READ.
+    // Clean measurement (isolated grains: density 12 / 30 ms -> no overlap,
+    // exact-zero silence between bursts -> onset = first |x|>1e-9 run start,
+    // no threshold on mixed grains): spawn timing was already invariant
+    // (+/-1 sample = ceil quantization of `pre`), but the scan playhead
+    // advanced once per block AFTER the spawn loop, so every grain of a long
+    // block read the block-head position (pre-fix: 3.3% relative-energy diff
+    // between 1 s and 256-sample blocks at scan 0.1). v490 samples the
+    // playhead at each grain's exact spawn offset. These pins drive the REAL
+    // bundled script through Instance::process_into at different block sizes
+    // (fresh instance per render: the grain RNG re-seeds at create).
+
+    /// Isolated-grain asset: pure LCG noise (no tone), so a burst never dips
+    /// below the onset threshold mid-grain (a windowed sine crosses zero).
+    fn v490_noise_asset() -> Arc<[f32]> {
+        let mut s: u32 = 12345;
+        (0..120_000)
+            .map(|_| {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7FFF_FFFF;
+                ((s as f64 / 0x3FFF_FFFF as f64) * 2.0 - 1.0) as f32
+            })
+            .collect()
+    }
+
+    /// One granular render: FRESH instance, one held note, `block`-sized
+    /// process_into calls (the engine's own drive path, primed like
+    /// render_midi_events). Returns the render, its onset list (first index
+    /// of each |x| > 1e-9 run) and the f64 total energy.
+    fn v490_render(
+        reg: &Registry,
+        params: &[f32],
+        block: usize,
+        total: usize,
+    ) -> (Vec<f32>, Vec<usize>, f64) {
+        let inst = reg
+            .create_instance("granular", 48_000.0, params)
+            .expect("granular instance");
+        let mut p = [0f32; crate::synth::MAX_PARAMS];
+        inst.read_params(&mut p);
+        unsafe { inst.process_into(&mut [], &p) }; // prime, like render_midi_events
+        inst.note_on(0, 60, 127);
+        let mut out = vec![0f32; total];
+        for chunk in out.chunks_mut(block) {
+            unsafe { inst.process_into(chunk, &p) };
+        }
+        inst.note_off(0, 60);
+        inst.all_off();
+        let (mut ons, mut run, mut e) = (Vec::new(), false, 0f64);
+        for (i, &v) in out.iter().enumerate() {
+            let a = v.abs() as f64;
+            e += a * a;
+            if a > 1e-9 {
+                if !run {
+                    ons.push(i);
+                    run = true;
+                }
+            } else {
+                run = false;
+            }
+        }
+        (out, ons, e)
+    }
+
+    /// Per-burst peak amplitude — shift-invariant: a +-1-sample onset jitter
+    /// moves samples, not values.
+    fn v490_peaks(x: &[f32], ons: &[usize]) -> Vec<f64> {
+        ons.iter()
+            .map(|&o| {
+                let (mut pk, mut run) = (0f64, false);
+                for &v in &x[o..] {
+                    let a = v.abs() as f64;
+                    if a > 1e-9 {
+                        run = true;
+                        pk = pk.max(a);
+                    } else if run {
+                        break;
+                    }
+                }
+                pk
+            })
+            .collect()
+    }
+
+    /// Onset-count + timing + content equality of two renders of one cloud.
+    fn v490_assert_same_cloud(
+        label: &str,
+        (xa, oa, ea): &(Vec<f32>, Vec<usize>, f64),
+        (xb, ob, eb): &(Vec<f32>, Vec<usize>, f64),
+    ) {
+        assert_eq!(ob.len(), oa.len(), "{label}: onset count differs");
+        let dmax = ob
+            .iter()
+            .zip(oa)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            dmax <= 1,
+            "{label}: spawn onsets diverge by {dmax} samples (> 1 breaks the ceil quantization of `pre`)"
+        );
+        let rel = (eb - ea).abs() / ea.max(*eb).max(1e-30);
+        assert!(rel < 1e-9, "{label}: total energy rel diff {rel:.3e} >= 1e-9");
+        let (pa, pb) = (v490_peaks(xa, oa), v490_peaks(xb, ob));
+        let pk = pa
+            .iter()
+            .zip(&pb)
+            .map(|(a, b)| (a - b).abs() / a.max(*b).max(1e-30))
+            .fold(0f64, f64::max);
+        assert!(pk < 1e-9, "{label}: per-grain peak rel diff {pk:.3e} >= 1e-9");
+    }
+
+    #[test]
+    fn v490_granular_scheduling_block_size_invariance() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v490_noise_asset()]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let iso = [0.0f32, 0.8, 30.0, 12.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+        // (A) spawn timing: every block size gives the SAME onsets (+/-1
+        // sample ceil quantization) and the SAME grain content. This leg held
+        // pre-v490 too; it keeps the `pre` mechanism honest.
+        let big = v490_render(&reg, &iso, 48_000, 96_000);
+        assert!(big.2 > 1e-6, "control render must actually sound: {}", big.2);
+        assert_eq!(big.1.len(), 24, "2 s at 12 grains/s = 24 spawns");
+        for &blk in &[1024usize, 512, 256] {
+            let x = v490_render(&reg, &iso, blk, 96_000);
+            v490_assert_same_cloud(&format!("A scan=0 block {blk}"), &big, &x);
+        }
+
+        // (B) the v490 fix: with scan, the playhead is sampled per spawn, so
+        // block size no longer changes WHAT the grains read. Embedded control:
+        // scan must actually move the cloud (else this leg is vacuous).
+        // Pre-fix measurement: 3.3% rel-energy / 6.6% peak diff between the
+        // two block sizes — reverting the fix turns this leg red.
+        let scan = [0.0f32, 0.8, 30.0, 12.0, 0.0, 0.0, 0.0, 0.1, 1.0];
+        let s_big = v490_render(&reg, &scan, 48_000, 96_000);
+        let s_small = v490_render(&reg, &scan, 256, 96_000);
+        let ctrl = (s_big.2 - big.2).abs() / big.2.max(1e-30);
+        assert!(
+            ctrl > 1e-3,
+            "control: scan=0.1 must move the cloud vs scan=0 (rel {ctrl:.3e} <= 1e-3 — leg vacuous)"
+        );
+        v490_assert_same_cloud("B scan=0.1 block 256 vs 48000", &s_big, &s_small);
+
+        // (C) v551: the 32-grain pool no longer caps spawns per host block.
+        // density 120 + 2 ms grains keep bursts isolated (spacing 400
+        // samples >> len <= 125), so the onset count IS the spawn count.
+        // Pre-v551 a 1 s block capped at 32 vs 120 in 256-sample blocks;
+        // the dedicated pin v551_granular_long_block_pool_not_starved owns
+        // the full contract (equal counts, identical RNG stream, control).
+        let starv = [0.0f32, 0.8, 2.0, 120.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let c_big = v490_render(&reg, &starv, 48_000, 48_000);
+        let c_small = v490_render(&reg, &starv, 256, 48_000);
+        assert_eq!(c_small.1.len(), 120, "256-sample blocks spawn the full 120/s");
+        assert_eq!(c_big.1.len(), c_small.1.len(), "a 1 s block must spawn as many grains");
+    }
+
+    // v551 (card t_3418e71d): spawn count + RNG stream independent of block
+    // length. Pre-fix: 1 s block -> 32 grains vs 120 (pool starved, skipped
+    // spawns drew no RNG).
+    #[test]
+    fn v551_granular_long_block_pool_not_starved() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v490_noise_asset()]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let starv = [0.0f32, 0.8, 2.0, 120.0, 5.0, 0.0, 2.0, 0.0, 1.0];
+        let small = v490_render(&reg, &starv, 256, 48_000);
+        assert_eq!(small.1.len(), 120, "reference: 256-sample blocks spawn 120/s");
+        assert!(small.2 > 1e-6, "reference render must sound");
+        // Long blocks, aligned and ragged: equal onset counts.
+        for &blk in &[48_000usize, 24_000, 4096, 777] {
+            let x = v490_render(&reg, &starv, blk, 48_000);
+            assert_eq!(x.1.len(), 120, "block {blk}: onset count {} != 120", x.1.len());
+            let dmax = x.1.iter().zip(&small.1).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(dmax <= 1, "block {blk}: onsets diverge by {dmax} samples");
+        }
+        // Spans are 256-aligned inside a block, so 256-multiples draw the
+        // SAME RNG stream: the render is bit-identical, spray/scatter/len/amp
+        // jitter included (a starved block skipped draws and desynced it).
+        for &blk in &[48_000usize, 1024] {
+            let x = v490_render(&reg, &starv, blk, 48_000);
+            assert!(x.0 == small.0, "block {blk} is not bit-identical to 256-sample blocks");
+        }
+        // Negative control: the counter tracks density (half the density =
+        // half the onsets), so "equal to 120" is not a vacuous count.
+        let half = [0.0f32, 0.8, 2.0, 60.0, 5.0, 0.0, 2.0, 0.0, 1.0];
+        let h = v490_render(&reg, &half, 48_000, 48_000);
+        assert_eq!(h.1.len(), 60, "control: density 60 must count 60 onsets");
+    }
+
     // v164 (card t_0c73850c): the script-facing host callback answers at
     // the LIVE tuning, and the default tuning is bit-exact pre-v164 math.
     #[test]
@@ -4062,7 +5549,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let reg = v51_registry();
         v183_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 60, 127), (1, 64, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127), (1, 64, 127)], 0, 0);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
             (0, 3, 0, 60, 110),
             (0, 3, 0, 64, 110),
@@ -4093,7 +5580,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // Hz), so the probe windows read exactly which press the first
         // key-up released — energy-only windows are blind to a LIFO bug
         // (the released voice's fade tail masks the wrong survivor).
-        inst.set_map(&[(0, 60, 64), (1, 60, 112)], 0);
+        inst.set_map_curve(&[(0, 60, 64), (1, 60, 112)], 0, 0);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
             (0, 3, 0, 60, 64),      // press 1 -> 200 Hz
             (4_800, 3, 0, 60, 112), // press 2 (retrigger, no off between) -> 800 Hz
@@ -4127,7 +5614,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // the 200 Hz asset; ch-1 plays with vel 112 -> the 800 Hz asset.
         // Frequency identity survives release tails: which LINE died
         // says exactly which press the key-up released.
-        inst.set_map(&[(0, 60, 64), (1, 60, 112)], 0);
+        inst.set_map_curve(&[(0, 60, 64), (1, 60, 112)], 0, 0);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
             (0, 3, 0, 60, 64),     // ch 0 press -> 200 Hz
             (4_800, 3, 1, 60, 112), // ch 1 press -> 800 Hz (same note!)
@@ -4235,7 +5722,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (40_000, 0, 0, 60, 0)];
         let mut out = vec![0f32; 24_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
@@ -4471,10 +5958,20 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
     /// param 1.0 => voice rate exactly 1.0 and output exactly the frame
     /// value (no gain math touched).
     fn v190_render_held(reg: &Registry) -> Vec<f32> {
+        // v445: the frame-index ramp (0..4800) does not end near 0, so the
+        // AUTO declick would ramp its tail; these pins own the FRAME law,
+        // so they run under the explicit 0 ms attack/release override.
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(0.0), release_ms: Some(0.0), ..Default::default() }]));
+        let out = v190_render_held_env(reg);
+        set_host_envs(Arc::new(vec![]));
+        out
+    }
+
+    fn v190_render_held_env(reg: &Registry) -> Vec<f32> {
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
         let mut out = vec![0f32; 24_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
@@ -4589,6 +6086,481 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
     }
 
 
+    // ===================== v442 pins (sampler env model, card t_64880107) =====================
+
+    fn v442_env_query(id: u32) -> Option<SynthEnvV1> {
+        let mut o = SynthEnvV1 { mask: 0xDEAD, curve: 77, attack_ms: -9.0, decay_ms: -9.0, sustain: -9.0, release_ms: -9.0 };
+        if (HOST.load_env)(id, &mut o) == 1 {
+            Some(o)
+        } else {
+            assert_eq!(o.mask, 0xDEAD, "answer 0 must leave *out untouched");
+            None
+        }
+    }
+
+    #[test]
+    fn v442_host_env_clamps_and_unset_is_representable() {
+        set_host_envs(Arc::new(vec![]));
+        assert_eq!(v442_env_query(0), None, "missing table entry = all auto");
+        set_host_envs(Arc::new(vec![HostEnv::default()]));
+        assert_eq!(v442_env_query(0), None, "all-None entry = all auto");
+        assert_eq!(v442_env_query(5), None, "unknown id = all auto");
+        assert_eq!((HOST.load_env)(0, std::ptr::null_mut()), 0, "null out is safe");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(2.0),
+            decay_ms: None,
+            sustain: Some(0.5),
+            release_ms: Some(30.0),
+            curve: Some(2),
+        }]));
+        let e = v442_env_query(0).expect("set fields answer 1");
+        assert_eq!(e.mask, 1 | 4 | 8 | 16, "mask names exactly the SET fields");
+        assert_eq!((e.attack_ms, e.sustain, e.release_ms, e.curve), (2.0, 0.5, 30.0, 2));
+        assert_eq!(e.decay_ms, 0.0, "unset slot is zero");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(-5.0),
+            decay_ms: Some(1.0e9),
+            sustain: Some(7.0),
+            release_ms: Some(0.0),
+            curve: Some(200),
+        }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!((e.attack_ms, e.decay_ms, e.sustain, e.release_ms), (0.0, ENV_MAX_MS, 1.0, 0.0));
+        assert_eq!(e.curve, 0, "unknown curve id folds to linear");
+        set_host_envs(Arc::new(vec![HostEnv { sustain: Some(-3.0), curve: Some(255), ..Default::default() }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!((e.sustain, e.curve), (0.0, 255), "negative sustain -> 0; custom id kept");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(f32::NAN),
+            decay_ms: Some(f32::INFINITY),
+            sustain: Some(f32::NEG_INFINITY),
+            release_ms: Some(4.0),
+            curve: None,
+        }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!(e.mask, 8, "only the finite field survives");
+        assert!(e.attack_ms == 0.0 && e.decay_ms == 0.0 && e.sustain == 0.0);
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(f32::NAN), ..Default::default() }]));
+        assert_eq!(v442_env_query(0), None, "all-non-finite = all auto");
+        set_host_envs(Arc::new(vec![]));
+    }
+
+    // v444 (card t_534717e9) RETARGET of the v442 pin: v442 proved the env
+    // table was inert while no voice read it. The engine now honours it, so
+    // the contract splits in two - an all-unset entry is still byte-identical
+    // (the identity law), a SET entry must change the render (non-vacuity;
+    // the shape pins are the v444_ family below).
+    #[test]
+    fn v442_sampler_render_byte_identical_with_env_table() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        set_host_envs(Arc::new(vec![]));
+        let base = v190_render_held(&reg); // explicit 0/0 override = the v442 identity
+        v190_assert_baseline(&base);
+        let none = v190_render_held_env(&reg); // no table: the v445 AUTO path
+        set_host_envs(Arc::new(vec![HostEnv::default()]));
+        let unset = v190_render_held_env(&reg);
+        assert_eq!(unset, none, "an all-unset env entry must not change the sampler output");
+        assert_ne!(none, base, "v445: the auto path ramps this non-zero-ended ramp asset's tail");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(5.0),
+            decay_ms: Some(10.0),
+            sustain: Some(0.3),
+            release_ms: Some(40.0),
+            curve: Some(1),
+        }]));
+        assert!(v442_env_query(0).is_some(), "non-vacuity: the table answers");
+        let with = v190_render_held_env(&reg);
+        set_host_envs(Arc::new(vec![]));
+        assert_ne!(with, base, "v444: a set envelope must now shape the sampler output");
+    }
+
+    #[test]
+    fn v442_api_contract_load_env_documented() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_env: extern \"C\" fn(id: u32, out: *mut SynthEnvV1) -> u8"),
+            "synth_api.rs lost the load_env field declaration"
+        );
+        assert!(api.contains("pub struct SynthEnvV1"), "SynthEnvV1 record missing");
+        assert!(
+            script.contains("(host.load_env)(id, &mut env)"),
+            "the bundled sampler no longer polls load_env"
+        );
+    }
+
+    // ===================== v444 pins (sampler env engine, card t_534717e9) =====================
+    // Rig: ONE slot (root 60, vel 127), note 60 @127, gain param 1.0 =>
+    // voice rate exactly 1.0 and output = buffer value x envelope level.
+
+    fn v444_render(reg: &Registry, buf: Arc<[f32]>, env: Option<HostEnv>, off: u64, n: usize) -> Vec<f32> {
+        set_host_assets(Arc::new(vec![buf]), 48_000);
+        set_host_envs(Arc::new(env.into_iter().collect()));
+        let inst = v51_sampler(reg);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (off, 0, 0, 60, 0)];
+        let mut out = vec![0f32; n];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, n, &mut out);
+        set_host_envs(Arc::new(vec![]));
+        out
+    }
+
+    fn v444_ones(len: usize) -> Arc<[f32]> {
+        vec![1.0f32; len].into()
+    }
+
+    /// A DC-offset buffer: starts AND ends at 0.5 (never at 0).
+    fn v444_dc(len: usize) -> Arc<[f32]> {
+        vec![0.5f32; len].into()
+    }
+
+    fn v444_max_step(x: &[f32]) -> f32 {
+        let mut prev = 0.0f32;
+        let mut m = 0.0f32;
+        for &v in x {
+            m = m.max((v - prev).abs());
+            prev = v;
+        }
+        m
+    }
+
+    fn v444_near(x: f32, want: f32, tol: f32, what: &str) {
+        assert!((x - want).abs() <= tol, "{what}: got {x}, want {want} +- {tol}");
+    }
+
+    #[test]
+    fn v444_repro_dc_buffer_clicks_without_env_and_is_smooth_with_it() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Pre-change behaviour (explicit 0 ms pair; v445 made unset = AUTO): a DC buffer steps 0 -> 0.5 at
+        // the note start AND 0.5 -> 0 at the buffer end.
+        let off = HostEnv { attack_ms: Some(0.0), release_ms: Some(0.0), ..Default::default() };
+        let raw = v444_render(&reg, v444_dc(4801), Some(off), 40_000, 8_000);
+        assert!(raw[0] > 0.2, "repro: the first sample steps from silence: {}", raw[0]);
+        let last = raw.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(raw[last] > 0.2 && raw[last + 1] == 0.0, "repro: the buffer-end hard stop steps from {}", raw[last]);
+        assert!(v444_max_step(&raw) > 0.2, "repro: max adjacent step > 0.2 pre-change");
+        // Stated threshold after: max adjacent step < 0.02 (a 2 ms attack of
+        // a 0.5 buffer is <= 0.0053/sample linear) at start, buffer end.
+        let env = HostEnv { attack_ms: Some(2.0), release_ms: Some(3.0), ..Default::default() };
+        let held = v444_render(&reg, v444_dc(4801), Some(env), 40_000, 8_000);
+        let m = v444_max_step(&held);
+        assert!(m < 0.02, "start + buffer-end max step {m} must be < 0.02");
+        assert!(held[0].abs() < 0.02, "note starts from ~0: {}", held[0]);
+        let lastn = held.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(held[lastn].abs() < 0.02, "buffer end fades to ~0: {}", held[lastn]);
+        // Note-off mid-buffer (release ramp) and the tail-cut path.
+        let off = v444_render(&reg, v444_dc(4801), Some(env), 2_000, 8_000);
+        assert!(v444_max_step(&off) < 0.02, "note-off max step {}", v444_max_step(&off));
+        let t = HostTrim { attack_ms: 0.0, tail_ms: 20.0 };
+        set_host_trims(Arc::new(vec![t]));
+        let cut = v444_render(&reg, v444_dc(4801), Some(env), 40_000, 8_000);
+        set_host_trims(Arc::new(vec![]));
+        assert!(v444_max_step(&cut) < 0.02, "tail-cut max step {}", v444_max_step(&cut));
+        let lastc = cut.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(lastc < lastn, "non-vacuity: the tail cut ends earlier ({lastc} < {lastn})");
+    }
+
+    #[test]
+    fn v444_attack_shape_linear_and_curve() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // 10 ms attack = 480 frames, linear: level k/480.
+        let x = v444_render(&reg, v444_ones(4801), Some(HostEnv { attack_ms: Some(10.0), ..Default::default() }), 40_000, 4_000);
+        v444_near(x[0], 0.0, 1e-6, "linear attack @0");
+        v444_near(x[120], 0.25, 1e-4, "linear attack @120");
+        v444_near(x[240], 0.5, 1e-4, "linear attack @240");
+        v444_near(x[479], 479.0 / 480.0, 1e-4, "linear attack @479");
+        v444_near(x[480], 1.0, 1e-6, "attack done @480");
+        v444_near(x[3000], 1.0, 1e-6, "held at 1.0");
+        // Sine (id 1): the rising arm is sin(pi/2 t).
+        let y = v444_render(&reg, v444_ones(4801), Some(HostEnv { attack_ms: Some(10.0), curve: Some(1), ..Default::default() }), 40_000, 4_000);
+        v444_near(y[240], (std::f32::consts::FRAC_PI_4).sin(), 1e-3, "sine attack @240");
+        v444_near(y[480], 1.0, 1e-6, "sine attack done");
+        assert!((y[240] - x[240]).abs() > 0.1, "non-vacuity: the curve id changes the shape");
+    }
+
+    #[test]
+    fn v444_decay_to_sustain_shape() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // No attack, decay 10 ms (480) to sustain 0.4, linear.
+        let env = HostEnv { attack_ms: Some(0.0), decay_ms: Some(10.0), sustain: Some(0.4), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 4_000);
+        v444_near(x[0], 1.0, 1e-6, "decay starts at 1");
+        v444_near(x[240], 0.7, 1e-4, "decay midpoint");
+        v444_near(x[480], 0.4, 1e-4, "decay lands on sustain");
+        v444_near(x[3000], 0.4, 1e-6, "sustain holds while the key is down");
+        // Attack THEN decay: 5 ms attack (240) then the 480-frame decay.
+        let env = HostEnv { attack_ms: Some(5.0), decay_ms: Some(10.0), sustain: Some(0.4), ..Default::default() };
+        let y = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 4_000);
+        v444_near(y[120], 0.5, 1e-4, "attack half");
+        v444_near(y[240], 1.0, 1e-4, "attack peak");
+        v444_near(y[240 + 240], 0.7, 1e-4, "decay midpoint after the attack");
+        v444_near(y[240 + 480 + 100], 0.4, 1e-6, "sustain after attack+decay");
+    }
+
+    #[test]
+    fn v444_release_ramp_runs_from_the_held_level() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Release 20 ms (960) linear, off at 3000 from sustain 1.0.
+        let env = HostEnv { release_ms: Some(20.0), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(9_000), Some(env), 3_000, 6_000);
+        v444_near(x[2_999], 1.0, 1e-6, "held until the off");
+        v444_near(x[3_000 + 480], 0.5, 2e-3, "release midpoint");
+        v444_near(x[3_000 + 960 + 50], 0.0, 1e-6, "voice off after the ramp");
+        // Off mid-decay: the ramp starts from the FROZEN level (0.7), not 1.
+        let env = HostEnv { attack_ms: Some(0.0), decay_ms: Some(10.0), sustain: Some(0.4), release_ms: Some(20.0), ..Default::default() };
+        let y = v444_render(&reg, v444_ones(9_000), Some(env), 240, 3_000);
+        v444_near(y[240], 0.7, 2e-3, "release starts at the frozen decay level");
+        v444_near(y[240 + 480], 0.35, 3e-3, "release midpoint from the frozen level");
+        v444_near(y[240 + 960 + 50], 0.0, 1e-6, "silent after");
+    }
+
+    #[test]
+    fn v444_tail_ramp_out_before_buffer_end_and_tail_cut() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // release 10 ms (480) doubles as the tail ramp. Buffer 4801 frames:
+        // the hard stop is frame 4800 (interpolation-pair bound).
+        let env = HostEnv { release_ms: Some(10.0), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 6_000);
+        v444_near(x[4_000], 1.0, 1e-6, "full level before the ramp-out");
+        v444_near(x[4_800 - 480], 1.0, 1e-4, "ramp-out starts 480 frames before the end");
+        v444_near(x[4_800 - 240], 0.5, 3e-3, "ramp-out midpoint");
+        assert!(x[4_799] < 0.01, "last sound is ~0: {}", x[4_799]);
+        assert_eq!(x[4_800], 0.0, "silent after the stop");
+        // Tail cut (trim tail 20 ms): the ramp-out lands on the cut frame.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 0.0, tail_ms: 20.0 }]));
+        let c = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 6_000);
+        set_host_trims(Arc::new(vec![]));
+        let last = c.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(last < 4_000, "non-vacuity: the cut ends the voice early ({last})");
+        assert!(c[last] < 0.01, "ramp ends ~0 at the cut: {}", c[last]);
+        v444_near(c[last - 240], 0.5, 4e-3, "cut ramp midpoint");
+    }
+
+    #[test]
+    fn v444_unset_fields_keep_v183_release_and_one_shot_identity() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        v183_tones();
+        let inst = v51_sampler(&reg);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (9_600, 0, 0, 60, 0)];
+        set_host_envs(Arc::new(vec![]));
+        let base = v183_render(&inst, &mut ev, 30_000);
+        // Only the ATTACK set: past the 5 ms ramp the output is bit-identical
+        // to the untouched render, release (exponential v183) included.
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(5.0), ..Default::default() }]));
+        let inst2 = v51_sampler(&reg);
+        inst2.set_map_curve(&[(0, 60, 127)], 0, 0);
+        let mut ev2 = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (9_600, 0, 0, 60, 0)];
+        let with = v183_render(&inst2, &mut ev2, 30_000);
+        set_host_envs(Arc::new(vec![]));
+        assert_ne!(with[..240], base[..240], "non-vacuity: the attack changed the start");
+        assert_eq!(with[240..], base[240..], "unset release/decay/sustain must stay byte-identical");
+    }
+
+    #[test]
+    fn v444_envelope_is_per_note_never_retriggered_at_the_loop_seam() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Loop 10..30 ms of a constant-1.0 buffer: ~25 wraps in 24 000
+        // frames. Attack 10 ms + release 20 ms (the release doubles as the
+        // tail ramp, which a looping voice must NOT take).
+        v195_loop(true, 10.0, 30.0, 0);
+        let env = HostEnv { attack_ms: Some(10.0), release_ms: Some(20.0), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(4801), Some(env), 20_000, 24_000);
+        v195_loop(true, 10.0, 30.0, 0);
+        let nolp = {
+            set_host_loops(Arc::new(vec![]));
+            v444_render(&reg, v444_ones(4801), Some(env), 20_000, 24_000)
+        };
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(nolp[10_000], 0.0, "non-vacuity: without the loop the one-shot is over");
+        for (k, &v) in x.iter().enumerate().take(20_000).skip(480) {
+            assert!(v > 0.999, "level must stay 1.0 across every seam (re-trigger dips) @{k}: {v}");
+        }
+        v444_near(x[20_000 + 480], 0.5, 3e-3, "release ramp still runs on the looping voice");
+        v444_near(x[20_000 + 960 + 100], 0.0, 1e-6, "and ends it");
+    }
+
+    // ===================== v445 pins (sampler AUTO declick, card t_82558bb7) =====================
+    // `slooper_auto_env` rule: edge excess = |edge sample| - local mean
+    // slope; <= 1e-3 -> 0 ms; else excess / 0.25-per-ms, capped 5 ms
+    // (attack) / 10 ms (release). Explicit env_* always overrides.
+
+    use crate::synth_api::{slooper_auto_env, AUTO_ATTACK_CAP_MS, AUTO_RELEASE_CAP_MS};
+
+    /// A sine of `len` frames starting at phase `ph0` (radians).
+    fn v445_sine(len: usize, ph0: f64, f: f64, amp: f32) -> Arc<[f32]> {
+        (0..len)
+            .map(|i| ((ph0 + i as f64 * std::f64::consts::TAU * f / 48_000.0).sin() as f32) * amp)
+            .collect()
+    }
+
+    #[test]
+    fn v445_auto_env_zero_edges_get_zero_ms() {
+        // A buffer that starts AND ends at 0 keeps its transient untouched.
+        let z: Vec<f32> = (0..4800).map(|i| if i == 0 || i == 4799 { 0.0 } else { 0.8 }).collect();
+        assert_eq!(slooper_auto_env(&z, 48_000.0), (0.0, 0.0));
+        // Near-zero (|x| < 1e-3) is also inaudible: no ramp.
+        let q: Vec<f32> = (0..4800).map(|i| if i == 0 || i == 4799 { 5e-4 } else { 0.8 }).collect();
+        assert_eq!(slooper_auto_env(&q, 48_000.0), (0.0, 0.0));
+        // A sine from phase 0: starts at 0 and its edge is explained by its slope.
+        let s = v445_sine(4800, 0.0, 100.0, 0.9);
+        let (a, _) = slooper_auto_env(&s, 48_000.0);
+        assert_eq!(a, 0.0, "starts at 0");
+        // Degenerate inputs fold to (0, 0).
+        assert_eq!(slooper_auto_env(&[], 48_000.0), (0.0, 0.0));
+        assert_eq!(slooper_auto_env(&[0.9; 4], 48_000.0), (0.0, 0.0));
+        assert_eq!(slooper_auto_env(&[0.9; 100], 0.0), (0.0, 0.0));
+        assert_eq!(slooper_auto_env(&[f32::NAN; 100], 48_000.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v445_auto_env_offset_buffer_ramps_within_caps() {
+        let dc = vec![0.5f32; 4800];
+        let (a, r) = slooper_auto_env(&dc, 48_000.0);
+        assert!((a - 2.0).abs() < 1e-9, "0.5 offset -> 2 ms (0.25/ms law): {a}");
+        assert!((r - 2.0).abs() < 1e-9, "same at the end: {r}");
+        assert!(a > 0.0 && a <= AUTO_ATTACK_CAP_MS && r > 0.0 && r <= AUTO_RELEASE_CAP_MS);
+        // Monotone: a bigger step never asks for a SHORTER ramp.
+        let small = slooper_auto_env(&vec![0.05f32; 4800], 48_000.0).0;
+        let big = slooper_auto_env(&vec![0.9f32; 4800], 48_000.0).0;
+        assert!(small > 0.0 && small < a && a < big, "monotone: {small} < {a} < {big}");
+        // The cap holds even for a full-scale offset.
+        let full = slooper_auto_env(&vec![1.0f32; 4800], 48_000.0);
+        assert!(full.0 <= AUTO_ATTACK_CAP_MS && full.1 <= AUTO_RELEASE_CAP_MS, "{full:?}");
+        assert_eq!((AUTO_ATTACK_CAP_MS, AUTO_RELEASE_CAP_MS), (5.0, 10.0), "documented caps");
+        // Sample-rate independent.
+        assert_eq!(slooper_auto_env(&dc, 96_000.0), slooper_auto_env(&dc, 44_100.0));
+    }
+
+    #[test]
+    fn v445_auto_env_retains_a_sharp_attack() {
+        // Drum-like: opens at 0.3 and slams up to 0.9 within 20 samples
+        // (0.03/sample), then decays (tau = 20 ms).
+        let drum: Vec<f32> = (0..9_600usize)
+            .map(|i| {
+                let rise = (0.3 + 0.03 * i as f64).min(0.9);
+                let dec = if i > 20 { (-((i - 20) as f64) / 960.0).exp() } else { 1.0 };
+                (rise * dec) as f32
+            })
+            .collect();
+        let (a, _) = slooper_auto_env(&drum, 48_000.0);
+        assert!(a > 0.0, "a 0.3 opening step still needs a ramp: {a}");
+        assert!(a < 1.5, "but a SHORT one (the slope pays for part of the step): {a} ms");
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let peak_in = drum.iter().take(240).cloned().fold(0.0f32, f32::max);
+        let out = v444_render(&reg, drum.clone().into(), None, 40_000, 2_000);
+        let peak_out = out.iter().take(240).cloned().fold(0.0f32, f32::max);
+        assert!(peak_out >= 0.8 * peak_in, "retain >= 80% of the first-5ms peak: {peak_out} vs {peak_in}");
+        // Negative control: an explicit 5 ms ramp (the cap) retains less.
+        let capped = v444_render(&reg, drum.into(), Some(HostEnv { attack_ms: Some(5.0), ..Default::default() }), 40_000, 2_000);
+        let peak_cap = capped.iter().take(240).cloned().fold(0.0f32, f32::max);
+        assert!(peak_cap < peak_out, "control: an explicit 5 ms ramp retains less ({peak_cap} < {peak_out})");
+    }
+
+    #[test]
+    fn v445_engine_auto_removes_the_click_on_a_mid_cycle_cut_sine() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // 220 Hz sine starting at phase 1.2 rad (~0.93 of peak), cut
+        // mid-cycle at 4801 frames: it steps at BOTH ends.
+        let sine = || v445_sine(4801, 1.2, 220.0, 0.8);
+        // Pre-v445 behaviour = the explicit off pair (attack 0, release 0).
+        let off = HostEnv { attack_ms: Some(0.0), release_ms: Some(0.0), ..Default::default() };
+        let raw = v444_render(&reg, sine(), Some(off), 40_000, 8_000);
+        let auto = v444_render(&reg, sine(), None, 40_000, 8_000);
+        let (mr, ma) = (v444_max_step(&raw), v444_max_step(&auto));
+        assert!(mr > 0.4, "repro: the cut sine steps hard without the ramp: {mr}");
+        assert!(ma < 0.1, "auto removes the click (same step metric): {ma}");
+        assert!(auto[0].abs() < 0.05, "starts from ~0: {}", auto[0]);
+        let last = auto.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(auto[last].abs() < 0.05, "ends at ~0: {}", auto[last]);
+        // The ramp is SHORT: the body of the note is bit-identical.
+        assert_eq!(auto[480..4_000], raw[480..4_000], "the middle of the note is untouched");
+    }
+
+    #[test]
+    fn v445_explicit_env_overrides_auto() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Explicit attack 0 beats the auto ramp: the DC buffer opens at 0.5.
+        let ex0 = v444_render(&reg, v444_dc(4801), Some(HostEnv { attack_ms: Some(0.0), ..Default::default() }), 40_000, 8_000);
+        v444_near(ex0[0], 0.5, 1e-6, "explicit attack 0 -> no auto ramp");
+        // Explicit 10 ms attack: the v444 linear shape, not auto's 2 ms.
+        let ex10 = v444_render(&reg, v444_dc(4801), Some(HostEnv { attack_ms: Some(10.0), ..Default::default() }), 40_000, 8_000);
+        v444_near(ex10[240], 0.25, 1e-4, "explicit 10 ms attack is honoured (240/480 * 0.5)");
+        // The auto path alone: 0.5 opening -> 2 ms = 96 frames linear.
+        let auto = v444_render(&reg, v444_dc(4801), None, 40_000, 8_000);
+        v444_near(auto[0], 0.0, 1e-6, "auto starts at 0");
+        v444_near(auto[48], 0.25, 2e-3, "auto 2 ms ramp midpoint");
+        v444_near(auto[96], 0.5, 1e-6, "auto ramp done at 96 frames");
+        // Explicit release replaces the auto tail ramp (1 ms, not 2).
+        let rel = v444_render(&reg, v444_dc(4801), Some(HostEnv { release_ms: Some(1.0), ..Default::default() }), 40_000, 8_000);
+        v444_near(rel[4_800 - 48], 0.5, 1e-4, "tail ramp starts 48 frames (1 ms) before the end");
+        v444_near(auto[4_800 - 96], 0.5, 1e-4, "auto tail ramp starts 96 frames (2 ms) before the end");
+    }
+
+    #[test]
+    fn v445_auto_is_recomputed_when_the_asset_content_changes() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // ONE live instance: note 1 over an offset buffer (auto ramp), the
+        // asset is then REPLACED under the same id (v10 re-read) by a
+        // zero-start buffer: note 2 must open untouched at once.
+        set_host_envs(Arc::new(vec![]));
+        set_host_assets(Arc::new(vec![v444_dc(4801)]), 48_000);
+        let inst = v51_sampler(&reg);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8)];
+        let mut a = vec![0f32; 2_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, 2_000, &mut a);
+        v444_near(a[0], 0.0, 1e-6, "offset content: auto ramp starts at 0");
+        v444_near(a[48], 0.25, 2e-3, "offset content: 2 ms ramp midpoint");
+        let mut z = vec![0.9f32; 4801];
+        z[0] = 0.0;
+        set_host_assets(Arc::new(vec![z.into()]), 48_000);
+        let mut ev2 = vec![(0u64, 3u8, 0u8, 60u8, 127u8)];
+        let mut b = vec![0f32; 2_000];
+        crate::audio::render_midi_events(&inst, &mut ev2, 0, 2_000, &mut b);
+        v444_near(b[1], 0.9, 1e-6, "zero-start content: auto is 0 ms, the transient is untouched");
+        set_host_assets(Arc::new(vec![]), 48_000);
+    }
+
     // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
     //
     // Golden = FNV-1a over the rendered buffer + peak bits + 6 sample-
@@ -4666,17 +6638,17 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let Some(inst) = v188_xf_inst() else { return };
         // G1: velocity-axis crossfade t=0.5 (vel 70 between layers 40 and
         // 100), note AT the shared root -> rate 1.0, pure arithmetic.
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G1_VEL_AXIS, "G1 vel axis");
         // G2: root-axis crossfade t=0.5, roots 48/72, note 60 -> playback
         // rates exactly 2.0 / 0.5 (powf(2, ±1) — exact, cross-OS stable).
-        inst.set_map(&[(0, 48, 127), (1, 72, 127)], 1);
+        inst.set_map_curve(&[(0, 48, 127), (1, 72, 127)], 1, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 100)), G2_ROOT_AXIS, "G2 root axis");
         // G3: hard cutoff (mode 0) — the curve never touches this axis.
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 0, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G3_CUTOFF, "G3 cutoff");
         // G4: hi layer only (vel 127 over every layer) — weight-1.0 leg.
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 127)), G4_HI_LAYER, "G4 hi layer");
     }
 
@@ -4762,7 +6734,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // point publishes curve 0 (version-free: old scripts mask 0xFF).
         let Some(inst) = v188_xf_inst() else { return };
         assert_eq!(inst.map_bits() & 0x8000_0000, 0, "no map before first publish");
-        inst.set_map(&[(0, 60, 127)], 1);
+        inst.set_map_curve(&[(0, 60, 127)], 1, 0);
         assert_eq!(inst.map_bits(), 0x8000_0001, "legacy set_map = mode 1 + curve 0");
         inst.set_map_curve(&[(0, 60, 127)], 1, 4);
         assert_eq!(inst.map_bits(), 0x8000_0401, "curve id 4 rides bits 8..15");
@@ -4812,7 +6784,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
-        inst.set_map(&[(0, 60, 127)], mode);
+        inst.set_map_curve(&[(0, 60, 127)], mode, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
         let mut out = vec![0f32; 24_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
@@ -4976,7 +6948,8 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
     fn v195_seam_custom_falls_back_linear() {
         // § 4 degradation law at the seam: custom (255) and unknown ids
         // evaluate as the LINEAR seam exactly — same arithmetic, so the
-        // renders are bit-equal (until the node library transport).
+        // renders are bit-equal WHILE NO custom table is published (with
+        // one, 255 follows it: `v449_seam_255_evaluates_the_track_custom_table`).
         if !crate::fx::rustc_available() {
             return;
         }
@@ -4992,6 +6965,61 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert_eq!(custom, linear, "custom must degrade to linear bit-exact");
         assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
     }
+    /// v449 (card t_33832842): a seam id of 255 evaluates the TRACK's
+    /// published custom table (the v193 `load_xf` feed) - it is NOT a
+    /// permanent linear fallback. Empty table = linear bit-exact (4);
+    /// a published S-curve must change the render.
+    #[test]
+    fn v449_seam_255_evaluates_the_track_custom_table() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        let render = |curve: u8, nodes: &[crate::xfcurve::XfNode]| {
+            v195_loop(true, 10.0, 30.0, curve);
+            let inst = reg
+                .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+                .expect("sampler instance");
+            inst.set_map_curve(&[(0, 60, 127)], 1, 0);
+            inst.set_map_nodes(nodes);
+            let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
+            let mut out = vec![0f32; 24_000];
+            crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+            v195_hash(&out)
+        };
+        let linear = render(0, &[]);
+        let empty255 = render(255, &[]);
+        let s255 = render(255, &v193_s_curve());
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(empty255, linear, "255 + empty table degrades to linear bit-exact");
+        assert_ne!(s255, linear, "255 + a published table must follow the table");
+    }
+
+    /// v449 (card t_33832842): the outgoing asset table is freed AFTER the
+    /// HOST_TABLE write guard is released (the audio thread's
+    /// `host_load_asset` read blocked 18 ms behind a 256 MiB free).
+    #[test]
+    fn v449_set_host_assets_frees_old_table_outside_guard() {
+        let src = include_str!("synth.rs");
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let i = code.find(concat!("pub fn ", "set_host_assets(")).expect("anchor");
+        let body = &code[i..i + code[i..].find("\n}\n").expect("end")];
+        assert!(
+            body.contains(concat!(".replace(", "(assets, rate))")),
+            "swap must take the old value out"
+        );
+        assert!(body.contains(concat!("drop(", "old)")), "old table dropped after the guard");
+        assert!(
+            !body.contains(concat!("*t = ", "Some((assets")),
+            "assigning under the guard drops the old table inside it"
+        );
+    }
+
     /// v193 (SAMP-XF-3): the SAMPLER-XFADE § 4 doc-example S-curve —
     /// `normalize` is a no-op on it (already endpoint-exact).
     fn v193_s_curve() -> Vec<crate::xfcurve::XfNode> {
@@ -5091,5 +7119,364 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             lin,
             "dangling custom -> bit-exact linear, even after custom played"
         );
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `map_nodes_snapshot`
+    /// stays private — the v193 normalization + spawn_fresh carry-over pins
+    /// read through it; nothing in production does. Needles concat!-split
+    /// (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_synth() {
+        let src = include_str!("synth.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "map_nodes_snapshot(")),
+            "map_nodes_snapshot must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "map_nodes_snapshot(&self")));
+    }
+
+    /// v454 (card t_779adb5b, synth debt sweep) dead/duplicate-code pin:
+    /// (a) the curve-less `set_map` wrapper is GONE (zero production call
+    /// sites; the 36 pin sites moved to `set_map_curve(.., 0)`, same word);
+    /// (b) `map_bits` / `map_snapshot` are test-gated (no production
+    /// reader); (c) the table-rate lookup has ONE home (`host_rate`).
+    /// Needles concat!-split + prod-prefix scan (vacuity doctrine).
+    #[test]
+    fn v454_synth_dead_wrapper_and_rate_dup_retired() {
+        let src = include_str!("synth.rs");
+        let prod = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests {")).unwrap()];
+        assert!(
+            !src.contains(concat!("pub fn ", "set_map(")) && !src.contains(concat!(".set_", "map(")),
+            "the curve-less set_map wrapper must stay retired (v454)"
+        );
+        for f in ["pub fn map_bits(", "pub fn map_snapshot("] {
+            let at = prod.find(f).unwrap_or_else(|| panic!("{f} missing"));
+            let above = prod[..at].trim_end();
+            assert!(
+                above.ends_with(concat!("#[cfg(", "test)]")),
+                "{f} must stay #[cfg(test)]-gated (v454)"
+            );
+        }
+        assert_eq!(
+            prod.matches(concat!("unwrap_or(48", "_000)")).count(),
+            1,
+            "table-rate lookup must have exactly one home (host_rate)"
+        );
+        assert_eq!(prod.matches(concat!("host_rate", "()")).count(), 3, "def + 2 callers");
+        // the retargeted call keeps the bit-exact default word (mode | curve 0 | EXISTS)
+        let reg = Registry::open(
+            std::env::temp_dir().join(format!("sp-v454-{}", std::process::id())),
+        );
+        let inst = reg.create_instance("sampler", 48_000.0, &[]).expect("sampler");
+        inst.set_map_curve(&[(0, 60, 127)], 1, 0);
+        assert_eq!(inst.map_bits(), 0x8000_0001);
+    }
+    /// v489 (card t_079965f2) tri_osc low-pass gain sweep, measured through
+    /// the real SynthInfoV1 process(): a sustained pure sine (sine wave, sub 0,
+    /// detune 0 -> both oscillators in phase, env pinned at 0.75) at each
+    /// MIDI key; amplitude by Hann-windowed single-bin DFT at the exact key
+    /// frequency, referred to the unfiltered level (1.7 * 0.75 * vel * 0.22).
+    /// The pre-fix chain (4 identical Chamberlin stages at Q = 0.5 + 7.5 res)
+    /// measured +23.8 dB at the 4 kHz default cutoff, +50 dB at res 0.5 and
+    /// leaked back UP above 16 kHz (-24.7 dB at 16k, +0.3 at 20k).
+    fn v489_gain_db(
+        inst: &Arc<Instance>,
+        p: &[f32; MAX_PARAMS],
+        note: u8,
+        oct: i32,
+    ) -> f64 {
+        let sr = 48_000.0f64;
+        inst.all_off();
+        inst.note_on(0, note, 100);
+        let (settle, win) = (9_600usize, 9_600usize);
+        let mut out = vec![0.0f32; settle + win];
+        let mut at = 0usize;
+        while at < out.len() {
+            let end = (at + 1024).min(out.len());
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        let f = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0) * 2.0f64.powi(oct);
+        let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+        for n in 0..win {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / win as f64).cos();
+            let ph = std::f64::consts::TAU * f * (settle + n) as f64 / sr;
+            let x = out[settle + n] as f64;
+            re += x * w * ph.cos();
+            im += x * w * ph.sin();
+            ws += w;
+        }
+        let amp = 2.0 * (re * re + im * im).sqrt() / ws;
+        let vel = (100.0f64 / 127.0).powf(0.7);
+        let unity = 1.7 * 0.75 * vel * 0.22 * p[0] as f64;
+        20.0 * (amp / unity).max(1e-12).log10()
+    }
+
+    fn v489_params(inst: &Arc<Instance>, cutoff: f32, res: f32, fenv: f32, oct: f32) -> [f32; MAX_PARAMS] {
+        let reg_desc = inst.n_params;
+        assert_eq!(reg_desc, 11, "tri_osc param layout moved: re-derive the v489 sweep indices");
+        let mut p = [0.0f32; MAX_PARAMS];
+        // gain, waveform(sine), octave, sub, detune, cutoff, res, fenv, attack, release, glide
+        p[..11].copy_from_slice(&[0.8, 0.0, oct, 0.0, 0.0, cutoff, res, fenv, 0.001, 0.35, 0.0]);
+        p
+    }
+
+    #[test]
+    fn v489_tri_osc_filter_is_a_lowpass_no_resonant_blowup() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v489tri");
+        let inst = reg
+            .create_instance("tri_osc", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("tri_osc — errors: {:?}", reg.errors()));
+        let desc = reg.desc("tri_osc").unwrap().clone();
+
+        // (1) DEFAULTS (every param at its default incl. cutoff 4000, res 0.2,
+        // filter env 0.5), sine for a clean measurement: passband ~0 dB and
+        // NO peak above +1 dB at any key (pre-fix: +23.8 dB at 4 kHz).
+        let mut d = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            d[k] = pd.default;
+        }
+        d[1] = 0.0; // sine
+        d[3] = 0.0; // sub off
+        d[4] = 0.0; // detune off
+        let mut peak = f64::MIN;
+        for note in (36u8..=119).step_by(1) {
+            peak = peak.max(v489_gain_db(&inst, &d, note, 0));
+        }
+        assert!(peak <= 1.0, "default tri_osc low-pass peaks +{peak:.2} dB (a low-pass must not)");
+        let pass = v489_gain_db(&inst, &d, 48, 0); // 130.8 Hz
+        assert!(pass.abs() <= 0.5, "passband must sit ~0 dB, got {pass:.2} dB at 131 Hz");
+
+        // (2) fixed cutoff (filter env off) 4000 Hz, default res 0.2: -3 dB
+        // class at the cutoff, then strictly falling past it (notes 108..=127).
+        let c4 = v489_params(&inst, 4000.0, 0.2, 0.0, 0.0);
+        let mut prev = f64::MAX;
+        let mut tail = Vec::new();
+        for note in 108u8..=127 {
+            let g = v489_gain_db(&inst, &c4, note, 0);
+            assert!(g < prev - 0.05, "stopband must fall monotonically: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+            tail.push(g);
+        }
+        assert!(tail[0] < 1.0 && tail[tail.len() - 1] < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
+
+        // (3) the stopband must not LEAK UP near Nyquist (pre-fix: -24.7 dB
+        // at 16 kHz, +0.3 dB at 20 kHz): cutoff 16 kHz, res 0, octave +1 =>
+        // keys 119..=122 sit at 15.8 / 16.7 / 17.7 / 18.8 kHz.
+        let c16 = v489_params(&inst, 16_000.0, 0.0, 0.0, 1.0);
+        let mut prev = f64::MAX;
+        for note in 119u8..=122 {
+            let g = v489_gain_db(&inst, &c16, note, 1);
+            assert!(g < prev - 0.05, "16 kHz-cutoff stopband leaks up: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+        }
+        assert!(prev < -3.0, "18.8 kHz must be well below passband at a 16 kHz cutoff, got {prev:.2}");
+
+        // (4) the resonance knob must stay MEANINGFUL but bounded: res 0.5
+        // peaks a few dB (pre-fix +50 dB), res 1 peaks well above res 0.
+        let peak_of = |res: f32| -> f64 {
+            let q = v489_params(&inst, 4000.0, res, 0.0, 0.0);
+            (96u8..=112).map(|n| v489_gain_db(&inst, &q, n, 0)).fold(f64::MIN, f64::max)
+        };
+        let (p0, p5, p10) = (peak_of(0.0), peak_of(0.5), peak_of(1.0));
+        assert!(p0 <= 0.5, "res 0 is the flat Butterworth: peak {p0:.2}");
+        assert!(p5 <= 4.0, "res 0.5 must not blow up (was +50 dB): {p5:.2}");
+        assert!(p10 > p5 + 6.0 && p10 < 20.0, "res 1 must resonate audibly yet bounded: {p10:.2} vs {p5:.2}");
+        crate::tune::set(back.0, back.1);
+    }
+
+
+    /// v485 (t_6df255ae): `prune_stale("piano")` must only reap artifacts
+    /// of EXACTLY the stem `piano` — a hyphenated sibling stem `piano-2`
+    /// shares the `piano-` prefix and its fresh `.so` was being deleted.
+    #[test]
+    fn v485_synth_prune_stale_spares_hyphen_sibling_stem() {
+        let dir = std::env::temp_dir().join(format!("sp-v485-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = crate::paths::dylib_ext();
+        let mk = |n: String| {
+            let p = dir.join(n);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let keep = mk(format!("piano-0000000000000002.{ext}"));
+        let stale = mk(format!("piano-0000000000000001.{ext}"));
+        let stale_tmp = mk(format!("piano-0000000000000001.{ext}.tmp"));
+        let legacy = mk(format!("piano.{ext}"));
+        let sibling = mk(format!("piano-2-0000000000000003.{ext}"));
+        let sibling_tmp = mk(format!("piano-2-0000000000000003.{ext}.tmp"));
+        let other = mk(format!("pianoforte-0000000000000004.{ext}"));
+        prune_stale(&dir, "piano", &keep);
+        assert!(keep.exists(), "kept artifact survives");
+        assert!(!stale.exists(), "older stamp of the same stem is pruned");
+        assert!(!stale_tmp.exists(), "same-stem sidecar is pruned");
+        assert!(!legacy.exists(), "pre-W14 legacy fixed-name file is pruned");
+        assert!(sibling.exists(), "hyphen-sibling stem piano-2 must survive");
+        assert!(sibling_tmp.exists(), "hyphen-sibling sidecar must survive");
+        assert!(other.exists(), "unrelated stem must survive");
+        // and the sibling's own prune still reaps ITS stale stamp, not piano's
+        let sib_stale = mk(format!("piano-2-0000000000000001.{ext}"));
+        prune_stale(&dir, "piano-2", &sibling);
+        assert!(!sib_stale.exists());
+        assert!(sibling.exists() && keep.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v546 (card t_f6309b03) pad low-pass gain sweep through the real
+    /// SynthInfoV1 process(): sustained in-phase sine pair (detune 0; env
+    /// settled at 0.8 after a 10 ms attack), Hann-windowed single-bin DFT at
+    /// the key frequency, referred to the unfiltered level (1.7 * 0.8 * vel *
+    /// 0.35 * gain). Pre-fix (two identical Chamberlin stages at Q 1.8):
+    /// +10 dB at the cutoff.
+    fn v546_pad_gain_db(inst: &Arc<Instance>, p: &[f32; MAX_PARAMS], note: u8) -> f64 {
+        let sr = 48_000.0f64;
+        inst.all_off();
+        inst.note_on(0, note, 100);
+        let (settle, win) = (9_600usize, 9_600usize);
+        let mut out = vec![0.0f32; settle + win];
+        let mut at = 0usize;
+        while at < out.len() {
+            let end = (at + 1024).min(out.len());
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        let f = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
+        let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+        for n in 0..win {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / win as f64).cos();
+            let ph = std::f64::consts::TAU * f * (settle + n) as f64 / sr;
+            let x = out[settle + n] as f64;
+            re += x * w * ph.cos();
+            im += x * w * ph.sin();
+            ws += w;
+        }
+        let amp = 2.0 * (re * re + im * im).sqrt() / ws;
+        let vel = (100.0f64 / 127.0).powf(0.8);
+        let unity = 1.7 * 0.8 * vel * 0.35 * p[0] as f64;
+        20.0 * (amp / unity).max(1e-12).log10()
+    }
+
+    #[test]
+    fn v546_pad_filter_is_a_lowpass_no_resonant_blowup() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v546pad");
+        let inst = reg
+            .create_instance("pad", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("pad - errors: {:?}", reg.errors()));
+        let desc = reg.desc("pad").unwrap().clone();
+        assert_eq!(desc.params.len(), 6, "pad param layout moved: re-derive the v546 indices");
+        // gain, attack, release, cutoff, detune, bright
+        let mk = |cutoff: f32| -> [f32; MAX_PARAMS] {
+            let mut p = [0.0f32; MAX_PARAMS];
+            p[..6].copy_from_slice(&[0.8, 0.01, 1.4, cutoff, 0.0, 0.6]);
+            p
+        };
+        // actual swept cutoff at env 0.8, vel(100), bright 0.6 (mirrors process())
+        let vel = (100.0f64 / 127.0).powf(0.8);
+        let fc_of = |c: f64| c * (0.25 + 0.75 * 0.8) * (0.6 + 0.4 * vel * 0.6) + 120.0;
+        let key_hz = |n: u8| 440.0 * 2.0f64.powf((n as f64 - 69.0) / 12.0);
+
+        // (1) defaults + a spread of cutoffs: no key peaks above +3 dB.
+        let mut d = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            d[k] = pd.default;
+        }
+        d[4] = 0.0; // detune off (keep the pair in phase)
+        for p in [d, mk(800.0), mk(2400.0), mk(4000.0), mk(9000.0)] {
+            let peak = (36u8..=115).map(|n| v546_pad_gain_db(&inst, &p, n)).fold(f64::MIN, f64::max);
+            assert!(peak <= 3.0, "pad low-pass peaks +{peak:.2} dB (a low-pass must not)");
+        }
+        let pass = v546_pad_gain_db(&inst, &mk(4000.0), 48);
+        assert!(pass.abs() <= 0.5, "passband must sit ~0 dB, got {pass:.2} dB at 131 Hz");
+
+        // (2) cutoff 2400: -3 dB class at the cutoff, strictly falling past it.
+        let c = mk(2400.0);
+        let fc = fc_of(2400.0);
+        let first = (36u8..=127).find(|&n| key_hz(n) > fc * 1.0).unwrap();
+        let mut prev = f64::MAX;
+        let mut tail = Vec::new();
+        for note in first..=127 {
+            let g = v546_pad_gain_db(&inst, &c, note);
+            assert!(g < prev + 0.05, "stopband must fall monotonically: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+            tail.push(g);
+        }
+        assert!(tail[0] > -8.0 && tail[0] < 1.0, "gain just past the cutoff should be a few dB down: {tail:?}");
+        assert!(prev < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
+        crate::tune::set(back.0, back.1);
+    }
+
+    /// v1293 (card t_198b00cb): the FM sub is a real sine an octave below
+    /// the note. Reading it as `cph * 0.5` off the TAU-wrapped carrier phase
+    /// gave a half-wave at the NOTE frequency with a DC offset. The sub is
+    /// added after the feedback path and the output tilt is linear, so
+    /// `render(sub) - render(0)` is the sub alone.
+    #[test]
+    fn v1293_fm_sub_sounds_an_octave_below_without_dc() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let _g = V1055RefGuard::new();
+        let tune_back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v1293fm");
+        let inst = reg
+            .create_instance("fm", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("fm instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("fm").unwrap().clone();
+        let mut defaults = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            defaults[k] = pd.default;
+        }
+        assert!(defaults[8] > 0.0, "factory sub is on: {}", defaults[8]);
+        let sr = 48_000.0f64;
+        let render = |note: u8, sub: f32| -> Vec<f32> {
+            let mut p = defaults;
+            p[8] = sub;
+            inst.all_off();
+            inst.note_on(0, note, 127);
+            let mut out = vec![0.0f32; 24_000];
+            for blk in out.chunks_mut(1024) {
+                unsafe { inst.process_into(blk, &p) };
+            }
+            out
+        };
+        // 0.2 s..0.4 s holds a whole number of periods of every f and f/2 here.
+        let (a, b) = (9_600usize, 19_200usize);
+        for (note, f) in [(45u8, 110.0f64), (57, 220.0), (69, 440.0)] {
+            let dry = render(note, 0.0);
+            for sub in [defaults[8], 1.0] {
+                let only: Vec<f32> = render(note, sub).iter().zip(&dry).map(|(w, d)| w - d).collect();
+                // sub * 0.8 (sub level) * default gain 0.8 * 0.35 output trim.
+                let want = sub as f64 * 0.8 * defaults[0] as f64 * 0.35;
+                let amp = |hz: f64| 2.0 * v332_tone_power(&only, sr, a, b, hz).sqrt() / (b - a) as f64;
+                let (below, at_note) = (amp(f * 0.5), amp(f));
+                let dc = only[a..b].iter().map(|x| *x as f64).sum::<f64>() / (b - a) as f64;
+                assert!(
+                    (below - want).abs() < want * 0.05,
+                    "note {note} sub {sub}: {below:.4} at {} Hz, want {want:.4}",
+                    f * 0.5
+                );
+                assert!(at_note < want * 0.05, "note {note} sub {sub}: {at_note:.4} at the note itself");
+                assert!(dc.abs() < want * 0.01, "note {note} sub {sub}: DC offset {dc:.4}");
+            }
+        }
+        crate::tune::set(tune_back.0, tune_back.1);
     }
 }

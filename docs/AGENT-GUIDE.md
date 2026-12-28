@@ -22,7 +22,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   with binary **VST2/VST3 plugins**; group editing + clipboard;
   metronome-based quantize/trim; `.slooper` project files; MIDI + keyboard
   binding; WAV/FLAC/MP3/OGG export incl. current-selection export;
-  23 bundled stereo-aware effect scripts (docs/EFFECT-SUITE.md); MPE;
+  23 bundled effect scripts, mono and stereo (docs/EFFECT-SUITE.md); MPE;
   automation sources; preview bounce + loop record; dock/float window
   system with layout templates; MASTER OUT meters + LUFS + spectrum.
   (v0.1's loop-pedal model — per-loop buffers, overdub,
@@ -41,8 +41,8 @@ root `AGENTS.md` file — if your tooling requires one, point it at
 cargo build --release && ./target/release/slooper
 ```
 
-The app connects to JACK with `NO_START` — it never spawns a server; a running
-PipeWire/jack2 is required, or it logs an error and idles. GUI needs a
+The app connects to JACK with `NO_START` — it never spawns a server; a running PipeWire/jack2 is required, or it logs an error and idles.
+  (Windows uses native WASAPI and needs no JACK.) GUI needs a
 display (X11 or Wayland); native VST2 plugin editor windows additionally
 require an X11 display (XWayland counts).
 
@@ -143,7 +143,7 @@ src/            application source (Rust 2021 edition)
                   pump on the vst2-gui thread, WM_CLOSE protocol, sentinel
                   paint verification, WM_GETMINMAXINFO fixed pin). Both
                   twins expose one surface (seam pins `w8_*` guard it);
-                  VST3 hosts a shadow instance of the plugin since v0.12;
+                  VST3 attaches to the sounding instance (LiveEditor, v1530);
                   W12c DPI rule: the plugin's effEditRect is PHYSICAL px
                   kept 1:1 by the container at any scale; the egui chrome
                   reserves px / live pixels_per_point (pure helper
@@ -175,6 +175,22 @@ src/            application source (Rust 2021 edition)
                   RGB again, import it from here. Data palettes (clip/note/
                   grid colors) deliberately live with their owning painter —
                   they encode meaning, not theme.
+  theme/          v302 (THEME-2) the custom-theme ENGINE: `jsonc.rs` (position-
+                  carrying JSONC parser), `expr.rs` (pure expression language),
+                  `schema.rs` (TOKENS/SURFACES tables = single source of the
+                  contract), `mod.rs` (resolver under catch_unwind, folder
+                  scan/seed, registry global, `ThemeState` apply seam: snapshot
+                  → patch → restore). Spec: docs/THEMING-DESIGN.md; author
+                  contract: themes/theme_schema.jsonc. `kit::Palette` +
+                  `Palette::BUILTIN` (built FROM the consts) is the overlay
+                  base — painters read `kit::active_palette()` (THEME-3).
+                  THEME-7 (v331) adds the T4 custom-element layer: declarative
+                  `overlay` primitives + `skins` recipes (src/theme/overlay.rs —
+                  resolver, view-model snapshot, paint pass under catch_unwind,
+                  theme-scoped PNG assets); anchors bind live recorded rects
+                  (MixGeom), the pass is paint-tier (never request_repaint).
+                  THEME-4 bundles the `minimal` theme; THEME-5 is the author
+                  guide docs/THEMING.md (pin: v315_theming_guide_*).
   presetbar.rs    v77 ONE preset/persistence bar shared by the five preset
                   surfaces (hosted plugin params, sampler key map, track
                   templates, script-synth sliders, drum kits): a surface
@@ -234,6 +250,14 @@ src/            application source (Rust 2021 edition)
                   (every schema carries min/max/unit/step/labels).
                   Hosted VST/CLAP answer `wrong_kind` — their editors
                   own their parameters.
+  ui/mcp_instrument.rs
+                  v315 (card t_3b5e2c10): `instrument.list/bind/unbind`
+                  — the ♪ synth picker as MCP: bind a script synth stem
+                  or scanned plugin instrument to a track through the
+                  picker's own seam (`set_track_synth_stem_opt`, whose
+                  auto-GUI flag the GUI click sets true and the tool
+                  false). Hosted loads stay async (loading -> ready);
+                  re-binding the active instrument is a no-op.
   audio/rt_recovery.rs
                   W12a pure recovery table: the WASAPI RT thread classifies
                   its own death (none/stream/device-invalidated), the idle
@@ -309,8 +333,6 @@ examples/       live dev probes run via `cargo run --example <name>`.
                 sinco_emu) — recoverable from git history if ever
                 wanted again; lore lives in the skill references.
                   examples/editor_smoke    VST2 editor paints (X11 smoke)
-                  examples/edo_bend_spike  v164 hosted-plugin pitch-bend
-                                  physics probe (EDO onset behavior)
                   examples/plugin_audit    all plugins audibly alive
                   examples/v266_remove_midopen
                                   v266 loader-seam repro rig: remove an FX
@@ -324,18 +346,40 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/alv_editor_live editor-during-RT crash repro
                   examples/mcp_tool_dump   live MCP table -> docs/MCP.md
                   examples/v165_bend_probe v165 bend-audibility audio arbiter
-                  examples/v165_diag       v165 IMidiMapping param-route diag
+                  examples/latency_probe   v281 latency audit rig (two-client
+                                  impulse loopback; methodology of docs/LATENCY.md)
+                  examples/scripts/        NOT probes: five runnable .slscript
+                                  automation scripts (mixer, sections, clip
+                                  arrange, automation lane, export stems);
+                                  pin v426 in src/mcp/script/tests.rs runs
+                                  every file in the dir (header, tool names)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
-tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
+tests/packaging.sh  packaging regression test (checks packaging/aur/PKGBUILD)
+packaging/      aur/PKGBUILD (Arch recipe), slooper.nsi (Windows installer)
+assets/icons/   hicolor PNGs, 16-256px, installed by the Linux packages
+                (simplified art up to 48px)
 assets/icon.png 256x256 app icon (artist-made — see the README
                 human header)
+assets/edo-fonts/24edo-standard/  v336 bundled 24-EDO notation pack:
+                pack.toml + OFL.txt + edo-accidentals.otf (Bravura subset,
+                renamed per OFL §3). Embedded in the binary (src/tune.rs
+                BUNDLED_*), boot-seeded into <data_dir>/edo-fonts (stamped =
+                ours, refreshed on content diff; unstamped = user's, never
+                touched) and bound to 24-EDO by default. Shipping it = packaging
+                obligation: OFL.txt must travel with the font.
 slooper.desktop  freedesktop menu entry
 docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
-                MIXER-ROUTING.md / SAMPLER-XFADE.md (series design
-                spines — binding law for their card series),
+                UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
+                (series design spines — binding law for their card series;
+                INTER-INSTANCE = the multi-instance routing-graph series),
+                THEMING.md = the custom-theme AUTHOR guide (tokens, surfaces,
+                error catalogue, cookbook), THEMING-DESIGN.md = the design
+                spine (THEME-1..5: declarative JSONC themes, law-bound tiers),
+                themes/minimal.md = the bundled example theme's ledger,
                 WINDOWS-PORT.md (the W-series port log), host-notes.md
                 (maintainer-machine plugin lore — NOT user docs), this file.
                 Tutorials live in the GitHub wiki
@@ -345,13 +389,13 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 
 | Command | Notes |
 | --- | --- |
-| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~22 MB binary |
-| `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]`) + gnullvm compile check + clippy-zero. Run after every change. |
-| `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates. Run before a release tag; CI runs the same coverage on every push/PR. |
+| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~26 MB binary |
+| `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
+| `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
 | `cargo test --release` | the release suite is the clean reference — the DEBUG lib suite has a known intermittent glibc `corrupted size vs. prev_size` abort inside dlopen (~15–30 % of runs) unrelated to correctness; verify with `--release` before chasing |
 | `cargo clippy --all-targets` | repo standard: zero warnings (check with `... 2>&1 | grep -cE "^warning: \|^error"` = 0 — grepping just `^error` false-passes) |
-| `PKGBUILD_PATH=/path/to/aur/checkout/PKGBUILD ./tests/packaging.sh` | packaging checks (the PKGBUILD now lives in the AUR package repo) |
+| `./tests/packaging.sh` | packaging checks on `packaging/aur/PKGBUILD`; set `PKGBUILD_PATH` to check another copy, such as an AUR checkout. The version check fails until the release bump if `pkgver` is already set to the next version |
 
 Unit tests cover MIDI parsing + shortcut migration, the SMF pattern
 round-trip, synth script load/render, quantize/trim math, the arrangement
@@ -371,6 +415,20 @@ the `E2E_LOCK` mutex serialization in `tests/e2e.rs`** — concurrent e2e runs
 starve each other's JACK clients ("ensemble stalled"). Tests never open
 JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 
+For new UI pins, add a standalone `src/ui/vNN_<area>_tests.rs` file and
+append one complete registration line to `src/ui/pins.rs`, for example:
+
+```rust
+#[path = "vNN_area_tests.rs"] mod vNN_area_pins;
+```
+
+The registry is included at `ui` module scope under `#[cfg(test)]`, so
+pins can use `super::*` and the shared helpers in `super::tests`. Keep
+one registration per line: the registry uses Git's `union` merge driver
+so concurrent additions survive. Do not add new registrations or pin
+`include!` calls to `src/ui.rs`. Verify discovery with
+`cargo test --lib vNN_ -- --list` before running the pins.
+
 ## Runtime state (outside the repo)
 
 - Base dirs resolve through `paths.rs` (W2): Linux `$XDG_CONFIG_HOME/slooper`
@@ -383,7 +441,8 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
   JSON per project,
   plus a `<name> audio/` sidecar folder for derived assets at save time
 - Rack folders: `rack_folders: [...]` — **entry 0 is the primary folder**
-  where take WAVs / MREC `.mid` / piano-roll `roll.mid` are recorded
+  (take WAVs, MREC `.mid` and piano-roll `roll.mid` go to the chosen recordings
+  folder, or a default resolved from the rack)
 - Effects folder: `fx::default_effects_dir()` — `<prefix>/share/slooper/effects`
   beside an installed `bin/slooper`, else `<exe>/effects` (dev builds), with
   `~/.local/share/slooper/effects/` as the fallback; configurable, and
@@ -403,16 +462,18 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
    backend shims (jack on Linux, wasapi on Windows) stay pure plumbing
    (frames/MIDI/buffers in, call, return); `w4_*` pins guard the seam.
    The arrangement crosses as one `Arc<Arrangement>` per edit
-   (`Cmd::SetProject`); never read GUI state from RT. Replaced chain/plugin
-   entries are HELD on the RT thread and reaped on the UI thread
-   (`drain_vst_held`).
+   (`Cmd::SetProject`); never read GUI state from RT. Replaced chain
+   entries are HELD until the RT thread let go of them (`drain_vst_held`).
+   Dropping the last reference to a VST2/VST3 entry is safe on any thread,
+   RT included: `RtStageEntry::drop` only queues it and the vst2-gui thread
+   runs the destructor (`vsthost::Teardown`, v1580).
 2. **Plugin/effect libraries are NEVER dlclosed** (`ManuallyDrop` handle):
    dlclose frees a plugin's embedded Rust runtime bookkeeping while host
    teardown destructors still run → heap-corruption abort at exit.
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 104). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 110). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s
@@ -423,15 +484,13 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
    table persists positionally too: layout changes require a width change +
    a migration arm in `midi::migrate_shortcuts` — never renumber in place.
 4. **Behavior specs live in tests and docs** (`README.md`, `docs/USAGE.md`,
-   `IDEA.md`, `tests/e2e.rs`, and the `vNN_*` pins). Current pins: the
+   `tests/e2e.rs`, and the `vNN_*` pins; `IDEA.md` is a one-line project
+   blurb, not a spec). Current pins: the
    metronome defines the grid and runs on its own free-running clock while
    the transport is stopped (metro on + transport off = click track,
    playhead frozen, clips silent); the click is
-   output-only, never recorded; a take always becomes a rack asset **and**
-   an auto-placed clip, and overlaps open child lanes instead of touching
-   existing clips; quantize is always metronome-based; the primary rack
-   folder is a hard prerequisite for recording (the seeded 808 pack supplies
-   one by default); looping is a user toggle (default on, mode
+   output-only, never recorded; a take with signal becomes a rack asset **and** an auto-placed clip (silent captures are discarded), and overlaps open child lanes instead of touching
+   existing clips; quantize is always metronome-based; takes are written to the chosen recordings folder, or a default resolved from the rack; looping is a user toggle (default on, mode
    *current longest*) with area / longest / whole-song modes — area handles
    drag with snap; paste targets the track nearest the last click at the
    playhead **and scrolls the view to the pasted clips**; group clipboard
@@ -450,16 +509,20 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
    but NOT struct literals — update every `Config { .. }` literal in
    `config.rs` (Default impl + round-trip test) in the same edit.
 6. **Audio server**: keep `NO_START`; never auto-spawn jackd or bypass JACK.
-7. **Packaging**: the AUR `PKGBUILD` (separate repo) fetches the GitHub
-   **tag tarball**; `pkgver` must equal the `Cargo.toml` version, and
-   `sha256sums` must match the tarball of the tag currently pushed. Version
-   bumps commit `Cargo.lock` in the same push (`--locked` builds). GitHub
+7. **Packaging**: `packaging/aur/PKGBUILD` fetches the GitHub **tag
+   tarball**; at a tag, `pkgver` must equal the `Cargo.toml` version. The
+   in-repo copy keeps `sha256sums=('SKIP')`, because a file inside the tag
+   cannot hold that tag's checksum. The copy for the AUR package repo carries
+   the real `sha256sums` of the pushed tag, plus `.SRCINFO`. Version bumps
+   commit `Cargo.lock` in the same push (`--locked` builds). GitHub
    regenerates tag assets lazily — download and hash the live tarball to
    confirm before trusting a checksum. Never run `makepkg -C` inside a
    checkout (`-C` wipes `$PWD/src` = the Rust sources).
-8. **Releases**: source commit on `main` → tag `vX.Y.Z` → push tag → update
-   the AUR repo (`pkgver`/`pkgrel` + fresh `makepkg --printsrcinfo`). Do not
-   force-move public tags after the AUR package references them.
+8. **Releases**: source commit on `main`, with `pkgver` in
+   `packaging/aur/PKGBUILD` matching `Cargo.toml` → tag `vX.Y.Z` → push tag →
+   update the AUR repo (`pkgver`/`pkgrel`, checksum, fresh
+   `makepkg --printsrcinfo`). Do not force-move public tags after the AUR
+   package references them.
 9. **Grid/UI interaction rules (v18)**:
    - OS file drops drain EXACTLY ONCE per frame from `raw.dropped_files`
      at the top of `ui_root` into `App::os_drops`; the router there hands
@@ -487,17 +550,27 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
      released off-band; dock/float are the header buttons
      (`dock_last`/`float_out`); float-window dock buttons are painted
      on a Foreground layer and hit-tested in `free_drag_pass` (egui
-     0.36 Windows take no title-bar widgets). (d) `docked_head` latches
+     0.36 Windows take no title-bar widgets).
+     (d) `docked_head` latches
      BOTH panel dims: cross only on real divider moves (the runaway
      rule) but the ALONG share records freely — fair-share defaults
      read it after every id-salt reflow.
+     (e) dock-geometry history (v337): EVERY transition entry snapshots
+     the context it leaves (`dock_hist_leave` at dock_at/dock_tab_into/
+     dock_last/undock_to/dock_all_windows) and every landing restores
+     that context's record through the SAME lookup the ghost uses
+     (`dock_hist_lookup` — ghost == landed, single source); the store is
+     `Config.dock_hist` (lenient loader that can never quarantine a
+     config, bounded count-only LRU, NO time expiry). Layout templates
+     stay authoritative — a template apply never reads or writes the
+     history.
 10. **EXPORT IDENTITY (v48)**: offline renders reproduce the live bus — a
    track's clip sum (per-clip gain × fade, post vol × gain trim) feeds ONE
    continuous fresh-chain pass over the whole render span, then the pan
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
-   clip ends and reset chain state (pins `v48_export_*`). Routed sidechain
-   sends feed the target's chain the summed dry taps of audible sources.
+   clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
+   sources, muted ones included.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,
@@ -517,22 +590,28 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
    encode meaning) deliberately stay with their owning painter, and
    `KIT_BG` stays dark in BOTH themes (script canvas colors are
    dark-authored floats).
+13. **Themes are data, never code** (v302): a custom theme can only set the
+   tokens/surfaces listed in `theme::schema::{TOKENS,SURFACES}`; add a row
+   there AND in `themes/theme_schema.jsonc` (the
+   `v302_theme_tokens_table_in_schema_file` pin enforces both). The no-theme
+   path is the legacy `set_visuals` call — keep it byte-identical (law 9).
 
 ## Where things are wired (quick grep targets)
 
 - Commands/events: `Cmd::` / `Evt::` in `src/audio/mod.rs` (take placement
   lands in the manager thread's `Evt::Take` handler)
-- Take sources (v42): the mixer's `a/p/l/m/x` ticks live in `RecSrc`
-  (`src/ui.rs`, persisted as `rec_src` + parallel `rec_prev`/`rec_loop`
-  bool vecs in config). Engine-side: `set_rec_preview`/`set_rec_loop`
+- Take sources (v42): the mixer's `a/p/m/x` ticks live in `RecSrc`
+  (`src/ui.rs`, persisted as `rec_src` + parallel `rec_prev` bool vec in
+  config; v423 retired the per-track "l" chip — loop record is the ONE
+  top-bar toggle `rec_loop_all`, and `Config::migrate_legacy_rec_loop`
+  folds an old `rec_loop[t]=true` into it). Engine-side: `set_rec_preview`/`set_rec_loop`
   arm flags snapshotted by `start_rec` (`rec_is_preview`/`rec_is_loop`
   read the live snapshot; `*_armed` the arm flags). A PREVIEW take
   captures the post-FX track bus (tap in the RT mix, transport-gated);
   a LOOP take survives the timeline wrap — each wrap commits one pass
   (`mark_take_pending`) and RT restarts capture ~50 ms later
   (`lr_restart`), so passes stack as child clips. STOP clears both.
-  `p` and `l` are mutually exclusive per track (the UI clears the peer
-  flag); a preview takes the TIMELINE loop, must not be armed while
+  Loop recording is the global **LOOP REC** switch (the per-track `l` toggle is gone); a preview takes the TIMELINE loop, must not be armed while
   playing, plays exactly one pass (seek-to-start honored once, then
   self-disarm — never re-arms; `v42_preview_take_arming_snapshots_and_clears`),
   while a loop take RE-ARMS every pass
@@ -545,8 +624,7 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
   the summed `rec_sample` capture. Buffers are published manager-side
   (`ensure_dev_bufs` before arm — never allocate in RT).
   `ship_take` fans one `Evt::Take { device: Some(port-name) }` per slot
-  (`input_names()` on `ManagerBackend`), zero slots = one silent clip
-  (slot 0 rides the summed dry). `take_pipeline` names the asset
+  (`input_names()` on `ManagerBackend`), zero slots = the summed dry on slot 0, discarded if silent. `take_pipeline` names the asset
   `[project]-[device]-Track N` (`take_asset_name`, every component
   sanitized, empty parts skipped) with the folder's `-2` unique suffix.
   PREVIEW and LOOP takes keep the summed per-track path untouched. The
@@ -587,7 +665,8 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
   + edge drag in `src/ui.rs` (`ClipResize`, signed `new_cut`)
 - MIDI pattern IO: `Pattern::save_mid` / `Pattern::load_mid` (`src/midipat.rs`)
 - Synth bindings: `App::track_synth` + `synth::Registry` (`src/synth.rs`);
-  VSTi bindings encode as `vst2:<abs path>` / `vst3:<abs path>`
+  Plugin instrument bindings encode as `vst2:` / `vst3:` / `clap:<abs path>`, with an
+  optional `#<plugin-id>`
   (`vst_synth_encode`)
 - Mixer chain: `FxSlot` (`src/audio/mod.rs`), `App::fx_rows` / `rebuild_fx` +
   the chain window (`src/ui.rs`), persistence `ChainSave` / `Config::chain`
@@ -620,6 +699,23 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 - Import formats: `IMPORT_EXTENSIONS` (`src/audio_io.rs`)
 - Export formats: `ExportFormat` (`src/audio_io.rs`)
 
+## Writing slooper scripts (for agents)
+
+A `.slscript` is a deterministic list of MCP calls run by
+`slooper --run-script` (same tools as [MCP.md](MCP.md); not the rust-script
+effect/synth system). Full how-to, exit codes and a copy-paste prompt:
+[SCRIPTING.md](SCRIPTING.md#writing-scripts-with-an-agent).
+
+1. Discover tools: `cargo run --example mcp_tool_dump` (exact names, args, modes).
+2. Start from [docs/scripting/skeleton.slscript](scripting/skeleton.slscript),
+   the same file SCRIPTING.md embeds and the pin
+   `v427_scripting_agent_section_pins_the_skeleton_file` checks.
+3. Validate: `slooper --run-script <file> --dry-run` (offline), then `--live`.
+4. Do not break: validate before the first call; stop at first failure (except calls marked `"optional": true`); never
+   retry `-32002`; same script + vars + project = same request bytes; scripts
+   cannot touch `mcp_enabled`/`mcp_port`/`mcp_read_only`. Works the same on
+   Linux and Windows (`slooper.exe`).
+
 ## Docs map
 
 | Audience | Read |
@@ -629,4 +725,5 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 | effect-script author | `effects/template.rs` (self-documenting) + *Track effects & plugins* in USAGE.md + bundled suite examples (`effects/`, roster in [EFFECT-SUITE.md](EFFECT-SUITE.md)) |
 | synth-script / VST author | [PLUGINS.md](PLUGINS.md) + `synths/synth_api.rs` |
 | AI agent driving the app | [MCP.md](MCP.md) (enable flow, token, bridge, tool reference) |
+| scripted automation (`.slscript`) | [SCRIPTING.md](SCRIPTING.md) (format, exit codes, recipes); design in [SCRIPTING-DESIGN.md](SCRIPTING-DESIGN.md) |
 | CI/automation agents | this file |

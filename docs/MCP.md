@@ -5,10 +5,10 @@ you enable it, an MCP client (Claude Desktop, Cline, coding agents…) talks
 to **the running instance** and drives it live: settings, subwindow
 arrangement, mixer, FX chains, the asset rack, plugin params, the sampler
 key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
-and project save / load. It is off by default — no socket is
-opened until you tick it in Settings.
+and project save / load, plus live backend health (xruns / DSP load). It is
+off by default — no socket is opened until you tick it in Settings.
 
-The registry today exposes **64 tools**; every one is documented below,
+The registry today exposes **73 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -17,8 +17,8 @@ Open **Settings ▸ AUTOMATION** (type `mcp` in the settings filter):
 
 - **MCP server (control this instance)** — starts/stops immediately; a
   restart is never needed.
-- **port** — loopback port to listen on. `0` (the default) picks any free
-  port; the port actually used is always in the endpoint file.
+- **port** — loopback port to listen on, `47618` by default. `0` picks any
+  free port; the port actually used is always in the endpoint file.
 - **read-only (the agent may not write)** — a hard latch: every writing
   tool is refused until you untick it, reads keep working, and the agent's
   connection survives the flip (it applies to the very next tool call).
@@ -96,9 +96,12 @@ On Windows the same works with `curl.exe` in PowerShell.
 - **Bounded**: at most 8 live connections and 16 queued commands (full
   queue → JSON-RPC `-32001`); a call whose result hasn't reached the app's
   frame loop within 5 s gets `-32002`. Neither hangs the app or the client.
-- **The DAW never dies for an agent bug**: every tool runs inside a panic
-  firewall (`-32000`, server keeps serving) and touches app state only on
-  the UI frame loop, through the same setter seams the GUI uses.
+- **A panicking tool does not kill the DAW**: every tool runs inside a
+  panic firewall (`-32000`, server keeps serving; the app's abort-on-panic
+  hook stands down only inside it) and touches app state only on the UI
+  frame loop, through the same setter seams the GUI uses. The firewall does
+  not roll back: a tool that panicked mid-write can leave that one change
+  half-applied, so re-read state after a `-32000`.
 - **Read-only latch**: while ticked, write tools answer JSON-RPC error
   `-32003` until you untick it.
 
@@ -156,10 +159,17 @@ No arguments.
 #### `settings.set`
 *write.* Write one setting: validated (serde + ranges/enums), applied LIVE through the GUI's own setter seams when the field is hot-appliable, or persisted for the next start when it is not (requires_restart=true is then surfaced here and in settings.list). Echoes the observed post-change state. Unknown fields and bad values are refused with nothing changed.
 
+`ui_theme` (v302, LIVE): the active custom-theme id. `settings.list` shows its `choices` — `builtin` plus every theme discovered in the themes folder; an unknown id is refused (`out_of_range`). `theme` (`dark`/`light`) keeps meaning "built-in variant" and is unchanged.
+
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `name` | string | yes | setting name from settings.list |
 | `value` | any JSON | yes | new value; JSON type must match the field's json_type |
+
+#### `settings.reload_themes`
+*write.* Rescan the themes folder (the 'reload themes' palette command's own seam) so a theme file written after boot becomes a valid `ui_theme` choice, and return the diagnostics: found / valid / rejected counts, the first rejection's error (null when none), the status-line echo, the live `choices`, and per_entry rows {id, name, file, valid, diags[{severity, line, col, msg, rendered}]} — a rejected theme's reason is fetched here, a valid theme's warnings too. Never changes `ui_theme`.
+
+No arguments.
 
 ### windows.* — subwindow arrangement
 
@@ -248,15 +258,17 @@ No arguments.
 | `track` | integer | no | 0-based track index |
 
 #### `mixer.set`
-*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route | solo | mute | arm (need track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive multi-solo; mute still wins); mute = the track_on inverse (the strip's on/mute button); arm = the REC/STOP button · arming rolls the transport (v169) and arms the track's ticked sources, the audio-take flag lands on the audio manager thread (a fraction of a second) while MIDI/auto arming is immediate — poll mixer.get to confirm. Echoes the observed post-change state.
+*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route | solo | mute | arm | chain_on (need track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive multi-solo; mute still wins); mute = the track_on inverse (the strip's on/mute button); arm = the REC/STOP button · arming rolls the transport (v169) and arms the track's ticked sources, the audio-take flag lands on the audio manager thread (a fraction of a second) while MIDI/auto arming is immediate — poll mixer.get to confirm. chain_on takes a BOOLEAN: the track's whole mixer FX chain on/off (v402; false = every slot is skipped and the dry signal passes, crossfaded click-free; plugin state and per-slot bypass untouched; persists in the project save). Echoes the observed post-change state.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| solo \| mute \| arm \| master_vol |
+| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| solo \| mute \| arm \| chain_on \| master_vol |
 | `track` | integer | no | 0-based track index (omit only for master_vol) |
-| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries; solo/mute/arm: boolean |
+| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries; solo/mute/arm/chain_on: boolean |
 
 ### chain.* — FX chains
+
+**Addressing (v313).** `chain.list` / `chain.pick` / `chain.remove` take `track` as a 0-based integer (a track's chain) **or the string `"master"` (case-insensitive) for the MASTER OUT chain** — the same row table the MASTER OUT window's FX row edits, persisted as the project's `master_chain`. The master bus hosts **script effects only** (v272): `chain.pick {track:"master", plugin:<plugin path/name>}` is refused `wrong_kind` naming the track-chain route. Every ack/echo is the track contract unchanged, except the echoed `track` field is `"master"` instead of an integer. An out-of-range or malformed `track` is refused with the supported spellings named.
 
 #### `chain.catalog`
 *read.* What chain.pick can place: effect scripts (id = stem) and scanned plugins (id = file path; name also accepted), with kind, instrument flag and scan errors — the same two combos the MIXER CHAIN window shows. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`failed`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
@@ -264,27 +276,53 @@ No arguments.
 No arguments.
 
 #### `chain.list`
-*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass and editor_open. Read-only.
+*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass, latency_samples (the plugin's reported latency; 0 for scripts and loading rows) and editor_open. track:"master" addresses the MASTER OUT chain (script effects only). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `track` | integer | yes | 0-based track index |
+| `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
 #### `chain.pick`
-*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via ♪. A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds.
+*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via `instrument.bind` (the ♪ picker's seam). A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds. track:"master" addresses the MASTER OUT chain, which hosts script effects only (a plugin needle is refused with wrong_kind).
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `plugin` | string | yes | script stem or plugin path/name from chain.catalog |
+| `plugin` | string | yes | script stem or plugin path/name from chain.catalog; `path#plugin_id` picks one plugin of a multi-plugin file |
 | `slot` | integer | no | optional final slot index (default: append) |
-| `track` | integer | yes | 0-based track index |
+| `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
 #### `chain.remove`
-*write, destructive, not idempotent.* Remove one chain slot (the row's ✕ button seam: rebuild + persist + echo; a hosted plugin instance is held and reaped on the UI thread exactly as the GUI path does).
+*write, destructive, not idempotent.* Remove one chain slot (the row's ✕ button seam: rebuild + persist + echo; a hosted plugin instance is held, then destroyed on the plugin thread exactly as the GUI path does). track:"master" removes from the MASTER OUT chain.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `slot` | integer | yes | slot index from chain.list |
+| `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
+
+### instrument.* — binding instruments (♪)
+
+Binding a synth or plugin instrument to a track was GUI-only until v315 (the "♪" combo on the track header / mixer strip). These tools are that combo's own code path (`set_track_synth_stem_opt`: stem → rebuild → engine `SetTrackSynth` → persist → status echo), so agents can instantiate synths/VSTi on a fresh project without fixture smuggling. An agent call never opens the plugin's editor window (`windows.*` owns window state); the picker's own click does.
+
+#### `instrument.list`
+*read.* The ♪ picker as data: every bindable instrument (bundled script synths: `id` = stem; scanned plugin instruments: `id` = file path, plus `bind` = the exact stem string, e.g. `vst3:/path/x.vst3`, or `vst3:/path/suite.vst3#<class id>` for one plugin of a suite) and each track's current binding (`binding`, `kind` none|script|plugin|default, `name`, `status` none|loading|ready|failed, `live`, `native`). Optional `track` narrows the binding rows to one track. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `track` | integer | no | optional 0-based track index (narrows `tracks` to that row) |
+
+#### `instrument.bind`
+*write, idempotent.* Bind an instrument to a track — the ♪ picker's own click path. `instrument` is a script synth stem (piano, sampler, drums, …), a scanned plugin instrument's file path or exact name, or the exact `bind` string from `instrument.list`. Script synths ack `status:"bound"` with the observed live instance row; hosted plugins ack `status:"loading"` (async load on the plugin thread — poll `instrument.list` until the track's status is `"ready"`, or `"failed"`: the binding persists either way, exactly like the GUI picker). Effects and non-instrument plugins are refused `wrong_kind` (they go on `chain.pick`); a re-bind of the already-active instrument acks `status:"already_bound"` and changes nothing (a re-bind would reset the synth's parameters). A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy`.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `track` | integer | yes | 0-based track index |
+| `instrument` | string | yes | script stem, plugin path/name, or `bind` string from instrument.list |
+
+#### `instrument.unbind`
+*write, destructive, idempotent.* Unbind a track's instrument — the picker's "piano — default" row: the track returns to the default (a MIDI-carrying track plays through its own default piano instance; a track with no MIDI clips holds no instance). A hosted plugin instance is destroyed on the plugin thread exactly as the GUI path does; an in-flight plugin load is superseded. Acks the observed post-state plus the pre-state under `was`; an already-unbound track acks `status:"already_unbound"`.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
 | `track` | integer | yes | 0-based track index |
 
 ### assets.* — the asset rack
@@ -322,7 +360,7 @@ the index completes. File imports stay synchronous (decode is fast).
 | `path` | string | no | rack file path (must be inside a rack folder) |
 
 #### `assets.assign`
-*write, not idempotent.* The rack-drag drop seams as a direct call. target=“sampler”: becomes the bound script synth's asset (needs a script synth on the track). target=“keymap”: adds a sampler key-map slot (C3, the “no samples mapped” drop zone). target=“pad” (+ pad: N): the drum kit pad sound (the per-pad “wav” button seam). target=“channel” (+ optional lane, pos in samples): places the asset as a clip on the arrange grid (the lane-strip drop contract). Source = `asset` (table id) or `path` (imported first via the same seam). Mixer values are MIDI-range ints 0..=127; asset ids are table indices.
+*write, not idempotent.* The rack-drag drop seams as a direct call. target=“sampler”: becomes the bound script synth's asset (needs a script synth on the track). target=“keymap”: adds a sampler key-map slot (C3, the “no samples mapped” drop zone). target=“pad” (+ pad: N): the drum kit pad sound (the pad-row file-drop seam). target=“channel” (+ optional lane, pos in samples): places the asset as a clip on the arrange grid (the lane-strip drop contract). Source = `asset` (table id) or `path` (imported first via the same seam). Mixer values are MIDI-range ints 0..=127; asset ids are table indices.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -504,14 +542,14 @@ No arguments.
 ### midi.* — MIDI pattern assets (piano-roll data)
 
 #### `midi.get`
-*read.* Read a MIDI pattern asset: bpm, length, and its notes {note, vel, start, len, ch, press} (start/len in ticks, PPQ 480). Read-only.
+*read.* Read a MIDI pattern asset: bpm, length, and its notes {note, vel, start, len, ch, press} (start/len in ticks; the reply carries the numeric `ppq`, 480). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `asset` | integer | yes | 0-based rack id of a MIDI pattern asset; min 0 |
 
 #### `midi.note.set`
-*write.* Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit through the piano roll's in-place seam (.mid save + engine pattern table) — every clip already pointing at the asset plays the update.
+*write.* Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit through the piano roll's in-place seam (.mid save + engine pattern table) — every clip already pointing at the asset plays the update. Same-pitch notes never overlap (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note running past its start is TRIMMED to end there, and the ack reports trimmed/replaced. A note past the pattern end GROWS it (whole bars; ack carries len_ticks_before/len_ticks_after, status names the growth); growth beyond 64 bars is refused out_of_range.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -535,12 +573,12 @@ No arguments.
 ### transport.* — play, stop, seek, tempo
 
 #### `transport.get`
-*read.* The live transport: playing, recording (+ which tracks are record-armed), playhead position (samples, seconds, 1-based bar.beat), project length, loop on/region, grid tempo (bpm) and beats per measure, metronome on/off, engine sample rate. Read-only.
+*read.* The live transport: playing, recording (+ which tracks are record-armed), playhead position (samples, seconds, 1-based bar.beat), project length (the CONTENT length - end of the last clip/asset; the playhead is not capped there), loop on/region, grid tempo (bpm) and beats per measure, metronome on/off, engine sample rate. Read-only.
 
 No arguments.
 
 #### `transport.set`
-*write.* Write any subset of the transport through the GUI's own seams (PLAY/STOP button, playhead seek, loop checkbox, METRO button, the bpm/beat boxes). Every field is optional but at least one is required; all are validated BEFORE any is applied, and applied in the order tempo, loop, metronome, position, playing (so a seek + play starts from the new position). `playing:true` at/past the project end restarts from the top (the PLAY button's rule). Position is ONE of `position` (engine samples), `seconds` or `bar` (1-based bar number, seeks to its start). Echoes the observed post-change transport.
+*write.* Write any subset of the transport through the GUI's own seams (PLAY/STOP button, playhead seek, loop checkbox, METRO button, the bpm/beat boxes). Every field is optional but at least one is required; all are validated BEFORE any is applied, and applied in the order tempo, loop, metronome, position, playing (so a seek + play starts from the new position). `playing:true` starts AT the playhead and rolls on past the project end until STOP (v474: no restart at the top; loop still wraps at the loop region). Position is ONE of `position` (engine samples), `seconds` or `bar` (1-based bar number, seeks to its start). Echoes the observed post-change transport.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -550,7 +588,7 @@ No arguments.
 | `loop` | boolean | no | loop checkbox: the playhead wraps at the loop region end |
 | `metronome` | boolean | no | metronome click on/off |
 | `playing` | boolean | no | true = PLAY (from the playhead), false = STOP (the playhead holds) |
-| `position` | integer | no | playhead in engine samples (>= 0; clamped a little past the project end) |
+| `position` | integer | no | playhead in engine samples (>= 0; no project-end cap - only the SEEK_MAX sanity bound applies (v456/v561)) |
 | `seconds` | number | no | playhead in seconds (alternative to position) |
 
 ### project.* — save, list, load
@@ -576,6 +614,51 @@ No arguments.
 | `name` | string | no | a project name from project.list |
 | `path` | string | no | absolute path of a .slooper file (alternative to name) |
 | `slices` | object | no | optional {instruments, synth_setup, bindings, mixer, fx, drum, tempo: bool} — false skips that setup slice |
+
+### tempo.* — the tempo map (time sections)
+
+A project's tempo map is one or more stepped **time sections**, each with its
+own bpm and time signature, starting on a whole bar. Section 0 always starts
+at bar 1 and is the one the top-bar bpm / beat boxes edit; the "+ time" button
+and the ruler markers add and edit the rest. These tools ride the same seam,
+so an edit lands in the grid, the engine, the metronome and the project save,
+and each call is ONE undo step. `index` is 0-based; `bar` is the 1-based bar
+number a section starts on. Out-of-range values are refused, never clamped.
+
+#### `tempo.sections.list`
+*read.* The project's tempo map: every time section in order — index (0-based), bar (1-based bar it starts on), bpm, beats (per bar), den (beat unit: 1|2|4|8|16), sub (metronome clicks per beat) — plus the count. A project with no added sections has exactly one (index 0). Read-only.
+
+No arguments.
+
+#### `tempo.sections.add`
+*write.* Add a time section starting at the 1-based `bar` (>= 2: bar 1 belongs to section 0), through the '+ time' button's own seam. The new section inherits the section it splits; any of bpm / beats / den / sub given overrides that. Refused when a section already starts on that bar or the map is full (64 sections). One undo step. Echoes the observed post-change map.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | yes | 1-based bar the section starts on (2..=10000) |
+| `beats` | integer | no | beats per bar 1..=16 (default: inherited) |
+| `bpm` | integer | no | tempo 20..=300 (default: inherited) |
+| `den` | integer | no | beat unit 1\|2\|4\|8\|16 (default: inherited) |
+| `sub` | integer | no | metronome clicks per beat 1..=16 (default: inherited) |
+
+#### `tempo.sections.set`
+*write.* Edit one time section (the marker popover / top-bar boxes' seam): any subset of bpm / beats / den / sub, and `bar` to MOVE a section after the first to another 1-based bar (strictly between its neighbours). At least one field is required; section 0 cannot move. Validated before anything is applied. One undo step. Echoes the observed post-change map.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `index` | integer | yes | 0-based section index (tempo.sections.list) |
+| `bar` | integer | no | move the section to start on this 1-based bar (index >= 1 only) |
+| `beats` | integer | no | beats per bar 1..=16 |
+| `bpm` | integer | no | tempo 20..=300 |
+| `den` | integer | no | beat unit 1\|2\|4\|8\|16 |
+| `sub` | integer | no | metronome clicks per beat 1..=16 |
+
+#### `tempo.sections.remove`
+*write.* Remove time section `index` (>= 1; section 0 is permanent): the previous section extends over its bars. One undo step. Echoes the observed post-change map. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `index` | integer | yes | 0-based section index, >= 1 |
 
 ### clips.* — arrangement clips: list, move, split, delete, trim
 
@@ -669,7 +752,7 @@ No arguments.
 
 ### automation.* — automation lanes and write-automation
 
-A lane is a `.slauto` asset (target + length + nodes) placed on a track as a clip; move / split / trim / delete the clip with `clips.*`, drop the asset with `assets.remove`. Node value `v` is in the target's native unit (volume 0..2 linear, gain 0..3.162 linear, pan -1..1, mute 0..1, tempo 20..300 bpm, plugin params normalized 0..1) — out-of-range is refused, not clamped. `automation.write` and `automation.record` run the automation manager's own save / strip bodies.
+A lane is a `.slauto` asset (target + length + nodes) placed on a track as a clip; move / split / trim / delete the clip with `clips.*`, drop the asset with `assets.remove`. Node value `v` is in the target's native unit (volume 0..2 linear, gain 0..3.162 linear, pan -1..1, mute 0..1, tempo 20..300 bpm, plugin params normalized 0..1 — for script effects/synths the host maps 0..1 linearly onto each param's declared min..max at the write seam, so node 1.0 = the declared max; `plugin.param.set` is the native-unit setter) — out-of-range is refused, not clamped. `automation.write` and `automation.record` run the automation manager's own save / strip bodies.
 
 #### `automation.list`
 *read.* Every automation asset (`.slauto` lane): id, name, target id + human label, length, node count and WHERE it is placed (clip addresses track/lane/index/position). Also the write-automation recorders: which tracks are armed and how many controls each has captured so far. Read-only.
@@ -741,6 +824,15 @@ Rows are addressed by **slot** — the index in the action table, which is posit
 > add / remove / rename (see `clips.*`).
 
 
+### backend.* — audio health
+
+#### `backend.stats`
+*read.* Live audio backend health: cumulative xrun and MIDI-drop counts since start (a window count = the delta between two reads), served-block count (0 = the backend is not running), sample rate, current block size (frames + the quantum budget in ms), and the DSP/RT load: last + peak served-block render time in ms and as percent of that budget (peak is since start). Read-only.
+
+No arguments.
+
+The response carries `xruns`, `midi_drops`, `blocks`, `sample_rate`, `block_frames`, `block_ms`, `dsp_last_ms`, `dsp_peak_ms`, `dsp_last_load_pct`, `dsp_peak_load_pct`. A perf sweep can assert e.g. "0 xruns over N minutes of heavy play" by reading the counter before and after the window; `blocks` advancing between two reads proves the RT thread is actually serving.
+
 ## Troubleshooting
 
 | symptom | meaning / fix |
@@ -754,6 +846,7 @@ Rows are addressed by **slot** — the index in the action table, which is posit
 
 ## See also
 
+- [docs/SCRIPTING.md](SCRIPTING.md) — `.slscript` automation over these same tools, with an agent prompt skeleton.
 - [docs/MCP-DESIGN.md](MCP-DESIGN.md) — the internal architecture and its
   decision list (transport, threading, threat model).
 - [docs/AGENT-GUIDE.md](AGENT-GUIDE.md) — the code-level map of the repo.

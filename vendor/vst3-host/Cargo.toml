@@ -89,7 +89,7 @@ optional = true
 version = "0.3"
 
 [dependencies.egui]
-version = "0.34"
+version = "0.36"
 optional = true
 
 [dependencies.libc]
@@ -127,9 +127,6 @@ version = "0.3.0"
 
 [dev-dependencies.cpal]
 version = "0.18"
-
-[dev-dependencies.eframe]
-version = "0.34"
 
 [dev-dependencies.env_logger]
 version = "0.11"
