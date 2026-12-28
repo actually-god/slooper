@@ -57658,16 +57658,7 @@ mod tests {
     fn v51_sampler_map_window_paints_and_seeds_legacy() {
         let mut app = headless_app("v51map");
         let ctx = egui::Context::default();
-        // The rack folder scan is async (drum-machine test idiom) — the
-        // seed needs the kick asset to have landed before the bind.
-        for _ in 0..800 {
-            frame(&mut app, &ctx, vec![]);
-            logic_tick(&mut app);
-            if app.assets.iter().any(|a| a.name == "kick") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        frame(&mut app, &ctx, vec![]);
         app.set_track_synth_stem(0, "sampler");
         frame(&mut app, &ctx, vec![]);
         // Give the sampler a real legacy patch first (rack click, v13
@@ -57687,6 +57678,9 @@ mod tests {
             &ctx,
             vec![btn(kick.center(), egui::PointerButton::Primary, false)],
         );
+        // The click is what loads the rack file, so the asset exists only now.
+        loop_pump(&mut app, &ctx, |a| a.assets.iter().position(|x| x.name == "kick"))
+            .expect("the rack click loads the kick asset");
         app.synth_win = None;
         frame(&mut app, &ctx, vec![]);
         // No map yet (never opened) — the engine still runs legacy params.
@@ -72648,46 +72642,38 @@ mod tests {
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         };
-        let seen = |app: &mut App, ctx: &egui::Context, needle: &str| -> bool {
-            !v25_hits(app, ctx, needle).is_empty()
-        };
         let mut master = false;
         let mut play_all = false;
         let mut midi_rec = false;
-        let mut deprecated: Vec<String> = Vec::new();
+        let mut deprecated: Vec<&str> = Vec::new();
         let dead = [
             "track 1: volume (knob)",
             "track 1: gain (knob)",
             "track 1: pan (knob)",
             "asset 1: gain (knob)",
         ];
-        // Hover the settings panel (left column) and scroll all the way down.
-        frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
-        for step in 0..80 {
-            let _ = step;
-            if seen(&mut app, &ctx, "master volume (knob)") {
-                master = true;
-            }
-            if seen(&mut app, &ctx, "play all") {
-                play_all = true;
-            }
-            if seen(&mut app, &ctx, "track 1: MIDI record") {
-                midi_rec = true;
-            }
+        // Hover the settings panel (left column) and scroll all the way
+        // down. Each step paints one frame and checks every row against it.
+        let mut texts = v135_frame_texts(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
+        let mut bottom = false;
+        for _ in 0..80 {
+            let shown = |needle: &str| texts.iter().any(|(t, _)| t.contains(needle));
+            master |= shown("master volume (knob)");
+            play_all |= shown("play all");
+            midi_rec |= shown("track 1: MIDI record");
             for d in dead {
-                if seen(&mut app, &ctx, d) && !deprecated.iter().any(|x| x == d) {
-                    deprecated.push(d.to_string());
+                if shown(d) && !deprecated.contains(&d) {
+                    deprecated.push(d);
                 }
             }
-            // Scroll another notch down (pointer stays over the panel).
-            frame(&mut app, &ctx, vec![wheel.clone()]);
-        }
-        // Final position.
-        for d in dead {
-            if seen(&mut app, &ctx, d) && !deprecated.iter().any(|x| x == d) {
-                deprecated.push(d.to_string());
+            // The version footer is the panel's last row.
+            bottom = shown("version: v");
+            if bottom {
+                break;
             }
+            texts = v135_frame_texts(&mut app, &ctx, vec![wheel.clone()]);
         }
+        assert!(bottom, "the sweep must reach the end of the settings panel");
         assert!(
             master,
             "master volume is a global standard binding row in the menu"
@@ -77243,14 +77229,7 @@ mod tests {
     fn v52_sampler_inline_map_kit_gating_blackkey_velocity() {
         let mut app = headless_app("v52map");
         let ctx = egui::Context::default();
-        for _ in 0..800 {
-            frame(&mut app, &ctx, vec![]);
-            logic_tick(&mut app);
-            if app.assets.iter().any(|a| a.name == "kick") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        frame(&mut app, &ctx, vec![]);
         app.set_track_synth_stem(0, "sampler");
         frame(&mut app, &ctx, vec![]);
         let kick = galley_at(&mut app, &ctx, "kick").expect("kick rack row");
@@ -77264,14 +77243,11 @@ mod tests {
         ] {
             frame(&mut app, &ctx, ev);
         }
-        for _ in 0..1200 {
-            frame(&mut app, &ctx, vec![]);
-            logic_tick(&mut app);
-            if app.synth_registry.desc("sampler").is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        // The click is what loads the rack file, so the asset exists only now.
+        loop_pump(&mut app, &ctx, |a| a.assets.iter().position(|x| x.name == "kick"))
+            .expect("the rack click loads the kick asset");
+        loop_pump(&mut app, &ctx, |a| a.synth_registry.desc("sampler").map(|_| ()))
+            .expect("the sampler script loads");
         app.synth_win = Some(0);
         frame(&mut app, &ctx, vec![]);
         app.synth_win.expect("window open");
@@ -97590,7 +97566,7 @@ mod tests {
         app.backend.engine.set_transport(false);
     }
 
-    /// AC2 (slow tier, 60 s real time): the acceptance cadence run —
+    /// AC2 (slow tier, 4 s real time): the acceptance cadence run —
     /// production pump + paint path, a synthetic ring at the REAL 1024-
     /// frame RT quantum (21.33 ms @ 48 kHz), frames at the ACTIVE tier,
     /// spectrum visible, pink noise live. Asserts the steady cadence the
@@ -97600,15 +97576,21 @@ mod tests {
     /// (spectrum work is ~2.4 ms — a 40x margin), and ZERO ring drops
     /// (the retired 4800 cap overflowed the ring on a hot UI, where the
     /// RT thread drops the NEWEST samples — the freeze).
+    ///
+    /// 4 s = the 3 s warm-up plus 1 s measured. The slowest periodic work
+    /// that runs here is the 250 ms loudness update (the rack is hidden, so
+    /// its 2 s poll never runs), and it lands about four times in that second.
+    /// A stall rarer than once a second needs the original full-length soak,
+    /// `V324_SECS=60`.
     #[test]
-    #[ignore = "slow-tier: 60 s real-time cadence acceptance run"]
+    #[ignore = "slow-tier: 4 s real-time cadence run (V324_SECS=60 for the full soak)"]
     fn v324_spectrum_cadence_steady() {
         use eframe::App as _;
         use std::sync::atomic::{AtomicUsize, Ordering as A};
         let secs: f64 = std::env::var("V324_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(60.0);
+            .unwrap_or(4.0);
         let mut app = headless_app("v324cadence");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
@@ -97668,6 +97650,7 @@ mod tests {
         let mut last_change = t_start;
         let mut gaps: Vec<(f64, f64)> = Vec::new(); // (gap_ms, frame_t_ms)
         let mut frame_ms: Vec<(f64, f64, f64)> = Vec::new(); // (logic, ui, t)
+        let mut backlog: Vec<usize> = Vec::new(); // frames left after each drain
         let mut nframes = 0usize;
         while t_start.elapsed().as_secs_f64() < secs {
             loop {
@@ -97685,6 +97668,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             app.logic(&ctx, &mut f);
             let t1 = std::time::Instant::now();
+            backlog.push(app.backend.meter.frames_available());
             frame(&mut app, &ctx, vec![]);
             let t2 = std::time::Instant::now();
             // Fixed-grid deadline: advance by the tier every frame. A frame
@@ -97712,6 +97696,8 @@ mod tests {
                 t0.duration_since(t_start).as_secs_f64() * 1e3,
             ));
         }
+        // Count a freeze that is still going on when the run ends.
+        gaps.push((last_change.elapsed().as_secs_f64() * 1e3, secs * 1e3));
         stop.store(true, A::Relaxed);
         prod.join().unwrap();
         // Warm-up exclusion: the first 3 s (cold start, first quanta).
@@ -97745,6 +97731,12 @@ mod tests {
             sorted[sorted.len() - 1],
         );
         assert_eq!(drop_count, 0, "the ring must never overflow (RT drops = freeze)");
+        // A drain slightly slower than the audio needs up to 60 s to fill
+        // the 65536-frame ring. At that rate 4 s leaves at least 4369 frames
+        // behind, so a standing backlog fails here instead. The minimum of
+        // the last frames ignores a block that lands right after a drain.
+        let standing = backlog.iter().rev().take(10).min().copied().unwrap_or(usize::MAX);
+        assert!(standing <= 2048, "the pump falls behind the audio: {standing} frames never drained");
         // Cadence freeze guard. The PHYSICAL floor at a 1024-frame RT
         // quantum (21.33 ms @ 48 kHz) sampled by the 20 ms frame grid is
         // quantum + one frame period ≈ 41.3 ms (the grid/quantum beat);
