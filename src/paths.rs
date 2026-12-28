@@ -154,7 +154,8 @@ pub fn cache_home() -> PathBuf {
 /// Linux: `$XDG_DATA_HOME/slooper` (default `~/.local/share/slooper`).
 /// Windows: `%LOCALAPPDATA%\slooper`.
 pub fn data_dir() -> PathBuf {
-    env_path(DATA_DIR_ENV).unwrap_or_else(|| data_home().join("slooper"))
+    let dir = env_path(DATA_DIR_ENV).unwrap_or_else(|| data_home().join("slooper"));
+    crate::test_sandbox::keep_off_account(dir, "data")
 }
 
 /// Config home + `slooper`.
@@ -162,7 +163,8 @@ pub fn data_dir() -> PathBuf {
 /// Linux: `$XDG_CONFIG_HOME/slooper` (default `~/.config/slooper`).
 /// Windows: `%APPDATA%\slooper`.
 pub fn config_dir() -> PathBuf {
-    env_path(CONFIG_DIR_ENV).unwrap_or_else(|| config_home().join("slooper"))
+    let dir = env_path(CONFIG_DIR_ENV).unwrap_or_else(|| config_home().join("slooper"));
+    crate::test_sandbox::keep_off_account(dir, "config")
 }
 
 /// `<data_dir>/impulses` — the convolver IR drop-folder (the bundled
