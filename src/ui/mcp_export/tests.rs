@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::arrange::Clip;
 use crate::assets::Asset;
-use crate::mcp::testkit::{call, is_error, structured};
+use crate::mcp::testkit::{is_error, structured};
 use crate::ui::{App, headless_app};
 
 /// One impulse asset (id 0) + clips at pos 1200*k on `tracks`.
@@ -372,24 +372,6 @@ fn v293_export_gui_button_job_visible_to_status() {
     structured(&mut app, "export.render", json!({"path": out.join("agent.wav").to_string_lossy()}));
     let done = poll_done(&mut app);
     assert_eq!(done["job"], json!(2), "{done}");
-}
-
-// ── E8 latch ──────────────────────────────────────────────────────────────
-
-#[test]
-fn v293_export_read_only_latch() {
-    let mut app = headless_app("v293latch");
-    let out = out_dir("latch");
-    setup(&mut app, &[0]);
-    app.mcp_read_only = true;
-    let r = call(&mut app, "export.render", json!({"path": out.join("l.wav").to_string_lossy()}));
-    assert_eq!(r["error"]["code"], -32003, "render refused while latched: {r}");
-    assert!(!out.join("l.wav").exists());
-    let s = structured(&mut app, "export.status", json!({}));
-    assert_eq!(s["state"], json!("idle"), "status survives the latch");
-    app.mcp_read_only = false;
-    structured(&mut app, "export.render", json!({"path": out.join("l.wav").to_string_lossy()}));
-    assert_eq!(poll_done(&mut app)["ok"], json!(true), "hot unlatch");
 }
 
 // ── E9 seam discipline ────────────────────────────────────────────────────

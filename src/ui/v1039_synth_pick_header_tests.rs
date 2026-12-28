@@ -97,7 +97,7 @@ fn v1039_synth_pick_scan_note_shares_caption_row() {
     for (label, sz) in SCREENS {
         let (mut app, ctx, _tx) = open(true, "v1039scan");
         let t = texts(&mut app, &ctx, sz);
-        set_win(&app);
+        let win = set_win(&app);
         let cap = last_contains(&t, "Synthesizers (click binds").expect("caption");
         let note = last_contains(&t, "scanning plugin folders").expect("scan note");
         let first = last_contains(&t, "[rust]  piano").expect("first list row");
@@ -113,6 +113,9 @@ fn v1039_synth_pick_scan_note_shares_caption_row() {
         if label != "min" {
             assert!(same_band, "{label}: scan note left the caption's row (cap {cap:?}, note {note:?})");
         }
+        // One header row under the title bar (v1008).
+        let below = cap.min.y - win.min.y;
+        assert!(below < 60.0, "{label}: caption regrew into stacked rows: {below:.1} px under the top");
         assert!(cap.max.y <= first.min.y + 1.0, "{label}: list under the header");
         assert!(note.max.y <= first.min.y + 1.0, "{label}: list under the scan note");
     }
@@ -152,18 +155,6 @@ fn v1039_synth_pick_scan_adds_no_row_at_default() {
     let db = last_contains(&tb, "[rust]  piano").unwrap().min.y - last_contains(&tb, "Synthesizers (click binds").unwrap().min.y;
     eprintln!("v1039 idle {da:.1} px vs scanning {db:.1} px");
     assert!(db - da < 4.0 && db >= da, "the scan note re-stacked a row (was +13 px before v1039): idle {da:.1} vs scanning {db:.1}");
-}
-
-/// Every control/row stays reachable: the list rows, the legend footer, the
-/// scan note all still paint (the lower folder section sits below the list, outside the header and unchanged).
-#[test]
-fn v1039_synth_pick_controls_and_legend_reachable() {
-    let (mut app, ctx, _tx) = open(true, "v1039reach");
-    let t = texts(&mut app, &ctx, SCREENS[0].1);
-    set_win(&app);
-    for n in ["Synthesizers (click binds", "[rust]  piano", "scanning plugin folders"] {
-        assert!(last_contains(&t, n).is_some(), "{n:?} no longer paints");
-    }
 }
 
 /// Source pin: the caption is the FIRST thing inside a horizontal row.
