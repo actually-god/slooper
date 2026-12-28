@@ -64,10 +64,3 @@ fan455_piano_synthesis is licensed under the MIT License:
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
-
-## TimGM6mb soundfont — piano samples of earlier releases (0.8 to 0.25)
-
-Releases 0.8 to 0.25 embedded grand-piano samples derived from
-**TimGM6mb.sf2** by Tim Brechbill (Debian package timgm6mb-soundfont 1.3),
-licensed under the GNU GPL version 2; `LICENSE-GPL-2.0.txt` is that license.
-The current piano contains none of that sample data.

@@ -120,6 +120,13 @@ pub fn seed_folder(dir: &Path) {
                     .take(4)
                     .any(|l| l.contains("slooper-synth-version:"))
                     && src.contains("slooper-synth-version:");
+                // The notices are ours and carry no stamp: keep them matching
+                // the scripts beside them, or an updated install credits
+                // material that is gone and lacks a required notice (v1880).
+                if *name == "THIRD-PARTY-NOTICES.md" {
+                    let _ = std::fs::write(&p, src);
+                    continue;
+                }
                 if stamped && cur != *src {
                     let bak = dir.join(format!("{name}.bak"));
                     let _ = std::fs::write(&bak, cur);
@@ -1557,6 +1564,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v1880: existing installs kept the first notices file they were given,
+    /// because it has no version stamp.
+    #[test]
+    fn v1880_seed_refreshes_stale_third_party_notices() {
+        let dir = std::env::temp_dir().join("sp-synth-seed-notices");
+        let _ = std::fs::remove_dir_all(&dir);
+        seed_folder(&dir);
+        let notices = dir.join("THIRD-PARTY-NOTICES.md");
+        let current = std::fs::read_to_string(&notices).unwrap();
+        std::fs::write(&notices, "# Third-party notices\n\nold credits\n").unwrap();
+        // a user's own unstamped script is still left alone
+        std::fs::write(dir.join("pad.rs"), "// mine\n").unwrap();
+        seed_folder(&dir);
+        assert_eq!(std::fs::read_to_string(&notices).unwrap(), current);
+        assert_eq!(std::fs::read_to_string(dir.join("pad.rs")).unwrap(), "// mine\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn v12_seed_stale_stamp_updates_despite_version_skew() {
         // v0.12 "sampler still requires a restart for every new sample":
@@ -2616,7 +2641,7 @@ mod tests {
         let piano = file("piano.rs");
         assert!(piano.len() < 32_000, "piano.rs carries data: {} bytes", piano.len());
         assert!(piano.lines().all(|l| l.len() < 200), "an embedded blob line");
-        assert!(!piano.contains("TimGM6mb") && !piano.contains("GPL"));
+        assert!(!piano.contains(concat!("Tim", "GM")) && !piano.contains("GPL"));
         assert!(piano.contains("Copyright (c) 2024 fan455"));
         let author = piano.lines().find(|l| l.trim_start().starts_with("author:")).unwrap();
         assert!(author.contains("fan455_piano_synthesis (MIT)"), "{author}");
