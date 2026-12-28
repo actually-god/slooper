@@ -137,7 +137,7 @@ of note (probe code, not optimised):
 
 Tape at +24 st needs up to four times as much plugin audio.
 
-**Quality at +/-24 st.** Grain kept Delay Lama's vowel within 5.7 dB there. Tape
+**Quality at +/-24 st.** Grain kept Delay Lama's vowel within 4.9 dB there. Tape
 keeps the pitch exact, but the sound's own motion runs four times faster at
 +24 st and four times slower at -24 st, so a plucked note bent far up dies away
 sooner. The sampler behaves the same way.
