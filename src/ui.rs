@@ -97566,7 +97566,7 @@ mod tests {
         app.backend.engine.set_transport(false);
     }
 
-    /// AC2 (slow tier, 6 s real time): the acceptance cadence run —
+    /// AC2 (slow tier, 4 s real time): the acceptance cadence run —
     /// production pump + paint path, a synthetic ring at the REAL 1024-
     /// frame RT quantum (21.33 ms @ 48 kHz), frames at the ACTIVE tier,
     /// spectrum visible, pink noise live. Asserts the steady cadence the
@@ -97577,19 +97577,20 @@ mod tests {
     /// (the retired 4800 cap overflowed the ring on a hot UI, where the
     /// RT thread drops the NEWEST samples — the freeze).
     ///
-    /// 6 s = the 3 s warm-up plus 3 s measured. The slowest periodic work
-    /// in a frame is the rack poll: 2 s of UI time, 128 frames on the test
-    /// clock, 2.56 s at this pace, so it always lands in the measured part.
-    /// `V324_SECS=60` runs the original full-length soak.
+    /// 4 s = the 3 s warm-up plus 1 s measured. The slowest periodic work
+    /// that runs here is the 250 ms loudness update (the rack is hidden, so
+    /// its 2 s poll never runs), and it lands about four times in that second.
+    /// A stall rarer than once a second needs the original full-length soak,
+    /// `V324_SECS=60`.
     #[test]
-    #[ignore = "slow-tier: 6 s real-time cadence run (V324_SECS=60 for the full soak)"]
+    #[ignore = "slow-tier: 4 s real-time cadence run (V324_SECS=60 for the full soak)"]
     fn v324_spectrum_cadence_steady() {
         use eframe::App as _;
         use std::sync::atomic::{AtomicUsize, Ordering as A};
         let secs: f64 = std::env::var("V324_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(6.0);
+            .unwrap_or(4.0);
         let mut app = headless_app("v324cadence");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
@@ -97731,11 +97732,11 @@ mod tests {
         );
         assert_eq!(drop_count, 0, "the ring must never overflow (RT drops = freeze)");
         // A drain slightly slower than the audio needs up to 60 s to fill
-        // the 65536-frame ring. At that rate 6 s leaves at least 6553 frames
+        // the 65536-frame ring. At that rate 4 s leaves at least 4369 frames
         // behind, so a standing backlog fails here instead. The minimum of
         // the last frames ignores a block that lands right after a drain.
         let standing = backlog.iter().rev().take(10).min().copied().unwrap_or(usize::MAX);
-        assert!(standing <= 4096, "the pump falls behind the audio: {standing} frames never drained");
+        assert!(standing <= 2048, "the pump falls behind the audio: {standing} frames never drained");
         // Cadence freeze guard. The PHYSICAL floor at a 1024-frame RT
         // quantum (21.33 ms @ 48 kHz) sampled by the 20 ms frame grid is
         // quantum + one frame period ≈ 41.3 ms (the grid/quantum beat);
