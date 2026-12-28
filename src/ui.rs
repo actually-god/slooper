@@ -51434,7 +51434,7 @@ mod tests {
         app.sample_rate = 48_000; // null audio never sends Evt::Ready
                                   // Same wiring Evt::Ready performs in the real app: shared default
                                   // piano instance + per-track bindings into the engine, so engine
-                                  // paths like bounce_track_preview have their fallback voice.
+                                  // paths have their fallback voice.
         app.rebuild_all_synths();
         // rebuild_all_synths sends SetDefaultSynth through the manager
         // queue (async). Tests call engine paths SYNCHRONOUSLY, so apply
