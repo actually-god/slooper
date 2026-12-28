@@ -398,6 +398,10 @@ mod tests {
             JackBeat::Alive
         );
         assert_eq!(jack_beat(&mut l, 40, 250 + JACK_STALE_MS), JackBeat::Lost);
+        assert_eq!(jack_beat(&mut l, 40, 9_999_998), JackBeat::Lost);
+        // A counter that moved is alive, however long the silence was.
+        assert!(jack_alive(40, 42, 0, 999_999));
+        assert_eq!(jack_beat(&mut l, 42, 9_999_998), JackBeat::Alive);
     }
 
     #[test]

@@ -18578,8 +18578,10 @@ mod w12g_tests {
         p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 1200.0)]));
         p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 300.0), (1.0, 300.0)]));
         let ev = pattern_curve_events(&p, 48_000);
+        // Exactly one event from `s` on for the channel, and it is center.
         let zero_at = |s: u64, ch: u8| {
-            ev.iter().any(|e| e.0 == s && e.2 == ch && curve_st(e.3, e.4).abs() < 5e-4)
+            let tail: Vec<_> = ev.iter().filter(|e| e.0 >= s && e.2 == ch).collect();
+            tail.len() == 1 && tail[0].0 == s && curve_st(tail[0].3, tail[0].4).abs() < 5e-4
         };
         assert!(zero_at(24_000, 0), "ch0 re-centers despite the ch1 overlap");
         assert!(zero_at(36_000, 1), "ch1 re-centers at its own end");
