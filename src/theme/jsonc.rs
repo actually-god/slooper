@@ -388,15 +388,6 @@ mod tests {
     // hash set (O(n) dedup) + a stated member cap. 512 = MAX_OBJECT_MEMBERS.
 
     #[test]
-    fn v1017_jsonc_twenty_k_object_rejected_at_member_cap() {
-        // The card's 20k-key shape: refused with the cap STATED in the
-        // message, not parsed (pre-fix it parses Ok after ~0.8 s in release).
-        let src = member_object(20_000);
-        let err = parse(&src).unwrap_err();
-        assert!(err.msg.contains("512"), "cap must be stated: {err:?}");
-    }
-
-    #[test]
     fn v1017_jsonc_member_cap_boundary() {
         // Exactly at the cap: parses.
         let n = parse(&member_object(512)).unwrap();

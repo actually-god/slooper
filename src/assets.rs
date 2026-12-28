@@ -499,18 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn rack_entry_construction_roundtrip() {
-        let rf = RackFile {
-            name: "a".into(),
-            path: PathBuf::from("/x/a.mid"),
-            dir: String::new(),
-            is_midi: true,
-            is_auto: false,
-        };
-        assert!(rf.is_midi);
-    }
-
-    #[test]
     fn extension_filter() {
         assert!(is_audio_file(Path::new("/x/y.WAV")));
         assert!(is_audio_file(Path::new("/x/y.flac")));

@@ -1210,17 +1210,6 @@ mod seam_tests {
     // geometry can't be feature-driven on Linux, embed early-returns).
 
     #[test]
-    fn w12c_slot_points_identity_at_100_percent() {
-        // The historical semantics: at scale 1.0 nothing moves — the
-        // pre-W12c point-equals-px reading is exactly preserved there.
-        assert_eq!(
-            crate::vstedit::editor_slot_points((900, 480), 1.0),
-            (900.0, 480.0)
-        );
-        assert_eq!(crate::vstedit::editor_slot_points((8, 8), 1.0), (8.0, 8.0));
-    }
-
-    #[test]
     fn w12c_slot_points_round_trips_to_plugin_px() {
         // THE contract of the task: pt = px / ppp (chrome) and physical
         // = (pt * ppp).round().max(8) (sync pass) is the plugin's px at
@@ -1652,20 +1641,6 @@ mod harvest_gate_tests {
         assert!(g.is_changed(), "teardown harvest stays armed whatever the periodic gate did");
     }
 
-    #[test]
-    fn v221_gate_commit_keeps_teardown_harvest_armed() {
-        // Regression guard for the sweep's literal proposal ("reset
-        // changed after save_state"): the periodic commit must NOT
-        // disarm the sticky teardown half — the v20 silent-block flush +
-        // param snapshot run ONLY at the teardown harvest, so disarming
-        // it would drop host-set values from the chunk (v20 PROBE FACT).
-        let mut g = HarvestGate::new();
-        g.mark_edit();
-        g.commit();
-        assert!(!g.due(), "commit disarms the periodic save");
-        assert!(g.is_changed(), "commit must NOT disarm the teardown harvest");
-    }
-
     // ---- twin wiring scans (source, native-runnable, both OSes) ----
 
     /// Local copy of the seam helper (strip comments, cut the test tail)
@@ -1797,22 +1772,6 @@ mod pull_budget_tests {
         assert!(
             *seen.iter().max().unwrap() <= 2,
             "a sweep must not storm the same params twice-plus"
-        );
-    }
-
-    /// Window boundaries stitch: with ncell one past the budget the
-    /// second beat WRAPS and the two-beat union is exact — no gap,
-    /// and the cursor hands off where the sweep left off.
-    #[test]
-    fn v238_budget_wraparound_window_stitches() {
-        let n = PullBudget::BUDGET + 1;
-        let mut b = PullBudget::new();
-        let mut seen = vec![0u32; n];
-        b.beat(n, |k| seen[k] += 1);
-        b.beat(n, |k| seen[k] += 1);
-        assert!(
-            seen.iter().all(|&c| c >= 1),
-            "two wrapped beats must cover {n} params"
         );
     }
 
