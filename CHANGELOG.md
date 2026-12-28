@@ -56,6 +56,11 @@ Some existing projects will sound or behave differently:
 - **Piano roll.** Paint and sweep-delete notes with Shift, draw a velocity
   curve across many notes, start playback from a movable bar, and draw pitch
   curves that are reduced to a few editable points.
+- **Piano-roll toolbar.** One row of buttons for note editing: Paint, Select,
+  Erase and Pitch curve modes, cut, copy, paste, duplicate, delete, undo,
+  redo, select all, deselect, quantize and Velocity curve. Right-click it to
+  add invert selection, nudge, transpose, octave, split, join, legato and zoom
+  to fit. [Every button and its key](docs/USAGE.md#piano-roll-toolbar)
 - **Pitch-curve points.** Double-click a note to add a point, right-click a
   point to remove it, and turn the wheel over a point to shape the bend into
   it, from straight to an almost instant jump.
@@ -107,10 +112,9 @@ Some existing projects will sound or behave differently:
   selects every mixer track, `Escape` clears a selection or closes the top
   menu, `Delete` removes what the pointer is on in more places, `Ctrl+X` cuts
   piano-roll notes, and more commands can be given shortcuts.
-- **More controls.** A piano-roll icon toolbar and a resizable velocity lane,
-  peak hold on the master spectrum, plugin folders in the synth picker, an
-  optional **Audition Asset** toolbar button, and a selection box that spans
-  tracks.
+- **More controls.** A resizable piano-roll velocity lane, peak hold on the
+  master spectrum, plugin folders in the synth picker, an optional **Audition
+  Asset** toolbar button, and a selection box that spans tracks.
 - **Project assets** have their own section in the rack and stay in the
   project until you remove them.
 - **More feedback.** The effects chain shows its total plugin latency, and
