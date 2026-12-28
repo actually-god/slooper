@@ -186,3 +186,6 @@
 
 // v1740: the track head menu has no record-group entries.
 #[path = "v1740_no_rec_group_menu_tests.rs"] mod v1740_no_rec_group_menu_pins;
+
+// v1680: two hovers that described retired playback behaviour.
+#[path = "v1680_stale_tooltip_tests.rs"] mod v1680_stale_tooltip_pins;

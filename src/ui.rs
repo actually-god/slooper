@@ -3385,7 +3385,7 @@ pub struct App {
     theme_tags: Vec<String>,
     theme_names: Vec<Option<String>>,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
-    /// below) vs. park at the project end.
+    /// below) vs. roll on past the project end until STOP (v474).
     loop_tl: bool,
     /// Loop region mode: 0 = area (dragged handles), 1 = current longest
     /// (0 → last clip end), 2 = whole song (0 → project end).
@@ -43598,8 +43598,8 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         if ui
             .checkbox(&mut lt, "loop")
             .on_hover_text(
-                "Wrap the playhead at the end of the loop region instead of \
-                 parking at the project end",
+                "Wrap the playhead at the end of the loop region. When off, \
+                 playback rolls on past the project end until STOP",
             )
             .changed()
         {
@@ -48298,7 +48298,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         ) {
             ui.label(crate::kit::dialog_note(t)).on_hover_text(
                 "Total reported latency of this chain's non-bypassed plugins \
-                 (VST2 initialDelay / VST3 / CLAP). Offline renders compensate it.",
+                 (VST2 initialDelay / VST3 / CLAP). Exports compensate it, and so does \
+                 audio clip playback unless the track is routed to or from another \
+                 track or keys a sidechain. Live input and MIDI playback are not \
+                 compensated.",
             );
         }
     });
@@ -127686,9 +127689,12 @@ mod tests {
         let usage = include_str!("../docs/USAGE.md");
         assert!(usage.contains("Velocity curve draw"), "USAGE roll section names the mode");
         let log = include_str!("../CHANGELOG.md");
-        let unrel = &log[log.find("## [Unreleased]").unwrap()..];
-        let unrel = &unrel[..unrel[3..].find("\n## [").map(|i| i + 3).unwrap_or(unrel.len())];
-        assert!(unrel.contains("velocity") && unrel.contains("curve"), "CHANGELOG Unreleased entry");
+        // The section that shipped the mode: headed [Unreleased] until the v0.25.0 cut.
+        let sec = log
+            .split("\n## [")
+            .find(|s| s.lines().next().is_some_and(|h| h.contains("0.25.0")))
+            .expect("CHANGELOG has a v0.25.0 section");
+        assert!(sec.contains("velocity") && sec.contains("curve"), "CHANGELOG v0.25.0 entry");
         let src = include_str!("ui.rs");
         let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
         assert!(prod.contains(concat!("Z+drag in the velocity lane ", "= curve")), "roll hint string");
