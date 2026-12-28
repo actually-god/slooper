@@ -43,8 +43,8 @@ pub const BUNDLED: &[(&str, &str)] = &[
     ("granular.rs", include_str!("../synths/granular.rs")),
     ("additive.rs", include_str!("../synths/additive.rs")),
     ("sampler.rs", include_str!("../synths/sampler.rs")),
-    // Attribution for the piano samples (TimGM6mb, GPL-2); the registry
-    // only compiles *.rs, so this rides along as documentation.
+    // Copyright and MIT permission text of the piano's string model; the
+    // registry only compiles *.rs, so this rides along as documentation.
     (
         "THIRD-PARTY-NOTICES.md",
         include_str!("../synths/THIRD-PARTY-NOTICES.md"),
@@ -58,7 +58,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
 /// `v12_seed_stale_stamp_updates_despite_version_skew`), so it lives only
 /// for the tests that assert the shipped scripts stay stamped.
 #[cfg(test)]
-const BUNDLED_VERSION: &str = "11";
+const BUNDLED_VERSION: &str = "12";
 
 /// Default synths folder (overridable with `SLOOPER_SYNTHS_DIR` for tests).
 pub fn default_dir() -> PathBuf {
@@ -1541,7 +1541,7 @@ mod tests {
         seed_folder(&dir);
         let upd = std::fs::read_to_string(&piano).unwrap();
         assert!(
-            upd.contains("TimGM6mb"),
+            upd.contains("fan455_piano_synthesis"),
             "stale stamped piano.rs was not updated in place"
         );
         assert_eq!(
@@ -1867,12 +1867,11 @@ mod tests {
     }
 
     #[test]
-    fn v08_piano_is_a_recorded_grand() {
-        // AC2.2 (v0.8): the bundled piano is now real recorded grand-
-        // piano multisamples (TimGM6mb 'Piano 1'). Pin the properties
-        // that make it a piano and not a toy: correct pitch, harmonic
-        // spectrum that falls with frequency, sustain with a live decay,
-        // real velocity dynamics, a damper that stops sound, and no NaN.
+    fn v08_piano_behaves_like_a_piano() {
+        // The properties that make the bundled piano a piano and not a toy:
+        // correct pitch, harmonic spectrum that falls with frequency,
+        // sustain with a live decay, real velocity dynamics, a damper that
+        // stops sound, and no NaN.
         if !crate::fx::rustc_available() {
             return; // no compiler on this machine: nothing to exercise (W3 rule)
         }
@@ -1923,10 +1922,8 @@ mod tests {
         let low = line_power(&out, f0, sr, (0.08 * sr) as usize, (0.8 * sr) as usize);
         let high = line_power(&out, 7000.0, sr, (0.08 * sr) as usize, (0.8 * sr) as usize);
         assert!(low > 10.0 * high, "spectrum must fall with frequency");
-        // Velocity dynamics: 4x softer hit is dramatically quieter. The
-        // recorded source enforces a power curve too ((vel/127)^1.55), but
-        // sampled instruments breathe ~half as loud per velocity step as
-        // a raw oscillator did — 6x is what a real grand gives here.
+        // Velocity dynamics: a 3x softer hit is dramatically quieter
+        // ((vel/127)^1.55 = 6x here).
         let loud = render(60, 127, 0.5);
         let soft = render(60, 40, 0.5);
         let (ml, ms) = (
@@ -1946,8 +1943,8 @@ mod tests {
             unsafe { inst.process_into(&mut blk, &p) };
         }
         inst.note_off(0, 60);
-        // The damper is a ~120 ms mute ramp, so measure the TAIL after it,
-        // not the release transient itself.
+        // The damper takes ~0.2 s to mute the string, so measure the TAIL
+        // after it, not the release transient itself.
         let mut blk = vec![0.0f32; 512];
         for _ in 0..18 {
             unsafe { inst.process_into(&mut blk, &p) };
@@ -1967,15 +1964,9 @@ mod tests {
 
     // ---- v332 (card t_a4500f4a): the default piano must sound EVERY key
     // at its PLAYED pitch. User report: "Above D6, the default piano synth
-    // suddenly jumps multiple octaves up incorrectly." The shipped blob's
-    // top-zone sample (notes 87..127) carried a bogus natural pitch
-    // (-2104 cents vs the true +3468) because tools/build_piano.py's
-    // candidate scan capped at 2400 Hz — below that sample's 3262 Hz
-    // fundamental — so its harmonic comb locked onto a -36 dB noise
-    // component near 138 Hz. The player's rate law then transposed every
-    // affected note ~4.6 octaves sharp. These pins render through the
-    // REAL player and demand output pitch == played pitch across the
-    // boundary, plus a blob-integrity gate on the shipped artifact.
+    // suddenly jumps multiple octaves up incorrectly." These pins render
+    // through the REAL player and demand output pitch == played pitch across
+    // that boundary; v1840 below sweeps all 128 keys.
 
     /// Rectangular-window Goertzel |X(f)|² over `x[a..b]` via the
     /// two-pole recurrence (O(1) state per sample — the pins scan hundreds
@@ -1998,8 +1989,8 @@ mod tests {
     /// Incoherent band power: SUM of |X(f')|² over the ±0.6 % stretch band
     /// around `f` (stiff-string partial tolerance, same band as the v08
     /// pin's `line_power`). Powers, NOT a max: rectangular-window Goertzel
-    /// phases cancel destructively between the close partials of a
-    /// resampled piano, which made a max-based estimator read phantom
+    /// phases cancel destructively between close partials, which made a
+    /// max-based estimator read phantom
     /// peaks ~10 cents off the real line (found while tuning this pin —
     /// the player was never at fault).
     fn v332_band_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
@@ -2071,10 +2062,8 @@ mod tests {
             p[k] = pd.default;
         }
         let sr = 48_000.0f64;
-        // 57/61: at/below-D6 controls (their samples were always honest);
-        // 86 = the boundary note itself (D6, last key of the pre-fix-
-        // correct zone); 87 = the first broken key; 91/103 mid-top; 108
-        // the recorded top; 127 the top-zone "extends past its hi" case.
+        // 57/61: controls below D6; 86 = the boundary note itself; 87 = the
+        // first key of the original report; 108 = C8; 127 = the last key.
         for note in [57u8, 61, 86, 87, 91, 103, 108, 127] {
             inst.all_off();
             inst.note_on(0, note, 110);
@@ -2441,12 +2430,12 @@ mod tests {
         out
     }
 
-    /// The piano's sample ZONE follows the tuned key: at 19-EDO root 62,
-    /// key 62+19m (sounding pitch 62+12m) must render bit-identical to the
-    /// 12-EDO engine's note 62+12m. Pre-fix the physical-key zone pick
-    /// fails this for m != 0 (negative control: m=-1,1,2).
+    /// The piano's REGISTER (decay time, string stretch) follows the tuned
+    /// key, not only its pitch: at 19-EDO root 62, key 62+19m (sounding
+    /// pitch 62+12m) must render like the 12-EDO engine's note 62+12m, up
+    /// to rounding in the tuning arithmetic.
     #[test]
-    fn v404_piano_zone_follows_tuned_key_19edo() {
+    fn v404_piano_register_follows_tuned_key_19edo() {
         if !crate::fx::rustc_available() {
             return;
         }
@@ -2468,15 +2457,10 @@ mod tests {
             crate::tune::set(back.0, back.1);
             let peak = want.iter().fold(0f32, |a, b| a.max(b.abs()));
             assert!(peak > 0.01, "m={m}: 12-EDO control must sound (peak {peak})");
-            let diff = want
-                .iter()
-                .zip(&got)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(
-                diff,
-                0,
-                "m={m}: 19-EDO key {} != 12-EDO note {} ({diff} samples differ)",
+            let diff = want.iter().zip(&got).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                diff < 1e-4 * peak,
+                "m={m}: 19-EDO key {} != 12-EDO note {} (off by {diff}, peak {peak})",
                 62 + 19 * m,
                 62 + 12 * m
             );
@@ -2484,186 +2468,176 @@ mod tests {
         crate::tune::set(back.0, back.1);
     }
 
-    /// Minimal base64 decoder (test-side twin of the script's own; the
-    /// crate carries no base64 dep).
-    fn v332_b64_decode(s: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
-        let mut buf: u32 = 0;
-        let mut bits = 0u32;
-        for c in s.bytes() {
-            let v = match c {
-                b'A'..=b'Z' => c - b'A',
-                b'a'..=b'z' => c - b'a' + 26,
-                b'0'..=b'9' => c - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                _ => continue,
-            };
-            buf = (buf << 6) | v as u32;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buf >> bits) as u8);
-            }
+    // ---- v1840 (card t_2e289c8d): the piano is the MIT string model again.
+
+    const V1840_SR: f64 = 48_000.0;
+
+    /// A piano at the default 12-EDO / 440 Hz tuning, and its default params.
+    fn v1840_piano(tag: &str) -> (Arc<Instance>, [f32; MAX_PARAMS]) {
+        crate::tune::set(12, 60);
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let reg = test_registry(tag);
+        let inst = reg
+            .create_instance("piano", V1840_SR, &[])
+            .unwrap_or_else(|| panic!("piano — errors: {:?}", reg.errors()));
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in reg.desc("piano").unwrap().params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        (inst, p)
+    }
+
+    fn v1840_run(inst: &Instance, p: &[f32; MAX_PARAMS], secs: f64) -> Vec<f32> {
+        let mut out = vec![0.0f32; (secs * V1840_SR) as usize];
+        for blk in out.chunks_mut(256) {
+            unsafe { inst.process_into(blk, p) };
         }
         out
     }
 
-    #[test]
-    fn v332_piano_blob_top_zone_pitch_is_root_honest() {
-        // Mirror of tools/build_piano.py's v332 sanity gate on the SHIPPED
-        // artifact (BUNDLED embeds synths/piano.rs): every sample's stored
-        // natural pitch must sit within two octaves of the root key(s) the
-        // soundfont assigns to its zones. Pre-fix this is RED for the
-        // top-zone sample: stored -2104 cents vs root 104 (+3500 nominal)
-        // — and the player sounded every note >= 87 ~4.6 octaves sharp.
-        // Also pins the zone-table contract the player relies on:
-        // contiguous coverage from key 0 to the recorded top.
-        let src = BUNDLED
-            .iter()
-            .find(|(n, _)| *n == "piano.rs")
-            .expect("piano bundled")
-            .1;
-        let b64 = src
-            .split_once("BLOB_B64: &str = \"")
-            .and_then(|(_, r)| r.split_once('"'))
-            .expect("BLOB_B64 literal")
-            .0;
-        let blob = v332_b64_decode(b64);
-        assert_eq!(&blob[0..4], b"SLPZ", "SLPZ magic");
-        let rd32 = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
-        let rd16 = |i: usize| u16::from_le_bytes(blob[i..i + 2].try_into().unwrap());
-        let (ver, nz, ns) = (rd32(4), rd32(8) as usize, rd32(12) as usize);
-        assert_eq!(ver, 2, "SLPZ version");
-        assert!(blob.len() >= 16 + nz * 24 + ns * 16, "blob size");
-        // zones at 16, 24 B each: lo=b[0] hi=b[1] sample=u16@2 root=b[4];
-        // sample table after: off=u32 len=u32 cents=i32@8 (+ sr side table).
-        let zbase = 16usize;
-        let sbase = zbase + nz * 24;
-        let mut prev_hi: Option<u8> = None;
-        let mut top_hi = 0u8;
-        for i in 0..nz {
-            let p = zbase + i * 24;
-            let lo = blob[p];
-            let hi = blob[p + 1];
-            let samp = rd16(p + 2) as usize;
-            let root = blob[p + 4];
-            assert!(samp < ns, "zone {i} sample {samp} < ns {ns}");
-            match prev_hi {
-                Some(ph) => assert_eq!(lo, ph.wrapping_add(1), "zone {i} contiguous (lo {lo} after hi {ph})"),
-                None => assert_eq!(lo, 0, "first zone starts at 0"),
-            }
-            prev_hi = Some(hi);
-            top_hi = hi;
-            let cents = i32::from_le_bytes(
-                blob[sbase + samp * 12 + 8..sbase + samp * 12 + 12]
-                    .try_into()
-                    .unwrap(),
-            );
-            let nominal = (root as i32 - 69) * 100;
-            assert!(
-                (cents - nominal).abs() <= 2400,
-                "zone {i} (notes {lo}..{hi}, root {root}): sample {samp} cents {cents} is \
-                 more than two octaves from nominal {nominal} — the v332 measurement bug"
-            );
+    fn v1840_peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    /// Hann-windowed amplitude and phase of the line at `f`.
+    fn v1840_line(x: &[f32], f: f64) -> (f64, f64) {
+        let w = std::f64::consts::TAU / V1840_SR * f;
+        let h = std::f64::consts::TAU / x.len() as f64;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, s) in x.iter().enumerate() {
+            let a = *s as f64 * (1.0 - (h * i as f64).cos());
+            let (sn, cs) = (w * i as f64).sin_cos();
+            re += a * cs;
+            im -= a * sn;
         }
-        assert!(top_hi >= 108, "recorded coverage reaches the top (hi {top_hi})");
-        // The regression story in one needle: the sample covering note 87
-        // (the first key above D6) must carry a natural pitch in the top
-        // register — the v332 bug stored -2104 cents (B2) for it.
-        let z87 = (0..nz)
-            .find(|&i| {
-                let p = zbase + i * 24;
-                blob[p] <= 87 && 87 <= blob[p + 1]
-            })
-            .expect("a zone covers note 87");
-        let samp87 = rd16(zbase + z87 * 24 + 2) as usize;
-        let cents87 = i32::from_le_bytes(
-            blob[sbase + samp87 * 12 + 8..sbase + samp87 * 12 + 12]
-                .try_into()
-                .unwrap(),
-        );
-        assert!(
-            cents87 > 0,
-            "the above-D6 sample's natural pitch must sit above A4 (got {cents87} cents)"
-        );
+        (2.0 * re.hypot(im) / x.len() as f64, im.atan2(re))
     }
 
-    // ============ v343 piano build-pipeline hygiene (card t_83917989) ============
-    // synths/piano.rs.template drifted four stamps behind synths/piano.rs
-    // (stamp 5 vs 9, pre-v332) while tools/build_piano.py still rewrote the
-    // shipped piano wholesale from it — any piano.rs edit not mirrored into
-    // the template was one regeneration away from a silent revert (the
-    // v105/v106/v164 + stamp-6..9 fixes were missing from it). v343 retired
-    // the template; these pins keep that state: no shadow source, one gated
-    // in-place splice, and a live anchor in exactly the shape the splice
-    // requires (single-line `const BLOB_B64: &str = "<base64>";`).
-
-    const BUILD_PIANO_PY: &str = include_str!("../tools/build_piano.py");
-
-    #[test]
-    fn v343_piano_build_template_retired_no_shadow_copy() {
-        // The template file must stay OUT of the tree, and the build tool
-        // must stay free of the template-splice marker. Sabotage classes:
-        // re-adding the file, or re-wiring a %%BLOB%%-style substitution.
-        let tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("synths")
-            .join("piano.rs.template");
-        assert!(
-            !tpl.exists(),
-            "synths/piano.rs.template is retired (v343, card t_83917989): \
-             a mirror template of piano.rs silently reverted the v164 + \
-             stamp-6..9 fixes when build_piano.py regenerated from it. \
-             Regenerate by splicing into the live file (tools/build_piano.py)."
-        );
-        assert!(
-            !BUILD_PIANO_PY.contains("%%BLOB%%"),
-            "build_piano.py must not consume a template blob marker"
-        );
+    /// The fundamental sits at `want` Hz: a strong line there, nothing an
+    /// octave below, and its phase advances at that rate within 3 cents.
+    fn v1840_assert_pitch(x: &[f32], want: f64, what: &str) {
+        let n = V1840_SR as usize;
+        let hop = 480usize; // 10 ms
+        let (amp, ph0) = v1840_line(&x[..n], want);
+        let (_, ph1) = v1840_line(&x[hop..hop + n], want);
+        let (below, _) = v1840_line(&x[..n], want * 0.5);
+        let peak = v1840_peak(&x[..n]) as f64;
+        assert!(amp > 0.1 * peak && peak > 0.02, "{what}: no fundamental ({amp} of {peak})");
+        assert!(below < 0.2 * amp, "{what}: sounds an octave low ({below} vs {amp})");
+        let tau = std::f64::consts::TAU;
+        let turn = tau * want * hop as f64 / V1840_SR;
+        let err = (ph1 - ph0 - turn + tau / 2.0).rem_euclid(tau) - tau / 2.0;
+        let got = want + err * V1840_SR / (tau * hop as f64);
+        let cents = 1200.0 * (got / want).log2();
+        assert!(cents.abs() < 3.0, "{what}: {got:.2} Hz, want {want:.2} ({cents:.1} cents)");
     }
 
     #[test]
-    fn v343_piano_build_tool_splices_in_place_with_gate() {
-        // The only write path: find the single BLOB_B64 anchor in the LIVE
-        // piano.rs and refuse to write unless exactly one is found.
-        assert!(
-            BUILD_PIANO_PY.contains(r#"const BLOB_B64: &str = ""#),
-            "build_piano.py lost its BLOB_B64 splice anchor"
-        );
-        assert!(
-            BUILD_PIANO_PY.contains("splice refused"),
-            "build_piano.py lost its unique-anchor refusal gate"
-        );
-        assert!(
-            !BUILD_PIANO_PY.contains("TEMPLATE = "),
-            "build_piano.py must not read a template file (v343 retired it)"
-        );
+    fn v1840_piano_plays_all_128_keys_and_tunings_at_pitch() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        let _g = V1055RefGuard::new();
+        let (inst, p) = v1840_piano("v1840pitch");
+        let play = |note: u8| {
+            inst.all_off();
+            inst.note_on(0, note, 100);
+            v1840_run(&inst, &p, 1.02)
+        };
+        for note in 0..=127u8 {
+            let want = 440.0 * 2f64.powf((note as f64 - 69.0) / 12.0);
+            v1840_assert_pitch(&play(note), want, &format!("note {note}"));
+        }
+        // 19-EDO around D4, and A4 = 432 Hz.
+        crate::tune::set(19, 62);
+        for step in [-19i32, -7, 1, 11, 19] {
+            let want = 440.0 * 2f64.powf(-7.0 / 12.0 + step as f64 / 19.0);
+            v1840_assert_pitch(&play((62 + step) as u8), want, &format!("19-EDO step {step}"));
+        }
+        crate::tune::set(12, 60);
+        crate::tune::set_ref(432.0);
+        v1840_assert_pitch(&play(69), 432.0, "A4 = 432 Hz");
+        crate::tune::set(back.0, back.1);
     }
 
+    /// Bend, pressure and pedal act on their own channel, a bend holds its
+    /// exact interval, and the pedal carries a released note until it lifts.
     #[test]
-    fn v343_piano_blob_anchor_is_single_line_base64() {
-        // The shipped piano must keep the anchor the splice requires:
-        // exactly one `const BLOB_B64: &str = "<base64>";` on ONE line.
-        // A reformat (wrapped value, second const, rename) breaks the
-        // regeneration path silently — this pin goes red first.
-        let src = BUNDLED
-            .iter()
-            .find(|(n, _)| *n == "piano.rs")
-            .expect("piano bundled")
-            .1;
-        let hits: Vec<&str> = src.lines().filter(|l| l.starts_with("const BLOB_B64")).collect();
-        assert_eq!(hits.len(), 1, "exactly one BLOB_B64 const line, got {}", hits.len());
-        let rest = hits[0]
-            .strip_prefix("const BLOB_B64: &str = \"")
-            .and_then(|r| r.strip_suffix("\";"))
-            .expect("anchor shape: const BLOB_B64: &str = \"...\";");
-        assert!(!rest.is_empty(), "blob anchor is empty");
-        assert!(
-            rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='),
-            "blob anchor must be pure base64 for the in-place splice"
-        );
+    fn v1840_piano_bend_pressure_and_pedal_per_channel() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let back = crate::tune::get();
+        let _g = V1055RefGuard::new();
+        let (inst, p) = v1840_piano("v1840ctl");
+        for st in [-12.0f32, -0.5, 7.0, 24.0] {
+            inst.all_off();
+            inst.note_on(3, 57, 100);
+            v1840_run(&inst, &p, 0.1);
+            inst.bend(4, 5.0); // another channel: no effect
+            inst.bend(3, st);
+            let want = 220.0 * 2f64.powf(st as f64 / 12.0);
+            v1840_assert_pitch(&v1840_run(&inst, &p, 1.02), want, &format!("bend {st}"));
+        }
+        inst.bend(3, 0.0);
+
+        let level = |ch: u8, val: u8| {
+            inst.all_off();
+            inst.note_on(3, 57, 100);
+            inst.poly_at(ch, 57, val);
+            v1840_peak(&v1840_run(&inst, &p, 0.2))
+        };
+        let plain = level(3, 0);
+        assert!((level(3, 127) / plain - 1.5).abs() < 0.01, "full pressure = x1.5");
+        assert_eq!(level(4, 127), plain, "pressure on another channel");
+
+        inst.all_off();
+        inst.cc(3, 64, 127);
+        inst.note_on(3, 57, 100);
+        v1840_run(&inst, &p, 0.1);
+        inst.note_off(3, 57);
+        let held = v1840_peak(&v1840_run(&inst, &p, 0.5)[12_000..]);
+        assert!(held > 0.05, "the pedal holds a released note, got {held}");
+        inst.cc(4, 64, 0); // another channel's pedal
+        let still = v1840_peak(&v1840_run(&inst, &p, 0.5)[12_000..]);
+        assert!(still > 0.05, "only its own pedal releases it, got {still}");
+        inst.cc(3, 64, 0);
+        v1840_run(&inst, &p, 0.6);
+        assert_eq!(v1840_peak(&v1840_run(&inst, &p, 0.1)), 0.0, "damped to true silence");
+        crate::tune::set(back.0, back.1);
+    }
+
+    /// The script holds no recording, nothing names the old one, and the MIT
+    /// notice of the model it adapts is complete and current.
+    #[test]
+    fn v1840_piano_is_the_mit_model_with_its_notice() {
+        let file = |name: &str| BUNDLED.iter().find(|(n, _)| *n == name).unwrap().1;
+        let piano = file("piano.rs");
+        assert!(piano.len() < 32_000, "piano.rs carries data: {} bytes", piano.len());
+        assert!(piano.lines().all(|l| l.len() < 200), "an embedded blob line");
+        assert!(!piano.contains("TimGM6mb") && !piano.contains("GPL"));
+        assert!(piano.contains("Copyright (c) 2024 fan455"));
+        let author = piano.lines().find(|l| l.trim_start().starts_with("author:")).unwrap();
+        assert!(author.contains("fan455_piano_synthesis (MIT)"), "{author}");
+        let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("build_piano.py");
+        assert!(!tool.exists(), "the sample-blob builder is retired");
+
+        let notices = file("THIRD-PARTY-NOTICES.md");
+        let at = notices.find("## fan455_piano_synthesis").expect("fan455 section");
+        let sec = notices[at + 3..].split("\n## ").next().unwrap();
+        let flat = sec.split_whitespace().collect::<Vec<_>>().join(" ");
+        for need in [
+            "`slooper/synths/piano.rs` adapts",
+            "Copyright (c) 2024 fan455",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            "The above copyright notice and this permission notice shall be included in all copies",
+            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND",
+            "OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+        ] {
+            assert!(flat.contains(need), "fan455 notice lost: {need}");
+        }
+        assert!(!flat.contains("no longer shipped"), "the notice is current, not historical");
     }
 
     #[test]
