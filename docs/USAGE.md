@@ -1012,11 +1012,17 @@ the note body, no separate lane to discover:
   change pitch. Delay Lama, for example, changes its vowel.
 - **Legacy glide strip**: glides drawn in the old separate lane
   migrate onto their notes automatically on load. The strip itself
-  only appears for projects that still hold glides drawn in *gaps*
-  (no owning note) — those keep baking and playing exactly as before,
+  only appears for a recorded pitch wheel (below) and for projects that
+  still hold glides drawn in *gaps* (no owning note) or in chains — those keep baking and playing exactly as before,
   never silently rewritten. Select a legacy glide to see its numeric
   controls in the toolbar. Press **Delete** with the glide selected and
   no notes selected, or **Shift + right-click** the glide to remove it.
+- **Recorded pitch wheel**: a wheel ride from a MIDI take or an imported
+  file shows in the same strip, labelled *recorded pitch wheel*. It plays and
+  saves exactly as recorded, separate from the curves on the notes. Inside a
+  note that has its own curve, the curve plays instead. Drag a dot to turn the
+  whole ride into glides you can edit. **Shift + right-click** the line to
+  delete it. A ride on several MIDI channels (MPE) plays but is not shown.
 
 <!-- UI sweep: #481 (v447), #486 (v452), #496 (v463), #508 (v505). -->
 

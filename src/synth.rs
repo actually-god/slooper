@@ -3615,7 +3615,7 @@ mod tests {
         // v167 (pbc-1): the audible lane NEVER carries owned curves —
         // the real carrier is the sample-accurate kind-7 generator used
         // below (the v167_curve_* pins assert the carrier law itself).
-        assert!(pat.bends.is_empty(), "v167: lane excludes owned curves");
+        assert!(pat.lane_bends().next().is_none(), "v167: lane excludes owned curves");
         assert_eq!(pat.curve_regions().is_empty(), !curved, "curve owns its note window");
         let inst = reg
             .create_instance(synth, 48_000.0, if synth == "sampler" { &[0.0, 48.0, 1.0] } else { &[] })
@@ -5110,7 +5110,7 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
             bend: if curved { Some(0) } else { None },
         });
         pat.bake_bends();
-        assert!(pat.bends.is_empty(), "owned curves never re-enter the audible lane");
+        assert!(pat.lane_bends().next().is_none(), "owned curves never re-enter the audible lane");
         let inst = reg
             .create_instance(
                 synth,
@@ -5393,7 +5393,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             bend: b_pts.map(|_| if a_pts.is_some() { 1 } else { 0 }),
         });
         pat.bake_bends();
-        assert!(pat.bends.is_empty(), "owned curves never re-enter the audible lane");
+        assert!(pat.lane_bends().next().is_none(), "owned curves never re-enter the audible lane");
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler");
