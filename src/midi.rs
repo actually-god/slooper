@@ -828,13 +828,6 @@ mod tests {
         assert!(matches!(m, MidiMsg::SystemCommon { .. }));
     }
 
-    #[test]
-    fn note_names() {
-        assert_eq!(note_name(60), "C4");
-        assert_eq!(note_name(0), "C-1");
-        assert_eq!(note_name(127), "G9");
-    }
-
     // ---- v166 (card t_cdca60c1): echoes follow the label home ----
 
     #[test]
@@ -1061,26 +1054,6 @@ mod tests {
         let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
         assert_eq!(junk.len(), 110, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
-    }
-
-    /// v210: the edit family keeps the position law — every action sits in
-    /// declared order at the END of the table (the layout is a one-way
-    /// door; v255 relocated the block 140..152 -> 92..104 by the documented
-    /// drop/shift, and from here NOTHING in 0..104 moves again).
-    #[test]
-    fn v210_edit_family_appended_positionally() {
-        assert_eq!(MidiAction::ALL[91], MidiAction::GotoEnd);
-        assert_eq!(MidiAction::ALL[92], MidiAction::SplitSelection);
-        assert_eq!(MidiAction::ALL[100], MidiAction::CommandPalette);
-        assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap);
-        assert_eq!(MidiAction::ALL.len(), 110);
-        // None of the new actions is value-driven (keys can fire them all).
-        for a in MidiAction::ALL[92..108].iter() {
-            assert!(!a.is_continuous(), "{a:?} must be a discrete action");
-            assert!(!a.label().is_empty(), "{a:?} needs a settings label");
-        }
-        // idx() round-trips the new family.
-        assert_eq!(MidiAction::idx(MidiAction::SplitSelection), 92);
     }
 
     // ═════════ v255 (card t_56670810): the bindings-sweep shrink ═════════

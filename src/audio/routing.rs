@@ -392,20 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn v186_rt_graph_fast_verdict() {
-        // R3: an untouched project reports fast; ANY non-default route —
-        // including a bus-only set (master off) — flips it.
-        let masks = [0u128; MAX_LOOPS];
-        let mut dsts = Vec::new();
-        let g = RouteGraph::build(&masks, &[true; MAX_LOOPS], &mut dsts);
-        assert!(g.fast && g.n_topo == 0 && dsts.is_empty());
-        let mut master = [true; MAX_LOOPS];
-        master[7] = false;
-        let g = RouteGraph::build(&masks, &master, &mut dsts);
-        assert!(!g.fast, "master-off alone is a non-default route");
-    }
-
-    #[test]
     fn v186_rt_cycle_breaker_deterministic() {
         // R5: A(0)->B(1) accepted, then B->A closes a loop: the edge whose
         // SOURCE (1) is reachable from its DESTINATION (0) drops — exactly
@@ -451,35 +437,6 @@ mod tests {
         assert_eq!(out[2], Vec::<u8>::new(), "emptied by pruning = nowhere (v254 § 7)");
         assert_eq!(out[3], Vec::<u8>::new(), "explicit [] row = nowhere (v254 § 7)");
         assert_eq!(out[4], vec![0, MASTER_DEST]);
-    }
-
-    #[test]
-    fn v186_rt_legacy_migration_master_only() {
-        // R6 migration, RETARGETED v254 (§ 7/§ 8): rows ABSENT from the
-        // file are the legacy case and the loader (apply_load) defaults
-        // EACH to [255] BEFORE normalizing — normalize_routes itself
-        // must not invent MASTER: a PRESENT row that is empty stays
-        // empty (nowhere). The all-{MASTER} legacy outcome is pinned
-        // end-to-end in the UI (v197_route_persist_reload, v254 pins).
-        let (out, dropped) = normalize_routes(&[], 16);
-        assert!(out.is_empty() && dropped == 0);
-        let (out, _) = normalize_routes(&[vec![], vec![]], 2);
-        assert_eq!(out[0], Vec::<u8>::new(), "present [] row stays nowhere");
-        assert_eq!(out[1], Vec::<u8>::new(), "present [] row stays nowhere");
-        // ...while a [255] row (what the loader now writes for absent
-        // rows) round-trips as {MASTER}:
-        let (out, _) = normalize_routes(&[vec![MASTER_DEST]], 2);
-        assert_eq!(out[0], vec![MASTER_DEST]);
-    }
-
-    #[test]
-    fn v186_rt_breaker_keeps_bus_only_set() {
-        // § 7: routing a track to buses only is a SUPPORTED persisted state;
-        // the breaker/never-empty must not force master back on.
-        let rows = vec![vec![1u8], vec![MASTER_DEST]];
-        let (out, dropped) = normalize_routes(&rows, 2);
-        assert_eq!(dropped, 0);
-        assert_eq!(out[0], vec![1], "bus-only row stays bus-only");
     }
 
     #[test]

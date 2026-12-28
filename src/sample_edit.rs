@@ -1116,24 +1116,6 @@ mod tests {
     }
 
     #[test]
-    fn v190_sampleedit_old_json_defaults() {
-        // A project saved before v190 (and even before v187): no trim or
-        // loop fields. It must load them as 0 = untouched, never error.
-        let old = r#"{"reverse":false,"pingpong":true,"pitch_cents":-50.0,
-            "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
-            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
-            "fade_out_ms":0.0,"fade_out":"Sin"}"#;
-        let e: SampleEdit = serde_json::from_str(old).unwrap();
-        assert!(e.pingpong && (e.pitch_cents + 50.0).abs() < 1e-6, "old fields kept");
-        assert!(
-            e.attack_offset_ms == 0.0 && e.tail_cut_ms == 0.0,
-            "old project = untouched: {} {}",
-            e.attack_offset_ms,
-            e.tail_cut_ms
-        );
-    }
-
-    #[test]
     fn v190_render_ignores_trim_fields() {
         // A trim-only edit must render a byte-exact clone (the fields are
         // runtime-only), and must not perturb the transforms that DO

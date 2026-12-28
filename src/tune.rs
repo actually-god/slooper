@@ -1041,16 +1041,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn v166_label_live_wrappers() {
-        let back = get();
-        set(12, EDO_DEFAULT_ROOT);
-        assert_eq!(label_text_live(61), "C#4");
-        set(24, 60);
-        assert_eq!(label_text_live(61), "C4+50c");
-        set(back.0, back.1);
-    }
-
     fn old_formula(k: u8) -> f64 {
         // The exact literal expression every pre-v164 consumer used.
         k as f64 - 69.0

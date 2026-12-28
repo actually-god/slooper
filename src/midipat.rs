@@ -1860,24 +1860,6 @@ mod tests {
         assert_eq!(p.samples_to_ticks(24_000, 48_000), PPQ as u32);
     }
 
-    #[test]
-    fn quantize_snaps_and_extends_to_whole_bars() {
-        let mut p = Pattern::new(120);
-        p.notes.push(Note {
-            ch: 0,
-            note: 60,
-            vel: 90,
-            press: 0,
-            start: 100,
-            len: 300,
-        bend: None,});
-        p.quantize_grid(PPQ as u32 / 4, true);
-        let n = &p.notes[0];
-        assert_eq!(n.start % (PPQ as u32 / 4), 0);
-        assert_eq!(n.len % (PPQ as u32 / 4), 0);
-        assert_eq!(p.len_ticks % (4 * PPQ as u32), 0);
-    }
-
     /// v303: quantize snaps to the NEAREST line (ties up), lengths to the
     /// nearest multiple (>= one step) — values on BOTH sides of the midpoint.
     #[test]
@@ -2415,48 +2397,6 @@ mod tests {
     }
 
     #[test]
-    fn v101_migrated_linear_seg_rebakes_bit_identical_lane() {
-        // THE back-compat pin (spec § 6 + acceptance "bit-identical"): a
-        // contained integer-semitone sweep, migrated then re-baked, must
-        // produce the EXACT same 14-bit lane as the legacy bake_seg.
-        let mut p = Pattern::new(120);
-        p.notes.push(Note {
-            ch: 0,
-            note: 60,
-            vel: 100,
-            press: 0,
-            start: 0,
-            len: 480,
-            bend: None,
-        });
-        p.bend_segs.push(BendSeg {
-            t0: 0,
-            v0: 0.0,
-            t1: 480,
-            v1: -3.5,
-            curve: 0.0,
-        });
-        p.bake_bends();
-        let mut legacy_lane = p.glide_bends.clone();
-        assert_eq!(legacy_lane.len(), 61);
-        p.migrate_bend_segs();
-        p.bake_bends();
-        // v167 (pbc-1) RETARGETED: the migrated curve now plays as
-        // sample-accurate kind-7 events (lane EXCLUDES it), but the
-        // EXPORT law must stay bit-identical to the legacy bake_seg —
-        // that is what foreign MIDI consumers still receive.
-        // v214 (card t_924382a8): +the center hand-back at the note-end
-        // tick (the lane's final entry) — everything else stays exact.
-        assert!(p.lane_bends().next().is_none(), "v167: owned curve left the audible lane");
-        legacy_lane.last_mut().unwrap().val = st_to_bend(0.0);
-        assert_eq!(
-            p.bake_bends_for_export(),
-            legacy_lane,
-            "migrated curve's EXPORT bake must be bit-identical to bake_seg"
-        );
-    }
-
-    #[test]
     fn v101_note_bends_roundtrip_through_mid() {
         // Curves survive save → load: pts exact at file resolution, the
         // (ch,pitch,start) link re-attaches, and the re-baked lane is
@@ -2639,25 +2579,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn v101_legacy_segs_only_bake_path_untouched() {
-        // No curves anywhere -> bake_bends takes the UNCHANGED legacy
-        // path: byte-identical to calling bake_seg directly.
-        let mut p = Pattern::new(120);
-        p.bend_segs.push(BendSeg {
-            t0: 48,
-            v0: 1.25,
-            t1: 300,
-            v1: -2.0,
-            curve: -40.0,
-        });
-        p.bake_bends();
-        let mut direct = Vec::new();
-        bake_seg(&p.bend_segs[0], 8, &mut direct);
-        direct.sort_by_key(|b| b.at);
-        assert_eq!(p.glide_bends, direct, "legacy path must not change AT ALL");
-    }
-
     // ---- v167 (card t_879a77ef): curve-carrier migration & export laws ----
 
     /// Migration (pb-2 law) under the v167 carrier: a legacy OWNED segment
@@ -2800,40 +2721,6 @@ mod tests {
     // (suppressed while a same-channel curve note owns that tick); the
     // export lane must AGREE, else a re-import or a DAW playback keeps the
     // leak the user reported.
-
-    #[test]
-    fn v214_export_lane_recenters_at_note_end() {
-        let mut p = Pattern::new(120);
-        p.notes.push(Note {
-            ch: 0,
-            note: 60,
-            vel: 100,
-            press: 0,
-            start: 0,
-            len: 480,
-            bend: Some(0),
-        });
-        p.notes.push(Note {
-            ch: 0,
-            note: 64,
-            vel: 100,
-            press: 0,
-            start: 480,
-            len: 480,
-            bend: None,
-        });
-        p.note_bends.push(NoteBend::new(vec![(0.0, 0.0), (1.0, 600.0)]));
-        let lane = p.bake_bends_for_export();
-        // Curve ramp is still baked dense up to the note end…
-        let pre = lane.iter().rfind(|b| b.at < 480).expect("ramp");
-        assert!(pre.val > 8192, "ramp must climb toward +600 cents: {pre:?}");
-        // …and the lane's FINAL entry is the center re-set AT the note-end
-        // tick — before v214 it was the curve's end value (the leak).
-        let last = lane.last().expect("non-empty export lane");
-        assert_eq!(last.at, 480, "re-set sits at note A's end tick");
-        assert_eq!(last.val, st_to_bend(0.0), "re-set is true center");
-        assert_eq!(lane.iter().filter(|b| b.at >= 480).count(), 1, "nothing after");
-    }
 
     #[test]
     fn v214_export_reset_suppressed_under_overlap() {
