@@ -23,6 +23,12 @@ fn v1114_toolbar_visibility_config_serde_contract() {
     assert_eq!(c.main_toolbar_visibility.get("split"), Some(&false));
     let tree = serde_json::to_value(&c).unwrap();
     assert_eq!(tree["main_toolbar_visibility"]["split"], false);
+    // Toolbar IDs live in their own key, never in another preference's storage.
+    for (k, v) in tree.as_object().unwrap() {
+        if k != "main_toolbar_visibility" {
+            assert!(!v.to_string().contains("\"split\""), "{k} must not carry toolbar IDs");
+        }
+    }
     // Default writes the (empty) home, so a fresh save carries the key.
     assert!(serde_json::to_value(Config::default()).unwrap()["main_toolbar_visibility"]
         .as_object()

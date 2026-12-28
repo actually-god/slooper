@@ -361,6 +361,8 @@ fn v1249_chain_one_scrollbar_at_large_size() {
 #[test]
 fn v1249_chain_scroll_owner_completeness() {
     let source = include_str!("../ui.rs").split("\nmod tests").next().unwrap();
+    assert_eq!(source.matches(concat!("chain_win_", "scrolled(ui, app, loop_i)")).count(), 2,
+        "floating window + docked dyn_body both route through the wrapper");
     let chain = source.split_once(concat!("fn chain_win_", "scrolled(")).unwrap().1
         .split_once(concat!("fn arrow_", "button(")).unwrap().0;
     let body = chain.split_once(concat!("fn chain_win_", "body(")).unwrap().1;

@@ -1455,6 +1455,14 @@ mod tests {
     #[test]
     fn v285_mcp_windows_open_unbound_synth_is_typed_error() {
         let mut app = headless_app("v285unbound");
+        // Closing a window that was never opened is refused by name, and the
+        // refusal registers nothing.
+        for id in ["synth:1", "chain:9"] {
+            let (kind, msg) = err(&mut app, "windows.close", json!({"id": id}));
+            assert_eq!(kind, "not_found", "{id}: phantom close is structured: {msg}");
+            assert!(msg.contains(id), "message names the id: {msg}");
+            assert!(!wins(&mut app).iter().any(|w| w["id"] == id), "roster never invented {id}");
+        }
         // The sweep's exact shape: phantom opens on tracks with no binding
         // (the roster was always honest — they never register — but the
         // ack claimed open:true, so an agent following the docs believed

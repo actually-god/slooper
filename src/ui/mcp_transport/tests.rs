@@ -112,6 +112,7 @@ fn v290_mcp_transport_position_forms() {
     let s = structured(&mut app, "transport.set", json!({"seconds": 1.5}));
     assert_eq!(s["transport"]["position"], json!(72_000), "1.5 s @ 48 kHz");
     let bar = app.bar_samples();
+    assert!(bar > 1, "a real bar length at a known rate");
     let s = structured(&mut app, "transport.set", json!({"bar": 3}));
     assert_eq!(s["transport"]["position"], json!(2 * bar), "bar 3 starts after two bars");
     assert_eq!(s["transport"]["bar"], json!(3));

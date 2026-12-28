@@ -173,6 +173,34 @@ fn v110_mcp_read_only_latch() {
         );
     }
     assert_eq!(app.trk_vol.to_vec(), before, "the latch means NOTHING moves");
+    // Every registered tool, against a WRITTEN-OUT list of the readers: the
+    // gate reads `ToolDef::read`, so taking the expectation from that flag
+    // would let a wrong flag through.
+    const READERS: [&str; 29] = [
+        "core.echo", "settings.list", "settings.get", "windows.list",
+        "mixer.list", "mixer.get", "chain.catalog", "chain.list", "assets.list",
+        "plugins.list", "plugins.instances", "plugin.describe", "plugin.params",
+        "plugin.param.get", "plugin.preset.list", "sampler.map.get",
+        "drum.kit.get", "drum.preset.list", "midi.get",
+        "transport.get", "project.list", "backend.stats", "clips.list",
+        "export.status", "automation.list", "automation.get", "bindings.list",
+        "instrument.list", "tempo.sections.list",
+    ];
+    app.vst_scanned = true; // the catalog readers must not start a plugin scan
+    let mut readers = 0;
+    for t in crate::mcp::tools::table() {
+        let r = call(&mut app, t.name, json!({}));
+        if READERS.contains(&t.name) {
+            readers += 1;
+            assert!(r.get("error").is_none(), "{} only reads, the latch lets it through: {r}", t.name);
+        } else {
+            assert_eq!(
+                r["error"]["code"], -32003,
+                "{} must be refused under the latch (a new reader goes in READERS): {r}", t.name
+            );
+        }
+    }
+    assert_eq!(readers, READERS.len(), "every listed reader is registered");
     app.mcp_read_only = false;
     // Reads survive the (now-off) latch untouched — sanity that the write
     // refusal above was the latch, not a broken dispatcher.
@@ -569,10 +597,15 @@ fn v115_mcp_reloc_remaps_targets() {
     });
     // Insert a script at slot 0: the loading row AND its routing shift to 1.
     let pick = structured(&mut app, "chain.pick", json!({"track": 0, "plugin": "chorus", "slot": 0}));
+    assert_eq!(pick["rows"][0]["id"], "chorus");
     assert_eq!(pick["rows"][1]["name"], "Held");
     assert_eq!(app.vst_pending_gui, vec![(0usize, 1usize)], "v110 contract preserved via the shared seam");
     assert_eq!(app.assets[id as usize].automation.as_ref().unwrap().target, "fx:1:1", "curve follows");
     assert_eq!(app.value_binds[0].target, "fx:1:1", "binding follows");
+    // A slot past the end is refused with nothing added.
+    let bad = json!({"track": 0, "plugin": "chorus", "slot": crate::audio::MAX_LOOPS as u64 + 9});
+    assert_eq!(is_error(&mut app, "chain.pick", bad)["error"], "out_of_range");
+    assert_eq!(app.fx_rows[0].len(), 2);
     // And chain.remove on this track rides the same seam end-to-end.
     let rm = structured(&mut app, "chain.remove", json!({"track": 0, "slot": 0}));
     assert_eq!(rm["removed"], "chorus");

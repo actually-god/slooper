@@ -97,7 +97,7 @@ fn v1039_synth_pick_scan_note_shares_caption_row() {
     for (label, sz) in SCREENS {
         let (mut app, ctx, _tx) = open(true, "v1039scan");
         let t = texts(&mut app, &ctx, sz);
-        set_win(&app);
+        let win = set_win(&app);
         let cap = last_contains(&t, "Synthesizers (click binds").expect("caption");
         let note = last_contains(&t, "scanning plugin folders").expect("scan note");
         let first = last_contains(&t, "[rust]  piano").expect("first list row");
@@ -113,6 +113,9 @@ fn v1039_synth_pick_scan_note_shares_caption_row() {
         if label != "min" {
             assert!(same_band, "{label}: scan note left the caption's row (cap {cap:?}, note {note:?})");
         }
+        // One header row under the title bar (v1008).
+        let below = cap.min.y - win.min.y;
+        assert!(below < 60.0, "{label}: caption regrew into stacked rows: {below:.1} px under the top");
         assert!(cap.max.y <= first.min.y + 1.0, "{label}: list under the header");
         assert!(note.max.y <= first.min.y + 1.0, "{label}: list under the scan note");
     }

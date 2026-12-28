@@ -90,6 +90,9 @@ fn v1027_chain_captions_share_control_rows() {
             hdr.center().y < cap.center().y && cap.center().y < pcap.center().y,
             "bus {bus}: section order broke"
         );
+        // Height bound: the consolidated stack cannot regrow.
+        let d = pcap.center().y - cap.center().y;
+        assert!(d <= 60.0, "bus {bus}: section stack regrew: {d:.1} px between the folder captions");
     }
 }
 

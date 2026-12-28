@@ -569,6 +569,17 @@ fn v1033_file_dialogs_overlap_sweep() {
                 .find(|(s, _, _)| s == "LOAD PROJECT")
                 .map(|(_, r, _)| *r)
                 .expect("LOAD PROJECT title");
+            if sl == "min" {
+                // The list height adapts so the folder footnote stays on the
+                // smallest screen (a fixed 340 px list pushed it off).
+                let (_, foot, fclip) = top
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _)| s.contains("v1033-load"))
+                    .expect("the folder footnote paints");
+                assert!(fclip.contains_rect(*foot), "{label}: footnote {foot:?} outside its clip {fclip:?}");
+            }
             let (n, pairs, clipped, partial) =
                 v1033_survey(&format!("{label}-top"), sz, &v1033_own(&label, sz, &seed, &base));
             assert!(n >= 12, "{label}-top: ownership floor 12, got {n}");
