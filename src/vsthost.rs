@@ -5002,7 +5002,8 @@ fn open_v2(
     // Editor hosting: grab the raw effect handle + has-editor flag before
     // the instance moves into the realtime backend.
     let has_editor = unsafe { ((*inst.raw_effect()).flags & 1) != 0 };
-    let vst2 = Some(Vst2Handle::from_instance(&inst));
+    let h = Vst2Handle::from_instance(&inst);
+    let vst2 = Some(h);
     // v60: snapshot the factory programs ("presets" in the vendored
     // crate's dialect: ChangePreset=2, GetCurrentPresetNum=3,
     // GetCurrentPresetName=5). open_v2 runs ON the vst2-gui thread
@@ -5010,7 +5011,6 @@ fn open_v2(
     // sanctioned control thread — no on_gui_thread nest, no RT contact.
     // numPrograms<=0 = the plugin implements no programs (VST2.4 rule).
     let (programs, program0) = {
-        let h = vst2.as_ref().expect("just built");
         let n = h.program_count();
         let mut names = Vec::with_capacity(n);
         for i in 0..n {
@@ -5039,7 +5039,6 @@ fn open_v2(
     // v62: apply the saved program on the FRESH instance, before any
     // parameter seeding. The plugin says where it landed: a refusal keeps its
     // own program. (v1890: asked, because effSetProgram may answer 0.)
-    let h = vst2.expect("just built");
     let saved_program = patch.and_then(|p| usize::try_from(p.program?).ok());
     let program0 = match saved_program.filter(|w| *w < h.program_count()) {
         Some(want) => {
