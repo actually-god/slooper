@@ -69,7 +69,8 @@ fn shows(app: &mut App, ctx: &egui::Context, c: &Case, want: &str) -> egui::Rect
         .unwrap_or_else(|| panic!("{}: no control named {}", c.stem, c.label));
     let inside: Vec<String> =
         texts(app, ctx).into_iter().filter(|(_, r)| slot.contains(r.center())).map(|(t, _)| t).collect();
-    assert_eq!(inside, [want, c.label], "{}", c.stem);
+    // Whatever the window covers is painted before it.
+    assert!(inside.ends_with(&[want.into(), c.label.into()]), "{}: {want} not in {inside:?}", c.stem);
     slot
 }
 
@@ -87,8 +88,27 @@ fn open_with(app: &mut App, ctx: &egui::Context, c: &Case, v: f32) {
         params[c.k] = v;
     }
     app.rebuild_fx(0);
+    open_window(app, ctx, c);
+}
+
+/// Opens the editor; the standard window is scrolled down to `voices`.
+fn open_window(app: &mut App, ctx: &egui::Context, c: &Case) {
     app.open_fx_editor(0, 0);
     pump(app, ctx, 5);
+    if c.label != "voices" {
+        return;
+    }
+    let at = widgets(app, ctx)["rate"].center();
+    for _ in 0..12 {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        };
+        frame(app, ctx, vec![moved(at), wheel]);
+    }
+    pump(app, ctx, 30);
 }
 
 #[test]
@@ -137,7 +157,9 @@ fn v2110_effect_choices_are_named_pickers() {
 
         // Right-click opens the automation menu, on the control and its caption.
         for x in [slot.left() + 20.0, slot.right() - 4.0] {
+            // The menu of the first click would cover the caption for a frame.
             app.value_menu = None;
+            pump(&mut app, &ctx, 2);
             let at = egui::pos2(x, slot.center().y);
             for pressed in [true, false] {
                 let button = egui::Event::PointerButton {
@@ -148,7 +170,7 @@ fn v2110_effect_choices_are_named_pickers() {
                 };
                 frame(&mut app, &ctx, vec![moved(at), button]);
             }
-            let (t, target, v, _) = app.value_menu.clone().expect("value menu");
+            let (t, target, v, _) = app.value_menu.clone().unwrap_or_else(|| panic!("{} {}: no menu at {at:?} of {slot:?}", c.stem, c.label));
             assert_eq!((t, target, v), (0, format!("fx:0:{}", c.k), 0.0), "{} at x {x}", c.label);
         }
         app.value_menu = None;
@@ -174,8 +196,7 @@ fn v2110_effect_choices_are_named_pickers() {
     app.fx_rows[0].clear();
     app.test_load_all(&crate::project::project_path(&app.projects_dir(), "v2110"));
     assert_eq!(row_params(&app)[c.k], 2.7);
-    app.open_fx_editor(0, 0);
-    pump(&mut app, &ctx, 5);
+    open_window(&mut app, &ctx, c);
     shows(&mut app, &ctx, c, "2");
 }
 
