@@ -34,15 +34,14 @@ fn mark_scanned(app: &mut App, entries: Vec<crate::vsthost::VstEntry>) {
 ///
 /// Root cause of the full-suite flake (t_46b72cd4): `instrument.list` /
 /// `instrument.bind` call `ensure_plugin_scan`, which queues a `scan_async`
-/// job over the REAL system plugin folders (`/usr/lib/vst3`, `/usr/lib/clap`
-/// ... are absolute, so the HOME sandbox cannot hide them) on the single
-/// `vst2-gui` thread. A sibling pin that ends with that scan still running
-/// leaves the whole backlog (dlopen + instantiate of every installed plugin,
-/// seconds on a loaded host) ahead of the NEXT pin's async bind, and the
+/// job on the single `vst2-gui` thread. A sibling pin that ends with that
+/// scan still running leaves it ahead of the NEXT pin's async bind, and the
 /// bind's 5 s pump budget silently measured somebody else's scan. A no-op
 /// job posted behind the backlog returns exactly when the lane is free, so
-/// the pump budget below measures only this pin's own bind. Bounded: a lane
-/// that never drains fails loudly instead of hanging the suite.
+/// the pump budget below measures only this pin's own bind. Test apps scan
+/// only sandbox and listed folders (t_2140259c), so the backlog holds no
+/// installed plugin. Bounded: a lane that never drains fails loudly instead
+/// of hanging the suite.
 fn settle_gui_lane() {
     let t0 = std::time::Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -266,11 +265,9 @@ fn v315_refusals_typed() {
     assert_eq!(e["error"], "wrong_kind");
     assert!(e["message"].as_str().unwrap().contains("chain.pick"), "names the route: {e}");
     // Hermetic scan state: an unknown name is `busy` while a plugin scan is
-    // in flight and `not_found` only once one has landed. headless_app
-    // sandboxes HOME but the scan still walks /usr/lib/{vst3,clap}, so on a
-    // loaded host the self-started scan outlasted resolve's 2 s wait and this
-    // answered `busy` (flaked 1/8 solo). Settle the scan to "landed, nothing
-    // installed" first; the busy side has its own pin below.
+    // in flight and `not_found` only once one has landed. Settle the scan to
+    // "landed, nothing installed" first, so a busy plugin thread cannot turn
+    // this into `busy`; the busy side has its own pin below.
     mark_scanned(&mut app, Vec::new());
     let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "nope-synth"}));
     assert_eq!(e["error"], "not_found");

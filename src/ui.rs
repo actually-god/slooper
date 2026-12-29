@@ -11250,18 +11250,29 @@ impl App {
         };
     }
 
-    /// Request a metadata scan of the system folders plus the user's
-    /// extra folders (explicit click / first window open — never per
-    /// frame). Any yabridge sync runs before dispatch; `poll_vst_opens`
-    /// applies the asynchronous scan result.
-    fn vst_rescan(&mut self) {
+    /// The folders a rescan walks: the system set plus the user's extras.
+    fn vst_scan_dirs(&self) -> Vec<std::path::PathBuf> {
         let mut dirs = crate::vsthost::default_vst_dirs();
+        // Test apps skip the machine's installed plugins: the scan holds the
+        // one plugin thread that every other test's plugin load waits on. A
+        // test that wants a real folder lists it in `vst_dirs`.
+        #[cfg(test)]
+        dirs.retain(|d| d.starts_with(std::env::temp_dir()));
         for d in &self.vst_dirs {
             let p = std::path::PathBuf::from(d);
             if !dirs.contains(&p) {
                 dirs.push(p);
             }
         }
+        dirs
+    }
+
+    /// Request a metadata scan of the system folders plus the user's
+    /// extra folders (explicit click / first window open — never per
+    /// frame). Any yabridge sync runs before dispatch; `poll_vst_opens`
+    /// applies the asynchronous scan result.
+    fn vst_rescan(&mut self) {
+        let dirs = self.vst_scan_dirs();
         // v0.10 drop-in Windows plugins: if yabridge is installed and any
         // scan folder contains .dll files, wrap them into native .so
         // wrappers first — then the normal scan below picks them up like

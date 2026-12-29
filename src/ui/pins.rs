@@ -5,6 +5,9 @@
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
 #[path = "../mcp/script/tests.rs"] mod v405_script_pins;
 
+// v2230: test apps do not scan the installed plugin folders.
+#[path = "v2230_scan_dirs_tests.rs"] mod v2230_scan_dirs_pins;
+
 // v500: script-FX automation / value-bind native-range pins (private App fields).
 #[path = "v500_fx_native_range_tests.rs"] mod v500_fx_native_range_pins;
 
