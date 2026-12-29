@@ -25,9 +25,12 @@ fn v1950_voice(hz: f64, t: f64) -> f64 {
     v1950_tone(hz, t, |k| v1950_vowel(k * hz))
 }
 
-/// The same waveform on every key, like most synths.
+/// The same waveform on every key, like most synths. Low keys have a thousand
+/// harmonics and tests repeat the same samples, so each is only summed once.
 fn v1950_wave(hz: f64, t: f64) -> f64 {
-    v1950_tone(hz, t, |k| 0.2 / k)
+    thread_local!(static SEEN: std::cell::RefCell<std::collections::HashMap<[u64; 2], f64>> = Default::default());
+    let sum = || v1950_tone(hz, t, |k| 0.2 / k);
+    SEEN.with_borrow_mut(|s| *s.entry([hz, t].map(f64::to_bits)).or_insert_with(sum))
 }
 
 /// No pitch at all, but the same noise every time.
