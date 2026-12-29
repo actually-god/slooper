@@ -183,8 +183,10 @@ pitch error at any key is 12 cents.
 **The prototypes pass that check at key 48 with echo on because they lose the
 vibrato.** Pitch movement kept from the unbent take, on the holds at 0 and +12 st
 (1 = all of it): echo on, voiced 0.96 and 0.95, `harmonic` 0.05 and 0.02, `grain`
-0.02 and -0.02. With echo off all three keep 0.87 or more. Do not tune the
-shifter to that check: a flattened voice scores best on it.
+0.02 and -0.02. With echo off all three keep 0.87 or more; there `harmonic` misses
+0 to 3 points over the seven runs and `grain` 0 to 2. Why `grain` does better than
+`truth` there is not known. Do not tune the shifter to that check: with echo on, a
+flattened voice scores best on it.
 
 Level halfway between harmonics at -24 st, median in dB, echo on / off (lower =
 smoother):
@@ -202,8 +204,9 @@ Colour: 5.9 dB or less in every place of the curve, measured as in the first
 vowel table. Single points read up to 10.3 dB, and `truth` up to 9.6. With the 81
 points moved (4 or 7 sets per setup) single points reach 12.3 dB, `truth` 11.3
 and the plugin's own repeats of the same note 13.6, so a limit of 6 dB can only
-apply to the places. With vibrato straightened no point is above 2.7 dB. Cost: 31 to 187 ms per second of
-note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
+apply to the places. With vibrato straightened no point is above 2.7 dB.
+
+Cost: 31 to 187 ms per second of note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
 `harmonic` prototype). Nobody has listened to it yet.
 
 ### Other instruments, default patches, key 60 (Nekobi: 48)
@@ -241,9 +244,9 @@ Delay Lama has 0.2 or less, the other six 2.2 or more on every key.
 Nine instruments outside the table, three runs each: Odin2 (1.7 to 2.1), Virtual
 FM-1, js80p, CardinalSynth and OPNplug pick tape. JC303 (1.1 to 1.3) and KR-106
 (1.0 to 1.5) pick voiced; with "just closer" both picked tape. In both, neither
-shifter is close (4 to 13 dB). Geonkick picks voiced either
-way. OneTrick CHONK picks voiced although neither fits it (15 to 51 dB). KR-106
-varies from note to note, so the choice has to be made once per patch and kept.
+shifter is close (4 to 13 dB). Geonkick picks voiced either way. OneTrick CHONK
+picks voiced although neither fits it (15 to 51 dB). KR-106 varies from note to
+note, so the choice has to be made once per patch and kept.
 
 ## 3. Decisions
 
