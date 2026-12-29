@@ -185,7 +185,7 @@ fn headers_match_size(lib: &Path) -> Option<bool> {
         if !pe.starts_with(b"PE\0\0") || count == 0 {
             return Some(false);
         }
-        for s in read(at + 24 + optional as u64, count as usize * 40)?.chunks_exact(40) {
+        for s in read(at + 24 + optional as u64, count as usize * 40)?.as_chunks::<40>().0 {
             let (size, start) = (u32_at(s, 16) as u64, u32_at(s, 20) as u64);
             if start + size > len {
                 return Some(false);
@@ -482,7 +482,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("one.rs");
         let open = |lib: &Path, cached| {
-            let e = unsafe { open_build(lib, cached, build) }.err().expect("not a library");
+            let e = unsafe { open_build(lib, cached, build) }.expect_err("not a library");
             assert!(!e.is_empty());
             BUILDS.load(Ordering::SeqCst)
         };
