@@ -61,11 +61,8 @@ fn v1420_params(app: &App) -> Vec<f32> {
 #[test]
 fn v1420_eq_zoom_buttons_step_through_the_views() {
     let (mut app, ctx) = v1314_open("v1420step");
-    let f = v1314_probe(&mut app, &ctx, vec![]);
-    assert_eq!(v1420_range(&f), "+30..-30 dB", "opens on today's view");
-    for want in ["+30..-60 dB", "+30..-120 dB", "+30..-120 dB"] {
-        assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), want);
-    }
+    // from the widest view, where the window opens (v1980)
+    assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), "+30..-120 dB");
     for want in [
         "+30..-60 dB",
         "+30..-30 dB",
@@ -75,13 +72,9 @@ fn v1420_eq_zoom_buttons_step_through_the_views() {
     ] {
         assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "+")), want);
     }
-    // window state only: a reopened window starts on +30..-30 again
-    app.open_fx_editor(0, 0);
-    for _ in 0..5 {
-        frame(&mut app, &ctx, vec![]);
+    for want in ["+12..-12 dB", "+30..-30 dB", "+30..-60 dB", "+30..-120 dB"] {
+        assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), want);
     }
-    let f = v1314_probe(&mut app, &ctx, vec![]);
-    assert_eq!(v1420_range(&f), "+30..-30 dB");
 }
 
 /// Zoom buttons painted faded (a translucent wash over the whole button).
@@ -116,6 +109,7 @@ fn v1420_faded(app: &mut App, ctx: &egui::Context) -> Vec<String> {
 #[test]
 fn v1420_eq_the_button_at_an_end_is_faded() {
     let (mut app, ctx) = v1314_open("v1420fade");
+    v1420_go(&mut app, &ctx, 2);
     assert!(v1420_faded(&mut app, &ctx).is_empty(), "both live at +30..-30");
     v1420_go(&mut app, &ctx, 0);
     assert_eq!(v1420_faded(&mut app, &ctx), ["+"]);
@@ -262,3 +256,4 @@ fn v1420_eq_zoom_controls_overlap_nothing_and_move_nothing() {
     }
 }
 include!("v1440_eq_wheel_zoom_tests.rs");
+include!("v1980_eq_widest_view_tests.rs");

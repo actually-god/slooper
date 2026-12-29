@@ -1646,7 +1646,7 @@ fresh when you reopen.
 
 | Effect | What it shows |
 | --- | --- |
-| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name, or `Ctrl`/`Cmd` + wheel over the graph, zoom the gain axis from ±6 dB to +30..−120 dB (opens at ±30 dB) |
+| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name, or `Ctrl`/`Cmd` + wheel over the graph, zoom the gain axis from ±6 dB to +30..−120 dB (opens zoomed all the way out) |
 | Compressor | input, output and gain reduction over 3 s with the threshold; a transfer curve with a dot at the detector level (with an external key the dot is not the output level) |
 | Limiter | input, output and gain reduction over 3 s with the detector (threshold) and soft-knee lines |
 | Multiband | input level and gain reduction for the low, mid and high bands |
