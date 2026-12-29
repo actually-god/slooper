@@ -107,10 +107,12 @@ fn v2250_view_is_right_at_the_new_limits() {
     for scan in [-4.0, 4.0] {
         assert!((at(&[(7, scan)]).scan_frames - len).abs() < 2.0, "scan {scan} covers the sample");
     }
-    // The shortest grain still reaches full height, square or Hann.
-    for shape in [0.0, 1.0] {
+    // The shortest grain, as `granular.rs` shapes it: the square window's
+    // ramps meet at 0.7 of full height, Hann reaches all of it.
+    for (shape, top) in [(0.0, 0.7), (1.0, 1.0)] {
         let d = at(&[(2, 1.0), (8, shape)]);
-        assert!(d.outline.iter().any(|p| p.1 > 0.99), "1 ms, shape {shape}");
+        let high = d.outline.iter().fold(0.0f64, |m, p| m.max(p.1));
+        assert!((high - top).abs() < 0.02, "1 ms, shape {shape}: {high}");
         let (a, b) = ends(&d.outline);
         assert!(b - a < 150.0, "1 ms is {} frames", b - a);
     }

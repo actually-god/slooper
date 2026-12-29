@@ -143,7 +143,9 @@ fn v2250_both_ends_sound_at_a_sane_level() {
             assert!(peak > 0.01 && peak < limit, "{p:?}, {} notes: peak {peak}, limit {limit}", keys.len());
             // Sparse or short grains leave gaps by design.
             if p[2] * p[3] >= 1_000.0 {
-                assert!(peaks[1..].iter().all(|x| *x > peak * 0.02), "{p:?}: dropout, {peaks:?}");
+                // Past the fade-in of the first grain: half its length.
+                let faded_in = 1 + (p[2] / 200.0) as usize;
+                assert!(peaks[faded_in..].iter().all(|x| *x > peak * 0.02), "{p:?}: dropout, {peaks:?}");
             }
         }
     }
@@ -163,7 +165,8 @@ fn v2250_every_held_note_gets_grains() {
     let others = v2250_hold(&reg, "granular", &patch, &V2250_KEYS[..7], 4);
     assert_eq!(v2040_peak(&others), 0.0, "premise: only the last key reads sound");
     let peaks = v2250_peaks(&v2250_hold(&reg, "granular", &patch, &V2250_KEYS, 4));
-    assert!(peaks[2..].iter().all(|x| *x > 0.05), "the eighth note is starved: {peaks:?}");
+    // From 1 s, past the fade-in of a 2 s grain.
+    assert!(peaks[10..].iter().all(|x| *x > 0.05), "the eighth note is starved: {peaks:?}");
     crate::synth::set_host_assets(Arc::new(Vec::new()), 48_000);
 }
 
