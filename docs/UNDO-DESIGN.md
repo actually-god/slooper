@@ -7,14 +7,16 @@ in `src/ui.rs` (the detector), `src/ui/roll_history.rs` (the piano roll).
 There is one app-wide history, `App::hist`, and it holds two kinds of entry in
 the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
-first. Project state, piano roll notes (v2240) and effect chains are in it today;
-other controls follow. The automation editor still keeps its own stack.
+first. Project state, piano roll notes (v2240), effect chains and the mixer (v2200,
+`src/ui/mixer_undo.rs`) are in it today; other controls follow. The automation
+editor still keeps its own stack.
 
 ## Snapshots: taken at rest
 
 Every frame `handle_shortcuts` compares the live project state with the
 history **base** (last committed state). When they differ **and no pointer
-button is down**, the new state is committed as ONE undo entry. Consequences:
+button is down or was released this frame** (a slider still moves on its release
+frame, v2200), the new state is committed as ONE undo entry. Consequences:
 
 * a drag (clip move / trim / fade, note drag) is one step — the commit waits
   for the button-up;
@@ -75,7 +77,7 @@ self.hist.record(
 | Built-in effect / instrument parameter | `Slot(bus, slot)`, `Synth(track)`; item = parameter | `f32` | the slider or MCP call changes it | `set_param` |
 | Hosted plugin parameter | same | normalized `f32` | slooper's parameter window or the plugin's editor reports a user change | `set_param`; `Gone` if the plugin died, `Busy` while it loads |
 | Hosted plugin preset / internal state | same, with an item number no parameter uses | `Arc` of state bytes + program | see "Plugin state" | queue the state on the control thread |
-| Mixer control | `Mixer(bus)`; item = which control | the control's own type | the strip, column or MCP call changes it | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
+| Mixer control (built, v2200) | `Mixer(bus)`; item = which control (`Ctl`) | `Mix` | a user seam wraps its setter call in `App::mix_edit` | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
 | Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
 | Track instrument | `Instrument(track)` | saved instrument + settings | it is chosen, swapped or removed | the normal assign path |
 | Tempo boxes | `Tempo` | bpm + beats | a box edit or drag | the box setter |
@@ -164,7 +166,12 @@ it over the canvas; a freehand stroke is one step (v406).
 Effect chains: adding, removing, moving and muting a slot, on tracks and the
 master, also through the `chain.*` MCP tools.
 
-**Not undoable yet**, each has its own card: mixer, effect-parameter,
+Mixer (v2200): volume, gain, pan, mute, solo, sidechain keys and their levels,
+route, plugin-note route and master volume, from the mouse, a key, Set value or
+MCP; also the sidechain sources picked for one effect. MIDI bindings and
+automation playback add nothing.
+
+**Not undoable yet**, each has its own card: effect-parameter,
 instrument and plugin changes, the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
@@ -206,7 +213,8 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*` and `v2240_*` in `ui::tests`,
-`ui::v2060_change_log_pins`, `ui::v2170_chain_undo_pins` and `history::tests`.
+`ui::v2060_change_log_pins`, `ui::v2170_chain_undo_pins`,
+`ui::v2200_mixer_undo_pins` and `history::tests`.
 
 ## v650: focus follows paint
 

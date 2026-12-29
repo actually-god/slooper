@@ -96,6 +96,9 @@ mod instrument_output;
 mod key_bind;
 use key_bind::{key_display, KeyBind, MIXER_LAYOUT_KEY};
 mod note_routing;
+mod mixer_undo;
+use mixer_undo::Ctl;
+use crate::history::Bus;
 mod save_patches;
 mod chain_edits;
 use chain_edits::ChainOp;
@@ -5312,7 +5315,9 @@ impl App {
         // v377 (card t_ab112cd0): the history detector runs FIRST every
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
-        let down = ctx.input(|i| i.pointer.any_down());
+        // v2200: a slider still moves on the release frame, so the gesture
+        // ends with the frame after it.
+        let down = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
         // v1252: a paint stroke is one undo step, so it commits only once ended
         // (v1275: so is a sweep delete).
         let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some();
@@ -5862,7 +5867,13 @@ impl App {
             }
             if let Some(k) = self.short_keys[i] {
                 if fired.contains(&k) {
-                    self.fire_midi_action(MidiAction::ALL[i]);
+                    let a = MidiAction::ALL[i];
+                    // v2200: a mute KEY is undoable, a mute pad is not.
+                    match a {
+                        MidiAction::PlaySelected => self.mix_edit(Bus::Track(self.selected), Ctl::Mute, |app| app.fire_midi_action(a)),
+                        MidiAction::PlayLoop(t) => self.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.fire_midi_action(a)),
+                        _ => self.fire_midi_action(a),
+                    }
                 }
             }
         }
@@ -7012,7 +7023,7 @@ impl App {
         if names.is_empty() {
             return; // never echo a state change that did not happen
         }
-        self.set_track_route(t, m, master);
+        self.mix_edit(Bus::Track(t), Ctl::Route, |app| app.set_track_route(t, m, master));
         if !shift {
             self.route_anchor = Some((t, slot));
         }
@@ -7040,7 +7051,7 @@ impl App {
         if self.trk_route[t] == 0 && !self.trk_route_master[t] {
             return;
         }
-        self.set_track_route(t, 0, false);
+        self.mix_edit(Bus::Track(t), Ctl::Route, |app| app.set_track_route(t, 0, false));
         self.status = format!("route {} > None", self.arr.track_label(t, crate::arrange::LabelForm::Phrase("")));
     }
 
@@ -7427,7 +7438,7 @@ impl App {
             return; // no-op run — never write or echo
         };
         let names: Vec<String> = changed.iter().map(|&d| self.trk_tag(d).into_owned()).collect();
-        self.set_sc_send_mask(t, m);
+        self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, m));
         self.fx_save_pending = true;
         if !shift {
             self.sc_anchor = Some((t, s));
@@ -7447,7 +7458,7 @@ impl App {
         if t >= MAX_LOOPS || self.sc_send[t] == 0 {
             return; // already clear — echo nothing
         }
-        self.set_sc_send_mask(t, 0);
+        self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, 0));
         self.fx_save_pending = true;
         self.sc_anchor = None;
         self.status = format!("sidechain: {} no longer keyed by anything", self.trk_tag(t));
@@ -7478,7 +7489,7 @@ impl App {
             return; // no-op run — never write or echo
         };
         let names: Vec<String> = changed.iter().map(|&d| self.trk_phrase(d).into_owned()).collect();
-        self.set_slot_sc_src(t, k, m);
+        self.edit_slot_keys(t, k, m);
         self.fx_save_pending = true;
         if !shift {
             self.sc_slot_anchor = Some((t, k, s));
@@ -7503,7 +7514,7 @@ impl App {
             return; // already on the default feed — echo nothing
         }
         let name = self.fx_slot_name(t, k);
-        self.set_slot_sc_src(t, k, 0);
+        self.edit_slot_keys(t, k, 0);
         self.fx_save_pending = true;
         self.sc_slot_anchor = None;
         self.status = format!("sc \"{name}\" listens to the track's sidechain row again");
@@ -9776,7 +9787,7 @@ impl App {
     /// main-toolbar icon (v1129).
     fn unsolo_all(&mut self) {
         for k in 0..MAX_LOOPS {
-            self.backend.engine.set_track_solo(k, false);
+            self.mix_edit(Bus::Track(k), Ctl::Solo, |app| app.backend.engine.set_track_solo(k, false));
         }
         self.status = "all solos cleared".to_string();
     }
@@ -11630,19 +11641,19 @@ impl App {
             "trk_vol" => {
                 for i in 0..MAX_LOOPS {
                     let v = cfg.trk_vol.get(i).copied().unwrap_or(VOL_UNITY_MIDI);
-                    self.set_trk_vol(i, v);
+                    self.mix_edit(Bus::Track(i), Ctl::Vol, |app| app.set_trk_vol(i, v));
                 }
             }
             "trk_gain" => {
                 for i in 0..MAX_LOOPS {
                     let v = cfg.trk_gain.get(i).copied().unwrap_or(GAIN_UNITY_MIDI);
-                    self.set_trk_gain(i, v);
+                    self.mix_edit(Bus::Track(i), Ctl::Gain, |app| app.set_trk_gain(i, v));
                 }
             }
             "trk_pan" => {
                 for i in 0..MAX_LOOPS {
                     let v = cfg.trk_pan.get(i).copied().unwrap_or(PAN_CENTRE_MIDI);
-                    self.set_trk_pan(i, v);
+                    self.mix_edit(Bus::Track(i), Ctl::Pan, |app| app.set_trk_pan(i, v));
                 }
             }
             "trk_color" => {
@@ -11684,7 +11695,7 @@ impl App {
             "loop_mode" => self.loop_mode = cfg.loop_mode,
             "loop_area_start" => self.loop_area.0 = cfg.loop_area_start,
             "loop_area_end" => self.loop_area.1 = cfg.loop_area_end,
-            "master_vol" => self.set_master_midi(cfg.master_vol),
+            "master_vol" => self.mix_edit(Bus::Master, Ctl::Vol, |app| app.set_master_midi(cfg.master_vol)),
             "monitor_on" => self.monitor_enabled = cfg.monitor_on,
             "midi_live" => {
                 self.midi_live = cfg.midi_live;
@@ -11767,22 +11778,24 @@ impl App {
             "sc_send" => {
                 for t in 0..MAX_LOOPS {
                     let m = cfg.sc_send.get(t).copied().unwrap_or(0);
-                    self.set_sc_send_mask(t, m);
+                    self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, m));
                 }
             }
             "sc_recv_gain" => {
                 // Rebuild the v97 receive table + engine atomics exactly as
                 // App::new seeds them (v260: self-pair entries are the
                 // retired v99 sender trim — deserialized, IGNORED).
-                for i in 0..MAX_LOOPS * MAX_LOOPS {
-                    self.sc_recv_gain[i] = 1.0;
-                }
+                let mut want = vec![1.0f32; MAX_LOOPS * MAX_LOOPS];
                 for r in &cfg.sc_recv_gain {
                     let (t, s) = (r.t as usize, r.s as usize);
                     if t < MAX_LOOPS && s < MAX_LOOPS && t != s {
-                        let g = r.gain.max(0.0);
-                        self.sc_recv_gain[t * MAX_LOOPS + s] = g;
-                        self.backend.engine.set_sc_recv_gain(t, s, g);
+                        want[t * MAX_LOOPS + s] = r.gain.max(0.0);
+                    }
+                }
+                for (i, g) in want.into_iter().enumerate() {
+                    if self.sc_recv_gain[i] != g {
+                        let (t, s) = (i / MAX_LOOPS, i % MAX_LOOPS);
+                        self.mix_edit(Bus::Track(t), Ctl::KeyLevel(s), |app| app.set_sc_level(t, s, g));
                     }
                 }
             }
@@ -14366,7 +14379,8 @@ impl App {
             self.status = format!("set value: \u{201c}{txt}\u{201d} is not a number");
             return false;
         };
-        self.apply_target_value(track, target, v)
+        // v2200: typed by the user, so undoable (MIDI bindings are not).
+        self.mix_edit_target(track, target, |app| app.apply_target_value(track, target, v))
     }
 
     /// v29 R7: drive every value binding this message matches. Knob
@@ -15025,7 +15039,7 @@ impl App {
             TARGET_TRACK_MUTE => {
                 let want_on = v < 0.5;
                 if self.backend.engine.track_on(track) != want_on {
-                    self.backend.cmd(Cmd::ToggleTrackOn { i: track });
+                    self.set_mute(track, !want_on);
                 }
             }
             TARGET_TRACK_SOLO => {
@@ -28846,11 +28860,11 @@ impl App {
             }
             MidiAction::RecSelected => self.toggle_record_all(self.selected),
             MidiAction::ClearSelected => self.clear_track(self.selected),
-            MidiAction::PlaySelected => self.backend.cmd(Cmd::ToggleTrackOn { i: self.selected }),
+            MidiAction::PlaySelected => self.set_mute(self.selected, self.backend.engine.track_on(self.selected)),
             MidiAction::Export => self.show_export = true,
             MidiAction::RecLoop(i) => self.toggle_record_track(i),
             MidiAction::ClearLoop(i) => self.clear_track(i),
-            MidiAction::PlayLoop(i) => self.backend.cmd(Cmd::ToggleTrackOn { i }),
+            MidiAction::PlayLoop(i) => self.set_mute(i, self.backend.engine.track_on(i)),
             MidiAction::Metronome => {
                 // v182: the shortcut shares the button's seam — one echo for
                 // both entry points (strip = single source of truth).
@@ -40055,11 +40069,7 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App, lean: bool) {
         )
         .on_hover_text("dB");
     if p_changed(&msl, before, &mut mv) {
-        app.master_dirty = true; // v35 R1
-        app.master_midi = mv.clamp(0, 127) as u8;
-        let amp = vol_amp(app.master_midi);
-        app.note_auto(0, crate::automation::TARGET_MASTER_VOL, amp);
-        app.levels_dirty = true;
+        app.mix_edit(Bus::Master, Ctl::Vol, |app| app.set_master_midi(mv.clamp(0, 127) as u8));
     }
     // v174 (TS-020): master fader commits echo name + value (same law as
     // the track faders; a per-frame drag echo would swamp the status line).
@@ -40088,9 +40098,11 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App, lean: bool) {
         .on_hover_text("Reset master volume to 0 dB")
         .clicked()
     {
-        app.master_dirty = true; // v35 R1
-        app.master_midi = VOL_UNITY_MIDI;
-        app.levels_dirty = true;
+        app.mix_edit(Bus::Master, Ctl::Vol, |app| {
+            app.master_dirty = true; // v35 R1
+            app.master_midi = VOL_UNITY_MIDI;
+            app.levels_dirty = true;
+        });
         // v174 (TS-020): the reset echoes its outcome (v72 contract).
         app.status = "master: volume reset to 0 dB".into();
     }
@@ -41361,7 +41373,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             // Same contract as the strip (v0.11 R5): record the value
             // the click MOVES TO (1 = muted).
             app.note_auto(t, crate::automation::TARGET_TRACK_MUTE, if on { 1.0 } else { 0.0 });
-            app.backend.cmd(Cmd::ToggleTrackOn { i: t });
+            app.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.set_mute(t, on));
             // v174 (TS-020): parity echo with the dock strip (v72 contract).
             app.status = format!("{}: {}", app.trk_phrase(t), if on { "muted" } else { "unmuted" });
         }
@@ -41398,7 +41410,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
             // observe it, the NULL backend never drains the queue).
-            app.backend.engine.set_track_solo(t, !sol);
+            app.mix_edit(Bus::Track(t), Ctl::Solo, |app| app.backend.engine.set_track_solo(t, !sol));
         // v72 echo contract, mute-language (strip parity).
         app.status = format!(
             "{}: {}",
@@ -41466,13 +41478,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let mut echo_f = false;
     if p_changed(&rv, vshow, &mut vv) {
         app.fader_live = Some((t, KIND_VOL));
-        app.set_trk_vol(t, vv);
+        app.mix_edit(Bus::Track(t), Ctl::Vol, |app| app.set_trk_vol(t, vv));
         app.levels_dirty = true;
         echo_f |= !rv.dragged();
     }
     if p_changed(&rg, gshow, &mut gg) {
         app.fader_live = Some((t, KIND_GAIN));
-        app.set_trk_gain(t, gg);
+        app.mix_edit(Bus::Track(t), Ctl::Gain, |app| app.set_trk_gain(t, gg));
         app.levels_dirty = true;
         echo_f |= !rg.dragged();
     }
@@ -41518,7 +41530,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     });
     if p_changed(&rp, pshow, &mut pv) {
         app.fader_live = Some((t, KIND_PAN));
-        app.set_trk_pan(t, pv);
+        app.mix_edit(Bus::Track(t), Ctl::Pan, |app| app.set_trk_pan(t, pv));
         app.levels_dirty = true;
     }
     // v174 (TS-020): pan commit echo (same law as vol/gain above).
@@ -42569,8 +42581,7 @@ fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &st
                 ));
             let mut echo_now = false;
             if sresp.changed() {
-                app.sc_recv_gain[gi] = g;
-                app.backend.engine.set_sc_recv_gain(t, s, g);
+                app.mix_edit(Bus::Track(t), Ctl::KeyLevel(s), |app| app.set_sc_level(t, s, g));
                 app.fx_save_pending = true;
                 // A keyboard step echoes live; a mouse drag waits for
                 // release so the status line doesn't spam mid-drag.
@@ -42976,7 +42987,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             // here while the value-bind path recorded it correctly, so
             // mixer-click mutes wrote the wrong polarity curve).
             app.note_auto(t, crate::automation::TARGET_TRACK_MUTE, if on { 1.0 } else { 0.0 });
-            app.backend.cmd(Cmd::ToggleTrackOn { i: t });
+            app.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.set_mute(t, on));
             // v174 (TS-020): name + value of the flip (v72 echo contract).
             app.status = format!("{}: {}", app.trk_phrase(t), if on { "muted" } else { "unmuted" });
         }
@@ -43011,7 +43022,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
             // observe it, the NULL backend never drains the queue).
-            app.backend.engine.set_track_solo(t, !sol);
+            app.mix_edit(Bus::Track(t), Ctl::Solo, |app| app.backend.engine.set_track_solo(t, !sol));
             // v72 echo contract, mute-language.
             app.status = format!(
                 "{}: {}",
@@ -47503,6 +47514,7 @@ fn mix_strip_label(ui: &mut egui::Ui, size: [f32; 2], align: egui::Align, label:
 
 fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
     let label = ["vol ", "gain", "pan "][kind as usize];
+    let ctl = [Ctl::Vol, Ctl::Gain, Ctl::Pan][kind as usize];
     let midi = match kind {
         KIND_VOL => app.trk_vol[i],
         KIND_GAIN => app.trk_gain[i],
@@ -47589,11 +47601,11 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             // v35 R1: dragging THIS fader owns the control this frame —
             // the engine-mirror must not fight the pointer.
             app.fader_live = Some((i, kind));
-            match kind {
+            app.mix_edit(Bus::Track(i), ctl, |app| match kind {
                 KIND_VOL => app.set_trk_vol(i, v),
                 KIND_GAIN => app.set_trk_gain(i, v),
                 _ => app.set_trk_pan(i, v),
-            }
+            });
             app.levels_dirty = true;
             echo_lv = !r.dragged();
         }
@@ -47682,11 +47694,11 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             )
             .clicked()
         {
-            match kind {
+            app.mix_edit(Bus::Track(i), ctl, |app| match kind {
                 KIND_VOL => app.set_trk_vol(i, VOL_UNITY_MIDI),
                 KIND_GAIN => app.set_trk_gain(i, GAIN_UNITY_MIDI),
                 _ => app.set_trk_pan(i, 64),
-            }
+            });
             app.levels_dirty = true;
             // v174 (TS-020): the reset is a state change — echo it.
             app.status = if kind == KIND_PAN {
@@ -64814,14 +64826,10 @@ mod tests {
             "the muted strip's plate must carry the state color"
         );
         // Click-through: the base button still toggles (the echo proves
-        // it). The toggle rides Cmd::ToggleTrackOn — the NULL backend
-        // never drains the queue (the ui::tests law), so the pin drives
-        // the engine state the RT would deliver; the plate must follow
-        // (state-driven, both ways).
+        // it) and the plate must follow (state-driven, both ways).
         app.status = String::new();
         click_pt(&mut app, &ctx, mute_pt);
         assert_eq!(app.status, "track 1: unmuted", "the mute click echoes");
-        app.backend.engine.set_track_on(0, true);
         let out = v338_frame(&mut app, &ctx, vec![]);
         assert!(
             !v338_rect_at(&out, mute_pt, mute_plate),
@@ -64886,7 +64894,6 @@ mod tests {
         );
         click_pt(&mut app, &ctx, col_mute_pt);
         assert_eq!(app.status, "track 1: unmuted", "the column mute echoes alike");
-        app.backend.engine.set_track_on(0, true); // the RT the Cmd would reach
         let out = v338_frame(&mut app, &ctx, vec![]);
         assert!(
             !v338_rect_at(&out, col_mute_pt, mute_plate),
@@ -72307,8 +72314,7 @@ mod tests {
         };
         let plus_a = row_plus_x(&mut app, &ctx).expect("track 1 strip paints '+'");
         let on_a = at(&mut app, &ctx, "on").expect("and 'on'");
-        // Null audio does not drain the command queue — drive the engine
-        // state exactly as ToggleTrackOn would.
+        // Mute the track the way the button does.
         app.backend.engine.set_track_on(0, false);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
@@ -91097,8 +91103,8 @@ mod tests {
             "the listener's one-write mask seam must still exist (def + calls)"
         );
         assert!(
-            count(&ui, concat!("set_sc_recv_", "gain")) >= 2,
-            "the v97 per-pair receive seam (consumer side) must still exist in ui.rs"
+            count(&ui, concat!("app.set_sc_", "level(t, s, g)")) == 2,
+            "the v97 per-pair receive level is written by the slider and settings.set"
         );
         assert!(
             count(&au, concat!("fn set_sc_recv_", "gain(")) == 1,
@@ -98994,10 +99000,8 @@ mod tests {
     }
 
     /// v174 runtime: mute echoes name + state from BOTH entry points (dock
-    /// strip and mix-page column) — the v68 shared-body promise. The mute
-    /// FLAG itself is engine-side and the NULL backend never drains the cmd
-    /// queue (skill lore), so the pins assert the ECHO contract, which is
-    /// what the status bar shows the user.
+    /// strip and mix-page column) — the v68 shared-body promise. v2200: the
+    /// click writes the engine at once, so the flag is asserted too.
     #[test]
     fn v174_strip_mute_echo_parity() {
         let mut app = headless_app("v174mute");
@@ -99016,6 +99020,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert_eq!(app.status, "track 1: muted", "dock strip mute echoes");
+        assert!(!app.backend.engine.track_on(0), "and mutes");
         // v335: the column view lives INSIDE the mixer window — flip
         // through the toolbar and hover it (the window stays on the
         // right dock: the SEQUENCE separates the two entry points).
@@ -99025,17 +99030,19 @@ mod tests {
         v335_hover_mixer(&mut app, &ctx, 3);
         // v335: the window starts LEFT of x=1000 — keep only the cells
         // inside the published dock rect (the strip view is off now, so
-        // every "on" galley in the band is a column cell).
+        // every "mute" galley in the band is a column cell; only track 1
+        // is muted).
         let dr = app.dock_rects[3];
-        let mut cols = galley_centers(&mut app, &ctx, "on", true);
+        let mut cols = galley_centers(&mut app, &ctx, "mute", true);
         cols.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
-        assert!(!cols.is_empty(), "mix columns paint mute cells");
+        assert!(!cols.is_empty(), "the muted column says so");
         cols.sort_by(|p, q| p.x.total_cmp(&q.x));
         click_pt(&mut app, &ctx, cols[0]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(app.status, "track 1: muted", "mix column mutes + echoes alike");
+        assert_eq!(app.status, "track 1: unmuted", "mix column unmutes + echoes alike");
+        assert!(app.backend.engine.track_on(0), "and unmutes");
     }
 
     /// v174 runtime: '+' adds a child lane with an echo naming the NEW
@@ -106694,7 +106701,7 @@ mod tests {
     /// v441: rig for the per-effect pins — track 0 = [Sidechain Compressor
     /// (capable), Overdrive (deaf)] on the MIXER (the chain-row SC button is
     /// retired; the strip SC popup's per-effect scope is the one surface).
-    fn v441_strip(tag: &str) -> (App, egui::Context) {
+    pub(super) fn v441_strip(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
         clear_canvas(&mut app);
@@ -121986,11 +121993,11 @@ mod tests {
         for (scope, setter) in [
             (
                 concat!("fn sc_apply_toggle(&", "mut self"),
-                concat!("self.set_sc_send_", "mask(t, m);"),
+                concat!("self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_", "mask(t, m));"),
             ),
             (
                 concat!("fn sc_slot_apply_toggle(&", "mut self"),
-                concat!("self.set_slot_sc_", "src(t, k, m);"),
+                concat!("self.edit_slot_", "keys(t, k, m);"),
             ),
         ] {
             let at = prod.find(scope).unwrap_or_else(|| panic!("scope {scope:?} vanished"));
