@@ -1,18 +1,19 @@
 //! One keyboard binding: a key plus optional Ctrl/Cmd and Shift. Learning,
 //! matching, saving and every label that names a bound key go through here.
 
-use egui::{Key, Modifiers};
+use crate::midi::MidiAction;
+use egui::{Event, Key, Modifiers};
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
 pub(super) const MIXER_LAYOUT_KEY: Key = Key::F9;
 
 /// Keys whose Ctrl combo (with or without Shift) still has a hardcoded
-/// command: save, palette, rack search, clipboard, select all, duplicate,
-/// merge, GUI zoom. A slot bound to one would act twice, so none can be.
+/// command: save, palette, rack search, select all, duplicate, merge, GUI
+/// zoom. A slot bound to one would act twice, so none can be.
 /// Remove an entry when its command moves into the binding table.
-const FIXED_CTRL_KEYS: [Key; 13] = [
-    Key::S, Key::K, Key::F, Key::C, Key::X, Key::V, Key::A, Key::D, Key::M,
+const FIXED_CTRL_KEYS: [Key; 10] = [
+    Key::S, Key::K, Key::F, Key::A, Key::D, Key::M,
     Key::Equals, Key::Plus, Key::Minus, Key::Num0,
 ];
 
@@ -80,6 +81,30 @@ impl KeyBind {
         let key = Key::ALL.iter().copied().find(|k| bindable(*k) && format!("{k:?}") == rest)?;
         Some(Self { key, ctrl, shift })
     }
+}
+
+/// One event as a key press: key, modifiers, auto-repeat.
+///
+/// egui-winit never sends a key press for Ctrl+C/X/V: it sends a clipboard
+/// event instead (also for a keyboard's Copy/Cut/Paste keys, and on Windows
+/// for Ctrl+Insert, Shift+Insert and Shift+Delete). Those are read here as
+/// Ctrl+C/X/V, so a slot bound to one works like any other. The event carries
+/// no modifiers, so `held` (the input's own) tells Ctrl+Shift+C from Ctrl+C.
+pub(super) fn press_event(e: &Event, held: Modifiers) -> Option<(Key, Modifiers, bool)> {
+    let key = match e {
+        Event::Key { key, pressed: true, repeat, modifiers, .. } => return Some((*key, *modifiers, *repeat)),
+        Event::Copy => Key::C,
+        Event::Cut => Key::X,
+        Event::Paste(_) => Key::V,
+        _ => return None,
+    };
+    Some((key, if held.command { held } else { Modifiers::COMMAND }, false))
+}
+
+/// The key a menu row names after its label: `  (Ctrl+C)`, or nothing when
+/// the action is unbound.
+pub(super) fn menu_key(keys: &[Option<KeyBind>], a: MidiAction) -> String {
+    keys[MidiAction::idx(a)].map_or_else(String::new, |k| format!("  ({})", k.label()))
 }
 
 /// The binding a press stands for: Shift is ignored on a plain key unless

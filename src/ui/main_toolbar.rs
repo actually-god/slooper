@@ -78,13 +78,7 @@ const ACTIONS: &[Action] = &[
         // Opt-in like the other extra tools: the existing toolbar defaults stay.
         default_visible: false,
         paint: paint_copy,
-        // Ctrl+C is the always-live route; an extra bound key is appended.
-        shortcut: |app| {
-            Some(match app.short_keys[MidiAction::idx(MidiAction::CopyClips)] {
-                Some(k) => format!("Ctrl+C / {}", k.label()),
-                None => "Ctrl+C".to_owned(),
-            })
-        },
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::CopyClips)].map(KeyBind::label),
         disabled_reason: |_| None,
         run: App::clipboard_copy,
     },
@@ -104,7 +98,7 @@ const ACTIONS: &[Action] = &[
         help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; Ctrl+Z restores them.",
         default_visible: false,
         paint: paint_cut,
-        shortcut: |_| Some("Ctrl+X".into()),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::CutClips)].map(KeyBind::label),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips to cut first."),
         run: App::clipboard_cut,
     },
@@ -114,8 +108,7 @@ const ACTIONS: &[Action] = &[
         help: "Paste the copied clips at the playhead on the target track, keeping their relative offsets.",
         default_visible: false,
         paint: paint_paste,
-        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::PasteClips)]
-            .map_or_else(|| "Ctrl+V".into(), |key| format!("Ctrl+V / {}", key.label()))),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::PasteClips)].map(KeyBind::label),
         disabled_reason: |app| app.clipboard.as_ref().is_none_or(|cb| cb.items.is_empty())
             .then_some("Paste: clipboard is empty. Select and copy clips first."),
         run: App::clipboard_paste,
@@ -387,7 +380,7 @@ pub(super) const NO_NOTES_IN_PATTERN: &str = "no notes in this pattern";
 
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
 /// and no roll tool in the arranger bar above. A command is one entry here;
-/// tools that paste anchor at `roll.playhead_tick`, as Ctrl+V does.
+/// tools that paste anchor at `roll.playhead_tick`, as the paste key does.
 const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     id: PAINT_NOTES,
     label: RollTool::Paint.name(),
@@ -430,7 +423,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Copy the selected notes to the note clipboard, then remove them. Paste works in any track's roll.",
     default_visible: true,
     paint: paint_cut,
-    shortcut: |_| Some("Ctrl+X".into()),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::CutClips)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_cut_notes(cx.roll),
 }, Action {
@@ -439,7 +432,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Copy the selected notes to the note clipboard. Paste works in any track's roll.",
     default_visible: true,
     paint: paint_copy,
-    shortcut: |_| Some("Ctrl+C".into()),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::CopyClips)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_copy_notes(cx.roll),
 }, Action {
@@ -448,7 +441,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Paste the note clipboard at the playhead, including notes copied in another track's roll.",
     default_visible: true,
     paint: paint_paste,
-    shortcut: |_| Some("Ctrl+V".into()),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::PasteClips)].map(KeyBind::label),
     disabled_reason: |cx| cx.app.roll_clip.as_ref().is_none_or(|c| c.is_empty())
         .then_some("note clipboard is empty \u{b7} copy some notes first"),
     run: |cx| cx.app.roll_paste_notes(cx.roll, cx.roll.playhead_tick),
