@@ -14,6 +14,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Undo covers effect chains.** `Ctrl+Z` reverts adding, removing, moving or
   muting an effect or plugin. A removed plugin comes back in its slot with its
   settings.
+- **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
+  turned in the plugin's own window or in slooper's parameter window. One drag
+  is one step. Press it with a slooper window in front.
 
 ### Fixed
 

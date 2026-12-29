@@ -100,3 +100,12 @@ drops. slooper now really drops removed plugins, and it never unloads plugin
 libraries (docs/AGENT-GUIDE.md, invariant 2), so the module and the host context
 it may still point at are kept. Pins: `v1580_*` in
 `src/vsthost/v1580_teardown_tests.rs`.
+
+## v2270 patch (card t_557e2632): edit gestures on `LiveEditor`
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v2270)`).
+`LiveEditor::take_gestures` returns the begin/value/end log that upstream only
+offers on `Plugin`; the undo history needs it. `forget_queued_edits` drops an
+editor edit no `process()` has fetched when the host sets the same parameter,
+so undoing a knob of a muted plugin holds after it is unmuted. Pins: `v2270_*`
+in `src/vstedit`.

@@ -31,6 +31,8 @@
 //! GUI toolkits bind their event loop to the thread that first touches the
 //! plugin. Editors are pumped there as state machines, never blocking loops.
 
+pub(crate) mod knobs;
+
 #[cfg(unix)]
 mod x11;
 #[cfg(unix)]
@@ -461,6 +463,8 @@ pub(crate) struct LiveSync {
     generation: u64,
     /// v24: the ids this window has actually seen move.
     pub(crate) edited: std::collections::HashSet<u32>,
+    /// v2270: finds the user's edits for the undo history.
+    watch: knobs::KnobWatch,
 }
 
 impl LiveSync {
@@ -492,12 +496,32 @@ impl LiveSync {
             id_cells: id_cell_index(&ids),
             ids,
             writable,
+            watch: knobs::KnobWatch::new(params.clone(), false),
             params,
             seen_cell,
             seen_model,
             generation,
             edited: std::collections::HashSet::new(),
         }
+    }
+
+    /// v2270: look for finished edits. Runs before [`Self::drain_edits`], which
+    /// overwrites the values the knobs had.
+    pub(crate) fn watch_edits(&mut self, editor: &mut vst3_host::LiveEditor, mouse: impl Fn() -> knobs::Mouse) {
+        use knobs::Report;
+        use vst3_host::plugin::ParameterEditKind as Kind;
+        let mut told = editor.take_gestures().into_iter();
+        let (id_cells, ids) = (&self.id_cells, &self.ids);
+        let next = || loop {
+            let e = told.next()?;
+            let Some(&cell) = id_cells.get(&e.id) else { continue };
+            return Some(match (e.kind, e.value) {
+                (Kind::BeginGesture, _) => Report::Begin(cell as u32),
+                (Kind::EndGesture, _) => Report::End(cell as u32),
+                (Kind::ValueChange, v) => Report::Value(cell as u32, v.unwrap_or(f64::NAN)),
+            });
+        };
+        self.watch.step(Instant::now(), next, mouse, |k| Some(editor.controller_value(ids[k]) as f32));
     }
 
     /// Edits the plugin's own UI reported, routed into the cells. True
@@ -519,7 +543,11 @@ impl LiveSync {
             }
             self.edited.insert(id);
         }
+        let cells: Vec<usize> = edits.iter().filter_map(|(id, _)| self.id_cells.get(id).copied()).collect();
         route_param_edits3(edits, &self.id_cells, &self.params);
+        for k in cells {
+            self.watch.wrote(k);
+        }
         true
     }
 
@@ -533,6 +561,7 @@ impl LiveSync {
         for (k, &id) in self.ids.iter().enumerate() {
             let v = self.params.get(k);
             if v != self.seen_cell[k] && self.writable.get(k).copied().unwrap_or(false) {
+                editor.forget_queued_edits(id);
                 editor.set_controller_value(id, v as f64);
                 self.seen_cell[k] = v;
                 self.seen_model[k] = editor.controller_value(id);
@@ -552,11 +581,15 @@ impl LiveSync {
             self.seen_model[k] = m;
             if self.writable.get(k).copied().unwrap_or(false) {
                 self.edited.insert(id);
+                let old = self.seen_cell[k];
                 self.params.set(k, m as f32);
                 self.seen_cell[k] = self.params.get(k);
+                self.watch.wrote(k);
+                self.watch.moved(Instant::now(), k, old);
                 touched = true;
             }
         }
+        self.watch.pulled(self.ids.len());
         touched
     }
 
@@ -568,6 +601,7 @@ impl LiveSync {
         editor.set_controller_value(id, v as f64);
         self.edited.insert(id);
         self.params.set(cell, v);
+        self.watch.wrote(cell);
         self.seen_cell[cell] = self.params.get(cell);
         self.seen_model[cell] = editor.controller_value(id);
         true

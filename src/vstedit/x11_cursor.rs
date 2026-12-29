@@ -20,6 +20,8 @@ use super::{root_window, Display, XFlush, XFree, XWindow};
 const INTERVAL: Duration = Duration::from_millis(200);
 /// X.h `Button1Mask..Button5Mask`.
 const ANY_BUTTON: c_uint = 0x1f00;
+/// `Button1Mask..Button3Mask`: 4 and 5 are the wheel.
+const DRAG_BUTTONS: c_uint = 0x0700;
 /// cursorfont.h `XC_left_ptr` (libXcursor serves the themed arrow for it).
 const XC_LEFT_PTR: c_uint = 68;
 
@@ -97,6 +99,21 @@ unsafe fn window_under_pointer(d: *mut Display, editor: XWindow) -> Option<(XWin
         }
         at = child;
         inside |= at == editor;
+    }
+}
+
+/// v2270: the mouse as the undo history's gesture finder needs it.
+///
+/// SAFETY: `d` is the live connection owned by the calling pump thread.
+pub(super) unsafe fn mouse(d: *mut Display, editor: XWindow) -> crate::vstedit::knobs::Mouse {
+    let (mut root, mut child, mut mask) = (0, 0, 0);
+    let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+    let known = XQueryPointer(
+        d, root_window(d), &mut root, &mut child, &mut rx, &mut ry, &mut wx, &mut wy, &mut mask,
+    ) != 0;
+    crate::vstedit::knobs::Mouse {
+        down: known && mask & DRAG_BUTTONS != 0,
+        over: window_under_pointer(d, editor).is_some(),
     }
 }
 
