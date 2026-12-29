@@ -84,12 +84,16 @@ impl crate::vsthost::StageEntry for V1930Synth {
                 }
             }
             let sound = s.note.map_or(0.0, |(key, from, off)| {
-                let hz = 440.0 * ((key as f64 - 69.0) / 12.0).exp2();
                 let env = match off {
                     Some(_) if self.release == 0 => 0.0,
                     Some(off) => (1.0 - (s.now - off) as f64 / self.release as f64).max(0.0),
                     None => 1.0,
                 };
+                // Renders wait for a second of silence, and a tone can be slow.
+                if env == 0.0 {
+                    return 0.0;
+                }
+                let hz = 440.0 * ((key as f64 - 69.0) / 12.0).exp2();
                 (self.tone)(hz, (s.now - from) as f64 / 48_000.0) * env
             });
             s.line.push_back(sound as f32 * s.level);
