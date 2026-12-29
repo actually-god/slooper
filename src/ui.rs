@@ -44269,7 +44269,8 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
 }
 
 /// Exactly one clip selected: an inline property row under the toolbar —
-/// per-clip **gain** (dB), **fade in** / **fade out** (ms) and length.
+/// per-clip **gain** (dB), **fade in** / **fade out** (ms) and length. The
+/// fades are the sample's own for audio, the clip's for MIDI.
 /// Values write through live; the engine snapshot rides on drag release.
 fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     if app.sel_clips.len() != 1 {
@@ -44287,6 +44288,12 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     let span = cl.span(a.samples());
     // v1102: the sample-editor key (audio assets only), read while `a` is live.
     let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.path.to_string_lossy().into_owned());
+    // v2290 (card t_40eb5ad7): an audio clip shows its SAMPLE's fades, the
+    // values the sample editor edits. Edits go to the first asset with this
+    // path, and unsaved merges all have an empty one: a clip whose sample
+    // cannot be addressed keeps its own fades, as MIDI clips do.
+    let sample_fades = edit_key.is_some()
+        && app.assets.iter().position(|x| x.path == a.path) == Some(cl.asset as usize);
     // v1119: capture the post-dock fence before any child can expand its
     // layout rect. The clip and sample groups share this wrapping flow.
     let fence = ui.available_rect_before_wrap().intersect(ui.clip_rect());
@@ -44310,11 +44317,15 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
         )
         .on_hover_text(format!(
-            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n\
-             Gain and fades affect only this clip.{}",
+            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n{}{}",
             span as f64 / sr,
             app.trk_phrase(t),
             k + 1,
+            if sample_fades {
+                "Gain affects only this clip. Fades affect all clips that use this sample."
+            } else {
+                "Gain and fades affect only this clip."
+            },
             if edit_key.is_some() {
                 " Sample tool edits affect all clips that use this sample."
             } else {
@@ -44359,10 +44370,11 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             app.status = format!("{name}: gain {db:+.1} dB");
             app.push_project();
         }
-        for (label, cur, is_in) in [
-            ("fade in", cl.fade_in, true),
-            ("fade out", cl.fade_out, false),
-        ] {
+        if let Some(key) = edit_key.as_deref().filter(|_| sample_fades) {
+            sample_header_tools::draw_fades(ui, app, cl.asset as usize, key);
+        }
+        let clip_fades = [("fade in", cl.fade_in, true), ("fade out", cl.fade_out, false)];
+        for (label, cur, is_in) in clip_fades.into_iter().filter(|_| !sample_fades) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
@@ -44395,7 +44407,11 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         if (cl.gain != 1.0 || cl.fade_in > 0 || cl.fade_out > 0)
             && ui
                 .button("reset")
-                .on_hover_text("Unity gain, no fades")
+                .on_hover_text(if sample_fades {
+                    "Unity gain, and clears the fades saved on this clip \u{b7} the sample's fades stay"
+                } else {
+                    "Unity gain, no fades"
+                })
                 .clicked()
         {
             if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
@@ -44403,7 +44419,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 cl.fade_in = 0;
                 cl.fade_out = 0;
             }
-            app.status = format!("{name}: clip props reset \u{b7} unity gain, no fades");
+            app.status = format!(
+                "{name}: clip props reset \u{b7} unity gain, no {}",
+                if sample_fades { "clip fades \u{b7} sample fades kept" } else { "fades" }
+            );
             app.push_project();
         }
         // v1105 (card t_f5effa73): the configurable sample-tool group, audio
@@ -58120,6 +58139,8 @@ mod tests {
             !v25_hits(&mut app, &ctx, "fade out").is_empty(),
             "fade-out slider present"
         );
+        // v2290: they are the sample's fades, so each has its curve picker.
+        assert_eq!(galley_centers(&mut app, &ctx, "curve: sine", true).len(), 2);
 
         // S splits at the playhead.
         frame_keys(
@@ -99743,7 +99764,7 @@ mod tests {
         );
         // Identity label → full-identity tooltip (name · length · place).
         let idl = painted_text_rect(&ctx, &mut app, "kick \u{b7}").expect("strip identity painted");
-        let scope = "Gain and fades affect only this clip";
+        let scope = "Gain affects only this clip. Fades affect all clips";
         let texts2 = hover_until_tip(&mut app, &ctx, idl.center(), &[scope]);
         let tip2 = texts2
             .iter()
@@ -130856,6 +130877,7 @@ mod tests {
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
+    include!("ui/v2290_strip_sample_fades_tests.rs");
     include!("ui/v1141_sample_header_pitch_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");

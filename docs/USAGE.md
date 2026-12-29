@@ -727,11 +727,18 @@ nothing is modified.
 
 Click exactly **one clip** and a property row appears under the grid
 toolbar: **gain** (dB; scales the clip — audio samples and MIDI note
-velocities alike), **fade in** / **fade out** (ms; linear ramps applied
-sample-accurately in playback, bounce and export), plus clip length. A
-dark triangle drawn into the clip corner previews each fade; **reset**
-returns the clip to unity, no fades. Fades live on the clip, not the
-asset — the same take can fade differently in two places.
+velocities alike), **fade in** / **fade out** (ms), plus clip length.
+**reset** returns the clip to unity gain and no clip fades.
+
+On an audio clip, fade in and fade out are the **sample's** fades: the same
+values, with the same curve pickers, as in the sample editor. A change in one
+shows at once in the other, and it affects every clip that uses the sample.
+
+A MIDI clip has no sample, so its fades belong to the clip: linear ramps,
+applied sample-accurately in playback, bounce and export. Fades that an older
+project saved on an audio clip still play the same way, on top of the
+sample's fades. A dark triangle in the clip corner shows a clip fade, and
+**reset** clears it.
 
 **Split** (toolbar icon) or **`S`** cuts every selected clip at the
 playhead into two halves that keep playing seamlessly (the right half
@@ -756,9 +763,8 @@ the sample; the box accepts up to 60000 ms.
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 
 Sample edits are saved with the project. If two clips use the same asset,
-both play the edited audio. Each clip keeps its own gain and clip fades;
-changing those controls affects only that clip. The original audio file
-on disk is unchanged.
+both play the edited audio. Each clip keeps its own gain; changing it
+affects only that clip. The original audio file on disk is unchanged.
 
 A **loop** switch makes the sample loop, and the window then carries the
 loop controls: **attack skip** and **tail cut** in milliseconds (sampler
@@ -769,8 +775,8 @@ A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
 
 **Edit from the clip row.** With one audio clip selected, its property row
-also has a **sample** caption. Right-click it to choose which of the
-editor's controls to show there: reverse, pitch, stretch, fades, envelope,
+also has a **sample** caption. Right-click it to choose which more of the
+editor's controls to show there: reverse, pitch, stretch, envelope,
 loop, trims, save as new asset and more. They change the same sample
 settings as the editor window, so every clip that uses the sample follows.
 

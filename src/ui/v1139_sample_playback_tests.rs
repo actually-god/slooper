@@ -46,6 +46,8 @@ fn v1139_open_editor(app: &mut App, ctx: &egui::Context, key: &str) {
     click_pt(app, ctx, edit);
     for _ in 0..4 { frame(app, ctx, vec![]); }
     assert_eq!(app.sample_edit_win.as_deref(), Some(key));
+    // It opens over the strip, whose tools these pins click too.
+    park_window(app, ctx, "Edit sample \u{2014}", egui::vec2(0.0, 140.0));
 }
 
 #[test]

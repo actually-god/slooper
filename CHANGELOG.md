@@ -6,6 +6,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Changed
+
+- **The fade sliders in the clip row are now the sample's fades.** Fade in and
+  fade out show the same length and curve as the sample editor, and a change in
+  either place affects every clip that uses the sample. MIDI clips keep their
+  own fades. Clip fades saved in older projects still play, and **reset**
+  clears them.
+
 ### Added
 
 - **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in

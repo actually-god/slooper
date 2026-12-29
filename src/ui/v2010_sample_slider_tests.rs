@@ -151,8 +151,8 @@ const V2010_NUMBERS: [(&str, Option<&str>, V2010Get, f32); 11] = [
     ("pitch", Some("pitch"), |e| Some(e.pitch_cents), -350.0),
     ("start", None, |e| Some(e.bend_start_cents), 700.0),
     ("end", None, |e| Some(e.bend_end_cents), -1200.0),
-    ("fade in", Some("sample fade in"), |e| Some(e.fade_in_ms), 12.0),
-    ("fade out", Some("sample fade out"), |e| Some(e.fade_out_ms), 34.0),
+    ("fade in", Some("fade in"), |e| Some(e.fade_in_ms), 12.0),
+    ("fade out", Some("fade out"), |e| Some(e.fade_out_ms), 34.0),
     ("attack skip", Some("attack skip"), |e| Some(e.attack_offset_ms), 7.0),
     ("tail cut", Some("tail cut"), |e| Some(e.tail_cut_ms), 9.0),
     ("attack", None, |e| e.env_attack_ms, 3.0),
@@ -165,7 +165,7 @@ fn v2010_rig(tag: &str, frames: usize) -> (App, egui::Context, String) {
     let (mut app, ctx, asset, key) = v1105_selected_sample(tag);
     app.sample_rate = 48_000;
     app.assets[asset as usize].data = vec![0.25; frames].into();
-    app.sample_header_tools.extend(["pitch", "fade-in", "fade-out", "attack-skip", "tail-cut"].map(str::to_owned));
+    app.sample_header_tools.extend(["pitch", "attack-skip", "tail-cut"].map(str::to_owned));
     (app, ctx, key)
 }
 
