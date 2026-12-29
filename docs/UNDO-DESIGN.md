@@ -9,7 +9,7 @@ the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
-(v2180) are in it today; other controls follow. The automation editor still
+(v2180) and of hosted plugins (v2270) are in it today; other controls follow. The automation editor still
 keeps its own stack.
 
 ## Snapshots: taken at rest
@@ -88,6 +88,37 @@ parameter steps of the old one. The card that records it must remove that call
 Not covered: the sampler's sample pick and key map, and the drum kit. They are
 not script parameters.
 
+### Hosted plugins (v2270)
+
+Slooper's parameter window, the "Set value" box and MCP record like the
+built-in editors do. Values are the normalized 0..1 cells of `VstParams`; undo
+writes the cell, and the audio block and the open window pick it up from there.
+
+An edit in the plugin's **own window** has to be told apart from everything else
+that moves a parameter (automation, MIDI, a preset, meters, LFOs). That is
+`KnobWatch` in `src/vstedit/knobs.rs`, one per open window, stepped by the
+editor pump of both OS twins:
+
+* **The plugin says so.** VST3 `beginEdit`/`performEdit`/`endEdit`, VST2
+  `audioMasterBeginEdit`/`Automate`/`EndEdit`, CLAP gesture events. Once a plugin
+  has sent one "begin", only announced edits count. The value a VST2 plugin sends
+  along is ignored and read back instead: DPF plugins send 70 for 0.7.
+* **Otherwise the mouse decides.** A parameter that moves while a button pressed
+  inside the window is down was moved by the user, unless the host wrote it just
+  now or it was already moving by itself. More than eight at once is a preset,
+  not a knob, and is not recorded here.
+
+A finished edit waits in `VstParams` as a `Gesture` until `history_observe`
+files it (`App::file_hosted_edits`), one step each. Wheel notches on one knob
+join until 0.4 s of rest; pressing undo files them at once.
+
+With no audio block running (muted slot, no audio device) nothing would carry an
+undone value to the plugin, so the pump hands it over itself after 250 ms. For
+CLAP that is `params.flush` behind the restart gate, never during `process`.
+
+Limits: a silent plugin's edits by keyboard or wheel are not seen unless it
+reports values. Preset loads inside the plugin have their own card.
+
 ### How each kind plugs in
 
 "Places" are the variants of `history::Place`.
@@ -95,7 +126,7 @@ not script parameters.
 | Kind | Place | Value | Record when | Apply |
 |---|---|---|---|---|
 | Built-in effect / instrument parameter | `Slot(bus, slot)`, `Synth(track)`; item = parameter | `f32` | the slider or MCP call changes it | `set_param` |
-| Hosted plugin parameter | same | normalized `f32` | slooper's parameter window or the plugin's editor reports a user change | `set_param`; `Gone` if the plugin died, `Busy` while it loads |
+| Hosted plugin parameter (built, v2270) | same | normalized `f32` | slooper's parameter window or the plugin's editor reports a user change | `set_param`; `Gone` if the plugin died, `Busy` while it loads |
 | Hosted plugin preset / internal state | same, with an item number no parameter uses | `Arc` of state bytes + program | see "Plugin state" | queue the state on the control thread |
 | Mixer control (built, v2200) | `Mixer(bus)`; item = which control (`Ctl`) | `Mix` | a user seam wraps its setter call in `App::mix_edit` | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
 | Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
@@ -192,10 +223,10 @@ route, plugin-note route and master volume, from the mouse, a key, Set value or
 MCP; also the sidechain sources picked for one effect. MIDI bindings and
 automation playback add nothing.
 
-Built-in effect and instrument parameters: see "Built-in effects and
-instruments" above.
+Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
+above.
 
-**Not undoable yet**, each has its own card: choosing an instrument, hosted plugin changes, the tempo boxes, sample-editor settings.
+**Not undoable yet**, each has its own card: choosing an instrument, preset loads in hosted plugins, the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
@@ -235,10 +266,12 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
 * One `enum` with a variant per kind of edit: every new kind edits the same
   enum and the same `match`. An apply function keeps each kind in its own file.
 
-Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*` and
-`v2240_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
+`v2240_*` and `v2270_hosted_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
-`ui::v2200_mixer_undo_pins` and `history::tests`.
+`ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`,
+`vstedit::knobs::tests` and `history::tests`. `ui::v2270_real_editor_pins` turns
+knobs in real plugin windows on a display of its own (see the file header).
 
 ## v650: focus follows paint
 
