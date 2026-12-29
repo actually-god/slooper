@@ -141,7 +141,7 @@ fn v1790_buttons_are_disabled_with_a_reason_when_nothing_is_selected() {
     let (mut app, ctx) = v1790_rig("v1790-empty");
     app.piano_roll.as_mut().unwrap().sel_notes.clear();
     // The tooltip follows a rebound nudge key.
-    app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)] = Some(egui::Key::F8);
+    app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)] = Some(KeyBind::bare(egui::Key::F8));
     frame(&mut app, &ctx, vec![]);
     let before = (v1770_state(&app), v1780_hist(&app));
     for (label, key) in V1790_TOOLS {

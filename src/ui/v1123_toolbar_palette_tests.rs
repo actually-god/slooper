@@ -79,7 +79,7 @@ fn v1123_toolbar_palette_visibility_is_independent_of_the_command() {
     // Showing and hiding the icon never runs the command.
     v1123_pick_palette(&mut app, &ctx);
     assert!(app.palette.is_none(), "show does not open the palette");
-    app.short_keys[MidiAction::idx(MidiAction::CommandPalette)] = Some(egui::Key::F6);
+    app.short_keys[MidiAction::idx(MidiAction::CommandPalette)] = Some(KeyBind::bare(egui::Key::F6));
     let (icon, _, _, key) = v1123_palette_icon(&mut app, &ctx).expect("palette icon");
     assert_eq!(key.as_deref(), Some("Ctrl+K / F6"), "fixed and bound keys are both announced");
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["key: Ctrl+K"]);

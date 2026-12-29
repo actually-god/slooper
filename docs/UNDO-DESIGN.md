@@ -52,12 +52,12 @@ being recorded), mixer/FX/synth parameters, transport/tempo, window layout.
 ## Keys
 
 Two new rebindable slots, **appended** to the position-persistent table:
-`MidiAction::Undo` = slot 108 (default `Z`), `MidiAction::Redo` = slot 109
-(default `Y`). Both are **combo-only**: they fire only with Ctrl/Cmd held
-(the bare-key slot loop skips them — the v210 modifier guard), and sit behind
+`MidiAction::Undo` = slot 108 (default `Ctrl+Z`), `MidiAction::Redo` = slot 109
+(default `Ctrl+Y`). Both always hold a **Ctrl/Cmd combo**: a bare name in an
+older table loads as Ctrl + that key (`HISTORY_SLOTS`). They sit behind
 the confirm-dialog swallow (v356), the text-focus guard, the focused-roll
 early return and the key-learn modes. `Ctrl+Shift+<undo key>` is the fixed
-redo alias (like F9 for the mixer flip). A MIDI binding on either slot steps
+redo alias (like F9 for the mixer flip), unless a slot is bound to it. A MIDI binding on either slot steps
 the project history directly. Persisted 108-wide shortcut tables (v363)
 migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Settings ▸ editing rows list both.
 

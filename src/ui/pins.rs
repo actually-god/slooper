@@ -177,6 +177,9 @@
 // v1500: the master spectrum readout holds while the left button is down.
 #[path = "v1500_spectrum_hold_tests.rs"] mod v1500_spectrum_hold_pins;
 
+// v2030: key bindings with Ctrl/Cmd and Shift.
+#[path = "v2030_key_combo_tests.rs"] mod v2030_key_combo_pins;
+
 // v1700: poly mode removed; old projects still open.
 #[path = "v1700_no_poly_mode_tests.rs"] mod v1700_no_poly_mode_pins;
 

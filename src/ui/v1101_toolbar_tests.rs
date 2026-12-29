@@ -73,7 +73,7 @@ fn v1101_toolbar_split_icon_runs_the_live_command() {
     assert!((r.width() - r.height()).abs() < 0.1 && vector, "square vector icon: {r:?}");
     assert_eq!(key.as_deref(), Some("S"));
     assert!(!painted_texts(&mut app, &ctx).iter().any(|s| s == "split"), "old text button retired");
-    app.short_keys[MidiAction::idx(MidiAction::SplitSelection)] = Some(egui::Key::F6);
+    app.short_keys[MidiAction::idx(MidiAction::SplitSelection)] = Some(KeyBind::bare(egui::Key::F6));
     let (_, key, _) = v1101_split_icon(&mut app, &ctx, 1440.0).unwrap();
     assert_eq!(key.as_deref(), Some("F6"), "hint follows the active binding");
     let tips = hover_until_tip(&mut app, &ctx, r.center(), &["keep playing seamlessly"]);
