@@ -82140,7 +82140,7 @@ mod tests {
         let ms = app.sample_edits[&key].fade_out_ms;
         assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
         assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
-        assert!(app.status.contains(&format!("fade out {ms:.0} ms")), "fade echo: {}", app.status);
+        assert!(app.status.contains(&format!("fade out {ms:.1} ms")), "fade echo: {}", app.status);
         assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
     }
 
