@@ -1,7 +1,7 @@
 # Pitch curves that work on every instrument: design
 
-Status: steps 1 to 4 are built, but nothing uses the renderer yet: curves still
-go out as pitch bend. Card t_12d994b1, 2026-12-28.
+Status: steps 1 to 5 are built. Exports use the renderer. Playback and preview
+still send curves as pitch bend. Card t_12d994b1, 2026-12-28.
 Probe: `examples/bent_note_probe.rs`.
 
 User report: *"The piano roll pitch bends don't work properly for some
@@ -543,8 +543,7 @@ In order. Each is one card.
    varying-speed read. Offline function, not connected yet. *Check: within 5
    cents on the fixture synth at holds and glides across +/-24 st.*
    **Built in v1930**: `src/audio/bent_note.rs`, worst error 0.8 cents. The
-   caller opens the copy and makes the choice of shifter. What the note cannot
-   see: a pedal or glide that an earlier clip left in force.
+   caller opens the copy and makes the choice of shifter.
 4. **Add the formant-preserving shifter selection.** Use harmonic resynthesis as the reference for a voiced instrument; keep the existing tape baseline. *Check: on Delay Lama
    at keys 48, 60 and 72, echo on and off, no point is missed by both readers and
    colour stays under 6 dB; roughness at -24 st is lower than in section 2; the
@@ -562,6 +561,19 @@ In order. Each is one card.
 5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message
    from a curve in an export; a bent note over a held note leaves the held note's
    pitch alone.*
+   **Built in v2380**: `src/audio/bent_track.rs` splits a track into what the
+   plugin plays and the bent notes; `OfflineRender::render_instrument` adds the
+   two together. For step 6:
+   - Controllers and glides carry over from earlier clips. A recorded wheel
+     message ends a glide's hold.
+   - A copy is only used again for a note that starts after the last message it
+     has heard, so no controller value from later in the song leaks into a note.
+   - A copy that is sent no wheel message announces the default bend range, not
+     the one a curve raised. **Left for step 7:** on a track with both a recorded
+     wheel and a deep curve, the raised range still scales the recorded wheel.
+   - If a copy cannot be opened, the notes play unbent and only the log says so.
+     The status line (D5) is not wired up for exports.
+   - The limit of 32 voices (section 4) does not apply to exports.
 6. **Play bent notes live:** cache, worker, voice list, D5. *Check: same as step
    5 in playback; the audio thread allocates nothing; the bent note lines up with
    an unbent one at 256, 512 and 1024 frames.*

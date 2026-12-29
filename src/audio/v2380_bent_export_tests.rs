@@ -1,0 +1,289 @@
+// v2380 (card t_7669e487): an export bends notes as audio, on private copies of
+// the instrument, and never sends a hosted plugin the curve or a glide.
+
+/// A pattern of (key, start, length, curve in (part of the note, cents)) notes.
+/// 120 BPM at 48 kHz: 50 samples a tick.
+#[allow(clippy::type_complexity)]
+fn v2380_pattern(notes: &[(u8, u32, u32, &[(f32, f32)])]) -> Pattern {
+    let mut p = Pattern::new(120);
+    p.len_ticks = 480 * 10;
+    for &(note, start, len, curve) in notes {
+        let bend = (!curve.is_empty()).then_some(p.note_bends.len() as u32);
+        p.note_bends.extend(bend.map(|_| NoteBend::new(curve.iter().copied())));
+        p.notes.push(Note { ch: 0, note, vel: 100, press: 0, start, len, bend });
+    }
+    p
+}
+
+/// `p` at sample `pos` of track 1, played by `e`.
+fn v2380_song(e: Arc<dyn crate::vsthost::StageEntry>, p: Pattern, pos: u64) -> Arc<Engine> {
+    let engine = Engine::new();
+    engine.set_sample_rate(48_000);
+    let mut arr = crate::arrange::Arrangement::new();
+    arr.insert(0, 0, Clip::new(0, pos));
+    // A pattern has an empty audio slot beside it, as in the app.
+    engine.set_project(Arc::new(vec![Arc::from([])]), Arc::new(arr), pos + p.len_samples(48_000));
+    engine.set_midi_assets(Arc::new(vec![Some(Arc::new(p))]));
+    engine.set_track_synth(0, Some(Arc::new(SynthHandle::Vst(e))));
+    engine
+}
+
+/// Sine of `key` from its first sample.
+fn v2380_sine(key: u8, level: f64, len: usize) -> Vec<f32> {
+    let hz = 440.0 * ((key as f64 - 69.0) / 12.0).exp2();
+    (0..len).map(|i| (level * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin()) as f32).collect()
+}
+
+/// The fixtures play one plain sine per key: a VST3 with several voices, and
+/// three plugins with one, where a new note cuts off the last.
+#[test]
+fn v2380_export_bends_one_note_over_a_held_one() {
+    const HELD: u8 = 50;
+    const BENT: u8 = 69;
+    let curve = [(0.0, 0.0), (0.1, 0.0), (0.3, 1200.0), (0.4, 1200.0), (0.7, -2400.0), (0.8, -2400.0), (1.0, 0.0)];
+    // Whole plugin blocks: the VST3 fixture starts a note with its block.
+    let (pos, on, len) = (24_064, 51_200, 89_600);
+    let mut plugins = vec![("VST3".into(), 0.15, v1650_open(crate::vsthost::VstKind::V3))];
+    plugins.extend(V1890_FORMATS.map(|f| (format!("{f:?}"), 0.5, v1890_open(f))));
+    for (name, level, plugin) in plugins {
+        let p = v2380_pattern(&[(HELD, 0, 3840, &[]), (BENT, 1024, 1792, &curve)]);
+        let nb = p.note_bends[0].clone();
+        let e = v2380_song(plugin, p, pos as u64);
+        let mix = e.render_project().expect("content");
+        let stem = e.render_track(0).expect("content");
+        let (from, part) = e.render_selection(&[(0, 0, 0)]).expect("content");
+        assert_eq!(from, pos as u64);
+        for (what, y) in [("mix", &mix[pos..]), ("stem", &stem[pos..]), ("selection", &part[..])] {
+            // Take the held note away, as it would sound alone: what is left
+            // is the bent note.
+            let held = v2380_sine(HELD, level, 192_000);
+            let rest: Vec<f32> = y.iter().zip(&held).map(|(y, h)| y - h).collect();
+            let alone = v1890_peak(&rest[..on]).max(v1890_peak(&rest[on + len + 600..191_000]));
+            assert!(alone < 1e-3, "{name} {what}: the held note plays on, in tune and in time: off by {alone}");
+            let bent = &rest[on..on + len - 600];
+            let peak = v1890_peak(bent) as f64;
+            assert!((peak / level - 1.0).abs() < 0.02, "{name} {what}: the bent note at its own level: {peak}");
+            let first = v1890_off(&bent[..4_000], &v2380_sine(BENT, level, 4_000));
+            assert!(first < 2e-3, "{name} {what}: it starts on its sample: off by {first}");
+            let (mut worst, mut low, mut high, mut n) = (0.0f64, 0.0f64, 0.0f64, 0);
+            for w in v1930_crossings(bent).windows(2) {
+                let got = 1200.0 * (48_000.0 / (w[1] - w[0]) / 440.0).log2();
+                let want = nb.cents_at(((w[0] + w[1]) / 2.0 / len as f64) as f32) as f64;
+                worst = worst.max((got - want).abs());
+                (low, high, n) = (low.min(got), high.max(got), n + 1);
+            }
+            eprintln!("v2380 {name} {what}: {n} cycles, worst {worst:.2} cents, {low:.0}..{high:.0}");
+            assert!(worst < 5.0 && n > 500, "{name} {what}: follows its curve: {worst:.1} cents off, {n} cycles");
+            assert!(low < -2395.0 && high > 1195.0, "{name} {what}: reached {low:.0} and {high:.0}");
+        }
+    }
+}
+
+/// The w6 fixture under a name of its own, and what its newest copy was sent.
+/// After an export that is the copy that plays the track.
+fn v2380_counter(name: &str) -> (Arc<dyn crate::vsthost::StageEntry>, impl Fn(i32) -> isize) {
+    let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
+    let dir = std::env::temp_dir().join(format!("sp-v2380-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(file);
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("w6").join(file);
+    std::fs::copy(fixture, &path).unwrap();
+    let e = crate::vsthost::open(&path, crate::vsthost::VstKind::V2, 48_000, None).expect("w6 fixture").entry;
+    let ask = e.clone();
+    (e, move |op| ask.as_any().downcast_ref::<crate::vsthost::RtStageEntry>().unwrap().v2_probe(op))
+}
+
+#[test]
+fn v2380_export_sends_no_wheel_for_a_curve_or_a_glide() {
+    let curve = [(0.0, -2400.0), (1.0, 2400.0)];
+    let drawn = v2380_pattern(&[(60, 480, 960, &curve), (55, 0, 1920, &[])]);
+    let mut glide = v2380_pattern(&[(60, 480, 960, &[]), (55, 0, 240, &[])]);
+    glide.bend_segs = vec![BendSeg { t0: 480, v0: 0.0, t1: 900, v1: 12.0, curve: 0.0 }];
+    glide.bake_bends();
+    for (what, p) in [("curve", drawn), ("glide", glide)] {
+        let (plugin, sent) = v2380_counter(what);
+        // What the roll does when a curve this deep is drawn.
+        plugin.set_bend_range(24);
+        v2380_song(plugin, p, 0).render_project().expect("content");
+        assert_eq!(sent(9003), 0, "{what}: no wheel message");
+        assert_eq!((sent(9000), sent(9001)), (1, 2), "{what}: RPN 0 only when it opens, and not for the curve");
+        assert_eq!(sent(9007), 1, "{what}: it plays the plain note");
+    }
+}
+
+#[test]
+fn v2380_export_keeps_recorded_expression() {
+    let mut p = v2380_pattern(&[(60, 480, 960, &[(0.0, 0.0), (1.0, 700.0)]), (55, 0, 1920, &[])]);
+    // Inside the bent note, where the curve used to push the wheel aside.
+    p.bends = vec![Bend { ch: 0, val: st_to_bend(1.0), at: 700 }];
+    p.ccs = vec![Cc { ch: 0, num: 64, val: 127, at: 100 }, Cc { ch: 0, num: 64, val: 0, at: 800 }];
+    p.polys = vec![Poly { ch: 0, note: 60, val: 50, at: 750 }];
+    let (plugin, sent) = v2380_counter("recorded");
+    v2380_song(plugin, p, 0).render_project().expect("content");
+    let wheel = crate::vsthost::bend_rescale(st_to_bend(1.0), 2) as isize;
+    assert_eq!(sent(9003), wheel + 1, "the recorded wheel, at the track's range");
+    assert_eq!(sent(9001), 2, "which the curve does not widen");
+    assert_eq!((sent(9004), sent(9006)), (1, 50), "aftertouch");
+    assert_eq!(sent(9016 + 6), 1, "pedal up");
+}
+
+/// Scripts keep their own exact bend.
+#[test]
+fn v2380_script_export_is_unchanged() {
+    let piano = || {
+        let r = crate::synth::Registry::open(crate::synth::default_dir());
+        r.create_instance("piano", 48_000.0, &[]).expect("bundled piano")
+    };
+    let p = v2380_pattern(&[(60, 0, 960, &[(0.0, 0.0), (1.0, 700.0)]), (55, 0, 960, &[])]);
+    let mut ev = Vec::new();
+    stage_midi_events(&p, &Clip::new(0, 0), 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
+    assert!(ev.iter().any(|e| e.1 == KIND_CURVE));
+    let len = p.len_samples(48_000) as usize;
+    let mut want = vec![0.0; len];
+    render_midi_events(&piano(), &mut ev, 0, len, &mut want);
+    let e = v2380_song(v1890_open(V1890::Program), p, 0);
+    e.set_track_synth(0, Some(Arc::new(SynthHandle::Script(piano()))));
+    let got = e.render_project().expect("content");
+    assert!(v1890_peak(&want) > 0.01 && v1890_off(&got, &want) < 1e-6);
+}
+
+// ---- the parts below need v2380's own module ----
+
+use super::bent_note::BentNote as V2380Note;
+use super::bent_track::BentTrack;
+
+/// Render the bent notes of `clips` on [`V1930Synth`]s, `lat` samples late.
+/// Returns the audio and the copies.
+fn v2380_render(clips: &[(&Pattern, Clip)], lat: usize, len: usize) -> (Vec<f32>, Vec<Arc<V1930Synth>>) {
+    let copies = std::cell::RefCell::new(Vec::new());
+    let open = || {
+        let copy = Arc::new(V1930Synth::new(lat, 4_800));
+        copies.borrow_mut().push(copy.clone());
+        Some(copy as Arc<dyn crate::vsthost::StageEntry>)
+    };
+    let track = BentTrack::new(clips, 48_000, crate::tempo::TickCtx::legacy());
+    let mut out = vec![0.0; len];
+    let tp = |_| crate::vsthost::HostTransport::idle();
+    let failed = track.render(&track.bent(), &open, &mut Some(Shifter::Tape), &tp, 0, &mut out);
+    assert_eq!(failed, []);
+    (out, copies.into_inner())
+}
+
+/// The same two checks for the copy that plays the bent note.
+#[test]
+fn v2380_the_bent_notes_copy_hears_the_recording_and_no_curve() {
+    for recorded in [false, true] {
+        let mut p = v2380_pattern(&[(60, 480, 960, &[(0.0, -2400.0), (1.0, 2400.0)]), (55, 0, 1920, &[])]);
+        if recorded {
+            p.bends = vec![Bend { ch: 0, val: st_to_bend(1.0), at: 700 }];
+            p.ccs = vec![v2380_cc(100, 64, 127), v2380_cc(800, 64, 0)];
+            p.polys = vec![Poly { ch: 0, note: 60, val: 50, at: 750 }, Poly { ch: 0, note: 55, val: 9, at: 760 }];
+        }
+        let (plugin, sent) = v2380_counter(if recorded { "copy-recorded" } else { "copy" });
+        let clips = [(&p, Clip::new(0, 0))];
+        let track = BentTrack::new(&clips, 48_000, crate::tempo::TickCtx::legacy());
+        let open = || super::spawn_entry_private(&*plugin, 48_000);
+        let tp = |_| crate::vsthost::HostTransport::idle();
+        let mut out = vec![0.0; 240_000];
+        assert_eq!(track.render(&track.bent(), &open, &mut Some(Shifter::Voiced), &tp, 0, &mut out), []);
+        assert_eq!((sent(9000), sent(9001)), (1, 2), "RPN 0 only when it opens, with the track's own range");
+        if recorded {
+            // The first take has no pitch, so tape plays the note again.
+            assert_eq!(sent(9007), 2);
+            let wheel = crate::vsthost::bend_rescale(st_to_bend(1.0), 2) as isize;
+            assert_eq!(sent(9003), wheel + 1);
+            assert_eq!((sent(9004), sent(9005), sent(9006)), (2, 60, 50), "its own aftertouch only");
+        } else {
+            assert_eq!((sent(9003), sent(9007)), (0, 2), "no wheel message");
+        }
+    }
+}
+
+fn v2380_cc(at: u32, num: u8, val: u8) -> Cc {
+    Cc { ch: 0, num, val, at }
+}
+
+#[test]
+fn v2380_pedal_and_glide_carry_over_from_an_earlier_clip() {
+    // The first clip has no note: it leaves a glide at +5 st, a pedal and a
+    // level behind.
+    let mut first = v2380_pattern(&[]);
+    first.bend_segs = vec![BendSeg { t0: 0, v0: 0.0, t1: 480, v1: 5.0, curve: 0.0 }];
+    first.ccs = vec![v2380_cc(100, 64, 127), v2380_cc(200, 7, 64)];
+    first.bake_bends();
+    let second = v2380_pattern(&[(72, 480, 960, &[])]);
+    let pos = first.len_samples(48_000);
+    // In any order: lanes are not sorted by time.
+    let clips = [(&second, Clip::new(1, pos)), (&first, Clip::new(0, 0))];
+    let track = BentTrack::new(&clips, 48_000, crate::tempo::TickCtx::legacy());
+    assert_eq!(track.bent(), [(0, 0)]);
+    let plain: Vec<u8> = track.plain(&track.bent()).iter().map(|e| e.1).collect();
+    assert_eq!(plain, [1, 1], "the plugin itself gets the controllers and nothing else");
+
+    let (y, copies) = v2380_render(&clips, 700, pos as usize + 240_000);
+    let on = pos as usize + 24_000;
+    assert_eq!(v1890_peak(&y[..on]), 0.0);
+    for at in [1_000, 24_000, 47_000] {
+        let got = v1930_st(&y, on + at, 72);
+        assert!((got - 5.0).abs() < 0.05, "{got:.3} st at {at}");
+    }
+    let level = v1890_peak(&y[on..]);
+    assert!((level - 64.0 / 127.0).abs() < 0.01, "level {level}");
+    let heard: Vec<_> = copies[0].heard().into_iter().filter(|m| m.0 < 0).map(|m| m.1).collect();
+    assert_eq!(heard, [[0xB0, 64, 127], [0xB0, 7, 64]], "before the note, and no wheel");
+}
+
+#[test]
+fn v2380_a_later_controller_never_reaches_an_earlier_note() {
+    let up: &[(f32, f32)] = &[(0.0, 200.0), (1.0, 200.0)];
+    // The first note hears the level drop at tick 1000. The second starts
+    // before that. The third starts after everything.
+    let mut p = v2380_pattern(&[(60, 0, 1440, up), (67, 480, 960, up), (72, 2400, 480, up)]);
+    p.ccs = vec![v2380_cc(1000, 7, 32)];
+    let (y, copies) = v2380_render(&[(&p, Clip::new(0, 0))], 0, 240_000);
+    assert_eq!(copies.len(), 2, "one more copy for the overlap, none for the third note");
+    let both = v1890_peak(&y[26_000..49_000]);
+    assert!(both > 1.9, "both at full level until the drop: {both}");
+    let after = v1890_peak(&y[51_000..71_000]);
+    assert!((after - 2.0 * 32.0 / 127.0).abs() < 0.03, "both drop: {after}");
+    let third = v1890_peak(&y[120_000..143_000]);
+    assert!((third - 32.0 / 127.0).abs() < 0.01, "the third keeps it: {third}");
+}
+
+#[test]
+fn v2380_which_notes_are_bent() {
+    // Glide to +5 st, held. A flat curve stands in for it on one note, and a
+    // recorded wheel ends it.
+    let flat: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 0.0)];
+    let mut p = v2380_pattern(&[
+        (60, 0, 240, &[]),
+        (60, 300, 240, &[]),
+        (60, 600, 240, flat),
+        (60, 900, 240, &[]),
+        (60, 1300, 240, &[]),
+    ]);
+    p.bend_segs = vec![BendSeg { t0: 240, v0: 0.0, t1: 480, v1: 5.0, curve: 0.0 }];
+    p.bends = vec![Bend { ch: 0, val: 8192, at: 1200 }];
+    p.notes.push(Note { ch: 3, ..p.notes[1] });
+    p.bake_bends();
+    let clips = [(&p, Clip::new(0, 0))];
+    let track = BentTrack::new(&clips, 48_000, crate::tempo::TickCtx::legacy());
+    assert_eq!(track.bent(), [(0, 1), (0, 3)], "the glide and what it holds, on its channel");
+    let plain = track.plain(&track.bent());
+    let keys = |kind| plain.iter().filter(|e| e.1 == kind).count();
+    assert_eq!((keys(3), keys(0), keys(5), keys(KIND_CURVE)), (4, 4, 1, 0), "the other notes and the recorded wheel");
+}
+
+/// D5: without a copy a note plays unbent. It is never lost.
+#[test]
+fn v2380_without_a_copy_notes_play_unbent() {
+    let p = v2380_pattern(&[(60, 0, 480, &[(0.0, 0.0), (1.0, 700.0)])]);
+    let clips = [(&p, Clip::new(0, 0))];
+    let track = BentTrack::new(&clips, 48_000, crate::tempo::TickCtx::legacy());
+    let bent = track.bent();
+    let tp = |_| crate::vsthost::HostTransport::idle();
+    let failed = track.render(&bent, &|| None, &mut None, &tp, 0, &mut [0.0; 512]);
+    assert_eq!(failed, bent);
+    assert_eq!(track.plain(&[]), [(0, 3, 0, 60, 100), (24_000, 0, 0, 60, 0)]);
+    assert!(V2380Note::new(&p, &Clip::new(0, 0), 1, 48_000, crate::tempo::TickCtx::legacy()).is_none());
+}
