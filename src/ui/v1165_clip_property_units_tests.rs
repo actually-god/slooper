@@ -10,8 +10,10 @@ fn v1165_clip_property_value_boxes_show_units_at_minimum_width() {
         set_visible(&mut app, i, i == 3);
     }
     assert!(win_visible(&app, 3) && is_docked(&app, 3) && dock_edge(&app, 3) == 1);
-    let kick = app.rack[0].files[0].path.clone();
-    let asset = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+    // v2290: only MIDI clips keep their own fade sliders in the strip.
+    let asset = app.assets.len() as u32;
+    let pattern = std::sync::Arc::new(crate::midipat::Pattern::new(120));
+    app.assets.push(crate::assets::Asset::midi(asset, "riff".into(), std::path::PathBuf::new(), pattern, false));
     let mut clip = Clip::new(asset, 0);
     app.sample_rate = 48_000;
     clip.gain = 10.0_f32.powf(-59.5 / 20.0);
