@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::ffi::{CStr, OsStr};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use crate::scriptbuild::rustc_command;
+use crate::scriptbuild::{rustc_command, BuildFn};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -1678,9 +1678,6 @@ pub struct Registry {
     build: BuildFn,
 }
 
-/// Compiles one script (first path) into one artifact (second path).
-type BuildFn = fn(&Path, &Path) -> Result<(), String>;
-
 #[cfg(test)]
 mod shared_builds;
 
@@ -1850,7 +1847,7 @@ impl Registry {
                 ..Default::default()
             };
         }
-        // Plan every artifact, then compile the MISSING ones on the bounded
+        // Plan every artifact, then compile the MISSING or damaged ones on the bounded
         // pool. Stamped artifacts make the jobs independent; each artifact's
         // `.tmp` sidecar is guarded per-artifact inside compile_effect, so
         // no global serialization is needed. Only install() loads libraries.
@@ -1862,7 +1859,7 @@ impl Registry {
         let mut jobs: Vec<usize> = Vec::new();
         for (i, (_, _, so)) in planned.iter().enumerate() {
             if let Ok(so) = so {
-                if !so.is_file() {
+                if !so.is_file() || crate::scriptbuild::damaged(so) {
                     jobs.push(i);
                 }
             }
@@ -1890,17 +1887,17 @@ impl Registry {
                     Some(r) => match r {
                         Ok(()) => {
                             self.prune_stale(&stem, &so);
-                            self.load_effect(&stem, &so)
+                            self.load_effect(&stem, &so, None)
                         }
                         Err(e) => rejected_effect(stem, e),
                     },
                     // Artifact was current at plan time — reuse it, or (it
                     // vanished mid-scan) compile it solo on this thread.
-                    None if so.is_file() => self.load_effect(&stem, &so),
+                    None if so.is_file() => self.load_effect(&stem, &so, Some(&src)),
                     None => match self.build_fn()(&src, &so) {
                         Ok(()) => {
                             self.prune_stale(&stem, &so);
-                            self.load_effect(&stem, &so)
+                            self.load_effect(&stem, &so, None)
                         }
                         Err(e) => rejected_effect(stem, e),
                     },
@@ -1911,9 +1908,11 @@ impl Registry {
     }
 
     /// Map/validate an already-built artifact into a registry entry.
-    fn load_effect(&self, stem: &str, so: &Path) -> EffectEntry {
+    /// `cached`: the script, when the build is from an earlier scan (see
+    /// [`crate::scriptbuild::open_build`]).
+    fn load_effect(&self, stem: &str, so: &Path, cached: Option<&Path>) -> EffectEntry {
         let reject = |error| rejected_effect(stem.to_string(), error);
-        let image = match unsafe { libloading::Library::new(so) } {
+        let image = match unsafe { crate::scriptbuild::open_build(so, cached, self.build_fn()) } {
             Ok(l) => std::mem::ManuallyDrop::new(l),
             Err(e) => return reject(format!("could not load {}: {e}", so.display())),
         };
@@ -2056,9 +2055,10 @@ fn compile_effect(src: &Path, out: &Path) -> Result<(), String> {
     }
     // W14 (WINDOWS-PORT, synth.rs twin): a concurrent instance may have
     // built the same artifact; on Windows renaming onto a dll it has mapped
-    // fails. If the artifact exists now, it is exactly what we wanted.
+    // fails. If the artifact exists now and is whole, it is what we wanted.
+    crate::scriptbuild::flush(&tmp);
     if let Err(e) = std::fs::rename(&tmp, out) {
-        if !out.is_file() {
+        if !out.is_file() || crate::scriptbuild::damaged(out) {
             return Err(format!("could not store {}: {e}", out.display()));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -8252,6 +8252,62 @@ mod v248_pool_tests {
             bad.error
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Scripts compiled but not loaded: see `synth::tests::v2350_built`.
+    fn v2350_built(tag: &str, names: &[String], text: &str) -> (Registry, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("fx-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in names {
+            std::fs::write(dir.join(format!("{n}.rs")), text).unwrap();
+        }
+        let reg = Registry::open(dir.clone()).real_builds();
+        reg.prepare();
+        let libs = names.iter().map(|n| reg.stamped_artifact(n, &dir.join(format!("{n}.rs"))).unwrap()).collect();
+        (reg, libs)
+    }
+
+    #[test]
+    fn v2350_effect_with_a_damaged_build_is_rebuilt_and_loads() {
+        if !rustc_available() {
+            return; // no compiler on this machine: nothing to exercise
+        }
+        let kinds = crate::scriptbuild::test_damage(&[1; 8192]).map(|(k, _)| k);
+        let names = kinds.map(|k| format!("v2350{k}"));
+        let (mut reg, libs) = v2350_built("v2350damage", &names, TEMPLATE_SRC);
+        for (i, lib) in libs.iter().enumerate() {
+            let good = std::fs::read(lib).expect("prepare() builds every script");
+            std::fs::write(lib, &crate::scriptbuild::test_damage(&good)[i].1).unwrap();
+        }
+        reg.rescan();
+        for (name, lib) in names.iter().zip(&libs) {
+            let error = reg.items().iter().find(|e| e.stem == *name).and_then(|e| e.error.clone());
+            assert!(reg.create_instance(name, 48_000.0, &[]).is_some(), "{name} must load: {error:?}");
+            assert!(!crate::scriptbuild::damaged(lib), "{name}: the file itself is replaced");
+        }
+        let _ = std::fs::remove_dir_all(reg.dir());
+    }
+
+    /// Twin of `v2350_unloadable_synth_keeps_its_error_and_is_built_once`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2350_unloadable_effect_keeps_its_error_and_is_built_once() {
+        if !rustc_available() {
+            return;
+        }
+        let text = "extern \"C\" { fn v2350_nobody_has_this(); }\n#[no_mangle]\npub extern \"C\" fn slooper_effect_info() { unsafe { v2350_nobody_has_this() } }\n";
+        let (mut reg, libs) = v2350_built("v2350broken", &["v2350broken".into()], text);
+        let mut built = Vec::new();
+        for _ in 0..4 {
+            reg.rescan();
+            let e = reg.items().iter().find(|e| e.stem == "v2350broken").and_then(|e| e.error.clone());
+            assert!(e.as_ref().is_some_and(|e| e.contains("v2350_nobody_has_this")), "{e:?}");
+            built.push(std::fs::metadata(&libs[0]).unwrap().modified().unwrap());
+        }
+        // The first scan finds a build it did not make and tries once more.
+        assert!(built.iter().all(|t| *t == built[0]), "not rebuilt on every scan: {built:?}");
+        let _ = std::fs::remove_dir_all(reg.dir());
     }
 
     #[test]

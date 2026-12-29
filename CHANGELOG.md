@@ -34,6 +34,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   used to exit at launch without any message; a startup failure now shows one.
 - **Windows:** with Rust installed, slooper no longer opens an empty console
   window while it builds its effects and instruments.
+- **Effects and instruments survive a power cut.** If the computer went down
+  just after slooper built one, it could stay unavailable ("invalid ELF
+  header") or crash slooper at every start. slooper now builds it again.
 - **Exports use the preset a VST2 or CLAP plugin is playing.** After you picked
   a preset in the plugin's own window, an export could play the old sound,
   because it copied the knob positions but not the rest of the patch.

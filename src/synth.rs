@@ -1209,7 +1209,7 @@ impl Registry {
         }
         files.sort();
         // v248 (OPT-R2 #7): plan the stamped artifacts first, compile every
-        // MISSING one on the bounded scriptbuild pool, then load sequentially.
+        // MISSING or damaged one on the bounded scriptbuild pool, then load sequentially.
         // Content-stamping (W14) makes the compile jobs independent; the one
         // shared resource (an artifact's `.tmp` sidecar) is guarded per
         // artifact inside compile_synth, so the pool needs no global lock.
@@ -1226,7 +1226,7 @@ impl Registry {
         }
         let mut jobs: Vec<usize> = Vec::new();
         for (i, (_, _, lib)) in planned.iter().enumerate() {
-            if !lib.is_file() {
+            if !lib.is_file() || crate::scriptbuild::damaged(lib) {
                 jobs.push(i);
             }
         }
@@ -1246,18 +1246,18 @@ impl Registry {
                 Some(r) => match r {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
-                        unsafe { load_one(&stem, &lib) }
+                        unsafe { load_one(&stem, &lib, None) }
                     }
                     Err(e) => rejected_synth(&stem, e),
                 },
                 // Artifact was current at plan time — reuse it, or (it
                 // vanished mid-scan, e.g. an external cache prune) compile
                 // it solo on this thread.
-                None if lib.is_file() => unsafe { load_one(&stem, &lib) },
+                None if lib.is_file() => unsafe { load_one(&stem, &lib, Some(&src)) },
                 None => match compile_synth(&src, &lib) {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
-                        unsafe { load_one(&stem, &lib) }
+                        unsafe { load_one(&stem, &lib, None) }
                     }
                     Err(e) => rejected_synth(&stem, e),
                 },
@@ -1415,9 +1415,10 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
     // content stamp concurrently — on Windows renaming onto a dll THAT
     // PROCESS has mapped fails (the reverse also holds for our own earlier
     // registries, hence content-stamped names). Either way, if the artifact
-    // exists now, we have exactly the file we were trying to produce.
+    // exists now and is whole, it is the file we were trying to produce.
+    crate::scriptbuild::flush(&tmp);
     if let Err(e) = std::fs::rename(&tmp, out) {
-        if !out.is_file() {
+        if !out.is_file() || crate::scriptbuild::damaged(out) {
             return Err(format!("could not store {}: {e}", out.display()));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -1425,7 +1426,9 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
+/// `cached`: the script, when the build at `lib_path` is from an earlier scan
+/// (see [`crate::scriptbuild::open_build`]).
+unsafe fn load_one(stem: &str, lib_path: &Path, cached: Option<&Path>) -> SynthEntry {
     let reject = |e: String| SynthEntry {
         stem: stem.to_string(),
         desc: None,
@@ -1433,7 +1436,7 @@ unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
         error: Some(e),
         _lib: None,
     };
-    let lib = match libloading::Library::new(lib_path) {
+    let lib = match crate::scriptbuild::open_build(lib_path, cached, compile_synth) {
         Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
         Err(e) => return reject(format!("load failed: {e}")),
     };
@@ -2927,6 +2930,78 @@ mod tests {
                 "{start}: exists-fallback gone (W14 concurrent-build)"
             );
         }
+    }
+
+    // ===================== v2350: damaged builds =====================
+
+    /// The bundled tri_osc under new names, compiled but not loaded: a build
+    /// that is already mapped would hide the damage (and Windows would refuse
+    /// to overwrite it).
+    fn v2350_built(tag: &str, names: &[String], text: &str) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("sp-synth-v2350-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let libs = names
+            .iter()
+            .map(|n| {
+                let src = dir.join(format!("{n}.rs"));
+                std::fs::write(&src, text).unwrap();
+                let lib = stamped_artifact(&cache_dir(), n, &src).unwrap();
+                let _ = std::fs::remove_file(crate::paths::build_sidecar(&lib, "failed"));
+                let _ = std::fs::remove_file(&lib);
+                lib
+            })
+            .collect();
+        Registry::prepare(&dir);
+        (dir, libs)
+    }
+
+    #[test]
+    fn v2350_synth_with_a_damaged_build_is_rebuilt_and_loads() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let tri = BUNDLED.iter().find(|(n, _)| *n == "tri_osc.rs").unwrap().1;
+        let kinds = crate::scriptbuild::test_damage(&[1; 8192]).map(|(k, _)| k);
+        let names = kinds.map(|k| format!("v2350{k}"));
+        let (dir, libs) = v2350_built("damage", &names, tri);
+        for (i, lib) in libs.iter().enumerate() {
+            let good = std::fs::read(lib).expect("prepare() builds every script");
+            std::fs::write(lib, &crate::scriptbuild::test_damage(&good)[i].1).unwrap();
+        }
+        let reg = Registry::open(dir.clone());
+        for (name, lib) in names.iter().zip(&libs) {
+            let inst = reg.create_instance(name, 48_000.0, &[]);
+            assert!(inst.is_some(), "{name} must load: errors {:?}", reg.errors());
+            assert!(!crate::scriptbuild::damaged(lib), "{name}: the file itself is replaced");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The script compiles, but its library needs a function nobody has, so
+    /// the system refuses every build of it. (Windows refuses to link it.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2350_unloadable_synth_keeps_its_error_and_is_built_once() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let text = "extern \"C\" { fn v2350_nobody_has_this(); }\n#[no_mangle]\npub extern \"C\" fn slooper_synth_info() { unsafe { v2350_nobody_has_this() } }\n";
+        let (dir, libs) = v2350_built("broken", &["v2350broken".into()], text);
+        let built = || std::fs::metadata(&libs[0]).unwrap().modified().unwrap();
+        let error = |reg: &Registry| {
+            let e = reg.errors().into_iter().find(|(s, _)| s == "v2350broken").expect("listed").1;
+            assert!(e.contains("v2350_nobody_has_this"), "{e}");
+        };
+        let mut reg = Registry::open(dir.clone());
+        error(&reg);
+        let once = built();
+        for _ in 0..2 {
+            reg.rescan();
+            error(&reg);
+            assert_eq!(built(), once, "an unloadable script is not rebuilt on every scan");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ===================== v248 acceptance pins (scriptbuild pool) =====================
