@@ -5327,6 +5327,9 @@ impl App {
         // (v1275: so is a sweep delete).
         let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some();
         self.history_observe(down || stroke, false);
+        if self.hosted_edits_waiting() {
+            ctx.request_repaint_after(crate::vstedit::knobs::NOTCH_REST);
+        }
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -6604,6 +6607,11 @@ impl App {
             self.hist.seed(s);
             return;
         }
+        // v2270: not into the middle of a drag here; its first frame files
+        // whatever came before it.
+        if force || !(pointer_down && self.hist.pending()) {
+            self.file_hosted_edits(force || pointer_down);
+        }
         if self.hist_dirty() && (force || !pointer_down) {
             let s = self.hist_snap();
             self.hist.commit(s);
@@ -6657,7 +6665,7 @@ impl App {
 
     /// Is there an edit the history has not filed yet?
     fn edit_unfiled(&self) -> bool {
-        self.hist.pending() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
+        self.hist.pending() || self.hosted_edits_waiting() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
     }
 
     pub(crate) fn redo_project(&mut self) {
@@ -8429,6 +8437,12 @@ impl App {
                     ));
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
+                        let place = match target {
+                            GuiTarget::Chain(t, s) => param_history::slot_place(t, s),
+                            GuiTarget::Synth(t) => crate::history::Place::Synth(t),
+                        };
+                        self.hold_edit(ui.ctx());
+                        self.record_param(place, k, before, v);
                     }
                     // v82 (TS-006): hosted rows carry the SAME automation
                     // affordance as the stock editor, through the ONE
@@ -24049,7 +24063,8 @@ impl App {
                 return ok;
             }
         }
-        self.apply_target_value(t, &format!("synth:{k}"), v)
+        let target = format!("synth:{k}");
+        self.own_step(|app| app.record_target(t, &target, |app| app.apply_target_value(t, &target, v)))
     }
     /// Apply preset pairs to a live chain slot through the fxgui loader's
     /// semantics (shared `fx::apply_preset_pairs` — one loader, v59).
@@ -51491,7 +51506,7 @@ mod tests {
 
     /// Capture the account's HOME before headless_app redirects it.
     /// The plugin-fixture helpers read it before changing HOME.
-    fn real_home() -> String {
+    pub(in crate::ui) fn real_home() -> String {
         use std::sync::OnceLock;
         static HOME: OnceLock<String> = OnceLock::new();
         // Captured at the first call — before any test has swapped HOME
@@ -79805,7 +79820,7 @@ mod tests {
 
     /// Every kit widget painted by the LAST frame: (label, global rect).
     /// Populated only under cfg(test) by crate::fxgui::probe_record.
-    fn kit_probe(needle: &str) -> Vec<egui::Rect> {
+    pub(in crate::ui) fn kit_probe(needle: &str) -> Vec<egui::Rect> {
         let m = crate::fxgui::KIT_PROBE.lock().unwrap();
         let out: Vec<egui::Rect> = m
             .borrow()
@@ -86072,7 +86087,7 @@ mod tests {
     /// A fake hosted entry whose descriptors carry v74 kit metadata:
     /// one Hz-unit param (CLAP-style plain range), one plugin-declared
     /// enum, one program-change param that must NEVER render as a knob.
-    struct V74Host {
+    pub(in crate::ui) struct V74Host {
         descs: Vec<crate::vsthost::VstParamDesc>,
         params: std::sync::Arc<crate::vsthost::VstParams>,
     }
@@ -86118,7 +86133,7 @@ mod tests {
         }
     }
 
-    fn v74_host_entry() -> std::sync::Arc<V74Host> {
+    pub(in crate::ui) fn v74_host_entry() -> std::sync::Arc<V74Host> {
         let descs = vec![
             crate::vsthost::VstParamDesc {
                 id: 7,

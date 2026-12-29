@@ -588,6 +588,24 @@ impl LiveEditor {
     /// Forget edits queued before this window opened.
     pub fn discard_stale_edits(&mut self) {
         let _ = self.take_edits(|_, _| {});
+        let _ = self.take_gestures();
+    }
+
+    /// SLOOPER PATCH (v2270): the editor's `beginEdit`/`performEdit`/`endEdit` calls in
+    /// order, since the last call.
+    pub fn take_gestures(&mut self) -> Vec<crate::plugin::ParameterEdit> {
+        self.component_handler.take_parameter_edits()
+    }
+
+    /// SLOOPER PATCH (v2270): the host just set `id`. An editor edit of it that no
+    /// `process()` has fetched is older, and must not overwrite it later.
+    pub fn forget_queued_edits(&mut self, id: u32) {
+        if let Ok(mut raw) = self.component_handler.parameter_changes.lock() {
+            let seen = self.raw_seen.min(raw.len());
+            let gone = raw[..seen].iter().filter(|e| e.0 == id).count();
+            self.raw_seen = seen - gone;
+            raw.retain(|e| e.0 != id);
+        }
     }
 
     /// The controller's current normalized value for `id`.
