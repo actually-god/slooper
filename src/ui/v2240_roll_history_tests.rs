@@ -192,3 +192,35 @@ fn v2240_an_unwritable_file_keeps_the_step() {
     v377_combo(&mut app, &ctx, egui::Key::Z, false);
     assert_eq!(v2240_saved(&app, a), [60, 64], "{}", app.status);
 }
+
+#[test]
+fn v2240_over_the_automation_canvas_the_newest_change_still_goes_first() {
+    for focused in [false, true] {
+        let (mut app, ctx, canvas) = v406_rig(&format!("v2240-auto-{focused}"), true, "volume");
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
+        let now = |app: &App| (app.auto_edit.as_ref().unwrap().nodes[0].v, v1780_roll(app).pat.notes.len());
+        let node = |app: &mut App, v: f32| app.auto_edit.as_mut().unwrap().nodes[0].v = v;
+        let note = |app: &mut App, n: u8| app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(n, 0, 240));
+        let settle = |app: &mut App| {
+            for _ in 0..2 {
+                frame_keys(app, &ctx, vec![moved(canvas.center())]);
+            }
+        };
+        settle(&mut app);
+        assert!(app.auto_canvas_has(canvas.center()), "the pointer is on the curve");
+        note(&mut app, 60);
+        settle(&mut app);
+        node(&mut app, 0.75);
+        settle(&mut app);
+        note(&mut app, 64);
+        settle(&mut app);
+        assert_eq!(now(&app), (0.75, 2));
+        for (redo, wants) in [(false, [(0.75, 1), (0.5, 1), (0.5, 0)]), (true, [(0.5, 1), (0.75, 1), (0.75, 2)])] {
+            for want in wants {
+                app.piano_roll.as_mut().unwrap().focused = focused;
+                v377_combo(&mut app, &ctx, egui::Key::Z, redo);
+                assert_eq!(now(&app), want, "roll focused {focused}, redo {redo}: {}", app.status);
+            }
+        }
+    }
+}
