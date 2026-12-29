@@ -38,6 +38,7 @@ pub use api::{
     SLOOPER_SYNC_ABI, SLOOPER_UNIT_BEATS, SLOOPER_UNIT_DB, SLOOPER_UNIT_HZ, SLOOPER_UNIT_MS,
     SLOOPER_UNIT_PERCENT, SLOOPER_UNIT_SAMPLES, SLOOPER_UNIT_SEMITONES, SLOOPER_UNIT_SECONDS,
     SLOOPER_UNIT_TIMES, SLOOPER_GUI_HOST_WHEEL, SLOOPER_GUI_HOST_PICKER,
+    SLOOPER_PARAM_FLOOR,
 };
 #[cfg(test)]
 pub(crate) use api::{gui_picker, gui_use_wheel, gui_wheel};
@@ -981,6 +982,18 @@ pub struct ParamDesc {
     /// plain slider). The auto window shows the current label instead of
     /// a number.
     pub labels: Vec<String>,
+    /// The script drops the fraction of this enum value
+    /// (`SLOOPER_PARAM_FLOOR`) instead of rounding it.
+    pub floor: bool,
+}
+
+/// The choice an enum value plays, of `n` spread evenly over `min..=max`.
+pub fn choice_index(v: f32, min: f32, max: f32, n: usize, floor: bool) -> usize {
+    let last = n.saturating_sub(1) as f32;
+    // Multiplied first: whole-number choices then come out exact.
+    let pos = (v - min) * last / (max - min).max(1e-9);
+    let pos = if floor { pos.floor() } else { pos.round() };
+    pos.clamp(0.0, last) as usize
 }
 
 impl ParamDesc {
@@ -2213,6 +2226,7 @@ unsafe fn validate(
             unit: 0,
             step: 0.0,
             labels: Vec::new(),
+            floor: false,
         });
     }
     // Tier-6 ABI v4: per-param display metadata. Only v4 scripts get here
@@ -2228,6 +2242,7 @@ unsafe fn validate(
         for (k, pd) in params.iter_mut().enumerate().take(d.n_params as usize) {
             let m = unsafe { &*param_meta.add(k) };
             pd.unit = m.unit;
+            pd.floor = m.flags & SLOOPER_PARAM_FLOOR != 0;
             if m.step.is_finite() && m.step > 0.0 {
                 pd.step = m.step;
             }
@@ -3049,6 +3064,7 @@ mod tests {
                     unit: 0,
                     step: 0.0,
                     labels: vec![],
+                    floor: false,
                 },
                 ParamDesc {
                     label: "b".into(),
@@ -3058,6 +3074,7 @@ mod tests {
                     unit: 0,
                     step: 0.0,
                     labels: vec![],
+                    floor: false,
                 },
             ],
             sidechain: false,
@@ -6542,6 +6559,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(c.param_meta(4).unit, SLOOPER_UNIT_HZ, "chorus tone");
         assert_eq!(c.param_meta(6).unit, SLOOPER_UNIT_TIMES, "chorus out");
         assert_eq!(c.param_meta(7).step, 1.0, "chorus voices integer step");
+        assert_eq!(c.param_meta(7).labels, vec!["1", "2", "3", "4"], "chorus voices picker");
         assert!(c.is_stereo(), "chorus keeps its v3-era stereo path");
         drop(c);
         let cr = reg.create_instance("crush", 48000.0, &[]).unwrap();
@@ -6571,7 +6589,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(mb.param_meta(13).labels, vec!["compress", "maximise"]);
         drop(mb);
         let sp = reg.create_instance("spread", 48000.0, &[]).unwrap();
-        assert_eq!(sp.param_meta(4).labels, vec!["off", "flip R"], "spread flip toggle");
+        assert_eq!(sp.param_meta(4).labels, vec!["off", "on"], "spread flip toggle");
         assert!(sp.is_stereo(), "spread keeps its v3-era stereo path");
         drop(sp);
         let voc = reg.create_instance("vocoder", 48000.0, &[]).unwrap();

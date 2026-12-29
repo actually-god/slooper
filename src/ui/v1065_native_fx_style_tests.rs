@@ -140,9 +140,10 @@ fn v1065_native_fx_controls_wear_the_shared_style_tokens() {
     assert!((boxr.height() - 19.0).abs() < 0.6, "name box = dialog_field 19 px: {boxr:?}");
 
     // Sliders: trailing fill painted (selection tone) on EVERY param row's
-    // rail, like the clip-properties sliders. 9 params at the default window.
+    // rail, like the clip-properties sliders. 9 params at the default window,
+    // of which `voices` is a dropdown (v2110).
     let sel = ctx.global_style().visuals.selection.bg_fill;
-    let n_rows = 9;
+    let n_rows = 8;
     let rails = rects
         .iter()
         .filter(|(fill, _, r)| *fill == sel && r.width() > 1.0 && r.width() <= 100.5 && r.height() <= 9.0)

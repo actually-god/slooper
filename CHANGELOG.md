@@ -54,6 +54,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   latest change whichever window you are in, note edits included. It used to
   reach notes only while the roll had focus. Saved note edits can still be
   undone after you close the roll; closing without saving discards them.
+- **Ctrl+Z covers the mixer.** Volume, gain, pan, mute, solo, sidechain keys and
+  their levels, routing and the master volume can be undone and redone. One
+  fader drag is one step. Moves from a MIDI controller are not recorded.
 - **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
   cut and the envelope now have a slider next to the box you type in. The fade,
   skip and cut sliders end at the length of the sample.
@@ -78,6 +81,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Pitch shifter mode is a dropdown** with *shift*, *correct* and *tune*,
   instead of a slider from 0 to 2. Effect scripts can draw the same dropdown
   with `gui_picker`.
+- **More effect settings are dropdowns** instead of sliders: Auto Pan *pan
+  shape*, *vol shape* and *host*, Stereo Spread *flip R*, and *voices* in the
+  Chorus and the Flanger. Dropdowns in the standard effect and plugin parameter
+  windows now show the name of their setting.
 - **Convolver impulses are picked by file name** from a dropdown, instead of a
   slider from 0 to 7. Only impulses that loaded are listed, and the plot title
   shows the same name.

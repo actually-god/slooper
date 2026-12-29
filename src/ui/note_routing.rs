@@ -2,11 +2,15 @@
 //! the notes a track's VST3 plugin generates on another track's instrument.
 //! The engine table (`Engine::note_dest`) is the only copy of the setting.
 
-use super::{App, LabelForm, SynthHandle, MAX_LOOPS};
+use super::{App, Bus, Ctl, LabelForm, SynthHandle, MAX_LOOPS};
 
 impl App {
     /// The one write home for a note route.
     fn set_note_route(&mut self, t: usize, dst: Option<usize>) {
+        self.mix_edit(Bus::Track(t), Ctl::Notes, |app| app.write_note_route(t, dst));
+    }
+
+    fn write_note_route(&mut self, t: usize, dst: Option<usize>) {
         if self.backend.engine.note_dest(t) == dst || !self.backend.engine.set_note_dest(t, dst) {
             return;
         }

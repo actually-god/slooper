@@ -128,8 +128,8 @@ fn v1245_autopan_default_custom_canvas_keeps_controls_and_contrast() {
         labels.push(rect);
     }
     assert!(label(&shapes, "Save").unwrap().0.bottom() < labels[0].top());
-    for name in ["pan 0sin 1tri 2sq 3saw", "vol 0sin 1tri 2sq 3saw 4hold", "pan rate hz", "vol rate hz",
-        "pan depth", "vol depth", "centre", "phase off", "slew ms", "gain", "host 0 free / 1 song"] {
+    for name in ["pan shape", "vol shape", "pan rate hz", "vol rate hz",
+        "pan depth", "vol depth", "centre", "phase off", "slew ms", "gain", "host"] {
         let (rect, _) = label(&shapes, name).unwrap_or_else(|| panic!("missing or clipped slider: {name}"));
         assert!(rect.bottom() < labels[0].top(), "visualizer overlaps existing {name} slider");
     }

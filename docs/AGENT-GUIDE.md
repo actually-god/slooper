@@ -299,6 +299,8 @@ src/            application source (Rust 2021 edition)
                   v2170: add / remove / move / mute of an effect slot and
                   their undo; reads a removed plugin's settings and reopens
                   it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
+  ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
+                  setter call in `App::mix_edit`, MIDI/automation do not
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
