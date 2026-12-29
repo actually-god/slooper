@@ -158,10 +158,10 @@ the harmonics get the phases of a resonant filter (all in phase they made one
 spike per period, up to full scale at -24 st), levels are averaged over one
 period of a low note, and a jump crossfades from the old pitch to the new.
 
-**The readers above cannot judge key 48.** At -24 st they need up to a quarter of
+**The readers above are unreliable at key 48.** At -24 st they need up to a quarter of
 a second, and Delay Lama's vibrato is faster than that. As a check the probe
 builds `truth`: a synthetic voice at exactly the right pitch, with Delay Lama's
-own levels and vibrato. Those readers fail it as well. So the probe now also
+own levels and vibrato. Those readers miss points of it as well. So the probe now also
 prints `steady` figures, with the instrument's vibrato straightened as well as
 the curve. These find `truth` right within 0.3 cents, and still object to a voice
 60 cents sharp (81 of 81 points), an octave low (79) or with uneven periods (69).
@@ -176,9 +176,15 @@ Delay Lama, points of 81 missed by both readers, echo on / off:
 
 Moving the 81 points by up to 25 ms at key 48 (seven runs each) gives, echo on /
 off, 3 to 6 / 2 to 4 misses for voiced and 2 to 3 / 2 to 5 for `truth`. None of
-the 14 `truth` runs has zero, so zero at key 48 is not something a correct
-shifter can be held to. In the steady figures both have none. The worst steady
-pitch error at any key is 12 cents.
+the 14 `truth` runs has zero. In the steady figures both have none. The worst
+steady pitch error at any key is 12 cents.
+
+**That does not prove zero is out of reach.** The first version of `truth` had the
+same pitch and vibrato but three textbook formants instead of Delay Lama's levels
+(a different vowel, 11 to 13 dB away). It has zero misses in all 14 runs. So
+whether these readers miss points depends on the harmonic levels, not only on the
+vibrato. No version of the shifter that kept the vibrato has reached zero in both
+echo settings.
 
 **The prototypes pass that check at key 48 with echo on because they lose the
 vibrato.** Pitch movement kept from the unbent take, on the holds at 0 and +12 st
@@ -412,8 +418,9 @@ In order. Each is one card.
    poor.*
    **Built in v1950**: `src/audio/voice_shift.rs`, `Shifter::pick`. Not met as
    written: at key 48 the old readers miss 3 points, and in 3 of 6 setups the old
-   roughness reading is higher than for `grain`. Both readings also fail a voice
-   at exactly the right pitch, see "The built shifter" in section 2. The caller
+   roughness reading is higher than for `grain`. A voice at
+   exactly the right pitch with Delay Lama's levels fails both too, but one with
+   other levels passes the first, see "The built shifter" in section 2. The caller
    has to keep the choice per patch.
 5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message
    from a curve in an export; a bent note over a held note leaves the held note's
