@@ -129886,7 +129886,7 @@ mod tests {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
         let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
-        let seam = &cp[cp.find(concat!("clip_props_", "strip(ui, app);")).unwrap()
+        let seam = &cp[cp.find(concat!("clip_row::", "clip_row(ui, app, rect2);")).unwrap()
             ..cp.find(concat!("let sr = app.", "sample_rate.max(1) as f64;")).unwrap()];
         assert!(!seam.contains(concat!("ui.sepa", "rator()")), "no rule row between the clip strip and the ruler");
     }

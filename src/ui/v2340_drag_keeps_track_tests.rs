@@ -8,7 +8,6 @@ use super::*;
 use egui::{pos2, vec2, Context, Event, PointerButton, Pos2, Rect};
 
 const T: usize = 2;
-const TRACK_PX: f32 = 96.0;
 
 /// Default docks, 1440x853, 96 px tracks, one unselected audio clip at 0 on
 /// lane `lane` of the third track, which has `lanes` lanes.
@@ -16,9 +15,7 @@ fn rig(tag: &str, lanes: usize, lane: usize) -> (App, Context) {
     let mut app = headless_app(tag);
     let ctx = Context::default();
     app.snap_on = false;
-    for h in app.trk_height.iter_mut() {
-        *h = TRACK_PX;
-    }
+    app.trk_height.fill(96.0);
     for _ in 1..lanes {
         app.arr.add_lane(T);
     }
@@ -26,7 +23,7 @@ fn rig(tag: &str, lanes: usize, lane: usize) -> (App, Context) {
     let a = app.ensure_asset(Path::new(&path)).unwrap() as u32;
     app.arr.insert(T, lane, Clip::new(a, 0));
     settle(&mut app, &ctx);
-    assert_eq!(app.track_h(T), TRACK_PX);
+    assert_eq!(app.track_h(T), 96.0);
     (app, ctx)
 }
 
