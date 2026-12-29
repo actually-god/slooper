@@ -76,7 +76,9 @@ fn v1009_settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2) -> Vec<V1009
 
 /// Isolate the float: close every sibling so only the surface under test
 /// paints (cross-window show-through is the shipped family t_04f29349).
+/// Also closes whatever dialog an earlier case left open.
 fn v1009_isolate(app: &mut App) {
+    v1009_close_dialogs(app);
     app.show_rack = false;
     app.show_binds = false;
     app.show_midi = false;
@@ -85,14 +87,37 @@ fn v1009_isolate(app: &mut App) {
     app.show_drums = false;
 }
 
+/// Close every dialog / popup the seeds of the v1009, v1036, v1037, v1038 and
+/// v1040 tests open.
+fn v1009_close_dialogs(app: &mut App) {
+    app.rack_rename = None;
+    app.rack_newsub = None;
+    app.value_dialog = None;
+    app.value_dialog_focus = false;
+    app.value_menu = None;
+    app.value_menu_armed = false;
+    app.knob_learn = None;
+    app.palette = None;
+    app.palette_armed = false;
+    app.win_menu = None;
+    app.win_menu_armed = false;
+    app.set_igraph_open(false);
+    app.drum_commit_note = None;
+    app.show_export = false;
+    app.show_save_prompt = false;
+    app.show_load = false;
+    app.show_tpl = false;
+    app.show_load_opts = false;
+}
+
 /// Settle the ASYNCHRONOUS boot notice before diffing (v251/v1006 flake
 /// class, card t_872a6396): under `SLOOPER_NULL_AUDIO` the audio manager
 /// thread sends ONE `Evt::Unavailable("null audio ...")` and exits; the
 /// construction drain can miss it under CI load, so it lands in `status`
-/// during a later frame of ONE of the two diffed apps and its status-bar
+/// during a later frame of ONE side of the diff and its status-bar
 /// glyph then counts as the float's "own" content (PR #776 CI: it overlapped
 /// "New sub-folder" at 1440x853). Drain until observed (bounded 10 s) so both
-/// apps paint the same, final status line.
+/// sides paint the same, final status line.
 fn v1009_settle_boot_notice(app: &mut App) {
     let t0 = std::time::Instant::now();
     loop {
@@ -109,25 +134,30 @@ fn v1009_settle_boot_notice(app: &mut App) {
     }
 }
 
-/// The float's own galleys: open frame minus baseline frame.
+/// One app for a whole sweep, boot notice settled. Dialogs paint the app's
+/// folder, so `tag` is long enough to wrap that line where paths are long.
+fn v1009_app(tag: &str) -> App {
+    let mut app = headless_app(tag);
+    v1009_settle_boot_notice(&mut app);
+    app
+}
+
+/// The float's own galleys: open frame minus baseline frame. Each side starts
+/// with every window closed, in a new context.
 fn v1009_own(
-    label: &str,
+    app: &mut App,
     sz: egui::Vec2,
     seed: &dyn Fn(&mut App),
     base: &dyn Fn(&mut App),
 ) -> Vec<V1009Galley> {
-    let ctx = egui::Context::default();
-    let mut closed = headless_app(&format!("v1009c-{label}"));
-    v1009_isolate(&mut closed);
-    v1009_settle_boot_notice(&mut closed);
-    base(&mut closed);
-    let base_t = v1009_settle(&mut closed, &ctx, sz);
-    let ctx2 = egui::Context::default();
-    let mut open = headless_app(&format!("v1009o-{label}"));
-    v1009_isolate(&mut open);
-    v1009_settle_boot_notice(&mut open);
-    seed(&mut open);
-    let t = v1009_settle(&mut open, &ctx2, sz);
+    let mut paint = |setup: &dyn Fn(&mut App)| {
+        v1009_isolate(app);
+        let ctx = fresh_ctx(app);
+        setup(app);
+        v1009_settle(app, &ctx, sz)
+    };
+    let base_t = paint(base);
+    let t = paint(seed);
     t.into_iter()
         .filter(|(s, r, _)| {
             !base_t
@@ -179,12 +209,13 @@ fn v1009_pair_detector_fires_on_real_overlap() {
 /// Survey one float: (own galleys, overlap pairs, own glyphs clipped outside
 /// their own clip). Findings are printed as evidence and returned for asserts.
 fn v1009_survey(
+    app: &mut App,
     label: &str,
     sz: egui::Vec2,
     seed: &dyn Fn(&mut App),
     base: &dyn Fn(&mut App),
 ) -> (usize, usize, usize) {
-    let own = v1009_own(label, sz, seed, base);
+    let own = v1009_own(app, sz, seed, base);
     let pairs = v1009_pairs(&own);
     for i in 0..own.len() {
         for j in (i + 1)..own.len() {
@@ -244,6 +275,7 @@ fn v1009_rack_seed(label: &str) -> std::path::PathBuf {
 #[test]
 fn v1009_dialogs_overlap_sweep_clean() {
     let none = |_: &mut App| {};
+    let mut app = v1009_app("v1009-dialogs");
     for (sl, sz) in v1009_screens() {
         let dir = v1009_rack_seed("rename");
         let path = dir.join("kick.wav").to_string_lossy().into_owned();
@@ -310,7 +342,7 @@ fn v1009_dialogs_overlap_sweep_clean() {
             ("drums", 3, &drums_seed, &drums_base),
         ];
         for (label, floor, seed, base) in cases {
-            let (n, pairs, clipped) = v1009_survey(label, sz, seed, base);
+            let (n, pairs, clipped) = v1009_survey(&mut app, label, sz, seed, base);
             assert!(
                 n >= floor,
                 "{label} @{sl}: ownership floor {floor}, got {n} (vacuous diff?)"

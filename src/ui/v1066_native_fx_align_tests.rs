@@ -6,7 +6,7 @@
 //!   (b) script GUIs: a caption / checkbox shares the vertical centre of the
 //!       controls it labels (<= 1 px): space_echo `presets:`, parametric_eq
 //!       `B1: ...` band label, waveshaper `dc-removal` vs its knob row.
-use super::tests::{frame, headless_app, test_time};
+use super::tests::{frame, fresh_ctx, headless_app, test_time};
 use super::*;
 
 type Texts = Vec<(String, f64, f64, f64, f64)>;
@@ -58,19 +58,27 @@ fn settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2) -> (Texts, Rects) 
     t
 }
 
-fn open(tag: &str, stem: &str, src: &str) -> (App, egui::Context) {
+/// One app with every script of `fxs` in its effects folder.
+fn fx_app(tag: &str, fxs: &[(String, String)]) -> App {
     let mut app = headless_app(tag);
-    let ctx = egui::Context::default();
-    let dir = app.fx_registry.dir().to_path_buf();
-    std::fs::write(dir.join(format!("{stem}.rs")), src).unwrap();
-    app.rescan_fx();
-    app.add_fx_script(0, stem);
-    frame(&mut app, &ctx, vec![]);
-    app.open_fx_editor(0, 0);
-    for _ in 0..5 {
-        frame(&mut app, &ctx, vec![]);
+    for (stem, src) in fxs {
+        std::fs::write(app.fx_registry.dir().join(format!("{stem}.rs")), src).unwrap();
     }
-    (app, ctx)
+    app.rescan_fx();
+    app
+}
+
+/// Open `stem`'s window as the only effect, in a new context.
+fn open(app: &mut App, stem: &str) -> egui::Context {
+    app.fx_editor = None;
+    app.fx_rows[0].clear();
+    let ctx = fresh_ctx(app);
+    app.add_fx_script(0, stem);
+    frame(app, &ctx, vec![]);
+    app.open_fx_editor(0, 0);
+    assert!(app.fx_editor.is_some(), "{stem}: its window opens");
+    frame(app, &ctx, vec![]); // opens at 1440 wide; `settle` then sizes the screen
+    ctx
 }
 
 /// Every bundled effect script (stem, source), sorted.
@@ -94,9 +102,9 @@ fn bundled() -> Vec<(String, String)> {
 }
 
 /// Stock-row columns, one entry per row: (rail x, value-box x, caption x).
-fn stock_cols(stem: &str, src: &str, sz: egui::Vec2) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-    let (mut app, ctx) = open(&format!("v1066p-{stem}-{}", sz.x as i32), stem, src);
-    let (texts, rects) = settle(&mut app, &ctx, sz);
+fn stock_cols(app: &mut App, stem: &str, sz: egui::Vec2) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let ctx = open(app, stem);
+    let (texts, rects) = settle(app, &ctx, sz);
     let cap = texts.iter().find(|(t, ..)| t == "user preset")?;
     let strip_cy = (cap.2 + cap.4) / 2.0;
     let gray = ctx.global_style().visuals.widgets.inactive.weak_bg_fill;
@@ -139,10 +147,12 @@ fn spread(v: &[f64]) -> f64 {
 #[test]
 fn v1066_native_fx_stock_rows_share_one_column() {
     let mut checked = 0;
+    let fxs = bundled();
+    let mut app = fx_app("v1066p", &fxs);
     // default (1440), the 853 px window, and the FX body floor (412 = FX_BODY_MIN_W).
     for sz in [egui::vec2(1440.0, 853.0), egui::vec2(853.0, 853.0), egui::vec2(412.0, 853.0)] {
-        for (stem, src) in bundled() {
-            let Some((rail_x, box_x, cap_x)) = stock_cols(&stem, &src, sz) else { continue };
+        for (stem, _) in &fxs {
+            let Some((rail_x, box_x, cap_x)) = stock_cols(&mut app, stem, sz) else { continue };
             if rail_x.len() < 2 {
                 continue;
             }
@@ -179,14 +189,16 @@ fn btn_cy(rects: &Rects, near_cy: f64, min_x: f32, max_x: f32) -> f64 {
 #[test]
 fn v1066_native_fx_script_captions_centre_on_their_controls() {
     let sz = egui::vec2(1440.0, 853.0);
-    for (stem, src) in bundled() {
+    let fxs = bundled();
+    let mut app = fx_app("v1066c", &fxs);
+    for (stem, _) in &fxs {
         let (cap, lo, hi) = match stem.as_str() {
             "space_echo" => ("presets:", 80.0f32, 900.0f32),
             "parametric_eq" => ("B1: ", 100.0, 700.0),
             "waveshaper" => ("dc-removal", 0.0, 0.0),
             _ => continue,
         };
-        let (mut app, ctx) = open(&format!("v1066c-{stem}"), &stem, &src);
+        let ctx = open(&mut app, stem);
         let (texts, rects) = settle(&mut app, &ctx, sz);
         let c = cy_of(&texts, cap);
         if stem == "waveshaper" {
