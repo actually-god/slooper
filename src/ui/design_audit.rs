@@ -597,6 +597,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/voice_shift.rs", "pub(super) const UNCLEAR: f32 = 0.4;", 1), // v1950 (t_492f8f04): pitch detection threshold, not geometry
     ("audio/voice_shift.rs", "const QUIET: f32 = 1e-4;", 1), // v1950 (t_492f8f04): peak level without a pitch, not geometry
     ("audio/voice_shift.rs", "const FRAMES: usize = 375;", 1), // v1950 (t_492f8f04): level measurements per second, not geometry
+    ("audio/voice_shift.rs", "const BLUR: f64 = 0.046;", 1), // v2050 (t_492f8f04): longest level averaging in seconds, not geometry
     ("audio/voice_shift.rs", "const FLOOR: f32 = 1e-8;", 1), // v1950 (t_492f8f04): lowest harmonic power, not geometry
     ("vsthost.rs", "const NOTE_OUT_CAP: usize = 4096;", 1), // v1670 (t_5f102ac3): preallocated audio-thread note queue, not geometry
     ("vsthost.rs", "const RING_CAP: usize = 1 << 16;", 1), // non-UI file vsthost.rs: ABI/plumbing const
