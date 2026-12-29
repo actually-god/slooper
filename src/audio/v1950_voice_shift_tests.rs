@@ -143,8 +143,8 @@ fn v1950_voiced_is_smooth() {
     assert!(peak < 0.92, "{peak:.2}");
 
     // Two octaves down, a period is longer than a quick change in level: it
-    // must not make neighbouring periods unequal. -12.7 dB with averaging, -7.1
-    // without; the wobble itself puts sound between the harmonics too.
+    // must not make neighbouring periods unequal. -27.6 dB; -12.7 when levels are
+    // averaged over one period only, -7.1 without averaging.
     let y = render(|hz, t| v1950_voice(hz, t) * (1.0 + 0.8 * (std::f64::consts::TAU * 17.0 * t).sin()), 48, &low);
     let cycles: Vec<f64> = (0..=y.len()).map(|i| v1950_cycles(v1950_hz(48), i as f64 / 48_000.0) / 4.0).collect();
     let (mut on, mut between) = (0.0, 0.0);
@@ -156,7 +156,7 @@ fn v1950_voiced_is_smooth() {
     }
     let rough = 10.0 * (between / on).log10();
     eprintln!("v1950 between the harmonics {rough:.1} dB");
-    assert!(rough < -10.0, "{rough:.1} dB");
+    assert!(rough < -20.0, "{rough:.1} dB");
 
     // A jump from a dull low note to a bright high one.
     let y = render(v1950_wave, 48, &[(0.0, -2400.0), (0.5, -2400.0), (0.5001, 2400.0), (1.0, 2400.0)]);
