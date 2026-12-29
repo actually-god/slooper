@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub use crate::synth_api::{
     SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
@@ -246,8 +246,32 @@ pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
     // buffers; freeing them while the write guard is held blocks the
     // audio thread's `host_load_asset` read (measured 18 ms vs 0.18 ms
     // for a 256 MiB table), so take it out and drop after the guard.
+    let kept: std::collections::HashSet<_> = assets.iter().map(|d| d.as_ptr()).collect();
     let old = HOST_TABLE.write().ok().and_then(|mut t| t.replace((assets, rate)));
+    if let (Some((table, _)), Ok(mut gone)) = (&old, RETIRED.lock()) {
+        for d in table.iter().filter(|d| !kept.contains(&d.as_ptr())) {
+            // One entry per buffer, or its count could never drop to one.
+            if !gone.iter().any(|g| Arc::ptr_eq(g, d)) {
+                gone.push(d.clone());
+            }
+        }
+    }
     drop(old);
+    free_retired();
+}
+
+/// v2310: samples that left the rack. The audio thread can still have them
+/// (a synth's hold, [`HOST_KEEP`]), and whoever lets go last pays for the
+/// free: milliseconds for a long sample. Keeping one reference here makes
+/// that [`free_retired`], never the audio thread, which takes no lock.
+static RETIRED: Mutex<Vec<crate::assets::AssetData>> = Mutex::new(Vec::new());
+
+/// Free the retired samples nobody else has any more. Not for the audio
+/// thread. Runs on every rack publish and on the audio manager's idle tick.
+pub fn free_retired() {
+    if let Ok(mut gone) = RETIRED.lock() {
+        gone.retain(|d| Arc::strong_count(d) > 1);
+    }
 }
 
 /// v187 (card t_d1583352, SAMP-LP-1): per-asset loop region as stored in
@@ -459,12 +483,41 @@ extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
         };
         HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
         unsafe {
-            (*out).data = data.as_ptr();
+            (*out).data = Arc::as_ptr(data).cast(); // `held_ptr` turns it back
             (*out).len = data.len() as u32;
             (*out).sample_rate = rate;
         }
         1
     }).unwrap_or(0)
+}
+
+/// The rack buffer a script's asset description points at.
+///
+/// # Safety
+/// `asset` must be null or describe a buffer [`host_load_asset`] served that
+/// is still alive.
+unsafe fn held_ptr(asset: *const SynthAssetV1) -> Option<*const [f32]> {
+    let a = asset.as_ref().filter(|a| !a.data.is_null())?;
+    Some(std::ptr::slice_from_raw_parts(a.data, a.len as usize))
+}
+
+/// [`SynthHostV1::hold_asset`]: one more reference, nothing else.
+extern "C" fn host_hold_asset(asset: *const SynthAssetV1) {
+    unsafe {
+        if let Some(p) = held_ptr(asset) {
+            Arc::increment_strong_count(p);
+        }
+    }
+}
+
+/// [`SynthHostV1::release_asset`]: never the last reference to a sample from
+/// the live rack, see [`RETIRED`].
+extern "C" fn host_release_asset(asset: *const SynthAssetV1) {
+    unsafe {
+        if let Some(p) = held_ptr(asset) {
+            Arc::decrement_strong_count(p);
+        }
+    }
 }
 
 /// v164 (card t_0c73850c): host trampoline for the live N-EDO tuning —
@@ -561,6 +614,8 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_loop_xf: host_load_loop_xf,
     load_env: host_load_env,
     a4_hz: host_a4_hz,
+    hold_asset: host_hold_asset,
+    release_asset: host_release_asset,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
