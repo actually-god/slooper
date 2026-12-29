@@ -79,6 +79,7 @@ const LONGEST_RAMP: f64 = 0.001 / 0.0014;
 
 struct Grain {
     on: bool,
+    past: bool,  // spawned beyond the old ranges
     pre: f64,    // samples of delayed start (sub-block spawn timing)
     pos: f64,    // read position (fractional samples)
     rate: f64,   // playback rate (pitch)
@@ -123,7 +124,7 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
         host,
         voices: [Voice { held: false, note: 0, placed: false, fresh: false, pos: 0.0, timer: 0.0, vel: 1.0, at: 0.0 }; VOICES],
         grains: (0..POOL)
-            .map(|_| Grain { on: false, pre: 0.0, pos: 0.0, rate: 1.0, age: 0.0, len: 0.0, amp: 0.0, prev: 0.0, bright: 0.0 })
+            .map(|_| Grain { on: false, past: false, pre: 0.0, pos: 0.0, rate: 1.0, age: 0.0, len: 0.0, amp: 0.0, prev: 0.0, bright: 0.0 })
             .collect(),
         rng: 0x5bd1_e995,
         bend_st: 0.0,
@@ -330,7 +331,9 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
     let past = (size / OLD_SIZE).max(1.0) * (density / OLD_DENSITY).max(1.0);
     let limit = ((GRAINS as f64 * past * past * past) as usize).min(MAX_GRAINS);
     let held = p.voices.iter().filter(|v| v.held).count();
-    let mut live = p.grains.iter().filter(|g| g.on).count();
+    // Grains from before a range edge was crossed don't count, or turning a
+    // long setting down would hold back new grains until the long ones end.
+    let mut live = p.grains.iter().filter(|g| g.on && g.past == (past > 1.0)).count();
     for v in &mut p.voices {
         if !v.held {
             continue;
@@ -377,6 +380,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
                 let spr = (lcg(&mut p.rng) * 2.0 - 1.0) * spray * sr;
                 let sc = (lcg(&mut p.rng) * 2.0 - 1.0) * scatter;
                 g.on = true;
+                g.past = past > 1.0;
                 // Sub-block spawn offset: host blocks are NOT 1 ms — with
                 // block-rate timing a 1.5 s preview bounce collapsed every
                 // grain into one burst at the block head (body of the note

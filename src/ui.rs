@@ -37526,6 +37526,7 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
             .iter()
             .find(|(id, _)| *id == vb.target)
             .map(|(_, l)| l.clone())
+            .or_else(|| old_range_label(&targets, &vb.target))
             .unwrap_or_else(|| crate::automation::describe_target(&vb.target));
         // v177 (ts-022 AC2 + v44 fold doctrine): chain on its own line,
         // actions on a line of their OWN — one wide row pushed relearn/×

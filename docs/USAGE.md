@@ -661,6 +661,9 @@ its key to the tracks it started on, even if you change the selection first:
 - **granular** — plays clouds of short grains from one rack sample, chosen or
   dropped like the sampler's. It has no key map: the key you play picks where in
   the sample the grains start. Loading a preset keeps the sample you picked.
+  *scan speed* below 0 moves held notes backwards through the sample. With
+  grains over 200 ms or density over 120 Hz, dense clouds are turned down and
+  at most 512 grains sound at once, shared by the notes you hold.
 - **Other script synths** — use **Rescan scripts** in **SYNTHS** after
   adding a Rust script to the configured synth folder. They compile on
   first load and share the preset and parameter controls of effect scripts.
