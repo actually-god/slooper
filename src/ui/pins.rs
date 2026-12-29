@@ -188,3 +188,6 @@
 
 // v1680: two hovers that described retired playback behaviour.
 #[path = "v1680_stale_tooltip_tests.rs"] mod v1680_stale_tooltip_pins;
+
+// v2020: named effect settings are a dropdown in the script canvas.
+#[path = "v2020_fx_picker_tests.rs"] mod v2020_fx_picker_pins;
