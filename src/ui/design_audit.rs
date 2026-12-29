@@ -696,6 +696,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("midipat.rs", "const NB_MIN_DT: f32 = 1.001e-3;", 1), // v1810 (t_4a9e8844): time step the file stores for a note curve point, not geometry
     ("midipat.rs", "pub const NB_MAX_C: f32 = 2.0;", 1), // non-UI file midipat.rs: curvature range of a note curve (v1681), not a layout size
     ("midipat.rs", "pub const NB_MAX_CENTS: f32 = 2400.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
+    ("midipat.rs", "pub const MAX_NOTE_TICKS: u32 = 1024 * 4 * PPQ as u32;", 1), // v2000 (t_421b9efa): cap in ticks on the note length saved in the config, not geometry
     ("midipat.rs", "pub const NB_MAX_PTS: usize = 16;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_FILE: u32 = 0;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_PLUGIN: u32 = 1;", 1), // non-UI file vsthost.rs: ABI/plumbing const

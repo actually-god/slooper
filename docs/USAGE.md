@@ -818,6 +818,11 @@ new asset:
   marquee box to select, **Ctrl/Cmd**-click for groups, **Ctrl + A / C / V**,
   Delete removes. Note placement follows the grid-toolbar **snap** setting
   (off = any sample).
+- **Note length** — a click places a note as long as the last one you placed,
+  with snap on or off, and also after a restart. Drag sideways while drawing,
+  or drag a note's edge later, to set a new length. Before you have placed
+  anything, a note is one snap step long, or a quarter note with snap off. A
+  clicked note stops early where the next note on the same pitch starts.
 - **Paint a line of notes** — hold **Shift** and drag with the left button,
   or click the **Paint notes** pencil on the piano roll's own toolbar, the
   icon row above its controls (right-click that row to show or hide its
