@@ -20,6 +20,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Exports use the preset a VST2 or CLAP plugin is playing.** After you picked
   a preset in the plugin's own window, an export could play the old sound,
   because it copied the knob positions but not the rest of the patch.
+- **The Granular window has its own controls again.** It hid the gain slider and
+  the preset bar and showed the sampler's key map, which Granular never plays.
+  An audio file dropped from your file manager while the window is open now
+  becomes its sample; it used to land in that map and change nothing.
 - **A CLAP plugin reopened from its saved state keeps that state's knob
   values.** slooper used to send it the default ones.
 - **Piano roll:** a click places a note as long as the last one you drew or
