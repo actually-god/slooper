@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 
 pub use crate::hosttransport::HostTransport;
 use crate::hosttransport::{V2Time, V3Sent};
+use crate::vstedit::knobs::{Gesture, Report, Reports};
 
 /// Fixed processing granularity handed to plugins (samples).
 pub const VST_BLOCK: usize = 512;
@@ -2175,6 +2176,7 @@ fn probe_vst2_inner(path: &Path) -> VstEntry {
         path,
         Arc::new(Mutex::new(StubHost {
             time: Arc::new(V2Time::default()),
+            reports: Arc::default(),
         })),
     )
         .map(|mut l| l.instance());
@@ -2943,17 +2945,35 @@ pub struct VstParams {
     /// value is the newer one.
     sent: Vec<AtomicU32>,
     generation: AtomicU64,
+    /// v2270: what the plugin reports about edits in its own window, and the
+    /// finished ones on their way to the undo history.
+    reports: Arc<Reports>,
+    gestures: Mutex<Vec<Gesture>>,
+    gestures_ready: AtomicBool,
+    /// Which slots are knobs: not a readout, not the program selector.
+    knobs: Vec<bool>,
 }
 
 impl VstParams {
     pub fn new(descs: &[VstParamDesc]) -> Arc<Self> {
+        Self::reporting(descs, Arc::default())
+    }
+
+    /// [`Self::new`] for a plugin whose host callback already fills `reports`.
+    pub(crate) fn reporting(descs: &[VstParamDesc], reports: Arc<Reports>) -> Arc<Self> {
+        Self::build(descs, |_, d| d.default, reports)
+    }
+
+    fn build(descs: &[VstParamDesc], value: impl Fn(usize, &VstParamDesc) -> f32, reports: Arc<Reports>) -> Arc<Self> {
+        let cells = || descs.iter().enumerate().map(|(k, d)| AtomicU32::new(value(k, d).to_bits())).collect();
         Arc::new(Self {
-            slots: descs
-                .iter()
-                .map(|d| AtomicU32::new(d.default.to_bits()))
-                .collect(),
-            sent: descs.iter().map(|d| AtomicU32::new(d.default.to_bits())).collect(),
+            slots: cells(),
+            sent: cells(),
             generation: AtomicU64::new(1),
+            reports,
+            gestures: Mutex::default(),
+            gestures_ready: AtomicBool::new(false),
+            knobs: descs.iter().map(|d| d.writable && !d.program_change).collect(),
         })
     }
 
@@ -2961,17 +2981,49 @@ impl VstParams {
     /// descriptors for). Used when the plugin's *current* state — not its
     /// reported defaults — is the correct baseline; see `open_v3`.
     pub fn with_values(descs: &[VstParamDesc], values: &[f32]) -> Arc<Self> {
-        let cells = || {
-            descs
-                .iter()
-                .enumerate()
-                .map(|(k, d)| {
-                    let v = values.get(k).copied().unwrap_or(d.default).clamp(0.0, 1.0);
-                    AtomicU32::new(v.to_bits())
-                })
-                .collect()
-        };
-        Arc::new(Self { slots: cells(), sent: cells(), generation: AtomicU64::new(1) })
+        let value = |k: usize, d: &VstParamDesc| values.get(k).copied().unwrap_or(d.default).clamp(0.0, 1.0);
+        Self::build(descs, value, Arc::default())
+    }
+
+    pub(crate) fn reports(&self) -> &Arc<Reports> {
+        &self.reports
+    }
+
+    pub(crate) fn is_knob(&self, index: usize) -> bool {
+        self.knobs.get(index).copied().unwrap_or(false)
+    }
+
+    /// Take over a value the plugin already has: it is not sent back.
+    pub(crate) fn adopt(&self, index: usize, value: f32) {
+        self.set(index, value);
+        self.mark_sent(index, self.get(index));
+    }
+
+    /// The user finished an edit in the plugin's own window.
+    pub(crate) fn file_gesture(&self, g: Gesture) {
+        let mut all = self.gestures.lock().unwrap_or_else(|p| p.into_inner());
+        if !all.last_mut().is_some_and(|last| last.join(&g)) {
+            all.push(g);
+        }
+        self.gestures_ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_gestures(&self) -> bool {
+        self.gestures_ready.load(Ordering::Acquire)
+    }
+
+    /// Finished edits, oldest first. A run of the wheel that may go on is
+    /// held back unless `all`.
+    pub(crate) fn take_gestures(&self, all: bool) -> Vec<Gesture> {
+        if !self.has_gestures() {
+            return Vec::new();
+        }
+        let mut held = self.gestures.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        let n = if all { held.len() } else { held.iter().take_while(|g| g.settled(now)).count() };
+        let out = held.drain(..n).collect();
+        self.gestures_ready.store(!held.is_empty(), Ordering::Release);
+        out
     }
 
     /// Every cell, in descriptor order.
@@ -3663,6 +3715,10 @@ impl Vst2Handle {
     /// plugin-GUI edits reach the host's cell mirror.
     pub fn get_param(&self, index: i32) -> f32 {
         unsafe { ((*self.0).getParameter)(self.0, index) }
+    }
+    /// v2270: for a host write no audio block is going to deliver.
+    pub(crate) fn set_param(&self, index: i32, value: f32) {
+        unsafe { ((*self.0).setParameter)(self.0, index, value) }
     }
 }
 
@@ -4963,10 +5019,12 @@ fn open_v2(
     // v520: the loader's host answers getTime from this cell; the entry's
     // RtState holds the other end (the engine pushes via set_transport).
     let v2_time = Arc::new(V2Time::default());
+    let reports = Arc::<Reports>::default();
     let mut loader = PluginLoader::load(
         path,
         Arc::new(Mutex::new(StubHost {
             time: v2_time.clone(),
+            reports: reports.clone(),
         })),
     )
     .map_err(|e| format!("load: {e}"))?;
@@ -5071,7 +5129,7 @@ fn open_v2(
             }
         })
         .collect();
-    let params = VstParams::new(&descs);
+    let params = VstParams::reporting(&descs, reports);
     lap("descs scan", &mut last);
     apply_saved(&params, &descs, saved);
     // v33: a FRESH open writes NOTHING back — the mirror above is seeded
@@ -6040,13 +6098,25 @@ impl RtStageEntry {
 /// Minimal VST2 host: answers identity and (v520, card t_d2de8ad2) time
 /// info from the engine's pushed transport (`V2Time`) — before v520 the
 /// trait default (None) left every hosted VST2 at a fixed 120 BPM.
-/// Plugin-initiated automation callbacks are not consumed; parameter edits
-/// reach the host through the cell mirror.
+/// v2270: edits the plugin reports go to its open window's pump.
 struct StubHost {
     time: Arc<V2Time>,
+    reports: Arc<Reports>,
 }
 
 impl vst2::host::Host for StubHost {
+    fn begin_edit(&self, index: i32) {
+        self.reports.push(Report::Begin(index as u32));
+    }
+
+    fn automate(&self, index: i32, value: f32) {
+        self.reports.push(Report::Value(index as u32, value as f64));
+    }
+
+    fn end_edit(&self, index: i32) {
+        self.reports.push(Report::End(index as u32));
+    }
+
     fn get_time_info(&self, _mask: i32) -> Option<vst2::api::TimeInfo> {
         self.time.read()
     }

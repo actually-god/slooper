@@ -1,5 +1,5 @@
 //! v2180 (card t_d7f5e915): undo for the parameters of built-in (script)
-//! effects and instruments. The user's seams record here: the two editors,
+//! effects and instruments, and of hosted plugins (v2270, card t_557e2632). The user's seams record here: the two editors,
 //! the "Set value" box, presets and MCP. MIDI binds and automation write
 //! through the same setters and are never recorded. See docs/UNDO-DESIGN.md.
 use super::*;
@@ -15,6 +15,9 @@ pub(super) fn slot_place(i: usize, slot: usize) -> Place {
 
 fn apply_param(app: &mut App, s: Scope, v: &f32) -> Applied {
     let k = s.item as usize;
+    if let Some(done) = app.apply_hosted_param(s.place, k, *v) {
+        return done;
+    }
     let (ok, what) = match s.place {
         Place::Slot(bus, slot) => {
             let i = match bus {
@@ -60,9 +63,102 @@ impl App {
         }
     }
 
+    fn hosted_entry(&self, place: Place) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
+        match place {
+            Place::Slot(Bus::Track(t), slot) => self.target_entry(GuiTarget::Chain(t, slot)),
+            Place::Synth(t) => self.target_entry(GuiTarget::Synth(t)),
+            _ => None,
+        }
+    }
+
+    /// [`Self::script_param`], or a hosted plugin's normalized value.
+    pub(super) fn live_param(&self, place: Place, k: usize) -> Option<f32> {
+        self.script_param(place, k).or_else(|| {
+            let e = self.hosted_entry(place)?;
+            (k < e.params().len()).then(|| e.params().get(k))
+        })
+    }
+
+    /// Undo or redo on a hosted plugin; `None` if `place` holds none.
+    fn apply_hosted_param(&mut self, place: Place, k: usize, v: f32) -> Option<Applied> {
+        let Some(e) = self.hosted_entry(place) else {
+            let loading = match place {
+                Place::Slot(Bus::Track(t), slot) => {
+                    matches!(self.fx_rows.get(t)?.get(slot)?, ChainRow::Vst { open_rx: Some(_), .. })
+                }
+                Place::Synth(t) => self.vst_synth_open.get(t)?.is_some(),
+                _ => false,
+            };
+            return loading.then(|| Applied::Busy("the plugin is still loading".into()));
+        };
+        if e.is_dead() {
+            return Some(Applied::Gone("the plugin has crashed".into()));
+        }
+        if k >= e.params().len() {
+            return Some(Applied::Gone("the plugin no longer has that parameter".into()));
+        }
+        // The cell reaches the sound with the next block and an open editor
+        // through its pump.
+        e.set_param(k, v);
+        if let Place::Slot(Bus::Track(t), slot) = place {
+            if let Some(ChainRow::Vst { params, .. }) = self.fx_rows[t].get_mut(slot) {
+                if let Some(p) = params.get_mut(k) {
+                    *p = v;
+                }
+            }
+        }
+        self.fx_save_pending = true;
+        Some(Applied::Done)
+    }
+
+    /// Every hosted plugin in the project with its place.
+    fn hosted_places(&self) -> impl Iterator<Item = (Place, &dyn crate::vsthost::StageEntry)> {
+        let fx = self.fx_rows.iter().enumerate().flat_map(|(t, rows)| {
+            rows.iter().enumerate().filter_map(move |(slot, r)| match r {
+                ChainRow::Vst { entry: Some(e), .. } => Some((slot_place(t, slot), e.as_ref())),
+                _ => None,
+            })
+        });
+        let synths = self.track_synth_inst.iter().enumerate().filter_map(|(t, h)| match h.as_deref() {
+            Some(SynthHandle::Vst(e)) => Some((Place::Synth(t), e.as_ref())),
+            _ => None,
+        });
+        fx.chain(synths)
+    }
+
+    /// Edits made in a plugin's own window that the history has not filed yet.
+    pub(super) fn hosted_edits_waiting(&self) -> bool {
+        self.hosted_places().any(|(_, e)| e.params().has_gestures())
+    }
+
+    /// v2270: file the edits finished in plugin windows, one step each. A run
+    /// of the wheel stays open until it rests, or until the user does
+    /// something here (`all`).
+    pub(super) fn file_hosted_edits(&mut self, all: bool) {
+        if !self.hosted_edits_waiting() {
+            return;
+        }
+        let mut found: Vec<_> = self
+            .hosted_places()
+            .flat_map(|(place, e)| e.params().take_gestures(all).into_iter().map(move |g| (place, g)))
+            .collect();
+        found.sort_by_key(|(_, g)| g.at);
+        for (place, g) in found {
+            self.hist.seal();
+            for (k, old, new) in g.changes {
+                self.record_param(place, k, old, new);
+            }
+            self.hist.seal();
+            self.fx_save_pending = true;
+        }
+    }
+
     /// "Compressor threshold", for the undo status line.
-    fn script_param_name(&self, place: Place, k: usize) -> String {
+    fn param_name(&self, place: Place, k: usize) -> String {
         let named = |name: &str, label: Option<&str>| format!("{name} {}", label.unwrap_or("setting"));
+        if let Some(e) = self.hosted_entry(place) {
+            return named(e.name(), e.descs().get(k).map(|d| d.name.as_str()));
+        }
         let found = match place {
             Place::Slot(bus, slot) => {
                 let i = if let Bus::Track(t) = bus { t } else { FX_MASTER };
@@ -88,7 +184,7 @@ impl App {
         if !new.is_finite() || (old == new && !self.hist.pending()) {
             return; // nothing moved, and no open drag to bring back to its start
         }
-        let label = self.script_param_name(place, k);
+        let label = self.param_name(place, k);
         self.hist.record(Scope { place, item: k as u32 }, label, old, new, apply_param);
     }
 
@@ -104,7 +200,7 @@ impl App {
     }
 
     /// Run a "Set value" write to `target` and record what it did to a
-    /// script parameter.
+    /// plugin parameter.
     pub(super) fn record_target(&mut self, track: usize, target: &str, write: impl FnOnce(&mut App) -> bool) -> bool {
         use crate::audio::{parse_plugin_target, PluginTarget};
         let t = track.min(self.n_tracks - 1);
@@ -112,10 +208,10 @@ impl App {
             PluginTarget::Fx(slot, k) => (slot_place(t, slot), k),
             PluginTarget::Synth(k) | PluginTarget::SynthFull(k) => (Place::Synth(t), k),
         });
-        let old = at.and_then(|(place, k)| self.script_param(place, k));
+        let old = at.and_then(|(place, k)| self.live_param(place, k));
         let ok = write(self);
         if let (Some((place, k)), Some(old)) = (at, old) {
-            if let Some(new) = self.script_param(place, k) {
+            if let Some(new) = self.live_param(place, k) {
                 self.record_param(place, k, old, new);
             }
         }

@@ -211,3 +211,7 @@
 // v2180: parameter changes on built-in effects and instruments undo.
 #[path = "v2180_param_undo_tests.rs"] mod v2180_param_undo_pins;
 #[path = "v2200_mixer_undo_tests.rs"] mod v2200_mixer_undo_pins;
+// v2270: parameter changes on hosted plugins undo.
+#[path = "v2270_hosted_undo_tests.rs"] mod v2270_hosted_undo_pins;
+#[cfg(unix)]
+#[path = "v2270_real_editor_tests.rs"] mod v2270_real_editor_pins;

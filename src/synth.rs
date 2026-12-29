@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::scriptbuild::rustc_command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -1379,7 +1379,7 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
         s
     };
     let tmp = crate::paths::build_sidecar(out, "tmp");
-    let output = Command::new("rustc")
+    let output = rustc_command()
         .args([
             "--edition",
             "2021",
