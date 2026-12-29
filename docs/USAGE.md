@@ -1425,7 +1425,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
-| `Ctrl+C` | copy the selection (or the selected rack asset) |
+| `Ctrl+C` | copy the selection (or the selected rack asset). Copy, cut and paste are rebindable rows under Settings ▸ editing; a text field always keeps the system's own copy and paste keys |
+| `Ctrl+X` | cut the selected clips |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |
 | `Ctrl+D` | duplicate the selection at the playhead (piano roll: the selected notes, placed right after the selection; automation canvas: the selected node, one snap unit later) |
@@ -1496,10 +1497,11 @@ lives (lock min, lock max; backwards travel is inverted automatically).
 next/prev (clamped), **play all**, **stop all**, **export**, **metronome**, **go to
 start**, **go to end** (the skip buttons' keys), and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
-**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**
-(v210: everything that used to ship only with a fixed Ctrl/F9 key now has
-a slot row; the convention keys stay exactly as advertised below, the
-rows add a second trigger). The per-track volume / gain / pan KNOBS bind
+**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**.
+Copy, cut and paste run only from the key in their row (`Ctrl+C`, `Ctrl+X` and
+`Ctrl+V` unless you change them); one key serves clips, piano-roll notes and
+automation nodes. Duplicate, merge, select all, delete, command palette and
+mixer layout keep their fixed key, and the row adds a second one. The per-track volume / gain / pan KNOBS bind
 in the **MIDI bindings** window (below) — those bindings travel with the
 project; master volume is the one standard knob that binds HERE, in the
 app-global group. Overdub, per-track import and dependent-mode
@@ -1514,8 +1516,7 @@ Messages that are **not bound to anything** are the ones
 - The key column takes a key alone or with **Ctrl** (Cmd on a Mac) and/or
   **Shift**: `J`, `Ctrl+J` and `Ctrl+Shift+J` can each run a different action.
   A combo that is already bound is refused, and so are the fixed shortcuts
-  (`F9`, and `Ctrl` with `S`, `K`, `F`, `C`, `X`, `V`, `A`, `D`, `M`, `+`, `-`
-  or `0`). *Undo* and *redo* always include `Ctrl`.
+  (`F9`, and `Ctrl` with `S`, `K`, `F`, `A`, `D`, `M`, `+`, `-` or `0`). *Undo* and *redo* always include `Ctrl`.
 - **Reset to Defaults** (asks first) restores every shortcut AND clears the
   app-global MIDI bindings and knob calibrations — per-project bindings in
   the MIDI bindings window are untouched.

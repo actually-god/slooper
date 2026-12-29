@@ -14,6 +14,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   own fades. Clip fades saved in older projects still play, and **reset**
   clears them. Right-click the row's **sample** caption to hide either fade.
   Merged clips that are not saved yet now each keep their own sample settings.
+- **Copy, cut and paste use the key shown in Settings.** The three rows now
+  start at `Ctrl+C`, `Ctrl+X` and `Ctrl+V`, and changing one changes it for
+  clips, piano roll notes and automation nodes. If you had already given a row
+  its own key, that key is now the only one. Text fields keep the system keys.
 
 ### Added
 

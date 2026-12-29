@@ -96,7 +96,7 @@ use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
 mod paint_erase;
 mod instrument_output;
 mod key_bind;
-use key_bind::{key_display, KeyBind, MIXER_LAYOUT_KEY};
+use key_bind::{key_display, menu_key, KeyBind, MIXER_LAYOUT_KEY};
 mod note_routing;
 mod mixer_undo;
 use mixer_undo::Ctl;
@@ -1014,6 +1014,11 @@ struct ProjSnap {
 /// before combos has a bare name here that already meant Ctrl+key.
 const HISTORY_SLOTS: [usize; 2] = [108, 109];
 
+/// The clipboard slots: copy, cut, paste. They act on what the user is on:
+/// the focused piano roll's notes, the automation node under the pointer,
+/// else the clips.
+const CLIPBOARD_SLOTS: [usize; 3] = [97, 98, 99];
+
 /// v377: the history combo in this frame's events, read from the rebindable
 /// Undo/Redo slots: `Some(false)` = undo, `Some(true)` = redo (the redo
 /// slot's combo, OR Shift + the undo combo unless a slot is bound to that).
@@ -1022,8 +1027,13 @@ fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Optio
     let [undo, redo] = HISTORY_SLOTS.map(|s| keys[s]);
     ctx.input(|i| {
         i.events.iter().find_map(|e| {
-            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
-            let press = KeyBind::from_press(*key, modifiers)?;
+            let (key, modifiers, _) = key_bind::press_event(e, i.modifiers)?;
+            let press = KeyBind::from_press(key, &modifiers)?;
+            // An old table may hold Ctrl+C here, from when copy was fixed to
+            // it: copy still wins.
+            if CLIPBOARD_SLOTS.iter().any(|s| keys[*s] == Some(press)) {
+                return None;
+            }
             if undo == Some(press) {
                 Some(false)
             } else if redo == Some(press)
@@ -1039,10 +1049,8 @@ fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Optio
 
 /// This frame's key-down edges as combos (no auto-repeat, no Alt).
 fn key_presses(i: &egui::InputState) -> impl Iterator<Item = KeyBind> + '_ {
-    i.events.iter().filter_map(|e| match e {
-        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
-            KeyBind::from_press(*key, modifiers)
-        }
+    i.events.iter().filter_map(|e| match key_bind::press_event(e, i.modifiers)? {
+        (key, modifiers, false) => KeyBind::from_press(key, &modifiers),
         _ => None,
     })
 }
@@ -1147,10 +1155,12 @@ const SHORTCUT_DEFAULTS: [Option<KeyBind>; N_ACTIONS] = {
     a[90] = Some(KeyBind::bare(egui::Key::Home));
     a[91] = Some(KeyBind::bare(egui::Key::End));
     // v210 (card t_7f56fc97): the edit family (old 140..152, v255-relocated
-    // to 92..104) ships unbound EXCEPT the bare `S` that has always split —
-    // it moves from a hardcoded branch into this table so the key is
-    // honestly rebindable.
+    // to 92..104) ships unbound except the keys that moved here from a
+    // hardcoded branch, so each is rebindable.
     a[92] = Some(KeyBind::bare(egui::Key::S)); // split clips at playhead
+    a[97] = Some(KeyBind::ctrl(egui::Key::C)); // copy
+    a[98] = Some(KeyBind::ctrl(egui::Key::X)); // cut
+    a[99] = Some(KeyBind::ctrl(egui::Key::V)); // paste
     // v363 (card t_07fb45bd): the nudge quartet — the arrow keys.
     a[104] = Some(KeyBind::bare(egui::Key::ArrowLeft));
     a[105] = Some(KeyBind::bare(egui::Key::ArrowRight));
@@ -5351,7 +5361,7 @@ impl App {
         }
 
         // Save and command-palette shortcuts run before the TextEdit focus
-        // guard. Clipboard events and ordinary bindings yield to that guard.
+        // guard. Ordinary bindings (copy, cut and paste too) yield to it.
         // Ctrl/Cmd+Shift+S always asks for a filename.
         let (save, shift) = ctx.input(|i| {
             (
@@ -5387,34 +5397,6 @@ impl App {
             return;
         }
 
-        // Clip clipboard: Ctrl/Cmd+C copies the whole selection (a group of
-        // clips spanning any number of tracks/lanes), Ctrl/Cmd+V places it
-        // at the playhead on the last grid-clicked track (busy lanes open a
-        // child lane automatically).
-        //
-        // v22 THE REAL EVENT PATH: egui-winit NEVER delivers a key event
-        // for Ctrl+C/X/V in the shipped app — it converts those combos
-        // straight into `Event::Copy` / `Event::Cut` / `Event::Paste` and
-        // swallows the key (egui-winit-0.36.2 `on_event`: `is_copy_command`
-        // → push → return, no `Event::Key`). Checking only
-        // `key_pressed(C/V/X)` passed every headless pin (they inject raw
-        // `Event::Key`) while the real app received nothing — the reported
-        // "Ctrl+C/V don't register". Accept BOTH signals.
-        // Precedence (probe-pinned by `v22_ui_textedit_keeps_its_copy`):
-        // Ctrl+S always saves; while a TextEdit has focus the combo belongs
-        // to the TEXT (egui handles Copy/Cut/Paste itself — and clicking
-        // the grid drops focus, so this holds only while actually typing);
-        // then a focused piano roll owns the keys; else the clip clipboard.
-        let (ccopy, ccut, cpaste) = ctx.input(|i| {
-            (
-                (i.modifiers.command && i.key_pressed(egui::Key::C))
-                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                (i.modifiers.command && i.key_pressed(egui::Key::X))
-                    || i.events.iter().any(|e| matches!(e, egui::Event::Cut)),
-                (i.modifiers.command && i.key_pressed(egui::Key::V))
-                    || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
-            )
-        });
         // v760: dismiss one surface before the text/modal guard or the
         // v670 selection fallback. Leave Escape to any active learner
         // or egui popup instead. Consume it after closing so a later UI
@@ -5433,8 +5415,8 @@ impl App {
             return;
         }
         if ctx.text_edit_focused() {
-            // The focused text edit consumes Copy/Cut/Paste itself; the
-            // clip clipboard must not clobber while the user is typing.
+            // The focused text edit takes the OS clipboard shortcuts itself
+            // (`v22_ui_textedit_keeps_its_copy`).
             return;
         }
         // v680 (card t_a8643b2c): a non-confirm DIALOG is modal for the
@@ -5448,57 +5430,10 @@ impl App {
         if self.key_modal_open() {
             return;
         }
-        if ccopy || ccut || cpaste {
-            // While the piano roll owns the keyboard these keys belong to
-            // the ROLL (handled in `piano_roll_window`) — never clips.
-            if !self.piano_roll.as_ref().is_some_and(|r| r.focused) {
-                // v630 (card t_1b939db9): with the pointer on the automation
-                // manager's curve canvas the clipboard keys belong to the
-                // NODES - never the grid clips parked behind the window (Ctrl+X
-                // used to delete them). Same pointer-routing law as the v363
-                // nudge / v365 delete / v406 undo.
-                if let Some(h) = ctx
-                    .pointer_hover_pos()
-                    .filter(|h| self.auto_canvas_has(*h))
-                {
-                    if ccopy {
-                        self.auto_copy_node();
-                    }
-                    if ccut {
-                        self.auto_cut_node();
-                    }
-                    if cpaste {
-                        self.auto_paste_nodes_at(Some(h.x));
-                    }
-                    return; // swallow the key
-                }
-                if ccopy {
-                    self.clipboard_copy();
-                }
-                if ccut {
-                    // v0.15: Ctrl+X — the cut that was always missing.
-                    if self.sel_clips.is_empty() {
-                        self.status = "cut: select clips first".into();
-                    } else {
-                        self.clipboard_copy();
-                        self.delete_selection();
-                        self.status = format!(
-                            "cut {} clip(s) \u{b7} Ctrl+V pastes at the playhead",
-                            self.clipboard.as_ref().map(|c| c.items.len()).unwrap_or(0)
-                        );
-                    }
-                }
-                if cpaste {
-                    self.clipboard_paste();
-                }
-                return; // swallow the key
-            }
-        }
-
         // The piano roll owns the keyboard while it has focus: no
         // transport, no clip keys, no select-all behind it (space starting
         // the transport mid-edit was the user complaint). The roll reads
-        // its own Ctrl+C/V/A/Delete inside its window code.
+        // its own copy/cut/paste, Ctrl+A and Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
             // v2240: undo and redo are the same from every window.
             if self.learning_slot.is_none()
@@ -5870,6 +5805,9 @@ impl App {
                     match a {
                         MidiAction::PlaySelected => self.mix_edit(Bus::Track(self.selected), Ctl::Mute, |app| app.fire_midi_action(a)),
                         MidiAction::PlayLoop(t) => self.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.fire_midi_action(a)),
+                        MidiAction::CopyClips | MidiAction::CutClips | MidiAction::PasteClips => {
+                            self.clipboard_key(a, ctx.pointer_hover_pos());
+                        }
                         _ => self.fire_midi_action(a),
                     }
                 }
@@ -5883,24 +5821,80 @@ impl App {
         }
     }
 
+    /// A copy, cut or paste key outside the roll. With the pointer on the
+    /// automation canvas it belongs to the nodes, never to the clips parked
+    /// behind that window (v630).
+    fn clipboard_key(&mut self, a: MidiAction, hover: Option<egui::Pos2>) {
+        if let Some(h) = hover.filter(|h| self.auto_canvas_has(*h)) {
+            match a {
+                MidiAction::CopyClips => _ = self.auto_copy_node(),
+                MidiAction::CutClips => self.auto_cut_node(),
+                _ => self.auto_paste_nodes_at(Some(h.x)),
+            }
+            return;
+        }
+        let cut = a == MidiAction::CutClips && !self.sel_clips.is_empty();
+        self.fire_midi_action(a);
+        if cut {
+            let n = self.clipboard.as_ref().map_or(0, |c| c.items.len());
+            self.status = format!("cut {n} clip(s){}", self.paste_hint("at the playhead"));
+        }
+    }
+
+    /// A dialog, the palette, a listening cell or a text field has the keys.
+    fn keys_taken(&self, ctx: &egui::Context) -> bool {
+        self.palette.is_some()
+            || self.key_modal_open()
+            || self.pending_confirm.is_some()
+            || self.learning_slot.is_some()
+            || self.midi_learning_slot.is_some()
+            || self.knob_learn.is_some()
+            || self.value_learning.is_some()
+            || ctx.text_edit_focused()
+    }
+
+    /// Copy, cut, paste: which of them this frame's presses ask a focused
+    /// roll for. As for the mixer key (v760), Space stays the roll's preview
+    /// key even if rebound, and Enter on a focused button presses that button.
+    fn roll_clipboard_keys(&self, ctx: &egui::Context) -> [bool; 3] {
+        if self.keys_taken(ctx) {
+            return [false; 3];
+        }
+        let widget_focus = ctx.memory(|m| m.focused().is_some());
+        let pressed: Vec<KeyBind> = ctx.input(|i| {
+            key_presses(i)
+                .filter(|p| p.key != egui::Key::Space && !(p.key == egui::Key::Enter && widget_focus))
+                .map(|p| key_bind::effective(&self.short_keys, p))
+                .collect()
+        });
+        CLIPBOARD_SLOTS.map(|s| self.short_keys[s].is_some_and(|k| pressed.contains(&k)))
+    }
+
+    /// How a copy or cut echo names the next step: the bound paste key, or
+    /// nothing when paste has no key.
+    fn paste_hint(&self, what: &str) -> String {
+        self.short_keys[MidiAction::idx(MidiAction::PasteClips)]
+            .map_or_else(String::new, |k| format!(" \u{b7} {} pastes {what}", k.label()))
+    }
+
     /// Learn mode: the next key press, with Ctrl/Cmd and Shift if held,
     /// becomes the slot's new binding.
     fn learn_key(&mut self, ctx: &egui::Context, slot: usize) {
-        // egui delivers Ctrl+C/X/V as clipboard events without a key.
         let press = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                    if !key_bind::is_modifier(*key) => Some((*key, *modifiers)),
-                egui::Event::Copy => Some((egui::Key::C, egui::Modifiers::COMMAND)),
-                egui::Event::Cut => Some((egui::Key::X, egui::Modifiers::COMMAND)),
-                egui::Event::Paste(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
+            i.events.iter().find_map(|e| {
+                key_bind::press_event(e, i.modifiers).filter(|(k, _, repeat)| !repeat && !key_bind::is_modifier(*k))
+            // With an empty system clipboard egui-winit drops the Ctrl+V
+            // press; only its release arrives.
+            }).or_else(|| i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } if modifiers.command => {
+                    Some((egui::Key::V, *modifiers, false))
+                }
                 _ => None,
-            })
+            }))
         });
-        let Some((key, modifiers)) = press else { return };
+        let Some((key, modifiers, _)) = press else { return };
         // Nothing later in the frame (a focused roll) may act on it as well.
-        ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
-            egui::Event::Key { pressed: true, .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
+        ctx.input_mut(|i| i.events.retain(|e| key_bind::press_event(e, i.modifiers).is_none()));
         let action = MidiAction::ALL[slot].status_label(&self.arr);
         if key == egui::Key::Escape {
             self.learning_slot = None; // cancel
@@ -6055,35 +6049,20 @@ impl App {
     /// dialog and all learn modes. Callers: `handle_shortcuts` (grid /
     /// automation) and the piano-roll key block.
     fn nudge_presses(&self, ctx: &egui::Context) -> Vec<(i32, i32, bool)> {
-        if self.palette.is_some()
-            || self.key_modal_open()
-            || self.pending_confirm.is_some()
-            || self.learning_slot.is_some()
-            || self.midi_learning_slot.is_some()
-            || self.knob_learn.is_some()
-            || self.value_learning.is_some()
-            || ctx.text_edit_focused()
-        {
+        if self.keys_taken(ctx) {
             return Vec::new();
         }
         const DIRS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, 1), (0, -1)];
         ctx.input(|i| {
             i.events
                 .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => {
-                        let p = KeyBind::from_press(*key, modifiers)?;
-                        let coarse = p.shift && !self.short_keys.contains(&Some(p));
-                        let bind = if coarse { p.unshifted() } else { p };
-                        let d = NUDGE_SLOTS.iter().position(|s| self.short_keys[*s] == Some(bind))?;
-                        Some((DIRS[d].0, DIRS[d].1, coarse))
-                    }
-                    _ => None,
+                .filter_map(|e| {
+                    let (key, modifiers, _) = key_bind::press_event(e, i.modifiers)?;
+                    let p = KeyBind::from_press(key, &modifiers)?;
+                    let coarse = p.shift && !self.short_keys.contains(&Some(p));
+                    let bind = if coarse { p.unshifted() } else { p };
+                    let d = NUDGE_SLOTS.iter().position(|s| self.short_keys[*s] == Some(bind))?;
+                    Some((DIRS[d].0, DIRS[d].1, coarse))
                 })
                 .collect()
         })
@@ -6319,7 +6298,7 @@ impl App {
         self.auto_edit.is_some() && self.auto_canvas_rect.is_some_and(|r| r.contains(hover))
     }
 
-    /// v630: Ctrl+C on the automation canvas - the SELECTED node goes to the
+    /// v630: copy on the automation canvas - the SELECTED node goes to the
     /// node clipboard (offset-normalised; the editor selects one node).
     fn auto_copy_node(&mut self) -> bool {
         let Some(ed) = self.auto_edit.as_ref() else {
@@ -6331,12 +6310,12 @@ impl App {
         };
         let at = ed.sel + 1;
         self.auto_clip = Some(vec![crate::automation::Node { t: 0, ..n }]);
-        self.status = format!("automation: copied node #{at} \u{b7} Ctrl+V pastes at the pointer");
+        self.status = format!("automation: copied node #{at}{}", self.paste_hint("at the pointer"));
         self.os_clip_seed = Some("slooper: copied 1 automation node".into());
         true
     }
 
-    /// v630: Ctrl+X on the automation canvas - copy, then remove through the
+    /// v630: cut on the automation canvas - copy, then remove through the
     /// ONE node-delete body (the last node always stays: it is copied only).
     fn auto_cut_node(&mut self) {
         if !self.auto_copy_node() {
@@ -6351,15 +6330,12 @@ impl App {
                 "automation: copied \u{b7} the last node always stays (nothing cut)".into();
         } else {
             auto_delete_node(&mut ed, idx);
-            self.status = format!(
-                "automation: cut node #{} \u{b7} Ctrl+V pastes at the pointer",
-                idx + 1
-            );
+            self.status = format!("automation: cut node #{}{}", idx + 1, self.paste_hint("at the pointer"));
         }
         self.auto_edit = Some(ed);
     }
 
-    /// v630: Ctrl+V on the automation canvas - the node clipboard lands with
+    /// v630: paste on the automation canvas - the node clipboard lands with
     /// its first node at the pointer's time (`x` = pointer x; snapped by the
     /// manager's own snap selector), values clamped into this curve's range.
     fn auto_paste_nodes_at(&mut self, x: Option<f32>) {
@@ -6423,14 +6399,14 @@ impl App {
         }
     }
 
-    /// v630: the shared node-paste body (Ctrl+V and Ctrl+D): place the
+    /// v630: the shared node-paste body (paste and Ctrl+D): place the
     /// clipboard nodes at `t0 + offset`, bumping a collision to the next free
     /// sample (curve times stay strictly increasing - the v363 nudge law),
     /// dropping any that would fall past the curve end.
     fn auto_insert_clip(&mut self, t0: i64) {
         let Some(clip) = self.auto_clip.clone() else {
             self.status =
-                "automation: node clipboard is empty \u{b7} select a node and Ctrl+C".into();
+                "automation: node clipboard is empty \u{b7} select a node and copy it first".into();
             return;
         };
         let Some(ed) = self.auto_edit.as_mut() else {
@@ -10620,7 +10596,7 @@ impl App {
         }
     }
 
-    /// Ctrl+C: copy the whole selection as a group (track offsets from the
+    /// Copy the whole selection as a group (track offsets from the
     /// topmost selected track, position offsets from the leftmost clip).
     /// With no clip selected, falls back to the selected rack asset.
     fn clipboard_copy(&mut self) {
@@ -10644,7 +10620,7 @@ impl App {
                     });
                     let nm = a.name.clone();
                     self.status =
-                        format!("copied \u{201c}{nm}\u{201d} \u{b7} Ctrl+V pastes at the playhead");
+                        format!("copied \u{201c}{nm}\u{201d}{}", self.paste_hint("at the playhead"));
                     self.os_clip_seed = Some(format!("slooper: copied asset \u{201c}{nm}\u{201d}"));
                 }
             } else {
@@ -10682,20 +10658,20 @@ impl App {
             .collect();
         let n = items.len();
         self.clipboard = Some(Clipboard { items });
-        self.status = format!("copied {n} clip(s) \u{b7} Ctrl+V pastes the group at the playhead");
+        self.status = format!("copied {n} clip(s){}", self.paste_hint("the group at the playhead"));
         self.os_clip_seed = Some(format!("slooper: copied {n} clip(s)"));
     }
 
-    /// Ctrl+V: paste the clipboard group at the playhead on the target
+    /// Paste the clipboard group at the playhead on the target
     /// track (busy spans open child lanes). The view scrolls to the pasted
     /// clips — the fix for "paste does nothing" when the playhead sits
     /// off-screen.
     fn clipboard_paste(&mut self) {
         let Some(cb) = self.clipboard.clone() else {
             // v21: an empty clipboard used to return in SILENCE — with a
-            // fresh session that read as "Ctrl+V does nothing".
+            // fresh session that read as "paste does nothing".
             self.status =
-                "paste: clipboard is empty \u{b7} select clips, then Ctrl+C copies them".into();
+                "paste: clipboard is empty \u{b7} select clips and copy them first".into();
             return;
         };
         let t_target = self.playhead_target_track();
@@ -19241,20 +19217,9 @@ impl App {
             && self.pending_confirm.is_none()
             && !self.key_modal_open()
         {
-            // v22: same real-event path as `handle_shortcuts` — egui-winit
-            // delivers Ctrl+C/V as Event::Copy / Event::Paste and swallows
-            // the key; accept both signals here too.
-            let (c, x, v, a, d, dup) = ui.ctx().input(|i| {
+            let [c, x, v] = self.roll_clipboard_keys(ui.ctx());
+            let (a, d, dup) = ui.ctx().input(|i| {
                 (
-                    (i.modifiers.command && i.key_pressed(egui::Key::C))
-                        || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
-                    // v359: Ctrl+X — the roll's cut (was silently swallowed:
-                    // `handle_shortcuts` skips clips for a focused roll and
-                    // this block had no X branch). Same dual signal as C/V.
-                    (i.modifiers.command && i.key_pressed(egui::Key::X))
-                        || i.events.iter().any(|e| matches!(e, egui::Event::Cut)),
-                    (i.modifiers.command && i.key_pressed(egui::Key::V))
-                        || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
                     i.modifiers.command && i.key_pressed(egui::Key::A),
                     // v1710: a held key acts once, so removing a curve point
                     // never runs on into deleting its note.
@@ -19275,7 +19240,7 @@ impl App {
                 // v64: ONE copy implementation shared with the RMB menu row.
                 if roll.sel_notes.is_empty() {
                     // v21: the roll owning the keys used to be INVISIBLE —
-                    // Ctrl+C with no selected notes silently did nothing and
+                    // copy with no selected notes silently did nothing and
                     // read as "clip copy/paste is broken".
                     self.status = "piano roll has the keyboard \u{b7} select notes to copy \
                                    (click outside the roll for clip copy)"
@@ -23141,7 +23106,7 @@ impl App {
         let clip_n = self.roll_clip.as_ref().map_or(0, |v| v.len());
         if !dot_rmb {
             resp.context_menu(crate::kit::scrolled(|ui| {
-                roll_rmb_menu(ui, roll, &mut self.status, rmb_hit, clip_n, &mut defer_clip)
+                roll_rmb_menu(ui, roll, &mut self.status, rmb_hit, clip_n, &self.short_keys, &mut defer_clip)
             }));
         }
         // v64 (S10): the menu's clipboard rows requested an op it cannot
@@ -23296,7 +23261,7 @@ impl App {
         }
     }
 
-    /// v359: ONE source for the roll's Ctrl+X (keyboard path, Event::Cut and
+    /// v359: ONE source for the roll's cut (key, toolbar and
     /// the RMB menu row): copy through the v64 seam, then delete. An empty
     /// selection answers loudly (the v21 rule — never a silent swallow).
     fn roll_cut_notes(&mut self, roll: &mut PianoRoll) {
@@ -23308,10 +23273,10 @@ impl App {
         }
         self.roll_copy_notes(roll);
         let k = Self::roll_delete_selected(roll);
-        self.status = format!("cut {k} note(s) \u{b7} Ctrl+V pastes at the playhead");
+        self.status = format!("cut {k} note(s){}", self.paste_hint("at the playhead"));
     }
 
-    /// v64 (S10): ONE source for the roll's Ctrl+C (keyboard path and the
+    /// v64 (S10): ONE source for the roll's copy (keyboard path and the
     /// RMB menu row): copy the selected notes with the group's left edge
     /// normalized to 0, so a paste anchors it at any origin.
     fn roll_copy_notes(&mut self, roll: &mut PianoRoll) {
@@ -23330,7 +23295,7 @@ impl App {
         }
         let k = ns.len();
         self.roll_clip = Some(ns);
-        self.status = format!("copied {k} note(s) \u{b7} Ctrl+V pastes at the playhead");
+        self.status = format!("copied {k} note(s){}", self.paste_hint("at the playhead"));
         self.os_clip_seed = Some(format!("slooper: copied {k} note(s)"));
     }
 
@@ -23361,7 +23326,7 @@ impl App {
         self.status = format!("duplicated {k} note(s) \u{b7} placed right after the selection");
     }
 
-    /// v64 (S10): ONE source for the roll's Ctrl+V: paste the note
+    /// v64 (S10): ONE source for the roll's paste: put the note
     /// clipboard into `roll`'s pattern anchored left-edge at the playhead
     /// (`ph` ticks). The clipboard lives on the App, so a copy made in one
     /// track's roll pastes into ANOTHER track's roll — copy notes, retarget
@@ -23369,7 +23334,7 @@ impl App {
     fn roll_paste_notes(&mut self, roll: &mut PianoRoll, ph: u32) {
         let Some(clip) = self.roll_clip.clone() else {
             // v21: same silent-swallow fix as the roll copy above.
-            self.status = "piano roll clipboard is empty \u{b7} select notes and Ctrl+C \
+            self.status = "piano roll clipboard is empty \u{b7} select notes and copy them first \
                            (click outside the roll to paste clips)"
                 .into();
             return;
@@ -46791,13 +46756,13 @@ const ROLL_LEN_TRIP: [(&str, u32); 5] = [
 /// other or from the keyboard. The rows only REQUEST the op (`defer`):
 /// the note clipboard and playhead live on the App, so `roll_inner`
 /// executes after the menu closure drops its `self` borrow.
-fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &mut u8) {
+fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, keys: &[Option<KeyBind>], defer: &mut u8) {
     // egui 0.36: Button has no `.enabled()` — gate with add_enabled_ui,
     // whose disabled widgets still surface `on_disabled_hover_text`.
     let mut ct = 0u8;
     ui.add_enabled_ui(has_sel, |ui| {
         if ui
-            .button("Cut notes  (Ctrl+X)")
+            .button(format!("Cut notes{}", menu_key(keys, MidiAction::CutClips)))
             .on_hover_text(
                 "Cut the selected note(s) \u{b7} copies them to the GLOBAL note \
                  clipboard, then removes them",
@@ -46812,7 +46777,7 @@ fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &
     let mut cp = 0u8;
     ui.add_enabled_ui(has_sel, |ui| {
         if ui
-            .button("Copy notes  (Ctrl+C)")
+            .button(format!("Copy notes{}", menu_key(keys, MidiAction::CopyClips)))
             .on_hover_text(
                 "Copy the selected note(s) \u{b7} the note clipboard is \
                  GLOBAL \u{b7} paste into another track's roll",
@@ -46827,7 +46792,7 @@ fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &
     let mut ps = 0u8;
     ui.add_enabled_ui(clip_n > 0, |ui| {
         if ui
-            .button("Paste at playhead  (Ctrl+V)")
+            .button(format!("Paste at playhead{}", menu_key(keys, MidiAction::PasteClips)))
             .on_hover_text("Paste the note clipboard with its left edge at the playhead")
             .on_disabled_hover_text("note clipboard is empty \u{b7} copy some notes first")
             .clicked()
@@ -46870,6 +46835,7 @@ fn roll_rmb_menu(
     status: &mut String,
     hit: Option<RollRmbHit>,
     clip_n: usize,
+    keys: &[Option<KeyBind>],
     defer: &mut u8,
 ) {
     // Shift+RMB deletes instantly instead of opening anything — if the
@@ -47047,7 +47013,7 @@ fn roll_rmb_menu(
             // v64 (S10): clipboard rows on the right-clicked note too —
             // same builder the empty-canvas branch draws.
             ui.separator();
-            roll_clipboard_rows(ui, clip_n, !roll.sel_notes.is_empty(), defer);
+            roll_clipboard_rows(ui, clip_n, !roll.sel_notes.is_empty(), keys, defer);
         }
         Some(RollRmbHit::Glide(i)) if i < roll.pat.strip_segs().len() => {
             let (title, tip, verb, verb_tip, done) = match roll.pat.bend_segs.get(i) {
@@ -47092,7 +47058,7 @@ fn roll_rmb_menu(
                     .small(),
             );
             ui.separator();
-            roll_clipboard_rows(ui, clip_n, !roll.sel_notes.is_empty(), defer);
+            roll_clipboard_rows(ui, clip_n, !roll.sel_notes.is_empty(), keys, defer);
         }
     }
 }
@@ -47140,11 +47106,13 @@ fn grid_context_menu(
         if !app.is_sel(id) {
             app.select_one(id);
         }
-        if ui.button("Copy  (Ctrl+C)").on_hover_text("copy the selected clips to the clipboard").clicked() {
+        let key = |a| menu_key(&app.short_keys, a);
+        let (copy, cut) = (format!("Copy{}", key(MidiAction::CopyClips)), format!("Cut{}", key(MidiAction::CutClips)));
+        if ui.button(copy).on_hover_text("copy the selected clips to the clipboard").clicked() {
             app.clipboard_copy();
             ui.close();
         }
-        if ui.button("Cut  (Ctrl+X)").on_hover_text("copy the selection, then delete it").clicked() {
+        if ui.button(cut).on_hover_text("copy the selection, then delete it").clicked() {
             app.clipboard_copy();
             app.delete_selection();
             ui.close();
@@ -47339,7 +47307,7 @@ fn grid_context_menu(
         let mut pasted = false;
         ui.add_enabled_ui(has, |ui| {
             if ui
-                .button("Paste here  (Ctrl+V)")
+                .button(format!("Paste here{}", menu_key(&app.short_keys, MidiAction::PasteClips)))
                 .on_hover_text(if has {
                     "Pastes at the playhead on this track (child lanes open when busy)"
                 } else {
@@ -50167,8 +50135,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 crate::kit::dialog_note(
                     "F9 is reserved for flipping the mixer between strips and columns. \
                      Use the mixer layout row below to bind another key. \
-                     The Ctrl +/- / Ctrl+0 zoom keys stay fixed, like Ctrl+S save \
-                     and Ctrl+C/V clipboard shortcuts.",
+                     The Ctrl +/- / Ctrl+0 zoom keys stay fixed, like Ctrl+S save.",
                 ),
             );
 
@@ -50856,9 +50823,9 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
 
 /// v210: the edit-command rows — everything that only ever had a hardcoded
 /// key (split, clipboard, palette, mix page, loop/snap) is now a slot row
-/// here, app-global like the rest of this menu. Their fixed Ctrl/Shift/F9
-/// shortcuts KEEP working (documented convention keys); the row adds the
-/// rebindable second trigger, never replaces the canonical one.
+/// here, app-global like the rest of this menu. For duplicate, merge,
+/// select all, delete, the palette and the mix page the row adds a second key
+/// to a fixed one; every other row holds the only key.
 const SETTINGS_EDITING_ROWS: [MidiAction; 18] = [
     MidiAction::SplitSelection,
     MidiAction::DuplicateSelection,
@@ -51546,8 +51513,8 @@ mod tests {
             .collect();
         assert_eq!(
             keyed,
-            vec![90, 91, 92, 104, 105, 106, 107, 108, 109],
-            "only GotoStart/GotoEnd/SplitSelection + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
+            vec![90, 91, 92, 97, 98, 99, 104, 105, 106, 107, 108, 109],
+            "only GotoStart/GotoEnd/SplitSelection + copy/cut/paste + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
         let mut seen: Vec<KeyBind> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
@@ -114863,7 +114830,7 @@ mod tests {
         }
         assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(KeyBind::bare(egui::Key::S)));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
-        assert_eq!(n, 18, "exactly the 11 + S + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
+        assert_eq!(n, 21, "exactly the 11 + S + copy/cut/paste + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
         // re-shuffle (not via a documented migration) goes red.
         assert_eq!(MidiAction::idx(MidiAction::GotoStart), 90);
@@ -130890,6 +130857,7 @@ mod tests {
 
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1107_toolbar_copy_tests.rs");
+    include!("ui/v2370_clipboard_keys_tests.rs");
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1113_toolbar_delete_tests.rs");
