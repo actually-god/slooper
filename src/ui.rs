@@ -593,6 +593,25 @@ fn roll_len_before_next(pat: &Pattern, pitch: u8, start: u32, len: u32) -> u32 {
     same.map(|n| n.start - start).min().map_or(len, |gap| gap.min(len))
 }
 
+/// The selected notes as they are now: what a move or resize drag works from.
+fn roll_selected_notes(pat: &Pattern, sel: &[usize]) -> Vec<(usize, crate::midipat::Note)> {
+    sel.iter().filter_map(|&i| pat.notes.get(i).map(|n| (i, *n))).collect()
+}
+
+/// How far the dragged edge of `notes` really moves when the pointer asks for
+/// `d` ticks. They all get the same change, so the first note to reach
+/// `min_len` or tick 0 stops the group. A note already shorter than `min_len`
+/// can still grow.
+fn roll_resize_delta(notes: &[(usize, crate::midipat::Note)], tail: bool, d: i64, min_len: u32) -> i64 {
+    let room = notes.iter().map(|(_, n)| n.len.saturating_sub(min_len) as i64).min().unwrap_or(0);
+    if tail {
+        d.max(-room)
+    } else {
+        let first = notes.iter().map(|(_, n)| n.start as i64).min().unwrap_or(0);
+        d.clamp(-first, room)
+    }
+}
+
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
 /// the pitch the curve has there. A note without a curve gets a flat one.
 /// `same` = how close in `t` counts as the time of an existing point; never
@@ -700,9 +719,9 @@ struct PianoRoll {
     /// REBUILT on selection gestures — `pat.sort()` runs at save only, so
     /// indices stay valid while the window is open.
     sel_notes: Vec<usize>,
-    /// Snapshot of the selected notes when a move-drag grabs: the group
-    /// moves rigidly from these bases regardless of what the selection
-    /// did mid-drag.
+    /// Snapshot of the selected notes when a move or resize drag grabs: the
+    /// group changes from these bases regardless of what the selection did
+    /// mid-drag.
     drag_notes: Vec<(usize, crate::midipat::Note)>,
     /// True while the roll owns ordinary edit keys and blocks bare Space
     /// from toggling main transport. Global commands use their own guards.
@@ -834,13 +853,12 @@ enum RollGesture {
         fresh: bool,
     },
     /// Drag one note's edge: `edge` 0 = head (moves start, end pinned),
-    /// 1 = tail (end follows the pointer). `t0`/`end0` = note boundaries
-    /// in seconds at grab time.
+    /// 1 = tail (end follows the pointer). Every note in `drag_notes` gets
+    /// the same change. `grab` = the pressed point in seconds.
     Resize {
         idx: usize,
         edge: u8,
-        t0: f64,
-        end0: f64,
+        grab: f64,
     },
     /// Rubber-band box from `from` to the pointer (replaces the selection).
     Marquee {
@@ -21716,6 +21734,9 @@ impl App {
                                 &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
                                 &mut roll.nb_pts, i,
                             );
+                            // A left drag may be in flight: its indices are
+                            // stale now, so it must not write any more.
+                            roll.drag_notes.clear();
                             // v101 (pb-2): deleted note → its curve must
                             // leave the audible lane too (see delete-key).
                             // v105: unconditional bake — clearing the last
@@ -22029,17 +22050,15 @@ impl App {
                             if !roll.sel_notes.contains(&idx) {
                                 roll.sel_notes = vec![idx];
                             }
-                            roll.gesture = RollGesture::Resize {
-                                idx,
-                                edge,
-                                t0: n0,
-                                end0: n1,
-                            };
+                            roll.drag_notes = roll_selected_notes(&roll.pat, &roll.sel_notes);
+                            roll.gesture = RollGesture::Resize { idx, edge, grab: sec };
                             // v38 R6: the grab says what it grabbed.
-                            self.status = format!(
-                                "resizing {nm} \u{b7} drag the end, release commits",
-                                nm = note_name(roll.pat.notes[idx].note)
-                            );
+                            let what = match roll.drag_notes.len() {
+                                0 | 1 => note_name(roll.pat.notes[idx].note),
+                                n => format!("{n} notes"),
+                            };
+                            self.status =
+                                format!("resizing {what} \u{b7} drag the end, release commits");
                         } else {
                             // Body press: classic selection semantics.
                             if mods.command {
@@ -22059,15 +22078,8 @@ impl App {
                             // Group move: snapshot every selected
                             // note; drag moves them all.
                             if roll.sel_notes.contains(&idx) {
-                                let notes: Vec<(usize, crate::midipat::Note)> = roll
-                                    .sel_notes
-                                    .iter()
-                                    .filter_map(|i| {
-                                        roll.pat.notes.get(*i).copied().map(|n| (*i, n))
-                                    })
-                                    .collect();
                                 let base = roll.pat.notes[idx].start;
-                                roll.drag_notes = notes;
+                                roll.drag_notes = roll_selected_notes(&roll.pat, &roll.sel_notes);
                                 roll.gesture = RollGesture::Move {
                                     idx,
                                     off: sec - n0,
@@ -22297,25 +22309,33 @@ impl App {
                             roll.changed = true;
                         }
                     }
-                    RollGesture::Resize {
-                        idx,
-                        edge,
-                        t0,
-                        end0,
-                    } => {
-                        if idx < roll.pat.notes.len() && in_grid(pt) {
+                    RollGesture::Resize { idx, edge, grab } => {
+                        // An edit that removed notes mid-drag emptied the
+                        // snapshot: its indices are stale.
+                        let held = roll.drag_notes.iter().find(|(i, _)| *i == idx).map(|(_, n)| *n);
+                        if let Some(n) = held.filter(|_| in_grid(pt)) {
                             let sec = sec_at(pt.x);
-                            let note = &mut roll.pat.notes[idx];
-                            let st = tick_of(t0);
-                            let en = tick_of(end0);
-                            if edge == 1 {
-                                let cand = tick_of(snap_up(sec).max(t0 + step_sec));
-                                note.len = cand.saturating_sub(st).max(min_len_ticks);
+                            let tail = edge == 1;
+                            // Back at the press means no change, also when
+                            // the press was beside the edge or off the grid.
+                            let still = (slop as f64 / px_per_sec).min(step_sec * 0.5);
+                            let d = if (sec - grab).abs() <= still {
+                                0
+                            } else if tail {
+                                tick_of(snap_up(sec)) as i64 - (n.start + n.len) as i64
                             } else {
-                                let cand = tick_of(snap(sec).max(0.0))
-                                    .min(en.saturating_sub(min_len_ticks));
-                                note.start = cand;
-                                note.len = (en - cand).max(min_len_ticks);
+                                tick_of(snap(sec)) as i64 - n.start as i64
+                            };
+                            let d = roll_resize_delta(&roll.drag_notes, tail, d, min_len_ticks);
+                            for (i, n) in &roll.drag_notes {
+                                if let Some(cur) = roll.pat.notes.get_mut(*i) {
+                                    if tail {
+                                        cur.len = (n.len as i64 + d) as u32;
+                                    } else {
+                                        cur.start = (n.start as i64 + d) as u32;
+                                        cur.len = (n.len as i64 - d) as u32;
+                                    }
+                                }
                             }
                             roll.changed = true;
                         }
@@ -22807,16 +22827,24 @@ impl App {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
                     }
                 } else if was_resize && roll.changed {
-                    if let RollGesture::Resize { idx, t0, end0, .. } = roll.gesture {
-                        let len = roll.pat.notes.get(idx).map_or(0, |n| n.len);
-                        if len > 0 && len != tick_of(end0) - tick_of(t0) {
-                            self.roll_note_ticks = Some(len.min(crate::midipat::MAX_NOTE_TICKS));
-                            self.save_config();
+                    let mut resized = 0;
+                    if let RollGesture::Resize { idx, .. } = roll.gesture {
+                        let was = roll.drag_notes.iter().find(|(i, _)| *i == idx).map(|(_, n)| n.len);
+                        if let (Some(was), Some(n)) = (was, roll.pat.notes.get(idx)) {
+                            if n.len != was {
+                                resized = roll.drag_notes.len();
+                                self.roll_note_ticks = Some(n.len.min(crate::midipat::MAX_NOTE_TICKS));
+                                self.save_config();
+                            }
                         }
                     }
                     let newest = roll.sel_notes.clone();
                     let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
-                    self.status = "note length changed \u{b7} drag the yellow caps".into();
+                    self.status = match resized {
+                        0 => "note length unchanged \u{b7} drag the yellow caps".into(),
+                        1 => "note length changed \u{b7} drag the yellow caps".into(),
+                        n => format!("{n} note lengths changed \u{b7} drag the yellow caps"),
+                    };
                     if !adj.is_empty() {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
                     }
@@ -78043,6 +78071,7 @@ mod tests {
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1800_roll_tool_modes_tests.rs");
     include!("ui/v2000_roll_note_length_tests.rs");
+    include!("ui/v2090_roll_group_resize_tests.rs");
     include!("ui/v1810_roll_advanced_commands_tests.rs");
     include!("ui/v1860_wheel_strip_tests.rs");
     include!("ui/v1820_roll_toolbar_docs_tests.rs");

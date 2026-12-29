@@ -830,6 +830,11 @@ new asset:
   or drag a note's edge later, to set a new length. Before you have placed
   anything, a note is one snap step long, or a quarter note with snap off. A
   clicked note stops early where the next note on the same pitch starts.
+- **Resize several notes** — select them, then drag the start or end of one.
+  Every selected note gets longer or shorter by the same amount. They all stop
+  when one of them reaches the shortest length (one snap step) or the start of
+  the pattern. Dragging the edge of a note that is not selected changes only
+  that note.
 - **Paint a line of notes** — hold **Shift** and drag with the left button,
   or click the **Paint notes** pencil on the piano roll's own toolbar, the
   icon row above its controls (right-click that row to show or hide its
