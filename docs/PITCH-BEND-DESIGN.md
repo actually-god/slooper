@@ -568,9 +568,12 @@ In order. Each is one card.
      message ends a glide's hold.
    - A copy is only used again for a note that starts after the last message it
      has heard, so no controller value from later in the song leaks into a note.
-   - A copy that is sent no wheel message announces the default bend range, not
-     the one a curve raised. **Left for step 7:** on a track with both a recorded
-     wheel and a deep curve, the raised range still scales the recorded wheel.
+   - Drawing or playing a curve still raises the live track's bend range to the
+     curve's depth. An export goes back to the default range then, so a recorded
+     wheel sounds as it does without the curve. **Left for step 7:** stop raising
+     it. The range from before is not kept, so an export cannot restore one picked
+     by hand, a range picked at exactly the curve's depth looks raised, and one
+     raised by a curve that was later made shallower or deleted looks picked.
    - If a copy cannot be opened, the notes play unbent and only the log says so.
      The status line (D5) is not wired up for exports.
    - The limit of 32 voices (section 4) does not apply to exports.

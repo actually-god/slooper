@@ -3456,7 +3456,7 @@ impl OfflineRender {
             if selection && ev.is_empty() {
                 continue;
             }
-            let Some(copy) = spawn_entry_export(&**e, self.sample_rate(), &ev) else { continue };
+            let Some(copy) = spawn_entry_export(&**e, self.sample_rate(), &ev, self.curve_range(e)) else { continue };
             let mut unheard = vec![0.0f32; len];
             let tp = self.host_transport(from as i64);
             render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &tp, &mut |at, got| {
@@ -3466,6 +3466,16 @@ impl OfflineRender {
         let notes = Arc::new(notes);
         memo.borrow_mut().insert(t, notes.clone());
         notes
+    }
+
+    /// v2380: the depth in semitones of the deepest curve on any track that plays
+    /// instrument `e`, selected for export or not.
+    fn curve_range(&self, e: &Arc<dyn crate::vsthost::StageEntry>) -> u8 {
+        let plays = |t: usize| matches!(self.synth_for(t).as_deref(), Some(SynthHandle::Vst(v)) if Arc::ptr_eq(v, e));
+        let tracks = self.project.arr.tracks.iter().enumerate().take(MAX_LOOPS).filter(|t| plays(t.0));
+        let clips = tracks.flat_map(|t| &t.1.lanes).flat_map(|l| &l.clips);
+        let pats = clips.filter_map(|cl| self.project.midi.get(cl.asset as usize)?.as_ref());
+        pats.map(|p| p.curve_demand_st()).max().unwrap_or(0)
     }
 
     /// Render a track's MIDI `clips`, plus the notes `routed` to it, on a private
@@ -3484,6 +3494,7 @@ impl OfflineRender {
         let sr = self.sample_rate();
         let tc = crate::tempo::TickCtx::new(self.project.tempo.as_deref(), sr);
         let mut bent_audio = Vec::new();
+        let mut curve_range = 0;
         let mut ev = Vec::new();
         match h {
             SynthHandle::Script(_) => {
@@ -3491,13 +3502,14 @@ impl OfflineRender {
             }
             SynthHandle::Vst(e) => {
                 let track = bent_track::BentTrack::new(clips, sr, tc);
+                curve_range = self.curve_range(e);
                 let mut bent = track.bent();
                 if !bent.is_empty() {
                     bent_audio = vec![0.0f32; len];
                     let instance = Arc::as_ptr(e).cast::<()>() as usize;
                     let mut pick = self.shifters.borrow().get(&instance).copied();
                     let controls = track.plain(&bent);
-                    let open = || spawn_entry_export(&**e, sr, &controls);
+                    let open = || spawn_entry_export(&**e, sr, &controls, curve_range);
                     let tp = |at: u64| self.host_transport(at as i64);
                     let failed = track.render(&bent, &open, &mut pick, &tp, from, &mut bent_audio);
                     if let Some(pick) = pick {
@@ -3517,7 +3529,7 @@ impl OfflineRender {
         }
         ev.extend_from_slice(routed);
         let mut out = vec![0.0f32; len];
-        render_midi_any(h, &mut ev, from, len, &mut out, sr, &self.host_transport(from as i64));
+        render_midi_any(h, &mut ev, from, len, &mut out, sr, &self.host_transport(from as i64), curve_range);
         out.iter_mut().zip(bent_audio).for_each(|(o, x)| *o += x);
         out
     }
@@ -4770,17 +4782,21 @@ fn spawn_entry_private(
 
 /// [`spawn_entry_private`] for an export that plays `ev`.
 ///
-/// v2380: drawing or playing a deep curve raises the track's bend range, which
-/// the copy would announce (RPN 0). The range only matters to wheel messages, so
-/// a copy that gets none, recorded or for tuning, announces the default.
+/// v2380: drawing or playing a deep curve raises the track's bend range to
+/// `curve_range`, its depth. The copy would announce that (RPN 0) and scale a
+/// recorded wheel by it, so it goes back to the default. The range from before
+/// the curve is not kept anywhere, and one picked by hand at exactly that depth
+/// looks the same. A copy that gets no wheel message, recorded or for tuning,
+/// needs no other range either.
 fn spawn_entry_export(
     e: &dyn crate::vsthost::StageEntry,
     sr: u32,
     ev: &[MidiEv],
+    curve_range: u8,
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
     let copy = spawn_entry_private(e, sr)?;
     let tuned = crate::tune::get().0 != 12 || crate::tune::ref_offset_st() != 0.0;
-    if !tuned && ev.iter().all(|e| e.1 != 5) {
+    if copy.bend_range() == curve_range || (!tuned && ev.iter().all(|e| e.1 != 5)) {
         copy.set_bend_range(copy.bend_range().min(crate::vsthost::DEFAULT_BEND_RANGE));
     }
     Some(copy)
@@ -4940,6 +4956,7 @@ fn run_chain_over(
 /// Render staged MIDI events through either synth kind. VSTi timing is
 /// sample-exact inside the plugin's internal blocks (v33; the live path
 /// shares `process_with_midi`).
+#[allow(clippy::too_many_arguments)]
 fn render_midi_any(
     h: &SynthHandle,
     ev: &mut [(u64, u8, u8, u8, u8)],
@@ -4948,6 +4965,7 @@ fn render_midi_any(
     out: &mut [f32],
     sr: u32,
     tp: &crate::vsthost::HostTransport,
+    curve_range: u8,
 ) {
     match h {
         SynthHandle::Script(inst) => {
@@ -4956,7 +4974,7 @@ fn render_midi_any(
             }
         }
         SynthHandle::Vst(e) => {
-            if let Some(pv) = spawn_entry_export(&**e, sr, ev) {
+            if let Some(pv) = spawn_entry_export(&**e, sr, ev, curve_range) {
                 render_midi_vst_aligned(&*pv, ev, from, len, out, tp);
             }
         }

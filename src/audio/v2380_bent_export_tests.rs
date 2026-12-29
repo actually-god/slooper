@@ -100,11 +100,15 @@ fn v2380_export_sends_no_wheel_for_a_curve_or_a_glide() {
     let mut glide = v2380_pattern(&[(60, 480, 960, &[]), (55, 0, 240, &[])]);
     glide.bend_segs = vec![BendSeg { t0: 480, v0: 0.0, t1: 900, v1: 12.0, curve: 0.0 }];
     glide.bake_bends();
-    for (what, p) in [("curve", drawn), ("glide", glide)] {
+    // Drawing a curve in the roll also raises the track's range to its depth.
+    for (what, p, range) in [("curve", drawn.clone(), 2), ("raised", drawn, 24), ("glide", glide, 2)] {
         let (plugin, sent) = v2380_counter(what);
-        // What the roll does when a curve this deep is drawn.
-        plugin.set_bend_range(24);
+        plugin.set_bend_range(range);
         v2380_song(plugin, p, 0).render_project().expect("content");
+        eprintln!(
+            "v2380 {what}: last wheel message + 1 = {}, RPN 0 sent {} times, last range {}",
+            sent(9003), sent(9000), sent(9001)
+        );
         assert_eq!(sent(9003), 0, "{what}: no wheel message");
         assert_eq!((sent(9000), sent(9001)), (1, 2), "{what}: RPN 0 only when it opens, and not for the curve");
         assert_eq!(sent(9007), 1, "{what}: it plays the plain note");
@@ -125,6 +129,39 @@ fn v2380_export_keeps_recorded_expression() {
     assert_eq!(sent(9001), 2, "which the curve does not widen");
     assert_eq!((sent(9004), sent(9006)), (1, 50), "aftertouch");
     assert_eq!(sent(9016 + 6), 1, "pedal up");
+}
+
+/// The wheel message and the range (RPN 0) it is scaled by are what they are
+/// without the curve, however the curve has raised the live plugin's range.
+#[test]
+fn v2380_a_deep_curve_leaves_the_recorded_wheel_alone() {
+    let song = |curve: &[(f32, f32)]| {
+        let mut p = v2380_pattern(&[(60, 480, 960, curve), (55, 0, 1920, &[])]);
+        p.bends = vec![Bend { ch: 0, val: st_to_bend(1.0), at: 700 }];
+        p
+    };
+    let export = |name: &str, p: Pattern, raise: &dyn Fn(&dyn crate::vsthost::StageEntry)| {
+        let (plugin, sent) = v2380_counter(name);
+        raise(&*plugin);
+        v2380_song(plugin, p, 0).render_project().expect("content");
+        let (wheel, range) = (sent(9003) - 1, sent(9001));
+        let st = (wheel - 8192) as f64 / 8191.0 * range as f64;
+        eprintln!("v2380 {name}: wheel {wheel}, range {range}: {st:.3} st");
+        (wheel, range, st)
+    };
+    let plain = export("wheel-plain", song(&[]), &|_| {});
+    assert!(plain.1 == 2 && (plain.2 - 1.0).abs() < 0.001);
+    let deep: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 2400.0)];
+    let drawn = export("wheel-drawn", song(deep), &|e| e.set_bend_range(24));
+    assert_eq!(drawn, plain, "after drawing the curve");
+    let played = export("wheel-played", song(deep), &|e| {
+        e.process_with_midi(&[0.0; 512], &mut [0.0; 512], &[(0, curve_wire(0, 24.0))]);
+        assert_eq!(e.bend_range(), 24, "live playback widens the range");
+    });
+    assert_eq!(played, plain, "after playing it");
+    // A range the curve did not set is the user's.
+    let picked = export("wheel-picked", song(deep), &|e| e.set_bend_range(5));
+    assert!(picked.1 == 5 && (picked.2 - 1.0).abs() < 0.001);
 }
 
 /// Scripts keep their own exact bend.
@@ -182,7 +219,9 @@ fn v2380_the_bent_notes_copy_hears_the_recording_and_no_curve() {
         let (plugin, sent) = v2380_counter(if recorded { "copy-recorded" } else { "copy" });
         let clips = [(&p, Clip::new(0, 0))];
         let track = BentTrack::new(&clips, 48_000, crate::tempo::TickCtx::legacy());
-        let open = || super::spawn_entry_private(&*plugin, 48_000);
+        plugin.set_bend_range(24); // as drawing the curve does
+        let controls = track.plain(&track.bent());
+        let open = || super::spawn_entry_export(&*plugin, 48_000, &controls, 24);
         let tp = |_| crate::vsthost::HostTransport::idle();
         let mut out = vec![0.0; 240_000];
         assert_eq!(track.render(&track.bent(), &open, &mut Some(Shifter::Voiced), &tp, 0, &mut out), []);
