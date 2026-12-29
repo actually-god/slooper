@@ -215,7 +215,31 @@ apply to the places. With vibrato straightened no point is above 2.7 dB.
 Cost: 31 to 187 ms per second of note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
 `harmonic` prototype). Nobody has listened to it yet.
 
-### Step 4 follow-up: why the readings disagree (v2051, proposed, not accepted)
+### Step 4 follow-up: the replacement check (v2051)
+
+**Ruling, 2026-12-29** (pipeline decision on card t_492f8f04): step 4 is judged by
+the replacement check below on its six required setups. The limits stay the same
+and the vibrato test is separate. The original readings are still reported, and
+they still fail. Key 63 is a known limitation. Nobody has listened to the result.
+
+Result on the built shifter, same day: 81 points per set, seven sets per setup.
+Every set passes in all six setups.
+
+| Key | Echo | Joint misses | Worst colour (dB) | Smoother than grain at -24 st by at least (dB) | Vibrato slope at 0 / +12 / -12 st |
+|---|---|---:|---:|---:|---|
+| 48 | on  | 0 | 4.19 | 17.8 | 0.96 / 0.95 / 1.20 |
+| 48 | off | 0 | 1.50 | 29.5 | 0.96 / 1.00 / 1.70 |
+| 60 | on  | 0 | 4.13 | 20.0 | 0.99 / 1.08 / 0.93 |
+| 60 | off | 0 | 0.66 | 16.3 | 0.98 / 1.01 / 0.98 |
+| 72 | on  | 0 | 2.63 | 6.5 | 0.96 / 1.03 / 0.97 |
+| 72 | off | 0 | 0.22 | 3.1 | 0.99 / 1.00 / 0.97 |
+
+The exact voice passes every set and the five deliberate defects fail in every
+setup. **Keep the vibrato test:** at keys 60 and 72 with echo on, it is the only
+part that catches the flattened voice. At key 48 and -12 st the slope is only a
+rough figure: the exact voice reads 1.29 / 1.70 there instead of 1.
+
+### Why the original readings disagree
 
 The follow-up changes only the time over which harmonic **levels** are averaged.
 At -24 st the radius grows from three to eight source periods, but the extra
@@ -239,7 +263,10 @@ they test sensitivity to timing, not independent takes.
 | 72 | off | 0 | 9.28 | -23.37 / -28.50 |
 
 This fixes the roughness regression at key 72 with echo on at all seven offsets.
-**It does not pass the original gate.** Three controls help explain why:
+**It does not pass the original gate.** Colour fails by place in the curve too, not
+only in single windows: over the seven offsets the worst place reaches 7.4 dB at
+key 48 (exact voice 6.9), and stays below 5.8 at keys 60 and 72. The 5.9 dB given
+above holds for the original points only. Three controls help explain the failures:
 
 - **Clock.** Grain uses the period at a pitch mark until the next grain. At
   key 48 its clock follows little of the vibrato on the downward glide and
@@ -266,7 +293,7 @@ This fixes the roughness regression at key 72 with echo on at all seven offsets.
   neither signal passed through the shifter, went from 12.23 to 1.07. Even
   extending the low hold instead of jumping gave 9.28 before matching.
 
-**Proposed acceptance measurement, not a change to step 4.** Keep both original
+**The replacement check.** Keep both original
 readings in the report. For each of the six setups and each offset, require all
 81 readings, no joint misses at 50 cents, every colour window below 6 dB and
 median halfway level on the -24 st hold below grain on the same take. Use the
@@ -290,9 +317,8 @@ minimum slope 0.93. The exact synthetic pairs passed too (worst colour 4.62 dB).
 All five deliberate defects failed on every setup: a different vowel (at least
 10.78 dB worst colour), flattened vibrato (zero slope), alternating periods 4%
 shorter, 60 cents sharp or an octave low (at least 47, 81 and 74 joint misses
-respectively per set). The six required setups pass the proposal without the
-correction. Nothing here changes the original thresholds or connects the
-renderer to the app.
+respectively per set). The six required setups pass without the
+correction. Nothing here connects the renderer to the app.
 
 **Second holdout (2026-12-29).** Keys 54, 63 and 69, echo on and off, recorded
 after the shifter, limits and correction were fixed. Five of six setups pass,
@@ -526,8 +552,10 @@ In order. Each is one card.
    Compare early in the note: at 1 s Dexed's patch has faded and the figures are
    poor.*
    **Built in v1950**: `src/audio/voice_shift.rs`, `Shifter::pick`. Not met as
-   written: at key 48 the old readers miss 3 points, and in 3 of 6 setups the old
-   roughness reading is higher than for `grain`. A voice at
+   written: at key 48 the old readers miss 3 points, and in 2 of 6 setups (3
+   before v2051) the old roughness reading is higher than for `grain`, and single colour windows reach
+   12.3 dB. Accepted on 2026-12-29 by the replacement check in section 2 (v2051),
+   which all six setups pass. A voice at
    exactly the right pitch with Delay Lama's levels fails both too, but one with
    other levels passes the first, see "The built shifter" in section 2. The caller
    has to keep the choice per patch.
