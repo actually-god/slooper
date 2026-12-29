@@ -178,6 +178,19 @@ fn v1990_granular_sample_choices_never_make_a_map() {
     assert!(slots.is_empty() && !exists, "granular is never sent a map: {slots:?}");
 }
 
+/// Save as `name` in this test's own folder and return the file. The default
+/// projects folder follows `USERPROFILE` on Windows, which the test app leaves
+/// alone, so a name saved there by an earlier run stops at the overwrite prompt.
+fn v1990_save(app: &mut App, tag: &str, name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("projects");
+    app.project_dir = dir.to_string_lossy().into_owned();
+    app.do_save(name);
+    assert!(app.pending_confirm.is_none(), "the save must not stop to ask");
+    let path = crate::project::project_path(&app.projects_dir(), name);
+    assert!(path.starts_with(&dir) && path.exists(), "{}", app.status);
+    path
+}
+
 #[test]
 fn v1990_projects_reopen_with_the_same_sound() {
     for stem in ["granular", "sampler"] {
@@ -202,8 +215,7 @@ fn v1990_projects_reopen_with_the_same_sound() {
             });
         }
         let (map, values) = (app.sampler_maps[0].clone(), v1990_inst(&app).values());
-        app.do_save("song");
-        let path = crate::project::project_path(&app.projects_dir(), "song");
+        let path = v1990_save(&mut app, &tag, "song");
 
         app.set_track_synth_stem(0, "fm");
         app.sampler_maps[0] = None;
@@ -292,8 +304,7 @@ fn v1990_old_project_finds_its_sample_through_the_map() {
     v1990_open(&mut app, &ctx, "granular");
     v1990_inst(&app).set_param(2, 77.0);
     app.track_synth_params[0] = v1990_inst(&app).values();
-    app.do_save("old");
-    let path = crate::project::project_path(&app.projects_dir(), "old");
+    let path = v1990_save(&mut app, tag, "old");
     // The project's asset list has only "one"; "two" is named by the map alone.
     v1990_edit_json(&path, |v| {
         v["track_synth_params"][0][0] = 5.0.into();
