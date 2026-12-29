@@ -3487,9 +3487,10 @@ pub struct App {
 
     // --- project content (GUI master copies; engine holds Arc snapshots) ---
     arr: Arrangement,
-    /// v377 (card t_ab112cd0): the project undo/redo history (arrangement +
-    /// binding tables; docs/UNDO-DESIGN.md).
-    hist: crate::history::History<ProjSnap>,
+    /// v377 (card t_ab112cd0): the undo/redo history: project snapshots and,
+    /// in the same order, edits to anything outside them (v2060;
+    /// docs/UNDO-DESIGN.md).
+    hist: crate::history::History<ProjSnap, App>,
     assets: Vec<Asset>,
     // Only set by a rack drag. egui owns the payload and its lifetime;
     // keep its context so asset-table edits can remap the in-flight index.
@@ -6669,6 +6670,10 @@ impl App {
     /// commits a pending mid-gesture change right now (undo pressed while
     /// a button is held must still capture it).
     fn history_observe(&mut self, pointer_down: bool, force: bool) {
+        // v2060: the same rule ends a gesture's recorded edits.
+        if force || !pointer_down {
+            self.hist.seal();
+        }
         if self.hist.base().is_none() {
             let s = self.hist_snap();
             self.hist.seed(s);
@@ -6711,39 +6716,61 @@ impl App {
     /// empty AND no finished-but-uncommitted edit is pending (the command
     /// itself commits that edit first). Drives the toolbar's disabled state.
     fn undo_unavailable(&self) -> bool {
-        self.hist.undo_len() == 0 && !self.hist_dirty()
+        self.hist.undo_len() == 0 && !self.hist.pending() && !self.hist_dirty()
     }
 
     pub(crate) fn undo_project(&mut self) {
-        self.history_observe(false, true);
-        match self.hist.undo().cloned() {
-            Some(s) => {
-                self.history_apply(s);
-                self.status = format!(
-                    "undo \u{b7} {} step(s) left \u{b7} Ctrl+Shift+Z redoes",
-                    self.hist.undo_len()
-                );
-            }
-            None => self.status = "nothing to undo".into(),
-        }
+        self.history_step(false);
     }
 
     /// True when Redo has nothing to replay: the project redo stack is empty.
     /// A finished-but-uncommitted edit counts as unavailable too: the command
     /// commits it first, which forks history and drops the redo stack.
     fn redo_unavailable(&self) -> bool {
-        self.hist.redo_len() == 0 || self.hist_dirty()
+        self.hist.redo_len() == 0 || self.hist.pending() || self.hist_dirty()
     }
 
     pub(crate) fn redo_project(&mut self) {
+        self.history_step(true);
+    }
+
+    /// v2060: one step over the newest entry, whatever kind it is.
+    fn history_step(&mut self, redo: bool) {
+        use crate::history::{Applied, Step};
+        let verb = if redo { "redo" } else { "undo" };
         self.history_observe(false, true);
-        match self.hist.redo().cloned() {
-            Some(s) => {
-                self.history_apply(s);
-                self.status = format!("redo \u{b7} {} step(s) to redo", self.hist.redo_len());
+        let what = match self.hist.step(redo) {
+            None => {
+                self.status = format!("nothing to {verb}");
+                return;
             }
-            None => self.status = "nothing to redo".into(),
-        }
+            Some(Step::State) => {
+                if let Some(s) = self.hist.base().cloned() {
+                    self.history_apply(s);
+                }
+                String::new()
+            }
+            Some(Step::Edits(mut e)) => {
+                let label = e.label();
+                let applied = e.apply(self, redo);
+                self.hist.settle(e, redo, &applied);
+                match applied {
+                    Applied::Done => format!("{label} \u{b7} "),
+                    Applied::Busy(why) | Applied::Gone(why) => {
+                        self.status = format!("cannot {verb} {label}: {why}");
+                        return;
+                    }
+                }
+            }
+        };
+        self.status = if redo {
+            format!("redo \u{b7} {what}{} step(s) to redo", self.hist.redo_len())
+        } else {
+            format!(
+                "undo \u{b7} {what}{} step(s) left \u{b7} Ctrl+Shift+Z redoes",
+                self.hist.undo_len()
+            )
+        };
     }
 
     /// v335 (card t_a4c0609e): THE flip seam — F9, the rebindable
@@ -124514,20 +124541,20 @@ mod tests {
     }
 
     /// One Ctrl/Cmd(+Shift)+key press: key frame, release frame, idle frame.
-    fn v377_combo(app: &mut App, ctx: &egui::Context, key: egui::Key, shift: bool) {
+    pub(super) fn v377_combo(app: &mut App, ctx: &egui::Context, key: egui::Key, shift: bool) {
         frame_keys(app, ctx, vec![key_ev(key, v377_cmd(shift))]);
         frame_keys(app, ctx, vec![key_up(key, v377_cmd(shift))]);
         frame_keys(app, ctx, vec![]);
     }
 
-    fn v377_press(app: &mut App, ctx: &egui::Context, key: egui::Key) {
+    pub(super) fn v377_press(app: &mut App, ctx: &egui::Context, key: egui::Key) {
         frame_keys(app, ctx, vec![key_ev(key, Default::default())]);
         frame_keys(app, ctx, vec![key_up(key, Default::default())]);
         frame_keys(app, ctx, vec![]);
     }
 
     /// App with ONE kick clip at 48 000 on track 0, selected, history seeded.
-    fn v377_rig(tag: &str) -> (App, egui::Context, Clip) {
+    pub(super) fn v377_rig(tag: &str) -> (App, egui::Context, Clip) {
         let mut app = headless_app(tag);
         let ctx = egui::Context::default();
         let kick = app.rack[0].files[0].path.clone();
