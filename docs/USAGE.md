@@ -733,6 +733,7 @@ velocities alike), **fade in** / **fade out** (ms), plus clip length.
 On an audio clip, fade in and fade out are the **sample's** fades: the same
 values, with the same curve pickers, as in the sample editor. A change in one
 shows at once in the other, and it affects every clip that uses the sample.
+`Ctrl+Z` does not cover sample edits, so set a fade back to 0 to remove it.
 
 A MIDI clip has no sample, so its fades belong to the clip: linear ramps,
 applied sample-accurately in playback, bounce and export. Fades that an older
