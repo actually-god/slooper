@@ -55,11 +55,13 @@ fn v1037_paint(app: &mut App, ctx: &egui::Context) -> V1037Paint {
     v
 }
 
-fn v1037_open(label: &str, seed: &dyn Fn(&mut App)) -> (V1037Paint, egui::Context) {
-    let ctx = egui::Context::default();
-    let mut app = headless_app(&format!("v1037-{label}"));
-    seed(&mut app);
-    (v1037_paint(&mut app, &ctx), ctx)
+/// Close every dialog, then open `seed`'s over the default panels, in a new context.
+fn v1037_open(app: &mut App, seed: &dyn Fn(&mut App)) -> (V1037Paint, egui::Context) {
+    v1009_close_dialogs(app);
+    app.show_drums = false;
+    let ctx = fresh_ctx(app);
+    seed(app);
+    (v1037_paint(app, &ctx), ctx)
 }
 
 fn v1037_find<'a>(v: &'a V1037Paint, text: &str) -> &'a (String, f32, egui::Color32, egui::Rect) {
@@ -129,9 +131,10 @@ fn v1037_dialog_controls_share_one_style() {
         ("drums", &drums, "drums: commit to track"),
         ("save", &save, "SAVE PROJECT"), // the reference (file dialogs)
     ];
+    let mut app = headless_app("v1037-dialog");
     let mut strong = None;
     for (label, seed, title) in cases {
-        let (v, ctx) = v1037_open(label, seed);
+        let (v, ctx) = v1037_open(&mut app, seed);
         let st = ctx.global_style().visuals.strong_text_color();
         strong = Some(st);
         let t = v1037_find(&v, title);
@@ -141,11 +144,11 @@ fn v1037_dialog_controls_share_one_style() {
     let _ = strong;
 
     // ---- text boxes: ONE 19 px row height (the SAVE PROJECT name box) ----
-    let (sv, sctx) = v1037_open("save", &save);
+    let (sv, sctx) = v1037_open(&mut app, &save);
     let bx = sctx.global_style().visuals.extreme_bg_color;
     let ref_h = v1037_box(&sv, bx, "proj").height();
     for (label, seed, around) in [("rename", &rename as Seed, "kick2"), ("newsub", &newsub, "kit"), ("setvalue", &setvalue, "50")] {
-        let (v, _) = v1037_open(label, seed);
+        let (v, _) = v1037_open(&mut app, seed);
         let b = v1037_box(&v, bx, around);
         // 0.5 px: the monospace Set value box rounds its font metrics 0.125 px taller.
         assert!((b.height() - ref_h).abs() < 0.5, "{label}: text box is {ref_h} px tall like SAVE PROJECT's name box, got {b:?}");
@@ -153,8 +156,8 @@ fn v1037_dialog_controls_share_one_style() {
     }
     // the name boxes are proportional (same family as SAVE PROJECT's), only the
     // numeric Set value box is monospace: widths of the same glyph differ.
-    let (rv, _) = v1037_open("rename", &rename);
-    let (sv2, _) = v1037_open("setvalue", &setvalue);
+    let (rv, _) = v1037_open(&mut app, &rename);
+    let (sv2, _) = v1037_open(&mut app, &setvalue);
     let w_name = v1037_find(&rv, "kick2").3.width() / 5.0;
     let w_num = v1037_find(&sv2, "50").3.width() / 2.0;
     assert!(w_num > w_name, "numeric Set value box is monospace ({w_num} vs {w_name} px/char)");
@@ -165,7 +168,7 @@ fn v1037_dialog_controls_share_one_style() {
         ("setvalue", &setvalue, "Value in dB \u{b7} Enter applies, Esc cancels"),
         ("learn", &learn, "The axis is the message TYPE + CHANNEL; its data byte (0-127) is the value that gets learned. Waiting for the control's first message\u{2026}"),
     ] {
-        let (v, ctx) = v1037_open(label, seed);
+        let (v, ctx) = v1037_open(&mut app, seed);
         let n = v
             .iter()
             .find(|(s, ..)| s.replace('\n', " ").trim() == note.trim())
@@ -186,7 +189,7 @@ fn v1037_dialog_controls_share_one_style() {
         ("igraph", &igraph, "Refresh"),
         ("save", &save, "Save"),
     ] {
-        let (v, _) = v1037_open(label, seed);
+        let (v, _) = v1037_open(&mut app, seed);
         let t = v1037_find(&v, btn);
         assert_eq!(t.1, 13.0, "{label}: {btn} label is 13 px");
         let c = t.3.center();
@@ -212,7 +215,7 @@ fn v1037_dialog_controls_share_one_style() {
 /// (either direction) must come through that card and update this number.
 #[test]
 fn v1037_dialog_note_tone_is_the_shared_weak_tone() {
-    let (_, ctx) = v1037_open("wcag", &|a: &mut App| {
+    let (_, ctx) = v1037_open(&mut headless_app("v1037-wcag"), &|a: &mut App| {
         a.value_dialog = Some((0, "track.vol".into(), "50".into()));
     });
     let v = ctx.global_style().visuals.clone();
