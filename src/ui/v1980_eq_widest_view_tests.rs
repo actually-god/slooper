@@ -43,10 +43,10 @@ fn v1980_eq_existing_install_opens_on_the_widest_view() {
     let (mut app, ctx) = v1314_open("v1980seed");
     let path = app.fx_registry.dir().join("parametric_eq.rs");
     let old = V1308_BUNDLED.replace("VIEW_DEF: usize = VIEWS.len() - 1", "VIEW_DEF: usize = 2");
-    assert_ne!(old, V1308_BUNDLED);
+    assert!(old != V1308_BUNDLED, "VIEW_DEF line not found");
     std::fs::write(&path, &old).unwrap();
     app.rescan_fx();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), V1308_BUNDLED);
+    assert!(std::fs::read_to_string(&path).unwrap() == V1308_BUNDLED, "script not updated");
     app.open_fx_editor(0, 0);
     for _ in 0..5 {
         frame(&mut app, &ctx, vec![]);
