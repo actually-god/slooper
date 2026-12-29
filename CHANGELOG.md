@@ -50,6 +50,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **One undo for the project and the piano roll.** `Ctrl+Z` takes back the
+  latest change whichever window you are in, note edits included. It used to
+  reach notes only while the roll had focus. Saved note edits can still be
+  undone after you close the roll; closing without saving discards them.
 - **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
   cut and the envelope now have a slider next to the box you type in. The fade,
   skip and cut sliders end at the length of the sample.

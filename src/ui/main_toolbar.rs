@@ -123,7 +123,7 @@ const ACTIONS: &[Action] = &[
     Action {
         id: "redo",
         label: "Redo",
-        help: "Redo the latest undone project edit (clips, tempo, bindings). The piano roll and curve editors keep their own redo.",
+        help: "Redo the latest undone edit: clips, piano roll notes, effect chains, tempo, bindings. The automation editor keeps its own redo.",
         default_visible: false,
         paint: paint_redo,
         shortcut: |app| {
@@ -180,7 +180,7 @@ const ACTIONS: &[Action] = &[
     Action {
         id: "undo",
         label: "Undo",
-        help: "Undo the latest project edit (clips, tempo, bindings). The piano roll and curve editors keep their own undo.",
+        help: "Undo the latest edit: clips, piano roll notes, effect chains, tempo, bindings. The automation editor keeps its own undo.",
         default_visible: false,
         paint: paint_undo,
         shortcut: |app| {
@@ -474,22 +474,22 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     run: |cx| cx.app.roll_delete(cx.roll),
 }, Action {
     id: "undo_notes",
-    label: "Undo note edit",
-    help: "Undo the latest edit in this piano roll. The project keeps its own undo.",
+    label: "Undo",
+    help: "Undo the latest edit, in this piano roll or anywhere else in the project.",
     default_visible: true,
     paint: paint_undo,
     shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Undo)].map(KeyBind::label),
-    disabled_reason: |cx| super::roll_undo_unavailable(cx.roll).then_some("nothing to undo in this piano roll"),
-    run: |cx| cx.app.roll_history_step(cx.roll, false),
+    disabled_reason: |cx| (cx.app.undo_unavailable() && !super::roll_history::roll_hist_dirty(cx.roll)).then_some("nothing to undo"),
+    run: |cx| cx.roll.hist.step = Some(false),
 }, Action {
     id: "redo_notes",
-    label: "Redo note edit",
-    help: "Redo the latest undone edit in this piano roll. The project keeps its own redo.",
+    label: "Redo",
+    help: "Redo the latest undone edit, in this piano roll or anywhere else in the project.",
     default_visible: true,
     paint: paint_redo,
     shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Redo)].map(KeyBind::label),
-    disabled_reason: |cx| super::roll_redo_unavailable(cx.roll).then_some("nothing to redo in this piano roll"),
-    run: |cx| cx.app.roll_history_step(cx.roll, true),
+    disabled_reason: |cx| (cx.app.redo_unavailable() || super::roll_history::roll_hist_dirty(cx.roll)).then_some("nothing to redo"),
+    run: |cx| cx.roll.hist.step = Some(true),
 }, Action {
     id: "select_all_notes",
     label: "Select all notes",
