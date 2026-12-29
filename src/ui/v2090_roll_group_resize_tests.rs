@@ -111,7 +111,9 @@ fn v2090_an_unselected_note_is_resized_alone() {
 
 #[test]
 fn v2090_pitch_curves_stretch_with_their_notes_like_a_lone_resize() {
-    let curve = || crate::midipat::NoteBend::new([(0.0, 0.0), (0.4, 150.0), (1.0, -50.0)]);
+    // The last point sits 1.5 rows below its note: a press on the note's end
+    // must grab the edge, not that point.
+    let curve = || crate::midipat::NoteBend::new([(0.0, 0.0), (0.4, 150.0), (1.0, -150.0)]);
     let run = |tag: &str, sel: &[usize], row: u8, edge: f32| {
         let (mut app, ctx) = v2090_rig(tag, true, &V2090_NOTES, sel);
         let pat = &mut app.piano_roll.as_mut().unwrap().pat;
@@ -122,8 +124,7 @@ fn v2090_pitch_curves_stretch_with_their_notes_like_a_lone_resize() {
         (pat.notes[0], pat.note_bends.clone())
     };
     let group = run("v2090-curve-group", &[0, 1, 2], 62, 1080.0);
-    assert_eq!((group.0.len, group.0.bend), (480, Some(0)));
-    // Not selected first: a selected curve has a dot to grab at the note end.
+    assert_eq!((group.0.len, group.0.bend, &group.1), (480, Some(0), &vec![curve()]));
     assert_eq!(group, run("v2090-curve-alone", &[], 64, 720.0));
 }
 
