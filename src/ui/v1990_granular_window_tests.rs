@@ -81,6 +81,8 @@ fn v1990_granular_window_has_gain_and_presets_but_no_key_map() {
         assert!(find(want).is_some(), "granular must show {want:?}: {texts:?}");
     }
     assert!(!texts.iter().any(|(t, _)| t.contains(V1990_KEY_MAP)), "no key map: {texts:?}");
+    assert!(!v56_texts(&mut app, &ctx).iter().any(|(t, _)| t.starts_with("DRUM KIT") || t == "kit preset"),
+        "granular still has no drum kit section");
     assert!(app.sampler_maps[0].is_none(), "opening the window must not create a map");
     // The picker starts where the preset bar's controls do.
     let combo = texts.iter().find(|(t, _)| t.starts_with("#0")).expect("sample picker").1;
@@ -266,6 +268,78 @@ fn v1990_granular_sample_survives_a_restart() {
     std::fs::rename(samples.join("away.bak"), samples.join("two.wav")).unwrap();
     let app = v93_reboot(tag);
     assert_eq!(app.assets[v1990_inst(&app).values()[0] as usize].name, "two");
+}
+
+/// Saves from before v1990 name granular's sample file only in the map.
+fn v1990_old_map(path: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({"slots": [{"asset": path.to_string_lossy(), "root": 48, "vel": 127}], "mode": 0})
+}
+
+fn v1990_edit_json(path: &std::path::Path, edit: impl Fn(&mut serde_json::Value)) {
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    edit(&mut v);
+    std::fs::write(path, serde_json::to_string(&v).unwrap()).unwrap();
+}
+
+#[test]
+fn v1990_old_project_finds_its_sample_through_the_map() {
+    let tag = "v1990oldproj";
+    let mut app = headless_app(tag);
+    let ctx = egui::Context::default();
+    let one = v1990_wav(tag, "one.wav", 0.05);
+    let two = v1990_wav(tag, "two.wav", 0.11);
+    app.ensure_asset(&one).expect("decodes");
+    v1990_open(&mut app, &ctx, "granular");
+    v1990_inst(&app).set_param(2, 77.0);
+    app.track_synth_params[0] = v1990_inst(&app).values();
+    app.do_save("old");
+    let path = crate::project::project_path(&app.projects_dir(), "old");
+    // The project's asset list has only "one"; "two" is named by the map alone.
+    v1990_edit_json(&path, |v| {
+        v["track_synth_params"][0][0] = 5.0.into();
+        v["sampler_maps"][0] = v1990_old_map(&two);
+    });
+    let saved = crate::project::load(&path).expect("legacy project parses");
+    assert!(saved.assets.iter().all(|a| a.file != two.to_string_lossy()));
+    app.set_track_synth_stem(0, "fm");
+    app.test_load_all(&path);
+    let values = v1990_inst(&app).values();
+    let k = values[0] as usize;
+    assert_eq!(app.assets.get(k).map(|a| a.name.as_str()), Some("two"), "{}", app.status);
+    assert_eq!(values[2], 77.0, "the other settings are untouched");
+    assert!(v1990_loud(&v1990_render(&app)), "audible");
+    let a = &mut app.assets[k];
+    a.data = vec![0.0; a.data.len()].into();
+    assert!(!v1990_loud(&v1990_render(&app)), "and it is that sample");
+
+    // Where the project's own list does hold the picked sample, that wins.
+    v1990_edit_json(&path, |v| v["track_synth_params"][0][0] = 0.0.into());
+    app.test_load_all(&path);
+    assert_eq!(app.assets[v1990_inst(&app).values()[0] as usize].name, "one");
+}
+
+#[test]
+fn v1990_old_session_finds_its_sample_through_the_map() {
+    let tag = "v1990oldcfg";
+    let mut app = headless_app(tag);
+    let two = v1990_wav(tag, "two.wav", 0.11);
+    app.set_track_synth_stem(0, "granular");
+    app.set_track_synth_stem(1, "sampler");
+    app.save_config();
+    drop(app);
+    v1990_edit_json(&crate::config::Config::path(), |v| {
+        v.as_object_mut().unwrap().remove("track_synth_samples").expect("written by this version");
+        v["track_synth_params"][0][0] = 5.0.into();
+        v["sampler_maps"][0] = v1990_old_map(&two);
+    });
+    let app = v93_reboot(tag);
+    let k = v1990_inst(&app).values()[0] as usize;
+    assert_eq!(app.assets.get(k).map(|a| a.name.as_str()), Some("two"), "{}", app.status);
+    assert!(v1990_loud(&v1990_render(&app)), "audible");
+    // This version's own saves are read from the new field, not the map.
+    let saved = app.config_snapshot().track_synth_samples;
+    assert_eq!(saved[0].as_deref(), Some(&*app.assets[k].path.to_string_lossy()));
+    assert_eq!(saved[1], None, "the sampler keeps using its map");
 }
 
 #[test]

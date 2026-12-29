@@ -4298,6 +4298,20 @@ fn smap_note_at(x0: f32, x: f32) -> u8 {
     SMAP_WHITE_KEYS[wi as usize]
 }
 
+/// v1990: older versions kept a granular track's sample file only in the
+/// first slot of a sampler map. `None` for a synth that plays the map itself.
+fn map_sample(
+    synths: &synth::Registry,
+    stem: Option<&str>,
+    map: Option<&crate::config::SamplerMapSave>,
+) -> Option<String> {
+    let desc = synths.desc(stem?)?;
+    if !desc.plays_sample() || desc.has_key_map() {
+        return None;
+    }
+    map?.slots.first().map(|s| s.asset.clone())
+}
+
 /// v90: which mapping target a rack-asset drop hit inside the key-map
 /// window — see `App::sampler_map_drop_asset` for the rule each carries.
 enum SmapDrop {
@@ -4506,6 +4520,15 @@ impl App {
             track_synth_params.push(cfg.track_synth_params.get(t).cloned().unwrap_or_default());
             track_synth_inst.push(None);
         }
+        let track_synth_sample = (0..MAX_LOOPS)
+            .map(|t| {
+                if cfg.track_synth_samples.is_empty() {
+                    let map = cfg.sampler_maps.get(t).and_then(|m| m.as_ref());
+                    return map_sample(&synth_registry, track_synth[t].as_deref(), map);
+                }
+                cfg.track_synth_samples.get(t).cloned().flatten()
+            })
+            .collect();
         Self {
             backend,
             status: "starting…".into(),
@@ -4980,9 +5003,7 @@ impl App {
             params_prog_sync_at: 0.0,
             params_preset_sync_at: 0.0,
             params_preset_locs: Vec::new(),
-            track_synth_sample: (0..MAX_LOOPS)
-                .map(|t| cfg.track_synth_samples.get(t).cloned().flatten())
-                .collect(),
+            track_synth_sample,
             track_synth_program: (0..MAX_LOOPS)
                 .map(|t| cfg.track_synth_programs.get(t).copied().unwrap_or(-1))
                 .collect(),
@@ -14064,7 +14085,7 @@ impl App {
 
     /// v1990: the file behind such a track's "asset" value, if it is loaded.
     fn synth_sample_path(&self, t: usize) -> Option<String> {
-        let k = self.track_synth_params.get(t)?.first().copied().unwrap_or(0.0) as usize;
+        let k = *self.track_synth_params.get(t)?.first()? as usize;
         let a = self.assets.get(k).filter(|a| !a.is_midi() && !a.is_auto())?;
         Some(a.path.to_string_lossy().into_owned()).filter(|p| !p.is_empty())
     }
@@ -14084,13 +14105,17 @@ impl App {
     fn restore_synth_samples(&mut self) {
         // Decided before anything loads: loading fills indices that other
         // tracks' old values may name.
-        let todo: Vec<usize> = (0..MAX_LOOPS)
-            .filter(|&t| {
-                self.track_synth_sample[t].is_some()
-                    && self.track_plays_one_sample(t)
-                    && self.synth_sample_path(t).is_none()
-            })
-            .collect();
+        let mut todo = Vec::new();
+        for t in 0..MAX_LOOPS {
+            if self.track_synth_sample[t].is_none() || !self.track_plays_one_sample(t) {
+                continue;
+            }
+            if self.synth_sample_path(t).is_some() {
+                self.track_synth_sample[t] = None;
+            } else {
+                todo.push(t);
+            }
+        }
         let dirs = self.rack_res_dirs();
         for t in todo {
             let saved = self.track_synth_sample[t].clone().unwrap_or_default();
@@ -25660,12 +25685,12 @@ impl App {
                 dirty = true;
             }
         }
-        // v52 R2: the key map is part of the SAMPLER's main GUI, and the
-        // drum kit is NOT — it only shows for non-sampler plugins.
+        // The sampler alone has a key map. Neither sample picker window
+        // includes the drum kit.
         if sampler {
             self.sampler_map_inline(ui, t, sampler_col);
         }
-        if !sampler {
+        if !picks_sample {
         // --- v30-batch-2: drum kit lives IN the plugin GUI ---------
         // (moved out of the synth picker; the pattern builder fires THESE pads).
         // The pattern builder ("Drums") fires THESE pads. The kit is
@@ -28058,7 +28083,9 @@ impl App {
             // v51: sampler key maps are synth setup too.
             self.sampler_maps[t] = pr.sampler_maps.get(t).cloned().flatten();
             self.track_synth_params[t] = pr.track_synth_params.get(t).cloned().unwrap_or_default();
-            self.track_synth_sample[t] = None;
+            // Used only if the "asset" value names no sample in the project.
+            self.track_synth_sample[t] =
+                map_sample(&self.synth_registry, self.track_synth[t].as_deref(), self.sampler_maps[t].as_ref());
             // v22: patches are REAL project state — decode the chunk the
             // project carried (the v20 "session-only" rule here is what
             // made plugin edits evaporate).
@@ -30275,6 +30302,17 @@ impl App {
                 // slot (rack-dedup).
                 let paths = std::mem::take(&mut self.os_drops);
                 self.sampler_map_files_dropped(t, &paths);
+            } else if let Some(t) = self.synth_win.filter(|&t| self.track_plays_one_sample(t)) {
+                // v1990: the first audio file becomes the sample; any
+                // others are handled below as usual.
+                if let Some(i) = self.os_drops.iter().position(|p| crate::assets::is_audio_file(p)) {
+                    let path = self.os_drops.remove(i);
+                    if let Some(k) = self.ensure_asset(&path) {
+                        self.sampler_set_asset(t, k);
+                        let stem = self.track_synth[t].clone().unwrap_or_default();
+                        self.status = format!("{} {stem}: {}", self.trk_phrase(t), self.assets[k].name);
+                    }
+                }
             } else if let Some(t) = self.synth_win {
                 // v34 R5: the open SYNTHS window's drum kit pad rows are
                 // OS-drop targets too — the pad under the pointer adopts
@@ -30311,17 +30349,6 @@ impl App {
                         );
                     }
                     self.os_drops = rest;
-                } else if self.track_plays_one_sample(t) {
-                    // v1990: the first audio file becomes the sample; any
-                    // others are handled below as usual.
-                    if let Some(i) = self.os_drops.iter().position(|p| crate::assets::is_audio_file(p)) {
-                        let path = self.os_drops.remove(i);
-                        if let Some(k) = self.ensure_asset(&path) {
-                            self.sampler_set_asset(t, k);
-                            let stem = self.track_synth[t].clone().unwrap_or_default();
-                            self.status = format!("{} {stem}: {}", self.trk_phrase(t), self.assets[k].name);
-                        }
-                    }
                 }
             }
         }
