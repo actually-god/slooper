@@ -5949,7 +5949,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
     /// Native Suite tier 2 CAPABILITY PIN (docs/EFFECT-SUITE.md: folder file
     /// scan): the convolver must load `.wav` impulses from the impulses
-    /// folder and the `ir` slider must select them. A delta IR has to
+    /// folder and the `impulse` param must select them. A delta IR has to
     /// reproduce its input as a one-hop-delayed single blip with NO tail
     /// — that only happens if WAV parse, normalization, FFT tables and
     /// partitioned convolution are all real. Index 0 (built-in hall)
@@ -6064,7 +6064,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // it must never get re-inlined into the DESC statics (that is
         // how the two copies drifted apart before).
         assert_eq!(
-            src.matches("Editor lists what loaded.").count(),
+            src.matches("Drop your own .wav impulses into").count(),
             2,
             "description sentence duplicated — second drift point detected"
         );
@@ -6072,19 +6072,19 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let lines: Vec<&str> = src.lines().collect();
         let win = lines
             .iter()
-            .position(|l| l.contains("%LOCALAPPDATA%\\\\slooper\\\\impulses - index 0"))
+            .position(|l| l.contains("%LOCALAPPDATA%\\\\slooper\\\\impulses and rescan"))
             .expect("windows folder hint in DESC_TEXT");
         let nix = lines
             .iter()
-            .position(|l| l.contains("~/.local/share/slooper/impulses - index 0"))
+            .position(|l| l.contains("~/.local/share/slooper/impulses and rescan"))
             .expect("unix folder hint in DESC_TEXT");
         assert_eq!(lines[win - 2].trim(), "#[cfg(windows)]", "windows hint lost its cfg guard");
         assert_eq!(lines[nix - 2].trim(), "#[cfg(not(windows))]", "unix hint lost its cfg guard");
         assert!(lines[win].contains("Convolution reverb") && lines[nix].contains("Convolution reverb"));
         // One copy of each hint, and the old cfg-less Linux literal is
         // gone from every description position.
-        assert_eq!(src.matches("~/.local/share/slooper/impulses - index 0").count(), 1);
-        assert_eq!(src.matches("%LOCALAPPDATA%\\\\slooper\\\\impulses - index 0").count(), 1);
+        assert_eq!(src.matches("~/.local/share/slooper/impulses and rescan").count(), 1);
+        assert_eq!(src.matches("%LOCALAPPDATA%\\\\slooper\\\\impulses and rescan").count(), 1);
     }
 
     #[test]
