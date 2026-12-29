@@ -29,9 +29,10 @@ pub fn shift(x: &[f32], sr: usize, key: u8, ratio: &dyn Fn(usize) -> f64) -> Opt
         let wide = (track[j] * (1.0 / ratio(j) - 1.0) / hop as f64).max(0.0);
         let mut mean = vec![0.0; powers[j].len()];
         let mut total = 0.0;
-        for i in (j as f64 - wide).ceil().max(0.0) as usize..=((j as f64 + wide) as usize).min(powers.len() - 1) {
+        let (first, last) = ((j as f64 - wide).ceil().max(0.0) as usize, (j as f64 + wide) as usize);
+        for (i, near) in powers.iter().enumerate().take(last + 1).skip(first) {
             let w = (0.5 + 0.5 * (std::f64::consts::PI * (i as f64 - j as f64) / (wide + 1.0)).cos()) as f32;
-            mean.iter_mut().zip(&powers[i]).for_each(|(m, p)| *m += p * w);
+            mean.iter_mut().zip(near).for_each(|(m, p)| *m += p * w);
             total += w;
         }
         mean.iter_mut().for_each(|m| *m /= total);
@@ -169,7 +170,7 @@ pub(super) fn period(x: &[f32], at: usize, lo: f64, hi: f64) -> Option<(f64, f32
     let dips: Vec<f32> = (0..=max)
         .map(|lag| {
             let mut sum = [0.0f32; 8];
-            for (a, b) in x[..len].chunks_exact(8).zip(x[lag..].chunks_exact(8)) {
+            for (a, b) in x[..len].as_chunks::<8>().0.iter().zip(x[lag..].as_chunks::<8>().0) {
                 for ((s, a), b) in sum.iter_mut().zip(a).zip(b) {
                     *s += (a - b) * (a - b);
                 }

@@ -108,7 +108,7 @@ fn v1950_voiced_follows_the_curve_and_keeps_the_vowel() {
             let turn = v1950_partial(&y, &cycles, b, half, 1.0).1 - v1950_partial(&y, &cycles, a, half, 1.0).1;
             let drift = (turn - turn.round()) / (cycles[b] - cycles[a]);
             cents = cents.max((1200.0 * (1.0 + drift).log2()).abs());
-            colour = colour.max((off / count as f64).sqrt());
+            colour = colour.max((off / count).sqrt());
             rough = rough.max(10.0 * (between / on).log10());
         }
         eprintln!("v1950 key {key}: {cents:.2} cents, vowel {colour:.2} dB, between harmonics {rough:.1} dB");
@@ -154,7 +154,7 @@ fn v1950_voiced_is_smooth() {
             between += v1950_partial(&y, &cycles, at, 11_744, k as f64 + 0.5).0.powi(2);
         }
     }
-    let rough = 10.0 * (between / on as f64).log10();
+    let rough = 10.0 * (between / on).log10();
     eprintln!("v1950 between the harmonics {rough:.1} dB");
     assert!(rough < -10.0, "{rough:.1} dB");
 
