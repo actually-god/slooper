@@ -11,6 +11,8 @@ pub(super) const UNCLEAR: f32 = 0.4;
 const QUIET: f32 = 1e-4;
 /// Level envelopes measured per second.
 const FRAMES: usize = 375;
+/// Limit on extra smoothing, in seconds either side of a frame.
+const BLUR: f64 = 0.046;
 /// Harmonics more than 80 dB below the strongest are taken to be that low.
 const FLOOR: f32 = 1e-8;
 
@@ -24,9 +26,12 @@ pub fn shift(x: &[f32], sr: usize, key: u8, ratio: &dyn Fn(usize) -> f64) -> Opt
     let powers: Vec<Vec<f32>> = track.iter().enumerate().map(|(j, p)| harmonics(x, j * hop, *p, &mut fft)).collect();
     let mut table = |j: usize| {
         let ratio = |j: usize| ratio(j * hop);
-        // A period of a low note is long. Levels that change within one would
-        // make its periods unequal, which sounds rough: average them over it.
+        // Smooth levels, never the pitch clock. At -24 st the period grows
+        // by three source periods. Extend that radius to eight (two output
+        // periods) to suppress alternating loud/quiet cycles. Limit the extra
+        // smoothing so that low notes retain their attacks.
         let wide = (track[j] * (1.0 / ratio(j) - 1.0) / hop as f64).max(0.0);
+        let wide = wide.max((wide * 8.0 / 3.0).min(BLUR * FRAMES as f64));
         let mut mean = vec![0.0; powers[j].len()];
         let mut total = 0.0;
         let (first, last) = ((j as f64 - wide).ceil().max(0.0) as usize, (j as f64 + wide) as usize);

@@ -1621,8 +1621,9 @@ mod tests {
         let _dir = testkit::isolated_data_dir("v111sock");
         let mut app = headless_app("v111sock");
         let ctx = egui::Context::default();
-        let (port, token) = testkit::start_mcp_socket(
-            &mut app, &ctx, Some(std::time::Duration::from_millis(800)));
+        // The app's own wait: opening a window saves the config to disk, and
+        // a slow disk made a shorter one time out on CI.
+        let (port, token) = testkit::start_mcp_socket(&mut app, &ctx, None);
 
         let mut tcall = |name: &str, args: Value| -> Value {
             testkit::socket_json_with(
