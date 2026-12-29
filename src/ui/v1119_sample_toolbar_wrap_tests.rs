@@ -59,9 +59,9 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
                     panic!("{size:?}: missing header {label:?}; ruler {ruler:?}, dock x={dock_left}; nearby galleys: {row:?}")
                 })
         };
-        let labels: Vec<&str> = ["sample", "reverse", export_name.as_str(), "save as new asset"].into_iter()
+        let labels: Vec<&str> = ["Edit sample", "sample", "reverse", export_name.as_str(), "save as new asset"].into_iter()
             .chain(fixture.iter().flat_map(|t| [t.label, t.help]))
-            .chain(["Edit sample"]).collect();
+            .collect();
         let rects: Vec<_> = labels.iter().map(|label| {
             let (r, clip) = find(*label);
             assert!(clip.expand(0.5).contains_rect(r) && r.max.x <= dock_left + 0.5,
@@ -76,7 +76,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             assert!(a.max.y <= b.min.y || a.max.x <= b.min.x,
                 "{size:?}: {} {a:?} / {} {b:?} out of order or overlapping", labels[i], labels[i + 1]);
         }
-        assert!(rects[2].y_range().intersects(rects[3].y_range()),
+        assert!(rects[3].y_range().intersects(rects[4].y_range()),
             "{size:?}: the export name and button must wrap together");
         let last = *rects.last().unwrap();
         assert!(last.min.y > rects[0].max.y, "{size:?}: fixture must force an overflow row");
@@ -86,7 +86,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             // RMB the last tool, not the fixed caption: it must still be
             // reachable on its overflow row and leave the audio edit alone.
             let picked_tools = app.sample_header_tools.clone();
-            let target = rects[rects.len() - 2].center();
+            let target = last.center();
             frame_at(&mut app, &ctx, size, vec![moved(target)]);
             frame_at(&mut app, &ctx, size, vec![btn(target, egui::PointerButton::Secondary, true)]);
             frame_at(&mut app, &ctx, size, vec![btn(target, egui::PointerButton::Secondary, false)]);
