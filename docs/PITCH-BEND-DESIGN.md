@@ -290,9 +290,39 @@ minimum slope 0.93. The exact synthetic pairs passed too (worst colour 4.62 dB).
 All five deliberate defects failed on every setup: a different vowel (at least
 10.78 dB worst colour), flattened vibrato (zero slope), alternating periods 4%
 shorter, 60 cents sharp or an octave low (at least 47, 81 and 74 joint misses
-respectively per set). The median correction has **not** had a fresh holdout.
-The six required setups pass the proposal without it. Nothing here changes the
-original thresholds or connects the renderer to the app.
+respectively per set). The six required setups pass the proposal without the
+correction. Nothing here changes the original thresholds or connects the
+renderer to the app.
+
+**Second holdout (2026-12-29).** Keys 54, 63 and 69, echo on and off, recorded
+after the shifter, limits and correction were fixed. Five of six setups pass,
+with or without the median correction. Key 63 with echo off fails on roughness
+at all seven offsets: -32.5 to -34.4 dB against grain's -34.5 to -36.2, so up to
+2.1 dB rougher. An exact voice reads -36.2 to -38.0 there. Elsewhere there are no
+joint misses, colour is at most 4.0 dB and vibrato slope at least 0.94. The
+exact voice passes all six setups. The five defects fail all six, but at key 69
+with echo on the flattened voice is caught only by the vibrato limit.
+
+Reading the period every 5 ms instead of 11 brings key 63 level with grain (0.1
+dB better at worst). That was tried after seeing the failure, changes nothing in
+the original readings, and is not in the branch.
+
+**Two changed clocks in the shifter itself**, same takes, seven offsets. *Held*
+keeps the period from the start of each output cycle, as grain does. *Even*
+keeps every cycle's start and end on the continuous clock and only makes the
+speed within the cycle constant.
+
+| Key 48 | Joint misses, echo on | echo off | Halfway at -24 st, original points | Vibrato slope at -12 st |
+|---|---|---|---|---|
+| continuous (built) | 3 to 6 | 2 to 4 | -2.1 / +0.2 | 1.20 / 1.70 |
+| held | 1 to 2 | 1 to 3 | -2.6 / -3.0 | 0.52 / 1.32 |
+| even | 3 to 5 | 2 to 4 | -2.1 / +0.8 | 1.18 / 1.63 |
+| grain | 0 | 0 | -5.7 / -8.4 | 0.24 / 2.06 |
+
+Held misses fewer points but not none, loses half the vibrato at -12 st with echo
+on, and at key 48 also fails the proposed readings. Even keeps the vibrato and
+gains nothing. So neither is used. At keys 60 and 72 neither misses a point. In
+all six setups both still have single colour windows above 6 dB.
 
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
