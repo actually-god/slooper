@@ -8398,6 +8398,7 @@ impl App {
                             0.0
                         },
                         labels: &d.enum_labels,
+                        floor: false,
                         gestures: false,
                         echo_hint: "changes apply live",
                         gesture_note: "double-click: set value \u{b7} right-click: automation",

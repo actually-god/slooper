@@ -54,6 +54,11 @@ struct Audio {
     capture: FieldCapture,
 }
 
+/// `flip R`: on from the midpoint up.
+fn flipped(v: f32) -> bool {
+    v >= 0.5
+}
+
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
@@ -123,7 +128,7 @@ extern "C" fn process_st(
     let haas = unsafe { *params.add(1) }.clamp(0.0, 40.0) as f64;
     let lp_hz = unsafe { *params.add(2) }.clamp(300.0, 12000.0) as f64;
     let rot = unsafe { *params.add(3) }.clamp(0.0, 5.0) as f64;
-    let flip = unsafe { *params.add(4) } >= 0.5;
+    let flip = flipped(unsafe { *params.add(4) });
     let mix = unsafe { *params.add(5) }.clamp(0.0, 1.0) as f64;
     let gain = unsafe { *params.add(6) }.clamp(0.0, 2.0) as f64;
 
@@ -413,7 +418,11 @@ extern "C" fn gui_draw(
     sl!(1, 1, 0, 0.0, 40.0, c"haas ms".as_ptr(), 1.0);
     sl!(2, 0, 1, 300.0, 12000.0, c"side lp".as_ptr(), 0.0);
     sl!(3, 1, 1, 0.0, 5.0, c"rotate hz".as_ptr(), 1.0);
-    sl!(4, 0, 2, 0.0, 1.0, c"flip R".as_ptr(), 1.0);
+    let on = flipped((api.get_param)(c, 4)) as u32;
+    let slot = [16.0, y0 + 2.0 * rh, colw, rh - 8.0];
+    if let Some(i) = unsafe { gui_picker(api, slot, c"flip R", &FLIP_LABELS.0, on) } {
+        (api.set_param)(c, 4, i as f32);
+    }
     sl!(5, 1, 2, 0.0, 1.0, c"mix".as_ptr(), 1.0);
     sl!(6, 0, 3, 0.0, 2.0, c"gain".as_ptr(), 1.0);
 }
@@ -458,7 +467,7 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
 // so the two equally-spaced picker slots {0, 1} are the exact quantizer.
 struct Labels<const N: usize>([*const core::ffi::c_char; N]);
 unsafe impl<const N: usize> Sync for Labels<N> {}
-static FLIP_LABELS: Labels<2> = Labels([c"off".as_ptr(), c"flip R".as_ptr()]);
+static FLIP_LABELS: Labels<2> = Labels([c"off".as_ptr(), c"on".as_ptr()]);
 
 static META: [ParamMetaV1; NPARAMS] = [
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },

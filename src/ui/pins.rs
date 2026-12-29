@@ -197,6 +197,8 @@
 #[path = "v2020_fx_picker_tests.rs"] mod v2020_fx_picker_pins;
 #[path = "v2060_change_log_tests.rs"] mod v2060_change_log_pins;
 
+// v2110: the other effect settings with a few choices are dropdowns too.
+#[path = "v2110_fx_choice_pickers_tests.rs"] mod v2110_fx_choice_pickers_pins;
 // v2130: the convolver lists its impulse files by name.
 #[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;
 // v2170: adding, removing, moving and muting an effect slot undoes.
