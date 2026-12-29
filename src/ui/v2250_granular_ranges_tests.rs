@@ -65,7 +65,7 @@ fn v2250_small_values_get_a_wide_part_of_the_slider() {
         let shapes = run(&mut app, &ctx, vec![]);
         let y = find(&shapes, label).center().y;
         let left = find(&shapes, "Grain window").left();
-        let mut at = |app: &mut App, x: f32| {
+        let at = |app: &mut App, x: f32| {
             let p = egui::pos2(x, y);
             run(app, &ctx, vec![egui::Event::PointerMoved(p)]);
             run(app, &ctx, vec![button(p, true)]);
