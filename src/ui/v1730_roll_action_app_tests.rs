@@ -31,9 +31,9 @@ fn v1730_docked_roll_buttons_run_app_commands() {
 }
 
 /// A later button needs only its entry: disabled reason and shortcut from app
-/// state, and a click that lands where Ctrl+V does.
+/// state, and a click that lands where the paste key does.
 #[test]
-fn v1730_roll_action_entry_reads_the_app_and_pastes_where_ctrl_v_does() {
+fn v1730_roll_action_entry_reads_the_app_and_pastes_where_the_key_does() {
     let (mut app, ctx) = v1101_toolbar_app("v1730-entry");
     app.sample_rate = 48000;
     let _ = v386_rig(&mut app, &ctx);
@@ -83,8 +83,8 @@ fn v1730_roll_action_entry_reads_the_app_and_pastes_where_ctrl_v_does() {
 
     let cmd = egui::Modifiers::COMMAND;
     frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(cmd), key_ev(egui::Key::C, cmd)]);
-    frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(cmd), key_ev(egui::Key::V, cmd)]);
-    frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Default::default())]);
+    frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(Default::default()), key_ev(egui::Key::J, Default::default())]);
+    frame(&mut app, &ctx, vec![]);
     let by_key = app.piano_roll.as_ref().unwrap().pat.notes.clone();
     assert_eq!(by_key.iter().map(|n| n.start).collect::<Vec<_>>(), [0, 240]);
 
@@ -92,6 +92,6 @@ fn v1730_roll_action_entry_reads_the_app_and_pastes_where_ctrl_v_does() {
     app.status.clear();
     assert!(!strip(&mut app, &ctx, vec![]).1, "a filled clipboard enables it");
     click(&mut app, &ctx, at);
-    assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes, by_key, "same tick as Ctrl+V");
+    assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes, by_key, "same tick as the paste key");
     assert_eq!(app.status, "pasted 1 note(s) at the playhead");
 }

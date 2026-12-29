@@ -182,7 +182,7 @@ fn v2030_fixed_combos_are_refused_and_do_not_run() {
     }
     // The shipped app gets Ctrl+C as a clipboard event with no key.
     frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
-    assert!(app.status.contains("Ctrl+C is a fixed shortcut"), "{}", app.status);
+    assert!(app.status.contains("Ctrl+C is already bound"), "{}", app.status);
     assert_eq!(bound(&app, a), None);
     press(&mut app, &ctx, Key::J, Modifiers { alt: true, ..Modifiers::NONE });
     assert_eq!(bound(&app, a), None, "Alt combos cannot be bound: {}", app.status);

@@ -458,11 +458,11 @@ pub enum MidiAction {
     SelectAllClips,
     /// v210: remove the selected clips (Delete/Backspace vocabulary stays).
     DeleteSelection,
-    /// v210: copy the selection (Ctrl+C stays fixed).
+    /// v210: copy the selection (default Ctrl+C).
     CopyClips,
-    /// v210: cut the selection (Ctrl+X stays fixed).
+    /// v210: cut the selection (default Ctrl+X).
     CutClips,
-    /// v210: paste the clipboard at the playhead (Ctrl+V stays fixed).
+    /// v210: paste the clipboard at the playhead (default Ctrl+V).
     PasteClips,
     /// v210: open/close the command palette (Ctrl+K stays fixed).
     CommandPalette,
