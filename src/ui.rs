@@ -12275,6 +12275,12 @@ impl App {
         }
     }
 
+    /// Length of a rendered sample in ms, on the clock its edits render at.
+    /// The fade, skip and cut sliders end here.
+    fn se_len_ms(&self, frames: usize) -> f32 {
+        (frames as f64 * 1000.0 / self.sample_rate.max(48_000) as f64) as f32
+    }
+
     /// Both stretch surfaces describe the pristine and actually rendered
     /// buffers, not a ratio estimate or the selected clip's trim length.
     fn se_duration_captions(&self, key: &str, out_len: usize) -> (String, String) {
@@ -12635,16 +12641,18 @@ impl App {
                     sample_header_tools::reverse_toggle(ui, &mut ed);
                     sample_header_tools::pingpong_toggle(ui, &mut ed);
                 });
-                ui.horizontal(|ui| {
+                // v2010: every row wraps, because its slider and box need the room.
+                let len_ms = self.se_len_ms(out_len);
+                ui.horizontal_wrapped(|ui| {
                     sample_header_tools::pitch_control(ui, &mut ed);
-                    sample_header_tools::stretch_ratio(ui, &mut ed);
+                    sample_header_tools::stretch_cell(ui, &mut ed);
                     sample_header_tools::keep_pitch_toggle(ui, &mut ed);
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
                 ui.horizontal_wrapped(|ui| sample_header_tools::bend_controls(ui, &mut ed));
                 ui.separator();
-                ui.horizontal(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in"));
-                ui.horizontal(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out"));
+                ui.horizontal_wrapped(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in", len_ms));
+                ui.horizontal_wrapped(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out", len_ms));
                 // Sampler-only edits: the same controls also run in the header.
                 // The existing commit below publishes the HostLoop and HostTrim tables.
                 ui.separator();
@@ -12652,22 +12660,25 @@ impl App {
                     sample_header_tools::loop_toggle(ui, &mut ed);
                     sample_header_tools::loop_seam_curve(ui, &mut ed);
                 });
-                ui.horizontal(|ui| {
-                    sample_header_tools::attack_skip(ui, &mut ed);
-                    sample_header_tools::tail_cut(ui, &mut ed);
+                ui.horizontal_wrapped(|ui| {
+                    sample_header_tools::attack_skip(ui, &mut ed, len_ms);
+                    sample_header_tools::tail_cut(ui, &mut ed, len_ms);
                 });
                 // ---- v1075 (card t_11f2375d, sampler envelope series): per-recording
                 // amplitude envelope. The header shares these controls and their
-                // commit path; preserve the editor's two aligned rows.
+                // commit path; the editor lays them out in three aligned rows.
                 ui.separator();
                 let (auto_a, auto_r) = se_auto_env(&data, sr, &ed);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::kit::caption_cell(ui, "envelope", crate::kit::SE_CAPTION_COL_W);
-                    sample_envelope_controls::ads(ui, &mut ed, auto_a);
+                    sample_envelope_controls::attack_decay(ui, &mut ed, auto_a);
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
-                    sample_envelope_controls::release(ui, &mut ed, auto_r);
+                    sample_envelope_controls::sustain_release(ui, &mut ed, auto_r);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
                     sample_envelope_controls::curve(ui, &mut ed);
                     sample_envelope_controls::auto(ui, &mut ed, "auto");
                     env_apply_all = env_apply_all_button(ui, n_env_targets > 0).clicked();
@@ -12831,17 +12842,19 @@ impl App {
                 if (ed.stretch - cur.stretch).abs() > 1e-6 {
                     v.push(format!("stretch \u{d7}{:.2}", ed.stretch));
                 }
+                // The sliders set tenths; whole times stay whole.
+                let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
                 if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in != cur.fade_in {
                     v.push(format!(
-                        "fade in {:.0} ms \u{b7} {}",
-                        ed.fade_in_ms,
+                        "fade in {} ms \u{b7} {}",
+                        tenths(ed.fade_in_ms),
                         ed.fade_in.name()
                     ));
                 }
                 if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out != cur.fade_out {
                     v.push(format!(
-                        "fade out {:.0} ms \u{b7} {}",
-                        ed.fade_out_ms,
+                        "fade out {} ms \u{b7} {}",
+                        tenths(ed.fade_out_ms),
                         ed.fade_out.name()
                     ));
                 }
@@ -12864,10 +12877,10 @@ impl App {
                         .then(|| trim.effective_ms(self.assets[asset_idx].data.len(), f64::from(rate)));
                     let echo = |label, request: f32, effective: Option<f64>| match effective {
                         Some(ms) if (ms - f64::from(request)).abs() > 1e-6 => {
-                            format!("{label} {request:.0} ms requested ({ms:.2} ms effective)")
+                            format!("{label} {} ms requested ({ms:.2} ms effective)", tenths(request))
                         }
-                        Some(_) => format!("{label} {request:.0} ms"),
-                        None => format!("{label} {request:.0} ms requested"),
+                        Some(_) => format!("{label} {} ms", tenths(request)),
+                        None => format!("{label} {} ms requested", tenths(request)),
                     };
                     if attack_changed {
                         v.push(echo("attack skip", trim.attack_ms, effective.map(|(attack, _)| attack)));
@@ -34007,7 +34020,7 @@ const SYNTPICK_SCROLL_EXTENT: &str = "synthpick_scroll_extent";
 /// `v596_sample_edit_body_scrolls_when_it_cannot_fit` covers the fitted and
 /// constrained cases; v1103 added room for the labeled bend preview.
 const SE_WIN_W: f32 = 680.0;
-const SE_WIN_H: f32 = 652.0;
+const SE_WIN_H: f32 = 700.0;
 
 /// v1075 (card t_11f2375d): the AUTO envelope the engine will use for the
 /// recording shown in the editor, as `(attack_ms, release_ms)` — the SAME
@@ -82186,7 +82199,7 @@ mod tests {
         let ms = app.sample_edits[&key].fade_out_ms;
         assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
         assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
-        assert!(app.status.contains(&format!("fade out {ms:.0} ms")), "fade echo: {}", app.status);
+        assert!(app.status.contains(&format!("fade out {ms:.1} ms")), "fade echo: {}", app.status);
         assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
     }
 
@@ -82906,13 +82919,13 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         let tools = include_str!("ui/sample_header_tools.rs");
         let shared = [
-            "fn pitch_control(", "fn bend_controls(", "fn fade(", "fn stretch_ratio(",
+            "fn pitch_control(", "fn bend_controls(", "fn fade_parts(", "fn stretch_ratio(",
             "fn loop_seam_curve(", "fn attack_skip(", "fn tail_cut(",
         ].map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
         // Leading captions use the shared cell; mid-row captions stay natural width.
         let stretch = shared[3];
-        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
-        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites across the editor and shared renderers");
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 4, "mid-row captions stay natural width");
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 9, "nine leading caption sites across the editor and shared renderers");
         assert_eq!(body.matches(concat!("sample_header_tools::", "audition_button(")).count(), 1);
         let audition = tools.split_once("fn audition_button(").unwrap().1.split_once("\n\x7d").unwrap().0;
         assert_eq!(audition.matches(concat!("kit::", "transport_label(")).count(), 1, "audition still uses the shared transport styling");
@@ -83111,6 +83124,7 @@ mod tests {
             ctx.global_style_mut(|s| s.animation_time = 0.0);
             let mut texts: Vec<(String, egui::Rect)> = Vec::new();
             let mut rects: Vec<egui::Rect> = Vec::new();
+            let mut rails: Vec<egui::Rect> = Vec::new();
             for _ in 0..6 {
                 let raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
@@ -83120,9 +83134,14 @@ mod tests {
                 let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
                 texts.clear();
                 rects.clear();
+                rails.clear();
+                let sp = &ctx.style_of(ctx.theme()).spacing;
+                let is_rail = |r: egui::Rect| (r.height() - sp.slider_rail_height).abs() < 0.1 && (r.width() - sp.slider_width).abs() < 0.1;
                 for cs in out.shapes.iter() {
                     match &cs.shape {
-                        egui::epaint::Shape::Rect(r) if r.rect.height() > 14.0 && r.rect.height() < 22.0 => rects.push(r.rect),
+                        // Narrow ones are slider knobs: they move with the value.
+                        egui::epaint::Shape::Rect(r) if r.rect.height() > 14.0 && r.rect.height() < 22.0 && r.rect.width() > 16.0 => rects.push(r.rect),
+                        egui::epaint::Shape::Rect(r) if is_rail(r.rect) => rails.push(r.rect),
                         egui::epaint::Shape::Text(t) => {
                             let g = t.galley.rect;
                             texts.push((
@@ -83146,7 +83165,7 @@ mod tests {
             // At the height floor, the lowest rows have scrolled out of view;
             // v596 covers their reachability in that viewport.
             let names: &[&str] = if scr.y == 480.0 {
-                &["pitch", "start", "fade in", "fade out"]
+                &["pitch", "start", "fade in"]
             } else {
                 &["pitch", "start", "fade in", "fade out", "attack skip", "save as"]
             };
@@ -83159,6 +83178,7 @@ mod tests {
                 // the row's controls, left to right, on this caption's centre line
                 let mut row: Vec<egui::Rect> = rects
                     .iter()
+                    .chain(&rails)
                     .copied()
                     .filter(|r| r.min.x > c.min.x + 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
                     .collect();
@@ -83188,17 +83208,19 @@ mod tests {
                 let tx = cap("tail cut").min.x;
                 assert!((tx - sx).abs() <= 1.0, "tail cut: second-column x {tx} vs {sx} at {scr:?}");
             }
-            let combos: Vec<egui::Rect> = [cap("fade in"), cap("fade out")]
-                .iter()
-                .map(|c| {
+            let combos: Vec<egui::Rect> = names.iter().filter(|n| n.starts_with("fade"))
+                .map(|n| {
+                    let c = cap(n);
                     *rects
                         .iter()
                         .find(|r| (r.width() - 100.0).abs() < 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
                         .unwrap_or_else(|| panic!("fade curve combo paints at {scr:?}"))
                 })
                 .collect();
-            assert!((combos[0].min.x - combos[1].min.x).abs() <= 1.0, "fade curve pickers share x: {combos:?} at {scr:?}");
-            assert!((combos[0].min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {} vs {sx} at {scr:?}", combos[0].min.x);
+            assert!(!combos.is_empty());
+            for c in &combos {
+                assert!((c.min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {combos:?} vs {sx} at {scr:?}");
+            }
         }
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
@@ -101524,19 +101546,12 @@ mod tests {
         let tools = include_str!("ui/sample_header_tools.rs");
         let stretch = v86_fn_region(tools, "fn stretch_ratio(");
         assert!(stretch.contains(".on_hover_text(STRETCH_HELP)"), "shared stretch control explains its ratio");
-        for (site, src, needle) in [
-            ("shared pitch and bend cents", v86_fn_region(tools, "fn cents("), "DragValue::new(value)"),
-            ("shared fade ms pair", v86_fn_region(tools, "fn fade("), "DragValue::new(ms)"),
-        ] {
-            let i = src
-                .find(needle)
-                .unwrap_or_else(|| panic!("{site} lost its call-site shape"));
-            let seg = &src[i..(i + 500).min(src.len())];
-            let seg = &seg[..seg.find(';').unwrap_or(seg.len())];
-            assert!(
-                seg.contains("on_hover_text"),
-                "sample-editor {site} carries no hover explanation"
-            );
+        // v2010: every number draws through one slider-and-box renderer.
+        let number = tools.split_once("pub fn show(").unwrap().1.split_once("\n    \x7d\n").unwrap().0;
+        assert_eq!(number.matches(".on_hover_text(help)").count(), 2, "slider and box both explain the number");
+        for site in ["fn cents(ui", "fn fade_parts(", "fn loop_trim_ms("] {
+            let src = tools.split_once(site).unwrap().1.split_once("\n\x7d").unwrap().0;
+            assert!(src.contains(".show(ui, "), "{site} uses the shared number renderer");
         }
         assert!(body.contains("sample_header_tools::export_controls("));
         let export = v86_fn_region(include_str!("ui/sample_header_tools.rs"), "fn export_controls(");
@@ -101569,14 +101584,14 @@ mod tests {
             ("ping-pong checkbox (shared with the header)", "sample_header_tools::pingpong_toggle(", 1),
             ("play/stop button (shared with the header)", "sample_header_tools::audition_button(", 1),
             ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
-            ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
+            ("shared stretch slider", "sample_header_tools::stretch_cell(", 1),
             ("drag-values now use shared renderers", "egui::DragValue::new(", 0),
             ("sliders now use shared renderers", "egui::Slider::new(", 0),
             ("bend and seam combos now use shared renderers", "egui::ComboBox::from_id_salt(", 0),
             ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
             ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
-            ("envelope: attack, decay, sustain (shared with the header)", "sample_envelope_controls::ads(", 1),
-            ("envelope: release (shared with the header)", "sample_envelope_controls::release(", 1),
+            ("envelope: attack, decay (shared with the header)", "sample_envelope_controls::attack_decay(", 1),
+            ("envelope: sustain, release (shared with the header)", "sample_envelope_controls::sustain_release(", 1),
             ("envelope: curve (shared with the header)", "sample_envelope_controls::curve(", 1),
             ("envelope: auto (shared with the header)", "sample_envelope_controls::auto(", 1),
             ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
@@ -130727,6 +130742,9 @@ mod tests {
     include!("ui/v1146_sample_stretch_tests.rs");
     include!("ui/v1148_sample_header_reset_tests.rs");
     include!("ui/v1217_sample_reset_availability_tests.rs");
+
+    // v2010: sliders next to the sample editor's number boxes (card t_9458ec46).
+    include!("ui/v2010_sample_slider_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");

@@ -29,6 +29,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
+  cut and the envelope now have a slider next to the box you type in. The fade,
+  skip and cut sliders end at the length of the sample.
 - **Piano license.** The new piano is MIT-licensed, like slooper itself. Its
   string model is adapted from
   [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).

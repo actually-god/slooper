@@ -1327,8 +1327,9 @@ fn v581_slider_dragvalue_hover_scan() {
     for (file, src, floor) in [
         // Shared pitch/bend, envelope, trim and stretch renderers now own these sites.
         ("ui.rs", prod, 37 - 3 - 4 - 2 - 1),
-        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 4),
-        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+        // v2010: one slider-and-box renderer draws them all, plus stretch.
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 3),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 0),
     ] {
         let lines: Vec<&str> = src.lines().collect();
         let mut sites = 0usize;
