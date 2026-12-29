@@ -7481,15 +7481,20 @@ fn run_chain_refs(
 
 /// v115: how a plugin-parameter automation target parsed. ONE grammar
 /// shared by the RT router and the GUI dead-target scan (ui.rs) so both
-/// sides agree on what "well-formed" means. `fx:<row>:<idx>` / `synth:<idx>`.
+/// sides agree on what "well-formed" means. `fx:<row>:<idx>` / `synth:<idx>` /
+/// `synth:<idx>:full` (v2250, see [`crate::synth::Widened`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PluginTarget {
     Synth(usize),
+    SynthFull(usize),
     Fx(usize, usize),
 }
 
 pub fn parse_plugin_target(t: &str) -> Option<PluginTarget> {
     if let Some(idx) = t.strip_prefix("synth:") {
+        if let Some(idx) = idx.strip_suffix(":full") {
+            return idx.parse::<usize>().ok().map(PluginTarget::SynthFull);
+        }
         return idx.parse::<usize>().ok().map(PluginTarget::Synth);
     }
     let rest = t.strip_prefix("fx:")?;
@@ -7720,7 +7725,7 @@ impl Proc {
             return RouteVerdict::Malformed;
         };
         match parsed {
-            PluginTarget::Synth(idx) => {
+            PluginTarget::Synth(idx) | PluginTarget::SynthFull(idx) => {
                 let Some(Some(handle)) = self.synths_cache.get(t).cloned() else {
                     return RouteVerdict::Unroutable;
                 };
@@ -7729,7 +7734,10 @@ impl Proc {
                     // `target_range` contract) - map onto the script's
                     // declared native range (twin of the v500 fx arm).
                     SynthHandle::Script(i) => {
-                        let _ = i.set_param_norm(idx, v);
+                        let _ = match parsed {
+                            PluginTarget::SynthFull(_) => i.set_param_full(idx, v),
+                            _ => i.set_param_norm(idx, v),
+                        };
                     }
                     SynthHandle::Vst(e) => e.set_param_rt(idx, v),
                 }
@@ -15533,6 +15541,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
     include!("v2040_granular_preview_tests.rs");
+    include!("v2250_granular_ranges_tests.rs");
     include!("v2310_sampler_preview_tests.rs");
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
@@ -16903,6 +16912,8 @@ mod w12g_tests {
         assert_eq!(parse_plugin_target("fx:a:b"), None);
         assert_eq!(parse_plugin_target("track.vol"), None);
         assert_eq!(parse_plugin_target("synth:1x"), None);
+        assert_eq!(parse_plugin_target("synth:7:full"), Some(PluginTarget::SynthFull(7)));
+        assert_eq!(parse_plugin_target("synth:7:old"), None);
     }
 
     // ==== v150 (card t_3911ce56): MIDI dispatch / byte-map single-source ====
