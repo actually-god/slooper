@@ -25737,10 +25737,12 @@ impl App {
             ui.separator();
         }
         // v1284/v1302/v1303/v1304: per-synth view (FM, additive, granular, tri_osc), above the output plots.
+        // v2360: the granular view's handles edit a setting like its slider does.
+        let mut view_edit = None;
         match stem.as_str() {
             "fm" => fm_view::show(ui, &desc, &vals),
             "additive" => additive_view::show(ui, &desc, &vals),
-            "granular" => grain_view::show(self, ui, &desc, &vals),
+            "granular" => view_edit = grain_view::show(self, ui, &desc, &vals),
             "tri_osc" => tri_view::show(ui, &desc, &vals),
             _ => {}
         }
@@ -25760,6 +25762,8 @@ impl App {
                 continue;
             }
             let before = nv;
+            let from_view = view_edit.filter(|e| e.0 == k);
+            nv = from_view.map_or(nv, |e| e.1);
             let mut sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
             if let Some(low) = pd.widened.and_then(|w| w.log) {
                 sl = sl.logarithmic(true).smallest_positive(f64::from(low));
@@ -25776,7 +25780,7 @@ impl App {
             // v507: the slider edits NATIVE units; the value menu / Set-value
             // dialog / automation capture speak the normalized 0..=1 domain.
             bind_value_controls(&mut resp, self, Some(t), &pd.target(k), pd.norm(nv));
-            if p_changed(&resp, before, &mut nv) {
+            if p_changed(&resp, before, &mut nv) || (from_view.is_some() && nv != before) {
                 inst.set_param(k, nv);
                 self.hold_edit(ui.ctx());
                 self.record_param(crate::history::Place::Synth(t), k, before, nv);
