@@ -56,7 +56,7 @@ you can edit — see [USAGE.md](USAGE.md#presets).
 | --- | --- | --- | --- |
 | **Delay** | `delay.rs` | Studio delay: filtered + saturated feedback, key ducking, stereo ping-pong | time 5–2000 ms · feedback ≤0.95 · tone · low cut · saturation · duck (SC) · ping-pong |
 | **Echo + Reverb** | `space_echo.rs` | Dotted-time echo into a damped reverb tail; tape wobble | time · feedback · tone · decay · damp · echo/verb levels · width |
-| **convolver** | `convolver.rs` | Convolution reverb: drop `.wav` impulses into `~/.local/share/slooper/impulses`; index 0 is a built-in hall | mix · gain · damp Hz |
+| **convolver** | `convolver.rs` | Convolution reverb: drop `.wav` impulses into `~/.local/share/slooper/impulses`; pick one by file name, or the built-in hall | impulse · mix · gain · damp Hz |
 | **Chorus Doubler** | `chorus.rs` | Modulated-delay chorus (wide ensemble at long base, flanger territory at short) — per-side tap banks | rate · depth ms · base ms · feedback · tone · voices 1–4 · spread |
 | **Flanger** | `flanger.rs` | Short-modulated delay, per-side LFO phase offset | rate · depth · base ms · feedback · voices 1–4 · spread |
 | **Phaser** | `phaser.rs` | Allpass ladder, per-side LFO phase offset for true stereo sweep | rate · depth · base Hz · feedback (can go negative) · stages 1–12 · spread |

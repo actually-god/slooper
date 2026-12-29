@@ -196,3 +196,6 @@
 // v2020: named effect settings are a dropdown in the script canvas.
 #[path = "v2020_fx_picker_tests.rs"] mod v2020_fx_picker_pins;
 #[path = "v2060_change_log_tests.rs"] mod v2060_change_log_pins;
+
+// v2130: the convolver lists its impulse files by name.
+#[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;

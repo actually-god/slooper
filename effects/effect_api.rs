@@ -455,6 +455,7 @@ pub struct EffectInfoV4 {
 // Named choices: `gui_picker(api, [x, y, w, h], label, names, index)` draws a
 // dropdown and returns the new index when the user picks another entry. Use it
 // for a param with a few fixed settings; sliders are for continuous values.
+// In an inline visualizer it takes the place of the host's row for that param.
 //
 // GUI-thread rules (relaxed vs. process, but real):
 //   * Allocation, format!, Vec are OK here (60 fps UI code).

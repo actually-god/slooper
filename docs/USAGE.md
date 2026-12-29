@@ -1675,7 +1675,7 @@ fresh when you reopen.
 | Transient | input and output level over 3 s |
 | Delay | left and right echo timing and decay from the settings; wet level and ducking over 3 s |
 | Echo + Reverb | input level trace and an animated echo and tail pattern drawn from the knobs |
-| Convolver | the impulse response; wet level over 3 s |
+| Convolver | the impulse response you pick in the **impulse** dropdown; wet level over 3 s |
 | Chorus | each voice's left and right delay time over 3 s |
 | Flanger | left and right comb response as it sweeps |
 | Phaser | left and right notch response as it sweeps |
