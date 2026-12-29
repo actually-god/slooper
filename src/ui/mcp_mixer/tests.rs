@@ -290,6 +290,11 @@ fn v110_mcp_chain_pick_instrument_refused() {
 #[ignore = "slow-tier: dlopen plugin load"]
 fn v110_mcp_chain_pick_plugin_async() {
     let mut app = headless_app("v110plug");
+    // This one wants the installed plugins; a test scan skips them otherwise.
+    app.vst_dirs = crate::vsthost::default_vst_dirs()
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
     if !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
