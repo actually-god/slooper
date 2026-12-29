@@ -34,6 +34,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   to see.
 - **Piano roll:** dragging the start or end of a selected note now changes every
   selected note by the same amount. It used to change only the note you dragged.
+- **Granular synth previews in the piano roll no longer stall or click.** Each
+  key you pressed or dragged across made a private copy of the whole sample,
+  which could drop out the audio with samples of a few minutes. Letting go of
+  a held key, or dragging to another row, now fades over 5 ms instead of
+  cutting mid-wave; this applies to every instrument that previews on its own
+  copy. Previews with short, sparse grains now sound like playback, and a held
+  key keeps sounding on a track whose play button is off.
 
 ### Before you update
 
@@ -57,6 +64,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Ctrl+Z covers the mixer.** Volume, gain, pan, mute, solo, sidechain keys and
   their levels, routing and the master volume can be undone and redone. One
   fader drag is one step. Moves from a MIDI controller are not recorded.
+- **Undo covers built-in effects and instruments.** `Ctrl+Z` takes back a slider
+  you moved, a value you typed or a preset you loaded, in order with your other
+  edits. Knobs you turn on a MIDI controller are not added to the history.
 - **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
   cut and the envelope now have a slider next to the box you type in. The fade,
   skip and cut sliders end at the length of the sample.

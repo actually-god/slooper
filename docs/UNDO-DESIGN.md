@@ -7,9 +7,10 @@ in `src/ui.rs` (the detector), `src/ui/roll_history.rs` (the piano roll).
 There is one app-wide history, `App::hist`, and it holds two kinds of entry in
 the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
-first. Project state, piano roll notes (v2240), effect chains and the mixer (v2200,
-`src/ui/mixer_undo.rs`) are in it today; other controls follow. The automation
-editor still keeps its own stack.
+first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
+`src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
+(v2180) are in it today; other controls follow. The automation editor still
+keeps its own stack.
 
 ## Snapshots: taken at rest
 
@@ -48,7 +49,10 @@ self.hist.record(
 * **One gesture, one step.** Call `record` on every frame of a drag. Repeats of
   a scope fold together (first old value, last new value). `history_observe`
   ends the gesture with `seal` under the same rule as snapshots: no button down
-  and no paint stroke running. Every scope touched during the gesture shares the
+  and no paint stroke running. Two additions (v2180, `App::edit_gesture`): the
+  frame of the button's release still belongs to the drag, because a slider
+  follows the pointer in it; and typing in a value box or a run of the wheel is
+  one gesture if the control calls `hold_edit(ctx)` in the frame it changes. Every scope touched during the gesture shares the
   entry. A gesture that ends where it began leaves nothing, and keeps redo.
 * A gesture that changes both the snapshot and an edit makes two entries, the
   edit below the snapshot. If a control needs that to be one step, record the
@@ -67,6 +71,22 @@ self.hist.record(
   drops the change for good; the rest of its gesture still applies.
 * `forget(|place| ...)` removes edits that can never be put back, such as those
   of an editor closed without saving. Snapshots are not affected.
+
+### Built-in effects and instruments (v2180)
+
+Code: `src/ui/param_history.rs`. Recorded: both editors, the "Set value" box,
+"defaults" and preset loads (all parameters of one load are one step), the
+host sidechain amount, the master chain, and the MCP parameter and preset
+tools. One MCP call is one step, even when several run in one frame
+(`own_step`). A script canvas that moves its own parameters while it animates is not
+an edit, so an effect editor records only in frames with user input.
+
+Choosing an instrument is not recorded yet, so binding another one drops the
+parameter steps of the old one. The card that records it must remove that call
+(`set_track_synth_stem_opt`), or those steps are lost.
+
+Not covered: the sampler's sample pick and key map, and the drum kit. They are
+not script parameters.
 
 ### How each kind plugs in
 
@@ -172,8 +192,10 @@ route, plugin-note route and master volume, from the mouse, a key, Set value or
 MCP; also the sidechain sources picked for one effect. MIDI bindings and
 automation playback add nothing.
 
-**Not undoable yet**, each has its own card: effect-parameter,
-instrument and plugin changes, the tempo boxes, sample-editor settings.
+Built-in effect and instrument parameters: see "Built-in effects and
+instruments" above.
+
+**Not undoable yet**, each has its own card: choosing an instrument, hosted plugin changes, the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
@@ -213,8 +235,9 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
 * One `enum` with a variant per kind of edit: every new kind edits the same
   enum and the same `match`. An apply function keeps each kind in its own file.
 
-Pins: `v377_*`, `v406_*`, `v2060_*` and `v2240_*` in `ui::tests`,
-`ui::v2060_change_log_pins`, `ui::v2170_chain_undo_pins`,
+Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*` and
+`v2240_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
 `ui::v2200_mixer_undo_pins` and `history::tests`.
 
 ## v650: focus follows paint

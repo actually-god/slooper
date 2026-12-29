@@ -191,7 +191,8 @@ fn v2170_undo_leaves_the_other_slots_knobs_alone() {
     app.add_fx_script(0, "space_echo");
     app.toggle_fx_bypass(0, 0);
     let to = app.fx_registry.desc("space_echo").unwrap().params[0].max;
-    assert!(app.mcp05_fx_set_param(0, 1, 0, to));
+    // What a MIDI knob or automation calls: no undo step of its own (v2180).
+    assert!(app.apply_fx_script_native(0, 1, 0, to));
     v377_combo(&mut app, &ctx, Key::Z, false);
     assert!(!slots(&app, 0)[0].1, "unmuted: {}", app.status);
     assert_eq!(slots(&app, 0)[1].2[0], to);
