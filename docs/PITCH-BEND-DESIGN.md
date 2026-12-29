@@ -215,6 +215,85 @@ apply to the places. With vibrato straightened no point is above 2.7 dB.
 Cost: 31 to 187 ms per second of note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
 `harmonic` prototype). Nobody has listened to it yet.
 
+### Step 4 follow-up: why the readings disagree (v2051, proposed, not accepted)
+
+The follow-up changes only the time over which harmonic **levels** are averaged.
+At -24 st the radius grows from three to eight source periods, but the extra
+smoothing stops at a 46 ms radius. The original radius still applies where it
+is already longer. The pitch clock, patch choice and probe are unchanged.
+
+We saved the first unbent 48 kHz WAV from the probe per key and echo setting,
+then ran both shifters and the probe calculations on that same input. We counted
+repeated identical captures once. Below, misses and halfway levels are for the
+original 81 points. Colour is the worst individual window over seven offsets
+(`PROBE_NUDGE` = 0 through 1200 samples in steps of 200). The offsets overlap;
+they test sensitivity to timing, not independent takes.
+
+| Key | Echo | Joint misses | Colour (dB) | Halfway at -24 st (dB), grain / follow-up |
+|---|---|---:|---:|---:|
+| 48 | on  | 3 | 11.93 | -5.65 / -2.14 |
+| 48 | off | 3 | 12.25 | -8.40 / +0.18 |
+| 60 | on  | 0 | 11.05 | -1.71 / -5.71 |
+| 60 | off | 0 | 11.73 | +0.03 / -1.58 |
+| 72 | on  | 0 | 9.93 | -26.02 / -28.84 |
+| 72 | off | 0 | 9.28 | -23.37 / -28.50 |
+
+This fixes the roughness regression at key 72 with echo on at all seven offsets.
+**It does not pass the original gate.** Three controls help explain why:
+
+- **Clock.** Grain uses the period at a pitch mark until the next grain. At
+  key 48 its clock follows little of the vibrato on the downward glide and
+  -24 st hold, even with echo off (regression slopes 0.32 and 0.23). Giving
+  that clock to an otherwise exact synthetic voice reduced joint glide misses
+  from 2/3 to 0/0 (echo on/off, real dry take as reference). Giving grain the
+  continuous clock raised them from 0/0 to 5/4. The original halfway reading
+  also favours the less faithful clock. The unmodified replay reproduced
+  grain sample for sample.
+- **Levels and phases.** The textbook vowel still passes the key-48 glide
+  when given Delay Lama's weak harmonics below 400 Hz. Boosting those in
+  Delay Lama alone does not fix the glide. For a synthetic dry/bent pair
+  with the same vibrato and Hz envelope, try levels from 1, 3 and 5.92 s,
+  with aligned phases, quadratic phases and ten pseudorandom phase sets.
+  At the original points, 3/36 pairs with echo on and 0/36 off have no joint
+  misses. All 72 exceed 6 dB in some window. One phase set tried in the
+  shifter gives zero misses both ways, but fails both just 200 samples later.
+  This is sensitivity to the waveform, not proof that zero is impossible.
+- **Window length.** At key 48, echo off, sample 289968, the original colour
+  check uses 8192 samples on each side of the comparison *after* unbending.
+  At a constant -24 st this covers 683 ms of output versus 171 ms of input;
+  here it also reaches the jump. Matching just the durations took the previous
+  shifter's 12.25 dB to 0.96. A synthetic pair with one pitch law and envelope,
+  neither signal passed through the shifter, went from 12.23 to 1.07. Even
+  extending the low hold instead of jumping gave 9.28 before matching.
+
+**Proposed acceptance measurement, not a change to step 4.** Keep both original
+readings in the report. For each of the six setups and each offset, require all
+81 readings, no joint misses at 50 cents, every colour window below 6 dB and
+median halfway level on the -24 st hold below grain on the same take. Use the
+probe's `steady` readings: remove the dry take's vibrato as well as the curve
+*in analysis only*, and match elapsed time for colour. Independently require
+vibrato in the actual output: slope at least 0.8 on **each** of the 0, +12 and
+-12 st holds. Measure cents by normalized autocorrelation every 10 ms around
+the sounded pitch, remove the constant transposition and regress against the
+same dry take. This slope is not reliable at -24 st, even for a known clock.
+
+We fixed these limits before recording keys 51, 57 and 66. All six required
+setups and five of six additional setups passed. The exception was 6.76 dB
+at key 51 with echo, sample 111392. The dry period estimate momentarily dropped
+from 621 to 497 samples; independent correlation found about 618 dry and 309
+bent (+12 st). Taking the median of three successive 5 ms dry period estimates
+before interpolation gave 617 and 1.14 dB at that point on unchanged audio.
+
+With that **post-hoc** reference correction, all 12 setups had zero joint misses,
+maximum colour 4.19 dB, at least 3.08 dB less halfway energy than grain and
+minimum slope 0.93. The exact synthetic pairs passed too (worst colour 4.62 dB).
+All five deliberate defects failed on every setup: a different vowel (at least
+10.78 dB worst colour), flattened vibrato (zero slope), alternating periods 4%
+shorter, 60 cents sharp or an octave low (at least 47, 81 and 74 joint misses
+respectively per set). The median correction has **not** had a fresh holdout.
+The six required setups pass the proposal without it. Nothing here changes the
+original thresholds or connects the renderer to the app.
+
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
 "Distance" is how far each shifter's octave up and down is from the plugin's own
