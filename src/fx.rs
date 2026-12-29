@@ -1701,10 +1701,19 @@ impl Registry {
         }
     }
 
-    /// For tests ABOUT compiling: run rustc for every script instead of
-    /// reusing a build another test already made (see `shared_builds`).
+    /// For tests ABOUT compiling: run rustc for each of the test's own
+    /// scripts. Unmodified bundled effects still reuse a build another test
+    /// already made (see `shared_builds`).
     #[cfg(test)]
     pub(crate) fn real_builds(mut self) -> Self {
+        self.build = shared_builds::build_own;
+        self
+    }
+
+    /// For the test that checks the bundled effects themselves: run rustc
+    /// for every script in the folder.
+    #[cfg(test)]
+    fn real_builds_with_bundled(mut self) -> Self {
         self.build = compile_effect;
         self
     }
@@ -2582,7 +2591,7 @@ mod tests {
             return; // CI without rustc: nothing to verify
         }
         let dir = temp_dir("examples");
-        let mut reg = Registry::open(dir.clone()).real_builds();
+        let mut reg = Registry::open(dir.clone()).real_builds_with_bundled();
         reg.rescan();
         let want = ["template", "parametric_eq", "space_echo"];
         for name in want {
@@ -8029,7 +8038,9 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         }
         let dir = temp_dir("v461maps");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
-        std::fs::copy(root.join("crush.rs"), dir.join("crush.rs")).unwrap();
+        // Its own file name: a rescan restores the text of an edited stock file.
+        let p = dir.join("v461fx.rs");
+        std::fs::copy(root.join("crush.rs"), &p).unwrap();
         let mine = dir.join(".build").to_string_lossy().into_owned();
         let maps = || {
             std::fs::read_to_string("/proc/self/maps")
@@ -8040,17 +8051,16 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         };
         let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
-        assert!(reg.desc("crush").is_some(), "crush must load");
+        assert_eq!(reg.desc("v461fx").expect("v461fx must load").name, "Crusher");
         let n1 = maps();
         assert!(n1 > 0, "the loaded artifact is mapped");
         reg.rescan();
         reg.rescan();
         assert_eq!(maps(), n1, "an unchanged rescan must not add mappings");
-        let p = dir.join("crush.rs");
-        let mut t = std::fs::read_to_string(&p).unwrap();
-        t.push_str("\n// v461 edit\n");
-        std::fs::write(&p, t).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, t.replace("c\"Crusher\"", "c\"Crusher v461 edit\"")).unwrap();
         reg.rescan();
+        assert_eq!(reg.desc("v461fx").expect("the edit must load").name, "Crusher v461 edit");
         assert!(maps() > n1, "an edited script maps a new stamped artifact");
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);

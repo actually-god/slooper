@@ -160,8 +160,9 @@ paste / split / merge / move,
 
 Piano roll notes: see "Piano roll" below.
 
-Automation: `AutoEdit` still owns `(target, nodes)` history. The combo steps
-it over the canvas; a freehand stroke is one step (v406).
+Automation: `AutoEdit` still owns `(target, nodes)` history; a freehand stroke
+is one step (v406). With the pointer over its canvas, undo and redo take the
+newer of its next entry and the global one (`History::next_stamp`, v2240).
 
 Effect chains: adding, removing, moving and muting a slot, on tracks and the
 master, also through the `chain.*` MCP tools.
