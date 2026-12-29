@@ -75,6 +75,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Granular: a *start %* slider** moves where grains read the sample, from
   -100% to +100% of its length, counted from the spot each key picks. Held
   notes follow it. Existing projects and presets keep their sound.
+- **Granular: much wider settings.** Grain 1 to 2000 ms, density 0.1 to 500 Hz,
+  spray up to 2000 ms, pitch ±48 semitones, scatter up to 48, and scan speed -4
+  to 4, where negative moves backwards. Grain, density and spray have
+  logarithmic sliders, so small values stay easy to set. Existing projects keep
+  their sound: automation curves and MIDI bindings made before this keep the
+  old range and are marked *(old range)*. Make a new one to reach the full range.
 
 ### Changed
 

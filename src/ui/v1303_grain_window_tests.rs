@@ -31,10 +31,10 @@ pub(super) fn find(shapes: &[ClippedShape], want: &str) -> egui::Rect {
 /// The painted view, with its marks converted to frames of the sample.
 pub(super) struct Drawn {
     /// Envelope outline: (frame, height 0..1) of every segment end.
-    outline: Vec<(f64, f64)>,
-    spray: Option<(f64, f64)>,
-    scan_frames: f64,
-    wave_columns: usize,
+    pub(super) outline: Vec<(f64, f64)>,
+    pub(super) spray: Option<(f64, f64)>,
+    pub(super) scan_frames: f64,
+    pub(super) wave_columns: usize,
     /// The upright line at the start position.
     pub(super) line: Option<f64>,
 }
@@ -216,7 +216,7 @@ fn v1303_grain_window_follows_a_slider_drag() {
     run(&mut app, &ctx, vec![button(to, false)]);
     run(&mut app, &ctx, vec![egui::Event::PointerGone]);
     let shapes = run(&mut app, &ctx, vec![]);
-    assert_eq!(inst(&app).values()[2], 200.0, "premise: the drag reached the grain size slider");
+    assert_eq!(inst(&app).values()[2], 2000.0, "premise: the drag reached the grain size slider");
     let after = drawn(&shapes).span();
     assert!(after > before * 4.0, "the window follows it: {before} -> {after}");
 }

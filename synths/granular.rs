@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 8
+// slooper-synth-version: 9
 // granular.rs — granular cloud engine for rack samples.
 //
 // Granular pads and textures in one engine. Like a granulator's
@@ -37,28 +37,49 @@
 // Params:
 //   asset   — rack asset id to granulate
 //   gain    — output trim
-//   size    — grain length in ms (2..200)
-//   density — grains per second per note (1..120)
-//   spray   — random read-position jitter, ms (0..100)
-//   pitch   — base grain pitch in semitones (-24..24)
-//   scatter — random pitch jitter, semitones (0..12)
-//   scan    — playhead speed: 0 = frozen, 1 = real-time forward (0..2)
+//   size    — grain length in ms (1..2000)
+//   density — grains per second per note (0.1..500)
+//   spray   — random read-position jitter, ms (0..2000)
+//   pitch   — base grain pitch in semitones (-48..48)
+//   scatter — random pitch jitter, semitones (0..48)
+//   scan    — playhead speed: 0 = frozen, 1 = real-time forward, negative =
+//             backwards (-4..4); grains themselves always play forwards
 //   shape   — grain window: 0 = square, 1 = Hann (0..1)
 //   start   — offset from the key's start position, % of the sample, wrapping
 //             at both ends (-100..100). Added as each grain spawns, so held
 //             notes follow it too.
 //
-// 8 note-voices / 32 grains, allocation-free DSP (process() walks long
-// blocks in 256-sample spans), NaN-guarded.
+// 8 note-voices, allocation-free DSP (process() walks long blocks in
+// 256-sample spans), NaN-guarded.
+//
+// Grain limit (v2250): 32 for all voices while size <= 200 ms and density <=
+// 120 Hz, the ranges before v2250, so older projects keep their sound. Beyond
+// them it grows to MAX_GRAINS, the CPU limit. There, held notes share it
+// evenly by spawning less often instead of leaving later notes without grains,
+// and denser clouds than the old ranges could make are turned down.
 // ---------------------------------------------------------------------------
 
 include!("synth_api.rs");
 
 const VOICES: usize = 8;
+/// The grain limit inside the ranges from before v2250.
 const GRAINS: usize = 32;
+/// The most grains that ever sound at once.
+const MAX_GRAINS: usize = 512;
+/// Room for the grain each new note starts at once, on top of the limit.
+const POOL: usize = MAX_GRAINS + 64;
+const OLD_SIZE: f64 = 0.2; // seconds
+const OLD_DENSITY: f64 = 120.0;
+/// Grains vary around `size` by 30%.
+const LONGEST: f64 = 1.3;
+/// Longest ramp of the square window, as a part of the grain. The 1 ms ramps
+/// of a grain under 1 ms would never meet at full height; this is what the
+/// shortest grain before v2250 (1.4 ms) had.
+const LONGEST_RAMP: f64 = 0.001 / 0.0014;
 
 struct Grain {
     on: bool,
+    past: bool,  // spawned beyond the old ranges
     pre: f64,    // samples of delayed start (sub-block spawn timing)
     pos: f64,    // read position (fractional samples)
     rate: f64,   // playback rate (pitch)
@@ -73,6 +94,8 @@ struct Grain {
 struct Voice {
     held: bool,
     note: u8,
+    placed: bool, // `pos` has been set from the key
+    fresh: bool,  // no grain spawned yet
     pos: f64,  // playhead (fractional samples)
     timer: f64, // seconds until next grain
     vel: f64,  // v134: velocity gain law (vel/127)^1.3, 1.0 at 127
@@ -99,9 +122,9 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
     let s = Box::new(Granular {
         sr: if sr > 1.0 { sr } else { 48000.0 },
         host,
-        voices: [Voice { held: false, note: 0, pos: 0.0, timer: 0.0, vel: 1.0, at: 0.0 }; VOICES],
-        grains: (0..GRAINS)
-            .map(|_| Grain { on: false, pre: 0.0, pos: 0.0, rate: 1.0, age: 0.0, len: 0.0, amp: 0.0, prev: 0.0, bright: 0.0 })
+        voices: [Voice { held: false, note: 0, placed: false, fresh: false, pos: 0.0, timer: 0.0, vel: 1.0, at: 0.0 }; VOICES],
+        grains: (0..POOL)
+            .map(|_| Grain { on: false, past: false, pre: 0.0, pos: 0.0, rate: 1.0, age: 0.0, len: 0.0, amp: 0.0, prev: 0.0, bright: 0.0 })
             .collect(),
         rng: 0x5bd1_e995,
         bend_st: 0.0,
@@ -142,7 +165,9 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
         if !v.held {
             v.held = true;
             v.note = note;
-            v.pos = 0.0; // positioned from the note in process (needs the asset)
+            v.fresh = true;
+            v.placed = false; // positioned from the note in process (needs the asset)
+            v.pos = 0.0;
             v.timer = 0.0; // spawn first grain immediately
             // v134: the velocity lane drives grain gain — (vel/127)^1.3 like
             // the siblings, EXACTLY 1.0 at vel=127 so all-127 renders stay
@@ -211,23 +236,23 @@ pub extern "C" fn poly_at(s: *mut core::ffi::c_void, _ch: u8, note: u8, val: u8)
     }
 }
 
+/// `buf` at `pos` >= 0, looping. One division however many times it wraps: a
+/// long high grain passes the end of a short sample thousands of times.
 #[inline]
 fn read(buf: &[f32], pos: f64) -> f64 {
-    if buf.is_empty() {
-        return 0.0;
-    }
-    let len = buf.len();
+    let len = buf.len() as f64;
     let mut p = pos;
-    while p >= len as f64 {
-        p -= len as f64;
+    if p >= len {
+        let laps = (p / len) as u64 as f64;
+        p -= laps * len;
+        if p < 0.0 {
+            p += len; // the division rounded up
+        }
     }
-    while p < 0.0 {
-        p += len as f64;
-    }
-    let i = p as usize;
+    let i = (p as usize).min(buf.len() - 1);
     let f = p - i as f64;
     let a = buf[i] as f64;
-    let b = buf[(i + 1).min(len - 1)] as f64;
+    let b = buf[(i + 1).min(buf.len() - 1)] as f64;
     a + (b - a) * f
 }
 
@@ -235,8 +260,7 @@ fn read(buf: &[f32], pos: f64) -> f64 {
 /// pool in one go. A grain slot frees only in the per-sample pass AFTER the
 /// spawn loop, so one pass over a block longer than GRAINS/density seconds
 /// used to starve the pool; `process` now walks any host block in spans of
-/// at most this many samples (5.3 ms at 48 kHz = at most one spawn per voice
-/// at the 120 Hz density cap, 2 with poly-AT), so the pool sees the same
+/// at most this many samples (5.3 ms at 48 kHz), so the pool sees the same
 /// spawn -> render -> free cadence whatever the host block length.
 const MAX_SPAN: usize = 256;
 
@@ -264,19 +288,18 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
 
     let asset = unsafe { *params.add(0) }.clamp(0.0, 999.0) as i32;
     let gain = unsafe { *params.add(1) }.clamp(0.0, 1.0) as f64;
-    let size = unsafe { *params.add(2) }.clamp(2.0, 200.0) as f64 / 1000.0;
-    let density = unsafe { *params.add(3) }.clamp(1.0, 120.0) as f64;
-    let spray = unsafe { *params.add(4) }.clamp(0.0, 100.0) as f64 / 1000.0;
-    let pitch = unsafe { *params.add(5) }.clamp(-24.0, 24.0) as f64;
-    let scatter = unsafe { *params.add(6) }.clamp(0.0, 12.0) as f64;
-    let scan = unsafe { *params.add(7) }.clamp(0.0, 2.0) as f64;
+    let size = unsafe { *params.add(2) }.clamp(1.0, 2000.0) as f64 / 1000.0;
+    let density = unsafe { *params.add(3) }.clamp(0.1, 500.0) as f64;
+    let spray = unsafe { *params.add(4) }.clamp(0.0, 2000.0) as f64 / 1000.0;
+    let pitch = unsafe { *params.add(5) }.clamp(-48.0, 48.0) as f64;
+    let scatter = unsafe { *params.add(6) }.clamp(0.0, 48.0) as f64;
+    let scan = unsafe { *params.add(7) }.clamp(-4.0, 4.0) as f64;
     let shape = unsafe { *params.add(8) }.clamp(0.0, 1.0) as f64;
     let start = unsafe { *params.add(9) }.clamp(-100.0, 100.0) as f64 / 100.0;
 
     let (buf, buf_sr) = borrow_asset(p.host, asset, sr);
     let blen = buf.len() as f64;
-    // Kept out of `v.pos`: 0.0 there means "not placed yet". At 0 the sum below
-    // is unchanged to the bit.
+    // Kept out of `v.pos`, so held notes follow the slider.
     let offset = start * blen;
     let ratio = buf_sr / sr;
 
@@ -303,11 +326,20 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
     // the len/amp jitter stream; now both renders spawn 120 and draw
     // identically (pin v551_granular_long_block_pool_not_starved).
     let dt = n as f64 / sr;
+    // How far size and density are past the old ranges; 1 inside them. The
+    // cube reaches the CPU limit soon after, without a jump at the edge.
+    let past = (size / OLD_SIZE).max(1.0) * (density / OLD_DENSITY).max(1.0);
+    let limit = ((GRAINS as f64 * past * past * past) as usize).min(MAX_GRAINS);
+    let held = p.voices.iter().filter(|v| v.held).count();
+    // Grains from before a range edge was crossed don't count, or turning a
+    // long setting down would hold back new grains until the long ones end.
+    let mut live = p.grains.iter().filter(|g| g.on && g.past == (past > 1.0)).count();
     for v in &mut p.voices {
         if !v.held {
             continue;
         }
-        if v.pos == 0.0 && blen > 0.0 {
+        if !v.placed && blen > 0.0 {
+            v.placed = true;
             // First frame of this note: place the playhead by note number
             // (granular keyboard = position mapping).
             // v399: the key's position comes from the LIVE tuning
@@ -319,14 +351,36 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
             v.pos = (slot / 127.0) * blen * 0.999;
         }
         // v134: poly-AT raises this voice's cloud density (up to 2x).
-        let every = spawn_every / (1.0 + v.at);
+        let mut every = spawn_every / (1.0 + v.at);
+        let mut level = 1.0;
+        if past > 1.0 {
+            // This note's share of the limit, spread evenly over time.
+            every = every.max(size * LONGEST * held as f64 / limit as f64);
+            // Grains add up to between sqrt(n) (unrelated) and n (identical)
+            // times one grain: within a note meet in the middle, from the
+            // densest old cloud. Notes read different places, so a chord takes
+            // the square root, from the old limit.
+            let densest = OLD_SIZE * OLD_DENSITY * (1.0 + v.at);
+            let cloud = size / every;
+            let chord = cloud.min(densest) * held as f64;
+            level = (densest / cloud).min(1.0).powf(0.75) * (GRAINS as f64 / chord).min(1.0).sqrt();
+        }
+        // A wait begun at a very low density must not outlast raising it.
+        v.timer = v.timer.min(every.max(1.0));
         while v.timer <= dt {
             v.timer += every;
-            // grab a free grain
+            // A note's first grain may use the spare room above the limit.
+            let room = if past > 1.0 && v.fresh { POOL } else { limit };
+            if live >= room {
+                continue;
+            }
             if let Some(g) = p.grains.iter_mut().find(|g| !g.on) {
+                live += 1;
+                v.fresh = false;
                 let spr = (lcg(&mut p.rng) * 2.0 - 1.0) * spray * sr;
                 let sc = (lcg(&mut p.rng) * 2.0 - 1.0) * scatter;
                 g.on = true;
+                g.past = past > 1.0;
                 // Sub-block spawn offset: host blocks are NOT 1 ms — with
                 // block-rate timing a 1.5 s preview bounce collapsed every
                 // grain into one burst at the block head (body of the note
@@ -348,7 +402,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
                 // v134: velocity law rides the grain (×1.0 at vel=127 — the
                 // RNG draw and its product stay bit-identical there); the
                 // voice's pressure stamps the grain's brightness.
-                g.amp = (0.5 + 0.5 * lcg(&mut p.rng)) * v.vel;
+                g.amp = (0.5 + 0.5 * lcg(&mut p.rng)) * v.vel * level;
                 g.bright = v.at;
                 g.prev = 0.0;
             }
@@ -356,50 +410,57 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
         v.timer -= dt;
         v.pos += scan * sr * dt;
         if blen > 0.0 {
-            v.pos %= blen;
+            v.pos = v.pos.rem_euclid(blen); // also when scanning backwards
         }
     }
 
-    for k in 0..n {
-        let mut acc = 0.0f64;
-        for g in p.grains.iter_mut() {
-            if !g.on {
-                continue;
-            }
-            if g.pre > 0.0 {
-                g.pre -= 1.0;
-                continue;
-            }
+    if buf.is_empty() {
+        // Nothing to read, but time still passes for the grains.
+        for g in p.grains.iter_mut().filter(|g| g.on) {
+            g.age += dt;
+            g.on = g.age < g.len;
+        }
+        return;
+    }
+    let mut acc = [0.0f64; MAX_SPAN];
+    for g in p.grains.iter_mut().filter(|g| g.on) {
+        // `pre` counts down one per sample; the grain starts once it is spent.
+        let first = g.pre.max(0.0).ceil() as usize;
+        if first >= n {
+            g.pre -= n as f64;
+            continue;
+        }
+        g.pre = 0.0;
+        let step = g.rate * bend_ratio;
+        let ramp = (0.001 / g.len).min(LONGEST_RAMP);
+        // The Hann cosine turns by a fixed angle per sample, so a rotation
+        // replaces a cos() per sample; restarted every span, it cannot drift.
+        let turn = 2.0 * core::f64::consts::PI / g.len;
+        let (mut sin, mut cos) = (turn * g.age).sin_cos();
+        let (dsin, dcos) = (turn / sr).sin_cos();
+        for out in &mut acc[first..n] {
             let t = g.age / g.len;
             if t >= 1.0 {
                 g.on = false;
-                continue;
+                break;
             }
             // Window: 1 = Hann, 0 = square with 1 ms ramps to avoid clicks.
-            let win = 0.5 * (1.0 - (2.0 * core::f64::consts::PI * t).cos());
-            let ramp = 0.001 / g.len;
-            let sq = if t < ramp || t > 1.0 - ramp {
-                t.min(1.0 - t) / ramp
-            } else {
-                1.0
-            };
+            let win = 0.5 * (1.0 - cos);
+            let sq = (t.min(1.0 - t) / ramp).min(1.0);
             let env = shape * win + (1.0 - shape) * sq;
             // v134: pressure brightness = per-grain pre-emphasis (HF lift
-            // up to +1.5 per sample-difference at full pressure). bright=0
-            // takes the untouched path — bit-identical to pre-v134.
+            // up to +1.5 per sample-difference at full pressure).
             let raw = read(buf, g.pos);
-            let gsmp = if g.bright > 0.0 {
-                let e = raw + 1.5 * g.bright * (raw - g.prev);
-                g.prev = raw;
-                e
-            } else {
-                raw
-            };
-            acc += gsmp * env * g.amp;
-            g.pos += g.rate * bend_ratio;
+            let smp = raw + 1.5 * g.bright * (raw - g.prev);
+            g.prev = raw;
+            *out += smp * env * g.amp;
+            g.pos += step;
             g.age += 1.0 / sr;
+            (sin, cos) = (sin * dcos + cos * dsin, cos * dcos - sin * dsin);
         }
-        let smp = acc * gain * 0.45;
+    }
+    for (k, a) in acc[..n].iter().enumerate() {
+        let smp = a * gain * 0.45;
         if smp.is_finite() {
             unsafe { *out.add(k) += smp as f32 };
         }
@@ -409,12 +470,12 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
 static PARAMS: [SynthParamV1; 10] = [
     SynthParamV1 { label: c"asset".as_ptr(), min: 0.0, max: 999.0, default: 0.0 },
     SynthParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 1.0, default: 0.8 },
-    SynthParamV1 { label: c"grain ms".as_ptr(), min: 2.0, max: 200.0, default: 40.0 },
-    SynthParamV1 { label: c"density Hz".as_ptr(), min: 1.0, max: 120.0, default: 30.0 },
-    SynthParamV1 { label: c"spray ms".as_ptr(), min: 0.0, max: 100.0, default: 5.0 },
-    SynthParamV1 { label: c"pitch st".as_ptr(), min: -24.0, max: 24.0, default: 0.0 },
-    SynthParamV1 { label: c"scatter st".as_ptr(), min: 0.0, max: 12.0, default: 1.0 },
-    SynthParamV1 { label: c"scan speed".as_ptr(), min: 0.0, max: 2.0, default: 0.1 },
+    SynthParamV1 { label: c"grain ms".as_ptr(), min: 1.0, max: 2000.0, default: 40.0 },
+    SynthParamV1 { label: c"density Hz".as_ptr(), min: 0.1, max: 500.0, default: 30.0 },
+    SynthParamV1 { label: c"spray ms".as_ptr(), min: 0.0, max: 2000.0, default: 5.0 },
+    SynthParamV1 { label: c"pitch st".as_ptr(), min: -48.0, max: 48.0, default: 0.0 },
+    SynthParamV1 { label: c"scatter st".as_ptr(), min: 0.0, max: 48.0, default: 1.0 },
+    SynthParamV1 { label: c"scan speed".as_ptr(), min: -4.0, max: 4.0, default: 0.1 },
     SynthParamV1 { label: c"window shape".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
     SynthParamV1 { label: c"start %".as_ptr(), min: -100.0, max: 100.0, default: 0.0 },
 ];

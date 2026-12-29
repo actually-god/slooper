@@ -206,7 +206,7 @@ impl App {
         let t = track.min(self.n_tracks - 1);
         let at = parse_plugin_target(target).map(|p| match p {
             PluginTarget::Fx(slot, k) => (slot_place(t, slot), k),
-            PluginTarget::Synth(k) => (Place::Synth(t), k),
+            PluginTarget::Synth(k) | PluginTarget::SynthFull(k) => (Place::Synth(t), k),
         });
         let old = at.and_then(|(place, k)| self.live_param(place, k));
         let ok = write(self);
