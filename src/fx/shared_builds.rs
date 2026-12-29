@@ -10,9 +10,10 @@
 //! Every folder gets its own COPY: dlopen treats a hard link as the same
 //! library, which would share the effect's statics between tests.
 //!
-//! Tests about compiling itself use [`super::Registry::real_builds`].
+//! Tests about compiling itself use [`super::Registry::real_builds`]: rustc
+//! runs for their own scripts, and only the bundled effects are shared.
 
-use super::{compile_effect, API_FILE};
+use super::{compile_effect, API_FILE, EXAMPLES};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
@@ -40,6 +41,19 @@ pub(super) fn build(src: &Path, out: &Path) -> Result<(), String> {
         BUILDS.lock().unwrap().get_or_insert_default().insert(key, Arc::new(lib));
     }
     Ok(())
+}
+
+/// [`build`] for an unmodified bundled effect, rustc for any other script.
+/// The template counts as a test's own script.
+pub(super) fn build_own(src: &Path, out: &Path) -> Result<(), String> {
+    let bundled = EXAMPLES.iter().any(|(name, text)| {
+        src.file_name().is_some_and(|f| f == *name) && std::fs::read(src).is_ok_and(|s| s == text.as_bytes())
+    });
+    if bundled {
+        build(src, out)
+    } else {
+        compile_effect(src, out)
+    }
 }
 
 /// Same lock and staging file as a real compile of `out`.
@@ -79,12 +93,12 @@ mod tests {
         reg.desc("v1840fx").expect("v1840fx loads").name.clone()
     }
 
-    /// The library a first scan of this folder built.
-    fn artifact(dir: &Path) -> Vec<u8> {
+    /// The library a first scan of this folder built for one script.
+    fn artifact(dir: &Path, stem: &str) -> Vec<u8> {
         let mut built = std::fs::read_dir(dir.join(".build")).unwrap().flatten().map(|e| e.path()).filter(|p| {
             // By extension: MSVC leaves .lib/.pdb files beside the library.
             p.extension().is_some_and(|x| x == crate::paths::dylib_ext())
-                && p.file_name().unwrap().to_string_lossy().starts_with("v1840fx-")
+                && p.file_name().unwrap().to_string_lossy().starts_with(&format!("{stem}-"))
         });
         let lib = built.next().expect("a built library");
         assert!(built.next().is_none(), "a first scan builds one library");
@@ -102,9 +116,11 @@ mod tests {
         scan(Registry::open(dirs[0].clone()));
         scan(Registry::open(dirs[1].clone()));
         scan(Registry::open(dirs[2].clone()).real_builds());
-        let [one, two, real] = [0, 1, 2].map(|i| artifact(&dirs[i]));
+        let [one, two, real] = [0, 1, 2].map(|i| artifact(&dirs[i], "v1840fx"));
         assert!(one == two, "the same script in a new folder must reuse the build");
-        assert!(one != real, "real_builds() must run rustc");
+        assert!(one != real, "real_builds() must run rustc for the test's own script");
+        let [shared, bundled] = [0, 2].map(|i| artifact(&dirs[i], "crush"));
+        assert!(shared == bundled, "real_builds() must reuse the bundled effects");
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
         }
