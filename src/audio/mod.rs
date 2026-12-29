@@ -47,6 +47,8 @@ pub mod routing;
 pub mod note_route;
 /// v1930: one bent note rendered offline, without the plugin's pitch wheel.
 pub mod bent_note;
+/// v2380: which notes of a hosted track are bent, and what the plugin still plays.
+mod bent_track;
 /// v1950: change a note's pitch and keep its formants.
 pub mod voice_shift;
 #[cfg(windows)]
@@ -3324,6 +3326,7 @@ impl Engine {
             sc_recv: self.sc_recv.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).collect(),
             synths: self.synths(),
             default_synth: self.default_synth(),
+            shifters: Default::default(),
         }
     }
 }
@@ -3366,6 +3369,9 @@ pub(crate) struct OfflineRender {
     sc_recv: Vec<f32>,
     synths: Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>,
     default_synth: Option<Arc<SynthHandle>>,
+    /// v2380: how each hosted instrument's notes are bent, by instance. Chosen
+    /// once per job: a second look at one patch can come out differently.
+    shifters: std::cell::RefCell<std::collections::HashMap<usize, bent_note::Shifter>>,
 }
 
 impl OfflineRender {
@@ -3450,7 +3456,7 @@ impl OfflineRender {
             if selection && ev.is_empty() {
                 continue;
             }
-            let Some(copy) = spawn_entry_private(&**e, self.sample_rate()) else { continue };
+            let Some(copy) = spawn_entry_export(&**e, self.sample_rate(), &ev, self.curve_range(e)) else { continue };
             let mut unheard = vec![0.0f32; len];
             let tp = self.host_transport(from as i64);
             render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &tp, &mut |at, got| {
@@ -3460,6 +3466,72 @@ impl OfflineRender {
         let notes = Arc::new(notes);
         memo.borrow_mut().insert(t, notes.clone());
         notes
+    }
+
+    /// v2380: the depth in semitones of the deepest curve on any track that plays
+    /// instrument `e`, selected for export or not.
+    fn curve_range(&self, e: &Arc<dyn crate::vsthost::StageEntry>) -> u8 {
+        let plays = |t: usize| matches!(self.synth_for(t).as_deref(), Some(SynthHandle::Vst(v)) if Arc::ptr_eq(v, e));
+        let tracks = self.project.arr.tracks.iter().enumerate().take(MAX_LOOPS).filter(|t| plays(t.0));
+        let clips = tracks.flat_map(|t| &t.1.lanes).flat_map(|l| &l.clips);
+        let pats = clips.filter_map(|cl| self.project.midi.get(cl.asset as usize)?.as_ref());
+        pats.map(|p| p.curve_demand_st()).max().unwrap_or(0)
+    }
+
+    /// Render a track's MIDI `clips`, plus the notes `routed` to it, on a private
+    /// copy of its instrument over `[from, from + len)`.
+    ///
+    /// v2380: a hosted plugin is never sent a drawn curve or a glide. Its bent
+    /// notes play alone on copies of their own and are bent as audio
+    /// (docs/PITCH-BEND-DESIGN.md). Scripts bend by themselves.
+    fn render_instrument(
+        &self,
+        h: &SynthHandle,
+        clips: &[(&crate::midipat::Pattern, crate::arrange::Clip)],
+        routed: &[MidiEv],
+        (from, len): (u64, usize),
+    ) -> Vec<f32> {
+        let sr = self.sample_rate();
+        let tc = crate::tempo::TickCtx::new(self.project.tempo.as_deref(), sr);
+        let mut bent_audio = Vec::new();
+        let mut curve_range = 0;
+        let mut ev = Vec::new();
+        match h {
+            SynthHandle::Script(_) => {
+                clips.iter().for_each(|(pat, cl)| stage_midi_events(pat, cl, sr, tc, &mut ev));
+            }
+            SynthHandle::Vst(e) => {
+                let track = bent_track::BentTrack::new(clips, sr, tc);
+                curve_range = self.curve_range(e);
+                let mut bent = track.bent();
+                if !bent.is_empty() {
+                    bent_audio = vec![0.0f32; len];
+                    let instance = Arc::as_ptr(e).cast::<()>() as usize;
+                    let mut pick = self.shifters.borrow().get(&instance).copied();
+                    let controls = track.plain(&bent);
+                    let open = || spawn_entry_export(&**e, sr, &controls, curve_range);
+                    let tp = |at: u64| self.host_transport(at as i64);
+                    let failed = track.render(&bent, &open, &mut pick, &tp, from, &mut bent_audio);
+                    if let Some(pick) = pick {
+                        self.shifters.borrow_mut().insert(instance, pick);
+                    }
+                    if !failed.is_empty() {
+                        eprintln!(
+                            "[slooper] export: {} notes of \u{201c}{}\u{201d} play without their bend, its private copy failed",
+                            failed.len(),
+                            e.name()
+                        );
+                        bent.truncate(bent.len() - failed.len());
+                    }
+                }
+                ev = track.plain(&bent);
+            }
+        }
+        ev.extend_from_slice(routed);
+        let mut out = vec![0.0f32; len];
+        render_midi_any(h, &mut ev, from, len, &mut out, sr, &self.host_transport(from as i64), curve_range);
+        out.iter_mut().zip(bent_audio).for_each(|(o, x)| *o += x);
+        out
     }
 
     fn render_tracks(&self, only: Option<usize>) -> Option<Vec<f32>> {
@@ -3547,15 +3619,12 @@ impl OfflineRender {
         // signal the live chain is fed before its trim (`None` = nothing
         // placed). `scale` is folded in per call site: volume x gain for
         // the mix bus, gain x pan-fold for the sidechain tap.
-        let clip_events = |t: usize| -> Vec<MidiEv> {
-            let mut ev = Vec::new();
-            for cl in arr.tracks[t].lanes.iter().flat_map(|l| &l.clips) {
-                if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                    stage_midi_events(pat, cl, sr, tc, &mut ev);
-                }
-            }
-            ev
+        let midi_clips = |t: usize| -> Vec<(&crate::midipat::Pattern, crate::arrange::Clip)> {
+            let clips = arr.tracks[t].lanes.iter().flat_map(|l| &l.clips);
+            clips.filter_map(|cl| Some((midi.get(cl.asset as usize)?.as_deref()?, *cl))).collect()
         };
+        // What a plugin that sends notes to other tracks is played.
+        let clip_events = |t: usize| bent_track::BentTrack::new(&midi_clips(t), sr, tc).plain(&[]);
         let memo = NoteMemo::default();
         let track_dry_s = |t: usize, scale: f32| -> Option<Vec<f32>> {
             let has_audio = arr.tracks[t].lanes.iter().any(|l| {
@@ -3578,10 +3647,7 @@ impl OfflineRender {
             // fresh synth, summed dry before the chain pass below.
             if has_midi {
                 let h = self.synth_for(t).expect("checked above");
-                let mut buf = vec![0.0f32; len.max(1)];
-                let mut ev = clip_events(t);
-                ev.extend_from_slice(&routed);
-                render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &self.host_transport(0));
+                let buf = self.render_instrument(&h, &midi_clips(t), &routed, (0, len.max(1)));
                 for (k, x) in buf.into_iter().enumerate() {
                     trk[k] += x * scale;
                 }
@@ -3994,15 +4060,11 @@ impl OfflineRender {
         }
         // v1670: selected clips on a routed plugin's track are heard through
         // the instrument it feeds, selected or not.
-        let clip_events = |t: usize| -> Vec<MidiEv> {
-            let mut ev = Vec::new();
-            for (_, _, cl) in clips.iter().filter(|c| c.0 == t) {
-                if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                    stage_midi_events(pat, cl, sr, tc, &mut ev);
-                }
-            }
-            ev
+        let midi_clips = |t: usize| -> Vec<(&crate::midipat::Pattern, crate::arrange::Clip)> {
+            let own = clips.iter().filter(|c| c.0 == t);
+            own.filter_map(|(_, _, cl)| Some((midi.get(cl.asset as usize)?.as_deref()?, *cl))).collect()
         };
+        let clip_events = |t: usize| bent_track::BentTrack::new(&midi_clips(t), sr, tc).plain(&[]);
         let memo = NoteMemo::default();
         let routed = |t: usize| self.routed_notes(t, (from, len), true, &clip_events, &memo);
         for t in 0..MAX_LOOPS {
@@ -4016,18 +4078,10 @@ impl OfflineRender {
             let pdown = (pgl + pgr) * F1S2;
             let mut trk = vec![0.0f32; len];
             // MIDI clips through one fresh synth copy (window-aligned).
-            let mut ev: Vec<(u64, u8, u8, u8, u8)> = routed(t).to_vec();
-            let mut has_midi = !ev.is_empty();
-            for (_, cl) in &tclips {
-                if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                    has_midi = true;
-                    stage_midi_events(pat, cl, sr, tc, &mut ev);
-                }
-            }
-            if has_midi {
+            let (own, routed) = (midi_clips(t), routed(t));
+            if !own.is_empty() || !routed.is_empty() {
                 if let Some(h) = self.synth_for(t) {
-                    let mut buf = vec![0.0f32; len];
-                    render_midi_any(&h, &mut ev, from, len, &mut buf, sr, &self.host_transport(from as i64));
+                    let buf = self.render_instrument(&h, &own, &routed, (from, len));
                     for (k, x) in buf.into_iter().enumerate() {
                         trk[k] += x * tamp;
                     }
@@ -4726,6 +4780,33 @@ fn spawn_entry_private(
         })
 }
 
+/// [`spawn_entry_private`] for an export that plays `ev`.
+///
+/// v2380: drawing or playing a deep curve raises the track's bend range to
+/// `curve_range`, its depth, and the range from before is not kept anywhere. A
+/// copy must not announce the curve's (RPN 0), so it takes the range that the
+/// wheel messages in `ev` need, recorded ones and tuning, or the default if that
+/// is enough. They keep their pitch.
+fn spawn_entry_export(
+    e: &dyn crate::vsthost::StageEntry,
+    sr: u32,
+    ev: &[MidiEv],
+    curve_range: u8,
+) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
+    let copy = spawn_entry_private(e, sr)?;
+    let tuned = crate::tune::get().0 != 12 || crate::tune::ref_offset_st() != 0.0;
+    let wheel = ev.iter().filter(|e| e.1 == 5);
+    let deepest = wheel.map(|e| crate::midipat::bend_to_st((e.4 as u16) << 7 | e.3 as u16).abs()).reduce(f32::max);
+    if copy.bend_range() == curve_range || (!tuned && deepest.is_none()) {
+        // Tuning moves a key by up to half a semitone, plus the A4 reference.
+        let tuning = if tuned { 0.5 + crate::tune::ref_offset_st().abs() as f32 } else { 0.0 };
+        // A whole semitone reads a hair above itself in wheel steps.
+        let need = (deepest.unwrap_or(0.0) + tuning - 0.002).ceil() as u8;
+        copy.set_bend_range(need.max(crate::vsthost::DEFAULT_BEND_RANGE).min(copy.bend_range()));
+    }
+    Some(copy)
+}
+
 /// v46: an EXACT headless copy of a track's configured synth — scripts
 /// clone through `spawn_fresh` (same script, current slider values), VSTi
 /// reload the same plugin at its current parameter values. This is what
@@ -4880,6 +4961,7 @@ fn run_chain_over(
 /// Render staged MIDI events through either synth kind. VSTi timing is
 /// sample-exact inside the plugin's internal blocks (v33; the live path
 /// shares `process_with_midi`).
+#[allow(clippy::too_many_arguments)]
 fn render_midi_any(
     h: &SynthHandle,
     ev: &mut [(u64, u8, u8, u8, u8)],
@@ -4888,6 +4970,7 @@ fn render_midi_any(
     out: &mut [f32],
     sr: u32,
     tp: &crate::vsthost::HostTransport,
+    curve_range: u8,
 ) {
     match h {
         SynthHandle::Script(inst) => {
@@ -4896,7 +4979,7 @@ fn render_midi_any(
             }
         }
         SynthHandle::Vst(e) => {
-            if let Some(pv) = spawn_entry_private(&**e, sr) {
+            if let Some(pv) = spawn_entry_export(&**e, sr, ev, curve_range) {
                 render_midi_vst_aligned(&*pv, ev, from, len, out, tp);
             }
         }
@@ -15550,6 +15633,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1950_voice_shift_tests.rs");
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
+    include!("v2380_bent_export_tests.rs");
 }
 
 #[cfg(test)]

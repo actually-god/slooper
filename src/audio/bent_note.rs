@@ -4,14 +4,14 @@
 // note's curve: read back at a varying speed, like tape, or (v1950) shifted with
 // its formants kept, for instruments that sing.
 //
-// Not connected to export, playback or preview yet (steps 5 to 7).
+// `bent_track.rs` works out the notes of a track.
 
 use std::sync::LazyLock;
 
 use super::voice_shift::{period, shift, UNCLEAR};
-use super::{midi3_raw, stage_midi_events, MidiEv};
+use super::bent_track::BentTrack;
 use crate::arrange::Clip;
-use crate::midipat::{bake_seg, bend_to_st, Note, Pattern};
+use crate::midipat::Pattern;
 use crate::tempo::TickCtx;
 use crate::vsthost::{HostTransport, StageEntry, VST_BLOCK};
 
@@ -67,7 +67,7 @@ impl Shifter {
         let takes = KEYS.map(|key| {
             copy.all_notes_off();
             rest(copy, rate, tp);
-            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, tp)
+            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, tp).0
         });
         copy.all_notes_off();
         if copy.is_dead() {
@@ -122,74 +122,29 @@ fn distance(own: &[f64], other: &[f64]) -> f64 {
     (d.iter().sum::<f64>() / d.len().max(1) as f64).sqrt()
 }
 
-/// One note of a pattern clip, worked out for rendering: when it plays, its
-/// effective pitch curve, and the controller messages it needs.
-///
-/// Only the clip's own messages count: a pedal or glide that an earlier clip
-/// left in force is not seen.
+/// One note, worked out for rendering: when it plays, its effective pitch curve,
+/// and the controller messages it needs.
 pub struct BentNote {
     /// Timeline sample of the note-on, where the rendered audio starts.
     pub on: u64,
-    sr: u32,
+    pub(super) sr: u32,
     /// The key the plugin is sent.
-    key: u8,
+    pub(super) key: u8,
     /// Pitch offset in semitones for every sample from note-on to note-off.
     /// The last one holds through the release.
-    bend: Vec<f32>,
+    pub(super) bend: Vec<f32>,
     /// Controller messages from before the note, in order.
-    before: Vec<[u8; 3]>,
+    pub(super) before: Vec<[u8; 3]>,
     /// The note and everything after its start: (samples after note-on, message).
-    events: Vec<(usize, [u8; 3])>,
+    pub(super) events: Vec<(usize, [u8; 3])>,
 }
 
 impl BentNote {
-    /// Work out note `note` of `pat` as placed by `cl`. `None` when the clip
-    /// does not play it. Reads the current tuning.
+    /// Note `note` of `pat` as placed by `cl`, on a track with no other clip.
+    /// `None` when the clip does not play it. Reads the current tuning.
     pub fn new(pat: &Pattern, cl: &Clip, note: usize, sr: u32, tc: TickCtx) -> Option<Self> {
-        let n = *pat.notes.get(note)?;
-        // Stage the note through the export's own rules, in a pattern that has
-        // neither the curves nor the glides: they can never become messages.
-        let solo = Pattern {
-            len_ticks: pat.len_ticks,
-            notes: vec![Note { bend: None, ..n }],
-            ccs: pat.ccs.clone(),
-            press: pat.press.clone(),
-            bends: pat.bends.clone(),
-            polys: pat.polys.iter().copied().filter(|p| (p.ch, p.note) == (n.ch, n.note)).collect(),
-            ..Pattern::new(pat.bpm)
-        };
-        let mut staged: Vec<MidiEv> = Vec::new();
-        stage_midi_events(&solo, cl, sr, tc, &mut staged);
-        let on = staged.iter().find(|e| e.1 == 3)?.0;
-        let len = (staged.iter().find(|e| e.1 == 0)?.0 - on) as usize;
-
-        let (edo, root) = crate::tune::get();
-        let (key, residual) = crate::tune::residual(edo, root, n.note);
-        let tuning = residual + crate::tune::ref_offset_st() as f32;
-        let drawn = n.bend.and_then(|i| pat.note_bends.get(i as usize)).filter(|nb| nb.active());
-        let bend = match drawn {
-            Some(nb) => (0..=len)
-                .map(|i| tuning + nb.cents_at((i as f64 / len as f64) as f32) * 0.01)
-                .collect(),
-            None => {
-                let line = glide_line(pat, cl, n.ch, sr, tc);
-                (0..=len).map(|i| tuning + line_at(&line, on + i as u64)).collect()
-            }
-        };
-
-        // A stable sort: messages on one sample keep their order, which a
-        // recorded RPN sequence depends on.
-        staged.sort_by_key(|e| (e.0, e.1));
-        let (mut before, mut events) = (Vec::new(), Vec::new());
-        for (at, kind, ch, d1, d2) in staged {
-            let d1 = if matches!(kind, 0 | 3 | 4) { key } else { d1 };
-            let msg = midi3_raw(kind, ch, d1, d2);
-            match at.checked_sub(on) {
-                Some(at) => events.push((at as usize, msg)),
-                None => before.push(msg),
-            }
-        }
-        Some(BentNote { on, sr, key, bend, before, events })
+        pat.notes.get(note)?;
+        BentTrack::new(&[(pat, *cl)], sr, tc).note((0, note))
     }
 
     /// Render the note on `copy`, a private copy of the instrument at this
@@ -202,13 +157,30 @@ impl BentNote {
     /// A copy can be used again, but it keeps controller values this note set
     /// (pedals and the wheel are reset).
     pub fn render(&self, copy: &dyn StageEntry, tp: &HostTransport, shifter: Shifter) -> Option<Vec<f32>> {
+        self.render_until(copy, tp, shifter).map(|r| r.0)
+    }
+
+    /// [`BentNote::render`], and the timeline sample of the last message that
+    /// `copy` was sent.
+    pub(super) fn render_until(
+        &self,
+        copy: &dyn StageEntry,
+        tp: &HostTransport,
+        shifter: Shifter,
+    ) -> Option<(Vec<f32>, u64)> {
         let sr = self.sr as usize;
         let len = self.bend.len() - 1;
         let end = len + TAIL_S * sr;
         let ratio = |i: usize| (self.bend[i.min(len)] as f64 / 12.0).exp2();
 
+        let mut sent = 0;
+        let mut record = |place: &dyn Fn(usize) -> usize| {
+            let (audio, n) = self.record(copy, tp, place);
+            sent = n.max(sent);
+            audio
+        };
         let voiced = match shifter {
-            Shifter::Voiced => shift(&self.record(copy, tp, &|i| i), sr, self.key, &ratio),
+            Shifter::Voiced => shift(&record(&|i| i), sr, self.key, &ratio),
             Shifter::Tape => None,
         };
         let mut out = voiced.unwrap_or_else(|| {
@@ -220,7 +192,7 @@ impl BentNote {
                 pos.push(at);
                 at += ratio(i);
             }
-            let tape = self.record(copy, tp, &|i| pos[i].round() as usize);
+            let tape = record(&|i| pos[i].round() as usize);
             pos[..end]
                 .iter()
                 .take_while(|p| **p < tape.len() as f64)
@@ -238,11 +210,13 @@ impl BentNote {
                 *x *= i as f32 / fade as f32;
             }
         }
-        Some(out)
+        let last = sent.checked_sub(1).map_or(0, |i| self.events[i].0);
+        Some((out, self.on + last as u64))
     }
 
     /// Play the note unbent, with sample `i` of the note at sample `place(i)`.
-    fn record(&self, copy: &dyn StageEntry, tp: &HostTransport, place: &dyn Fn(usize) -> usize) -> Vec<f32> {
+    /// Returns the audio and how many of its events were played.
+    fn record(&self, copy: &dyn StageEntry, tp: &HostTransport, place: &dyn Fn(usize) -> usize) -> (Vec<f32>, usize) {
         let sr = self.sr as usize;
         let len = self.bend.len() - 1;
         let end = len + TAIL_S * sr;
@@ -264,52 +238,9 @@ fn rest(copy: &dyn StageEntry, sr: usize, tp: &HostTransport) {
     play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp });
 }
 
-/// The clip's glides as one line of (timeline sample, semitones) for notes on
-/// channel `ch`. A glide's last value holds until the next one starts.
-fn glide_line(pat: &Pattern, cl: &Clip, ch: u8, sr: u32, tc: TickCtx) -> Vec<(u64, f32)> {
-    let mut line = Vec::new();
-    if ch != pat.glide_ch {
-        return line;
-    }
-    let span = cl.span(tc.alen(pat, cl, sr));
-    let mut segs = pat.bend_segs.clone();
-    segs.sort_by_key(|g| g.t0);
-    for seg in &segs {
-        let mut baked = Vec::new();
-        bake_seg(seg, 8, &mut baked);
-        let mut started = false;
-        for b in baked {
-            // The same trim as staging: outside the clip nothing is played.
-            let s = tc.at(pat, cl, b.at, sr);
-            if s < cl.cut || s - cl.cut >= span {
-                continue;
-            }
-            let s = cl.pos.saturating_sub(cl.cut) + s;
-            if !started {
-                let held = line_at(&line, s);
-                line.truncate(line.partition_point(|k| k.0 < s));
-                line.push((s, held));
-                started = true;
-            }
-            line.push((s, bend_to_st(b.val)));
-        }
-    }
-    line
-}
-
-/// Value of a [`glide_line`] at sample `s`: 0 before it starts, held after.
-fn line_at(line: &[(u64, f32)], s: u64) -> f32 {
-    let i = line.partition_point(|k| k.0 <= s);
-    match (i.checked_sub(1).map(|j| line[j]), line.get(i)) {
-        (None, _) => 0.0,
-        (Some(a), None) => a.1,
-        (Some(a), Some(b)) => a.1 + (b.1 - a.1) * ((s - a.0) as f64 / (b.0 - a.0) as f64) as f32,
-    }
-}
-
 /// Run `copy` over `events` (ascending) for at most `max` samples, latency
 /// removed. Ends early once it has been silent for a second after `off`, and
-/// then drops the silence.
+/// then drops the silence. Also returns how many events were played.
 fn play(
     copy: &dyn StageEntry,
     events: &[(usize, [u8; 3])],
@@ -317,7 +248,7 @@ fn play(
     max: usize,
     sr: usize,
     tp: &HostTransport,
-) -> Vec<f32> {
+) -> (Vec<f32>, usize) {
     let lat = copy.latency_samples() as usize;
     let mut out: Vec<f32> = Vec::new();
     let (mut next, mut loud) = (0, lat);
@@ -343,7 +274,7 @@ fn play(
     }
     out.truncate(max + lat);
     out.drain(..lat);
-    out
+    (out, next)
 }
 
 /// Half width of the read filter, in samples at normal speed.
