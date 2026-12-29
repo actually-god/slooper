@@ -1082,33 +1082,8 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     let from = len_after - 1;
     if let Some(s) = slot {
         let to = s as usize;
-        if to != from && t == FX_MASTER {
-            // v313: the master table has no per-track bindings/curves to
-            // remap (value binds + automation are track-owned) — a plain
-            // move, then the master rebuild + persist seams.
-            let row = app.master_fx_rows.remove(from);
-            app.master_fx_rows.insert(to, row);
-            app.rebuild_master_fx();
-            app.save_config();
-        } else if to != from {
-            let rows = &mut app.fx_rows[t];
-            let row = rows.remove(from);
-            rows.insert(to, row);
-            // v115: ONE drift seam (was: a pending-load-only loop, the v110
-            // lesson) — pending loads, curves, bindings and live views all
-            // ride the identical map: the fresh row lands on `to`, rows in
-            // [to, from) slide down one.
-            app.remap_fx_rows(t, &|r| {
-                if r == from {
-                    Some(to)
-                } else if r >= to && r < from {
-                    Some(r + 1)
-                } else {
-                    Some(r)
-                }
-            });
-            app.rebuild_fx(t);
-            app.save_config();
+        if to != from {
+            app.place_added_row(t, from, to);
         }
     }
     let mut out = json!({
