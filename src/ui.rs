@@ -12816,17 +12816,19 @@ impl App {
                 if (ed.stretch - cur.stretch).abs() > 1e-6 {
                     v.push(format!("stretch \u{d7}{:.2}", ed.stretch));
                 }
+                // The sliders set tenths; whole times stay whole.
+                let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
                 if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in != cur.fade_in {
                     v.push(format!(
-                        "fade in {:.0} ms \u{b7} {}",
-                        ed.fade_in_ms,
+                        "fade in {} ms \u{b7} {}",
+                        tenths(ed.fade_in_ms),
                         ed.fade_in.name()
                     ));
                 }
                 if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out != cur.fade_out {
                     v.push(format!(
-                        "fade out {:.0} ms \u{b7} {}",
-                        ed.fade_out_ms,
+                        "fade out {} ms \u{b7} {}",
+                        tenths(ed.fade_out_ms),
                         ed.fade_out.name()
                     ));
                 }
@@ -12849,10 +12851,10 @@ impl App {
                         .then(|| trim.effective_ms(self.assets[asset_idx].data.len(), f64::from(rate)));
                     let echo = |label, request: f32, effective: Option<f64>| match effective {
                         Some(ms) if (ms - f64::from(request)).abs() > 1e-6 => {
-                            format!("{label} {request:.0} ms requested ({ms:.2} ms effective)")
+                            format!("{label} {} ms requested ({ms:.2} ms effective)", tenths(request))
                         }
-                        Some(_) => format!("{label} {request:.0} ms"),
-                        None => format!("{label} {request:.0} ms requested"),
+                        Some(_) => format!("{label} {} ms", tenths(request)),
+                        None => format!("{label} {} ms requested", tenths(request)),
                     };
                     if attack_changed {
                         v.push(echo("attack skip", trim.attack_ms, effective.map(|(attack, _)| attack)));

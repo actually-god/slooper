@@ -167,7 +167,9 @@ fn v2010_short_times_are_easy_on_short_and_long_samples() {
             let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
             let mut set = |t| {
                 v2010_drag_rail(&mut app, &ctx, &n, t, egui::PointerButton::Primary);
-                get(&app.sample_edits.get(&key).cloned().unwrap_or_default()).unwrap()
+                let ms = get(&app.sample_edits.get(&key).cloned().unwrap_or_default()).unwrap();
+                assert!(app.status.contains(&format!("{label} {ms} ms")), "{label} {ms}: the status names it: {}", app.status);
+                ms
             };
             let quarter = set(0.25);
             assert!((1.0..=20.0).contains(&quarter), "{label}, {secs} s: a quarter of the slider sets {quarter} ms");
