@@ -89,6 +89,7 @@ mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
 mod roll_commands;
+mod roll_history;
 use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
 mod paint_erase;
 mod instrument_output;
@@ -516,14 +517,14 @@ struct AutoEdit {
     /// (node arming / click-add stand down); committed or cleared on release.
     stroke: Vec<(f32, f32)>,
     /// v406: this editor's own undo history over `(target, nodes)` — the
-    /// roll-buffer idiom (`roll_hist_observe`): snapshot-at-rest, ONE entry
+    /// `App::history_observe` rule: snapshot-at-rest, ONE entry
     /// per finished edit (a whole stroke = one step).
     hist: crate::history::History<(String, Vec<crate::automation::Node>)>,
 }
 
 impl AutoEdit {
     /// v406 (card t_cc79bf38): the editor's own undo watcher — twin of
-    /// `roll_hist_observe`. Seeds on first sight; afterwards commits ONE
+    /// `App::history_observe`. Seeds on first sight; afterwards commits ONE
     /// entry per finished edit (state differs from the base AND no pointer
     /// button is down; `force` commits a pending change right now).
     fn hist_observe(&mut self, pointer_down: bool, force: bool) {
@@ -779,9 +780,8 @@ struct PianoRoll {
     /// where the roll's preview (button / SPACE) begins and where the bar
     /// rests while stopped. Set by clicking/dragging the roll's ruler band.
     start_tick: u32,
-    /// v377 (card t_ab112cd0): this roll buffer's own undo history (note
-    /// edits are buffer-local until SAVE; the stack dies with the roll).
-    hist: crate::history::History<Pattern>,
+    /// v2240: what the app's undo history knows about this buffer.
+    hist: roll_history::RollHist,
 }
 
 impl PianoRoll {
@@ -1097,48 +1097,6 @@ fn apply_vel_curve(
         }
     }
     (n_set, n_under)
-}
-
-/// v377: roll-buffer twin of `App::history_observe` — the per-roll stack
-/// watches `pat` (bpm excluded: the roll mirrors the project tempo every
-/// frame, which is not an edit) and commits ONE entry per finished edit.
-/// `force` commits a pending change even mid-gesture (undo pressed first).
-fn roll_hist_observe(roll: &mut PianoRoll, pointer_down: bool, force: bool) {
-    // bpm (project tempo mirror) and len_ticks (derived from the notes
-    // after every `changed` frame) are NOT edits: normalise them on the
-    // base so only real content differences commit.
-    let (bpm, len) = (roll.pat.bpm, roll.pat.len_ticks);
-    match roll.hist.base_mut() {
-        None => {
-            roll.hist.seed(roll.pat.clone());
-            return;
-        }
-        Some(b) => {
-            b.bpm = bpm;
-            b.len_ticks = len;
-        }
-    }
-    if roll.hist.base() != Some(&roll.pat) && (force || !pointer_down) {
-        roll.hist.commit(roll.pat.clone());
-    }
-}
-
-/// True when the roll's Undo has nothing to step back to; an edit not yet
-/// committed counts as a step (the command commits it first).
-fn roll_undo_unavailable(roll: &PianoRoll) -> bool {
-    roll.hist.undo_len() == 0 && !roll_hist_dirty(roll)
-}
-
-/// True when the roll's Redo has nothing to replay; committing a pending edit
-/// drops the redo stack.
-fn roll_redo_unavailable(roll: &PianoRoll) -> bool {
-    roll.hist.redo_len() == 0 || roll_hist_dirty(roll)
-}
-
-/// An edit `roll_hist_observe` has not committed yet. Only valid after it ran
-/// this frame: that is what lines the base's tempo and length up.
-fn roll_hist_dirty(roll: &PianoRoll) -> bool {
-    roll.hist.base().is_some_and(|b| *b != roll.pat)
 }
 
 /// The roll half of Escape, shared with its toolbar's **Deselect notes**
@@ -3414,6 +3372,8 @@ pub struct App {
     /// in the same order, edits to anything outside them (v2060;
     /// docs/UNDO-DESIGN.md).
     hist: crate::history::History<ProjSnap, App>,
+    /// v2240: which piano roll edits were saved, and to what.
+    roll_log: roll_history::RollLog,
     assets: Vec<Asset>,
     // Only set by a rack drag. egui owns the payload and its lifetime;
     // keep its context so asset-table edits can remap the in-flight index.
@@ -4732,6 +4692,7 @@ impl App {
             },
             arr: Arrangement::new(),
             hist: Default::default(),
+            roll_log: Default::default(),
             assets: Vec::new(),
             rack_asset_drag_ctx: None,
             wave: WaveCache::default(),
@@ -5525,6 +5486,17 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v2240: undo and redo are the same from every window.
+            if self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+            {
+                if let Some(redo) = undo_combo(ctx, &self.short_keys) {
+                    self.history_step(redo);
+                    return;
+                }
+            }
             // v680 (card t_a8643b2c): the playhead go-to pair is the ONE
             // transport pair the roll has no key of its own for (Space is
             // its preview transport) — Home / End used to be DEAD while the
@@ -5749,13 +5721,13 @@ impl App {
 
         // v377 (card t_ab112cd0): Ctrl/Cmd+Z / Ctrl/Cmd+Y (or Ctrl+Shift+Z)
         // — the history pair. Reads the rebindable Undo/Redo slots; sits
-        // AFTER the confirm / text-focus / roll-focus / learn-mode guards
-        // above (all of which return before here), so a dialog, a typing
-        // field, the roll's own stack or a key-learn cell always wins.
+        // AFTER the confirm / text-focus / learn-mode guards above (all of
+        // which return before here), so a dialog, a typing field or a
+        // key-learn cell always wins. A focused roll took the same step above.
         if let Some(redo) = undo_combo(ctx, &self.short_keys) {
             // v406 (card t_cc79bf38): over the automation manager's canvas the
             // combo steps THAT editor's own stack (its curve is buffer-local
-            // until SAVE, like the roll's) — the v363 nudge routing law.
+            // until SAVE) — the v363 nudge routing law.
             let hover = ctx.input(|i| i.pointer.hover_pos());
             if self.auto_undo_step(redo, hover) {
                 return;
@@ -6621,6 +6593,7 @@ impl App {
         if force || !pointer_down {
             self.hist.seal();
         }
+        self.roll_hist_tick(pointer_down, force);
         if self.hist.base().is_none() {
             let s = self.hist_snap();
             self.hist.seed(s);
@@ -6663,7 +6636,7 @@ impl App {
     /// empty AND no finished-but-uncommitted edit is pending (the command
     /// itself commits that edit first). Drives the toolbar's disabled state.
     fn undo_unavailable(&self) -> bool {
-        self.hist.undo_len() == 0 && !self.hist.pending() && !self.hist_dirty()
+        self.hist.undo_len() == 0 && !self.edit_unfiled()
     }
 
     pub(crate) fn undo_project(&mut self) {
@@ -6674,7 +6647,12 @@ impl App {
     /// A finished-but-uncommitted edit counts as unavailable too: the command
     /// commits it first, which forks history and drops the redo stack.
     fn redo_unavailable(&self) -> bool {
-        self.hist.redo_len() == 0 || self.hist.pending() || self.hist_dirty()
+        self.hist.redo_len() == 0 || self.edit_unfiled()
+    }
+
+    /// Is there an edit the history has not filed yet?
+    fn edit_unfiled(&self) -> bool {
+        self.hist.pending() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
     }
 
     pub(crate) fn redo_project(&mut self) {
@@ -19103,9 +19081,9 @@ impl App {
             Some((bpm, _)) => bpm.clamp(20, 999) as u16,
             None => self.bpm().clamp(20, 999) as u16,
         };
-        // v377 (card t_ab112cd0): the roll buffer's own history — one
-        // entry per finished note edit (docs/UNDO-DESIGN.md).
-        roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
+        // v2240: an arrow-key nudge landed earlier in this same frame; record
+        // it now so the toolbar's Undo and Redo read right.
+        self.roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
         let sr = self.sample_rate.max(1);
         let sec_per_beat = 60.0 / roll.pat.bpm.max(20) as f64;
         // Snap OFF (main header checkbox) = one sample, not a subdivision.
@@ -19193,12 +19171,6 @@ impl App {
                     i.modifiers.command && i.key_pressed(egui::Key::D),
                 )
             });
-            // v377: Ctrl+Z / Ctrl+Y while the roll owns the keyboard steps the
-            // ROLL's stack (note edits are buffer-local until SAVE), never
-            // the project's — `handle_shortcuts` returned early for us.
-            if let Some(redo) = undo_combo(ui.ctx(), &self.short_keys) {
-                self.roll_history_step(&mut roll, redo);
-            }
             if c {
                 // v64: ONE copy implementation shared with the RMB menu row.
                 if roll.sel_notes.is_empty() {
@@ -19684,20 +19656,8 @@ impl App {
             // v38 R6: a destructive button says it landed.
             self.status = "pattern cleared \u{b7} the clip on the grid plays empty now too".into();
         }
-        // Recompute the edited length from note ends and CC/pressure positions.
-        // Keep a sixteenth-note minimum instead of rounding to whole bars.
         if roll.changed {
-            let end = roll
-                .pat
-                .notes
-                .iter()
-                .map(|n| n.start + n.len.max(1))
-                .max()
-                .unwrap_or(0)
-                .max(roll.pat.ccs.iter().map(|m| m.at).max().unwrap_or(0))
-                .max(roll.pat.press.iter().map(|m| m.at).max().unwrap_or(0))
-                .max((PPQ as u32) / 4);
-            roll.pat.len_ticks = end;
+            roll.pat.len_ticks = roll_history::edited_len(&roll.pat);
         }
         if preview {
             // v296: the preview starts at the roll's START MARKER.
@@ -19738,10 +19698,7 @@ impl App {
             self.status = ECHO_PREVIEW_STOPPED.into();
         }
         if save {
-            match roll.edit_asset {
-                Some(id) => self.update_piano_roll_asset(&mut roll.pat, id),
-                None => self.save_piano_roll(&mut roll.pat, sel),
-            }
+            self.roll_save(&mut roll, sel);
             roll.sel_notes.clear();
         }
         if !open {
@@ -19749,7 +19706,7 @@ impl App {
             // leaving quit as the only escape). v38 R4: closing also
             // stops anything the roll was auditioning.
             self.stop_previews();
-            self.status = "piano roll closed (unsaved changes are kept until quit)".into();
+            self.status = "piano roll closed \u{b7} unsaved note edits are discarded".into();
             return;
         }
         // After painting (so drag_stopped can commit first), clear any gesture
@@ -19762,7 +19719,11 @@ impl App {
             roll.gesture = RollGesture::None;
             roll.drag_notes.clear();
         }
+        let step = roll.hist.step.take();
         self.piano_roll = Some(roll);
+        if let Some(redo) = step {
+            self.history_step(redo);
+        }
     }
 
     /// v35: piano roll body — ONE body shared by the floating window and
@@ -23100,7 +23061,8 @@ impl App {
     /// In-place edit-save: overwrite the MIDI asset the roll was opened
     /// from (file + in-memory pattern), refresh the engine. No new asset,
     /// no new clip — every clip already pointing at it plays the update.
-    fn update_piano_roll_asset(&mut self, pat: &mut Pattern, id: u32) {
+    /// `false` = not written; the status line says why.
+    fn update_piano_roll_asset(&mut self, pat: &mut Pattern, id: u32) -> bool {
         // v308: the persisted pattern must equal the reloaded one — the
         // safety net behind every edit path (paste, MCP, imports).
         let fixed = pat.resolve_same_pitch_overlaps().echo();
@@ -23109,12 +23071,12 @@ impl App {
             Some(a) => a,
             None => {
                 self.status = "piano roll: the edited asset no longer exists".into();
-                return;
+                return false;
             }
         };
         if let Err(e) = pat.save_mid(&a.path) {
             self.status = format!("piano roll: {e}");
-            return;
+            return false;
         }
         let name = a.name.clone();
         a.pattern = Some(Arc::new(pat.clone()));
@@ -23124,6 +23086,7 @@ impl App {
         if !fixed.is_empty() {
             self.status.push_str(&format!(" \u{b7} {fixed}"));
         }
+        true
     }
 
     /// v359: the roll's note-delete body (v38 R6 Delete key), shared with
@@ -23152,35 +23115,6 @@ impl App {
         roll.pat.bake_bends();
         roll.pat.compact_note_bends();
         k
-    }
-
-    /// The roll's undo/redo keys and its toolbar's pair (v1780): one step on
-    /// the ROLL's stack, never the project's.
-    fn roll_history_step(&mut self, roll: &mut PianoRoll, redo: bool) {
-        roll_hist_observe(roll, true, true);
-        let step = if redo { roll.hist.redo() } else { roll.hist.undo() }.cloned();
-        match step {
-            Some(p) => {
-                let bpm = roll.pat.bpm;
-                roll.pat = p;
-                roll.pat.bpm = bpm;
-                roll.changed = true;
-                roll.sel_notes.clear();
-                roll.drag_notes.clear();
-                roll.gesture = RollGesture::None;
-                roll.sel_bend = None;
-                roll.sel_nb_pt = None;
-                self.status = format!(
-                    "roll {} \u{b7} {} step(s) left",
-                    if redo { "redo" } else { "undo" },
-                    roll.hist.undo_len()
-                );
-            }
-            None => self.status = format!("roll: nothing to {}", if redo { "redo" } else { "undo" }),
-        }
-        // Line the new base up with today's tempo (this never commits), so
-        // the toolbar's buttons read the right state in this same frame.
-        roll_hist_observe(roll, true, false);
     }
 
     /// The roll's Ctrl+A and its toolbar's **Select all notes** (v1780).
@@ -23512,7 +23446,14 @@ impl App {
             match rb.edit_asset {
                 // Backed buffer: apply in place first, exactly the SAVE
                 // button's path (asset + engine + undo all follow it).
-                Some(aid) => self.update_piano_roll_asset(&mut rb.pat, aid),
+                Some(aid) => {
+                    // A failed write must not cost the notes: stay here.
+                    let saved = self.roll_save(&mut rb, 0);
+                    if !saved && self.assets.get(aid as usize).is_some() {
+                        self.piano_roll = Some(rb);
+                        return;
+                    }
+                }
                 None => {
                     self.status = "piano roll: unsaved fresh pattern \u{b7} SAVE it (or close \
                                    the roll) before switching"
@@ -23527,7 +23468,7 @@ impl App {
         rb.pat = pat;
         rb.wheel_vel.target = None;
         rb.wheel_vel.remainder = 0.0;
-        rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
+        rb.hist.reset(); // v2240: another pattern is another session
         rb.tool = None;
         rb.edit_asset = Some(id);
         rb.changed = false;
@@ -23545,8 +23486,9 @@ impl App {
     }
 
     /// Bounce the piano roll: unique .mid in the primary folder, new asset,
-    /// clip on `track` at the playhead (snapped), rack refreshed.
-    fn save_piano_roll(&mut self, pat: &mut Pattern, track: usize) {
+    /// clip on `track` at the playhead (snapped), rack refreshed. Returns the
+    /// new asset, `None` if the file could not be written.
+    fn save_piano_roll(&mut self, pat: &mut Pattern, track: usize) -> Option<u32> {
         // Resolve same-pitch overlaps before the SMF write so reload agrees
         // with the in-memory pattern.
         let _ = pat.resolve_same_pitch_overlaps();
@@ -23567,7 +23509,7 @@ impl App {
         };
         if let Err(e) = pat.save_mid(&path) {
             self.status = format!("piano roll: {e}");
-            return;
+            return None;
         }
         let id = self.assets.len() as u32;
         let name = path
@@ -23595,6 +23537,7 @@ impl App {
             self.trk_phrase(track),
             lane + 1
         );
+        Some(id)
     }
 
     /// Audition through a private copy of this track’s synth and key map.
@@ -24117,7 +24060,12 @@ impl App {
     /// The roll's own in-place commit (sort, save .mid, table swap,
     /// push_project → SetMidiAssets).
     pub(crate) fn mcp05_pattern_commit(&mut self, id: usize, mut pat: crate::midipat::Pattern) {
-        self.update_piano_roll_asset(&mut pat, id as u32);
+        let old = self.assets.get(id).and_then(|a| a.pattern.clone());
+        if self.update_piano_roll_asset(&mut pat, id as u32) {
+            if let Some(old) = old {
+                self.record_asset_notes(id as u32, old, Arc::new(pat));
+            }
+        }
     }
     pub(crate) fn mcp05_synth_preset_list(&self, stem: &str) -> Vec<String> {
         Self::list_synth_presets(stem)
@@ -78072,6 +78020,7 @@ mod tests {
     include!("ui/v1810_roll_advanced_commands_tests.rs");
     include!("ui/v1860_wheel_strip_tests.rs");
     include!("ui/v1820_roll_toolbar_docs_tests.rs");
+    include!("ui/v2240_roll_history_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
@@ -78155,7 +78104,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (c, gx0) = v386_rig(&mut app, &ctx);
         let y = v386_row_y(c, 60);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let a = egui::pos2(gx0 + 2.0 * 40.0 + 10.0, y); // step 2
         let m = egui::pos2(gx0 + 4.0 * 40.0 + 10.0, y + 30.0); // step 4, 3 rows off
         let b = egui::pos2(gx0 + 6.0 * 40.0 + 10.0, y - 25.0); // step 6, other side
@@ -78174,7 +78123,7 @@ mod tests {
         got.sort_unstable();
         let want: Vec<(u8, u32, u32)> = (2..=6).map(|k| (60u8, k * 120, 120u32)).collect();
         assert_eq!(got, want, "one 1-step note per snap step, row LOCKED to the pressed row");
-        assert_eq!(r.hist.undo_len(), undo0 + 1, "the whole stroke is ONE undo step");
+        assert_eq!(app.hist.undo_len(), undo0 + 1, "the whole stroke is ONE undo step");
         assert!(app.status.contains("painted 5 note(s)"), "result echo: {}", app.status);
         assert!(r.sel_notes.is_empty(), "painting does not select");
     }
@@ -78283,7 +78232,7 @@ mod tests {
             r.sel_notes = vec![0];
         }
         frame(&mut app, &ctx, vec![]);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let a = egui::pos2(gx0 + 10.0, y60);
         let b = egui::pos2(gx0 + 9.0 * 40.0, y60); // ONE jump over all 4 notes
         frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
@@ -78299,7 +78248,7 @@ mod tests {
         left.sort_unstable();
         assert_eq!(left, vec![(60, 12 * 120), (64, 3 * 120)], "exactly the 4 crossed notes went");
         assert!(app.status.contains("deleted 4 note(s)"), "result echo: {}", app.status);
-        assert_eq!(r.hist.undo_len(), undo0 + 1, "the whole sweep is ONE undo step");
+        assert_eq!(app.hist.undo_len(), undo0 + 1, "the whole sweep is ONE undo step");
         assert!(matches!(r.gesture, RollGesture::None), "gesture ended");
         assert!(r.sel_notes.is_empty(), "the selected note was swept: selection stays honest");
         assert!(
@@ -78334,7 +78283,7 @@ mod tests {
         let r = app.piano_roll.as_ref().unwrap();
         assert_eq!(r.sel_nb_pt, Some((1, 1)), "picked the original curve point");
         assert_eq!(r.sel_notes, vec![1, 2]);
-        let undo_before = r.hist.undo_len();
+        let undo_before = app.hist.undo_len();
         let c = r.canvas_rect.unwrap();
         let x = c.min.x + 58.0;
         let y = v386_row_y(c, if delete_owner { 64 } else { 60 });
@@ -78351,7 +78300,7 @@ mod tests {
         let r = app.piano_roll.as_ref().unwrap();
         let pitches: Vec<_> = r.pat.notes.iter().map(|n| n.note).collect();
         assert_eq!(pitches, if delete_owner { vec![60, 68] } else { vec![64, 68] });
-        assert_eq!(r.hist.undo_len(), undo_before + 1, "one undo step for the deletion");
+        assert_eq!(app.hist.undo_len(), undo_before + 1, "one undo step for the deletion");
         if delete_owner {
             assert_eq!(r.sel_notes, vec![1]);
             assert_eq!(r.sel_nb_pt, None, "a surviving note must not inherit the deleted note's point selection");
@@ -78514,7 +78463,7 @@ mod tests {
             roll.pat.notes.extend(left.map(|(row, start)| v386_note(row, start, 1)));
         }
         frame(&mut app, &ctx, vec![]);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let a = egui::pos2(gx0 + 10.0, y);
         let b = egui::pos2(gx0 + 110.0, y);
         let rmb = egui::PointerButton::Secondary;
@@ -78527,7 +78476,7 @@ mod tests {
         let roll = app.piano_roll.as_ref().unwrap();
         let surviving: Vec<_> = roll.pat.notes.iter().map(|n| (n.note, n.start)).collect();
         assert_eq!(surviving, left, "only notes outside the stroke survive");
-        assert_eq!(roll.hist.undo_len(), undo0 + 1, "a single undo step for the stroke");
+        assert_eq!(app.hist.undo_len(), undo0 + 1, "a single undo step for the stroke");
         app.piano_roll.as_mut().unwrap().focused = true;
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 42, "undo restores the stroke");
@@ -124772,7 +124721,7 @@ mod tests {
     }
 
     #[test]
-    fn v377_roll_note_delete_undo_uses_the_roll_stack() {
+    fn v377_roll_note_delete_undoes_and_redoes() {
         let (mut app, ctx) = v166_open_roll("v377roll");
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -124790,10 +124739,10 @@ mod tests {
         app.piano_roll.as_mut().unwrap().focused = true;
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1, "Ctrl+Z in the roll restores the note: {}", app.status);
-        assert_eq!(app.hist.undo_len(), 0, "the PROJECT stack was not touched by the roll's undo");
+        assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (1, 1), "the note's own add is still there to undo");
         app.piano_roll.as_mut().unwrap().focused = true;
         v377_combo(&mut app, &ctx, egui::Key::Z, true);
-        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 0, "Ctrl+Shift+Z redoes the delete: {} redo_len={}", app.status, app.piano_roll.as_ref().unwrap().hist.redo_len());
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 0, "Ctrl+Shift+Z redoes the delete: {} redo_len={}", app.status, app.hist.redo_len());
     }
 
     /// Source pins (unique call sites, active lines only): the load seam and
@@ -124807,7 +124756,7 @@ mod tests {
         };
         assert_eq!(active(concat!("self.hist.", "reset(); // v377: a loaded project")), 1, "apply_load resets history");
         assert_eq!(active(concat!("self.hist.", "reset();")), 2, "load + asset removal");
-        assert_eq!(active(concat!("rb.hist.", "reset();")), 1, "roll retarget resets its stack");
+        assert_eq!(active(concat!("rb.hist.", "reset();")), 1, "roll retarget starts a new session");
         // history_apply must republish the project to the engine (the NULL
         // engine is unobservable headless, so this is a source pin): the
         // push is a unique active line inside the apply body.
@@ -125263,7 +125212,7 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![]);
         frame_keys(&mut app, &ctx, vec![]); // history base seeded
         let before = v382_vels(&app);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let pts: Vec<egui::Pos2> = (0..8)
             .map(|i| egui::pos2(gx + 5.0 + 60.0 * i as f32, bot - 20.0 - 20.0 * i as f32))
             .collect();
@@ -125272,7 +125221,7 @@ mod tests {
         let after = v382_vels(&app);
         assert_ne!(after, before, "the stroke changed velocities");
         assert_eq!(
-            app.piano_roll.as_ref().unwrap().hist.undo_len(),
+            app.hist.undo_len(),
             undo0 + 1,
             "exactly ONE history entry for the whole stroke"
         );

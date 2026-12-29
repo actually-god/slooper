@@ -6,10 +6,9 @@ fn v1780_roll(app: &App) -> &PianoRoll {
     app.piano_roll.as_ref().unwrap()
 }
 
-/// Undo and redo depth of the roll, then of the project.
-fn v1780_hist(app: &App) -> [usize; 4] {
-    let r = &v1780_roll(app).hist;
-    [r.undo_len(), r.redo_len(), app.hist.undo_len(), app.hist.redo_len()]
+/// Undo and redo depth of the one history.
+fn v1780_hist(app: &App) -> [usize; 2] {
+    [app.hist.undo_len(), app.hist.redo_len()]
 }
 
 /// Press a key as the focused roll; returns the status it left.
@@ -46,7 +45,7 @@ fn v1780_docked_buttons_sit_between_delete_and_quantize_and_invert_is_opt_in() {
         let icons: Vec<_> = labels.iter().map(|l| v1120_roll_icon(app, &ctx, l).expect(l).0).collect();
         assert!(icons.windows(2).all(|w| w[0].right() <= w[1].left() && w[0].top() == w[1].top()), "{icons:?}");
     };
-    row(&mut app, &["Delete notes", "Undo note edit", "Redo note edit", "Select all notes", "Deselect notes", "Quantize notes"]);
+    row(&mut app, &["Delete notes", "Undo", "Redo", "Select all notes", "Deselect notes", "Quantize notes"]);
     assert!(v1120_roll_icon(&mut app, &ctx, "Invert selection").is_none(), "hidden until the picker shows it");
 
     let last = v1120_roll_icon(&mut app, &ctx, "Velocity curve").unwrap().0;
@@ -124,7 +123,7 @@ fn v1780_docked_invert_button_flips_the_selection_only() {
 }
 
 #[test]
-fn v1780_docked_undo_and_redo_buttons_match_the_keys_and_leave_the_project_alone() {
+fn v1780_docked_undo_and_redo_buttons_match_the_keys() {
     let (mut app, ctx) = v1750_docked_roll("v1780-hist");
     v1780_project_edit(&mut app, &ctx);
     let gain = v1780_clip(&mut app).gain;
@@ -136,7 +135,7 @@ fn v1780_docked_undo_and_redo_buttons_match_the_keys_and_leave_the_project_alone
     assert_eq!(v1770_starts(&start.0.0), [(67, 960)]);
 
     let (z, y) = (egui::Key::Z, egui::Key::Y);
-    let steps = [("Undo note edit", z, false), ("Undo note edit", z, false), ("Redo note edit", y, false), ("Redo note edit", z, true)];
+    let steps = [("Undo", z, false), ("Undo", z, false), ("Redo", y, false), ("Redo", z, true)];
     let run = |app: &mut App, by_key: bool| {
         steps.map(|(label, key, shift)| {
             app.piano_roll.as_mut().unwrap().sel_notes = vec![0];
@@ -153,22 +152,23 @@ fn v1780_docked_undo_and_redo_buttons_match_the_keys_and_leave_the_project_alone
     assert_eq!((&by_key[3].0.0.notes, by_key[3].1), (&start.0.0.notes, start.1), "back where it began");
     let by_click = run(&mut app, false);
     assert_eq!(by_click, by_key, "same steps, history and status as the keys");
-    assert_eq!(v1780_clip(&mut app).gain, gain, "the project edit stands");
-    assert!(by_click.iter().all(|s| s.1[2..] == start.1[2..]), "project history never moved");
+    assert_eq!(v1780_clip(&mut app).gain, gain, "the older project edit stands");
 }
 
 #[test]
-fn v1780_undo_and_redo_buttons_follow_the_rolls_own_history() {
+fn v1780_undo_and_redo_buttons_follow_the_one_history() {
     let (mut app, ctx) = v1750_docked_roll("v1780-state");
     v1780_project_edit(&mut app, &ctx);
-    app.piano_roll.as_mut().unwrap().hist.reset();
+    app.roll_rebase();
     frame(&mut app, &ctx, vec![]);
-    let off = |app: &mut App| ["Undo note edit", "Redo note edit"].map(|l| v1120_roll_icon(app, &ctx, l).expect(l).1);
-    assert_eq!(off(&mut app), [true, true], "the project's undo step does not count");
+    let off = |app: &mut App| ["Undo", "Redo"].map(|l| v1120_roll_icon(app, &ctx, l).expect(l).1);
+    assert_eq!(off(&mut app), [false, true], "the project's undo step counts (v2240)");
+    v1770_click(&mut app, &ctx, "Undo");
+    assert_eq!(off(&mut app), [true, false]);
     app.piano_roll.as_mut().unwrap().sel_notes = vec![0];
     v1770_click(&mut app, &ctx, "Delete notes");
     assert_eq!(off(&mut app), [false, true]);
-    v1770_click(&mut app, &ctx, "Undo note edit");
+    v1770_click(&mut app, &ctx, "Undo");
     assert_eq!(off(&mut app), [true, false]);
     app.piano_roll.as_mut().unwrap().sel_notes = vec![1];
     v1770_click(&mut app, &ctx, "Delete notes");
@@ -184,13 +184,13 @@ fn v1780_buttons_are_disabled_with_a_reason_when_they_have_nothing_to_do() {
         r.pat.notes.clear();
         r.sel_notes.clear();
         r.sel_bend = Some(0); // stale: this pattern has no glides
-        r.hist.reset();
+        app.roll_rebase();
     }
-    v1780_project_edit(&mut app, &ctx);
+    app.hist.reset(); // the project has nothing to undo either
     let before = (v1770_state(&app), v1780_hist(&app));
     for (title, reason) in [
-        ("Undo note edit (key: Ctrl+Z)", "nothing to undo in this piano roll"),
-        ("Redo note edit (key: Ctrl+Y)", "nothing to redo in this piano roll"),
+        ("Undo (key: Ctrl+Z)", "nothing to undo"),
+        ("Redo (key: Ctrl+Y)", "nothing to redo"),
         ("Select all notes (key: Ctrl+A)", "no notes in this pattern"),
         ("Deselect notes (key: Esc)", "nothing selected"),
         ("Invert selection", "no notes in this pattern"),

@@ -98,7 +98,7 @@ fn v1115_undo_icon_hover_names_the_live_binding() {
     v1115_add_clip(&mut app, &ctx);
     app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(KeyBind::ctrl(egui::Key::U));
     let (r, _, _) = v1115_undo_icon(&mut app, &ctx).expect("Undo icon");
-    let tips = hover_until_tip(&mut app, &ctx, r.center(), &["latest project edit"]);
+    let tips = hover_until_tip(&mut app, &ctx, r.center(), &["latest edit"]);
     assert!(tips.iter().any(|s| s.contains("key: Ctrl+U")), "live binding in hover: {tips:?}");
 }
 
@@ -121,29 +121,25 @@ fn v1115_undo_picker_hides_the_icon_but_not_the_command() {
 }
 
 #[test]
-fn v1115_undo_icon_never_steps_the_rolls_own_stack() {
-    // A project edit on the stack AND a roll with its own history: the icon
-    // is the PROJECT command, so only the project stack moves.
+fn v1115_undo_icon_steps_roll_edits_too() {
+    // v2240: one history. A clip, then a note: the icon takes back the note.
     let (mut app, ctx) = v1115_app("v1115-roll");
     v1115_add_clip(&mut app, &ctx);
-    let mut roll = v166_roll_rig();
-    roll.hist.commit(roll.pat.clone());
-    roll.hist.commit(roll.pat.clone());
-    app.piano_roll = Some(Box::new(roll));
+    app.roll_toolbar_visibility.insert("undo_notes".into(), false); // leave one "Undo" on screen
+    app.piano_roll = Some(Box::new(v166_roll_rig()));
     for w in 0..win_count(&app) {
         set_visible(&mut app, w, false);
     }
     frame_keys(&mut app, &ctx, vec![]);
-    let roll_before = app.piano_roll.as_ref().unwrap().hist.undo_len();
-    let proj_before = app.hist.undo_len();
-    assert!(roll_before >= 1 && proj_before >= 1, "fixture: both stacks populated");
-    let (r, disabled, _) = v1115_undo_icon(&mut app, &ctx).expect("Undo icon");
-    assert!(!disabled);
-    v1115_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
-    assert_eq!(n_clips(&app), 0, "project edit undone: {}", app.status);
-    assert_eq!(app.hist.undo_len(), proj_before - 1);
-    assert_eq!(app.piano_roll.as_ref().unwrap().hist.undo_len(), roll_before,
-               "the roll's own undo stack is untouched");
+    app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 0, 240));
+    frame_keys(&mut app, &ctx, vec![]);
+    for (notes, clips) in [(0, 1), (0, 0)] {
+        let (r, disabled, _) = v1115_undo_icon(&mut app, &ctx).expect("Undo icon");
+        assert!(!disabled);
+        v1115_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
+        let now = (app.piano_roll.as_ref().unwrap().pat.notes.len(), n_clips(&app));
+        assert_eq!(now, (notes, clips), "{}", app.status);
+    }
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn v1820_usage_lists_every_roll_toolbar_button_with_its_key_and_default() {
     for (name, key, _) in docs {
         let node = &buttons.iter().find(|(_, n)| n.label() == Some(name)).expect(name).1;
         assert_eq!(node.keyboard_shortcut(), key, "{name}: key");
-        if name != "Redo note edit" {
+        if name != "Redo" {
             // Two selected notes of one pitch; the first crosses the start marker.
             let r = app.piano_roll.as_mut().unwrap();
             r.pat.notes = vec![v386_note(60, 0, 480), v386_note(60, 960, 480), v386_note(64, 480, 480)];

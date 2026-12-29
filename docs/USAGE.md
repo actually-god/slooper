@@ -957,8 +957,8 @@ Shown by default:
 | **Paste notes** | `Ctrl+V` | paste the note clipboard at the roll's playhead, in any track's roll |
 | **Duplicate notes** | `Ctrl+D` | place a copy of the selected notes right after them |
 | **Delete notes** | `Delete` | delete the selected notes, or the selected legacy glide. A selected pitch-curve point goes first |
-| **Undo note edit** | `Ctrl+Z` | undo the last edit in this roll. The project keeps its own history |
-| **Redo note edit** | `Ctrl+Y` | redo the last undone edit in this roll |
+| **Undo** | `Ctrl+Z` | undo the latest change, in this roll or anywhere else in the project |
+| **Redo** | `Ctrl+Y` | redo the latest undone change |
 | **Select all notes** | `Ctrl+A` | select every note |
 | **Deselect notes** | `Esc` | clear the selection. The button leaves an active mode on; `Esc` turns the mode off first |
 | **Quantize notes** | – | snap every note's start to the nearest line of the grid toolbar's **quantize** setting (ties round up), and its length to the nearest step, never below one |
@@ -979,6 +979,10 @@ Hidden by default:
 | **Join notes** | – | make one note out of the selected notes of each pitch, from the first start to the last end, with the first note's velocity and pitch curve. A pitch stays as it is when an unselected note of that pitch lies between them |
 | **Legato** | – | make each selected note, or every note when none is selected, end where the next one starts, or at an unselected note of the same pitch if that comes first. The last notes keep their length |
 | **Zoom to fit** | – | zoom and scroll to the selected notes, or to all of them. Changes no notes |
+
+Note edits can be undone after you close the roll, as long as you saved them:
+undo then changes the saved pattern. Closing the roll without saving discards
+the edits made since the last save, along with their undo steps.
 
 The roll's playhead is the start marker while stopped, and the moving bar
 during a preview. The Undo, Redo and arrow keys are defaults; you can change
@@ -1008,7 +1012,7 @@ the note body, no separate lane to discover:
   at that time, ready to drag; a note without a curve gets a flat one.
 - **Remove a point**: **right-click** its dot, or click the dot and press
   **Delete** (or Backspace). The note stays. The first and last points
-  can't be removed; clear the curve instead. `Ctrl + Z` in the roll undoes
+  can't be removed; clear the curve instead. `Ctrl + Z` undoes
   either change.
 - **Shape a segment**: grab a dot and a **curve type** selector (straight /
   settle / rush) pops up in the roll's toolbar row. The
@@ -1396,7 +1400,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+S` | save project (name prompt on first save) |
 | `Ctrl+Shift+S` | save under a new name |
 | `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Backspace does the same, and neither key acts while a text field has focus |
-| `Ctrl+Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
+| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
@@ -1415,8 +1419,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
 instead (with a pitch-curve point selected, `Delete` removes that point) —
 `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
-answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
-edits (the roll keeps its own history, separate from the project's). `Space` stays
+answers in the status line). `Ctrl+Z` / `Ctrl+Shift+Z` are the same undo and redo
+as everywhere else. `Space` stays
 the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still
 move the playhead. The [piano-roll toolbar](#piano-roll-toolbar) lists each
 button with its key.
