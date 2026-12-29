@@ -19,6 +19,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Piano roll:** a click places a note as long as the last one you drew or
   resized, also after a restart. With snap off it used to be almost too short
   to see.
+- **A project with a missing sample can be saved.** The save used to stop
+  without writing the project. Loading and saving now name the missing files,
+  and a sample plays again once its file is back and you reload the project.
 
 ### Before you update
 

@@ -24167,6 +24167,7 @@ impl App {
             pattern: Some(std::sync::Arc::new(crate::midipat::Pattern::new(120))),
             automation: None,
             project: false,
+            missing: None,
         });
         self.assets.len() - 1
     }
@@ -27616,7 +27617,11 @@ impl App {
                 .iter()
                 .map(|a| ProjAsset {
                     name: a.name.clone(),
-                    file: a.path.to_string_lossy().into_owned(),
+                    // v2120: a missing file keeps the name it was stored under.
+                    file: a
+                        .missing
+                        .clone()
+                        .unwrap_or_else(|| a.path.to_string_lossy().into_owned()),
                     // v339: membership travels with the project — the
                     // pinned section survives save+load instead of being
                     // re-inferred (which dropped every take the rack poll
@@ -27732,6 +27737,12 @@ impl App {
             if !a.dirty && !a.path.as_os_str().is_empty() {
                 continue;
             }
+            // v2120: no samples, no file to write. An asset whose file is
+            // missing must not stop the rest of the project from saving.
+            let pristine = self.se_source.get(a.path.to_string_lossy().as_ref());
+            if !a.is_midi() && !a.is_auto() && pristine.unwrap_or(&a.data).is_empty() {
+                continue;
+            }
             if std::fs::create_dir_all(&audio_dir).is_err() {
                 self.status = format!("save: cannot write {}", audio_dir.display());
                 return;
@@ -27833,7 +27844,8 @@ impl App {
                 self.proj_name = name.to_string();
                 self.show_save_prompt = false;
                 self.status = format!(
-                    "saved project \u{201c}{name}\u{201d} \u{b7} {}{note}",
+                    "saved project \u{201c}{name}\u{201d}{} \u{b7} {}{note}",
+                    self.missing_note(),
                     pth.display()
                 );
             }
@@ -27875,89 +27887,31 @@ impl App {
         }
         let sr = self.sample_rate.max(1);
         let mut assets = Vec::new();
-        let mut missing = 0usize;
         for (i, pa) in pr.assets.iter().enumerate() {
-            let found = project::resolve_asset(&pa.file, &dirs);
-            // v0.11 R5: automation curves load straight from .slauto JSON.
-            if let Some(fp) = found
-                .clone()
-                .filter(|p| crate::assets::is_auto_file(p.as_path()))
-            {
-                match std::fs::read_to_string(&fp)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| crate::automation::Automation::from_json(&s))
-                {
-                    Ok(auto) => {
-                        let mut na = Asset::automation_asset(
-                            i as u32,
-                            pa.name.clone(),
-                            fp,
-                            Arc::new(auto),
-                            false,
-                        );
-                        // v339: restore first-class membership (the one
-                        // legitimate non-birth writer — save side mirrors).
-                        na.project = pa.project;
-                        assets.push(na);
-                        continue;
-                    }
-                    Err(_) => missing += 1,
+            let (id, name) = (i as u32, pa.name.clone());
+            // Every entry must yield exactly one asset: clip ids are table
+            // indices. v2120: a file that is there but does not parse used
+            // to add none (.mid), which moved every later clip's target.
+            let loaded = project::resolve_asset(&pa.file, &dirs).and_then(|fp| {
+                if crate::assets::is_auto_file(&fp) {
+                    // v0.11 R5: automation curves load from .slauto JSON.
+                    let json = std::fs::read_to_string(&fp).ok()?;
+                    let auto = crate::automation::Automation::from_json(&json).ok()?;
+                    Some(Asset::automation_asset(id, name.clone(), fp, Arc::new(auto), false))
+                } else if crate::assets::is_midi_file(&fp) {
+                    let pat = Pattern::load_mid(&fp).ok()?;
+                    Some(Asset::midi(id, name.clone(), fp, Arc::new(pat), false))
+                } else {
+                    let v = crate::audio_io::decode_to_mono(&fp, sr).ok()?;
+                    Some(Asset::audio(id, name.clone(), fp, Arc::from(v), false))
                 }
-            }
-            // MIDI pattern assets have their own decoder (.mid).
-            if found.as_deref().is_some_and(crate::assets::is_midi_file) {
-                let fp = found.unwrap_or_default();
-                match Pattern::load_mid(&fp) {
-                    Ok(pat) => {
-                        let mut na = Asset::midi(
-                            i as u32,
-                            pa.name.clone(),
-                            fp,
-                            Arc::new(pat),
-                            false,
-                        );
-                        na.project = pa.project; // v339 restore
-                        assets.push(na);
-                        continue;
-                    }
-                    Err(_) => missing += 1,
-                }
-            } else {
-                match found
-                    .as_ref()
-                    .and_then(|p| crate::audio_io::decode_to_mono(p, sr).ok())
-                {
-                    Some(v) => {
-                        let mut na = Asset::audio(
-                            i as u32,
-                            pa.name.clone(),
-                            found.unwrap_or_default(),
-                            Arc::from(v),
-                            false,
-                        );
-                        na.project = pa.project; // v339 restore
-                        assets.push(na);
-                    }
-                    None => {
-                        missing += 1;
-                        // Keep the asset id addressable with an empty buffer
-                        // and include the missing file in the load summary.
-                        // v339: membership survives the missing file — a
-                        // project take whose wav left disk still belongs to
-                        // the project (the pre-v339 empty path rode the
-                        // `!in_set` term; the flag keeps that contract).
-                        let mut na = Asset::audio(
-                            i as u32,
-                            pa.name.clone(),
-                            PathBuf::new(),
-                            Arc::from(vec![]),
-                            false,
-                        );
-                        na.project = pa.project;
-                        assets.push(na);
-                    }
-                }
-            }
+            });
+            let mut na = loaded.unwrap_or_else(|| Asset::missing(id, name, pa.file.clone()));
+            // v339: restore first-class membership (the one legitimate
+            // non-birth writer; the save side mirrors it). It survives a
+            // missing file: the take still belongs to the project.
+            na.project = pa.project;
+            assets.push(na);
         }
         let mut arr = Arrangement::new();
         for (t, pt) in pr.tracks.iter().enumerate().take(MAX_LOOPS) {
@@ -28198,7 +28152,7 @@ impl App {
         self.sel_clips.clear();
         self.sel_anchor = None;
         if !sel.tempo {
-            self.finish_load(pr, skipped_binds, missing);
+            self.finish_load(pr, skipped_binds);
             return;
         }
         self.follow_default = pr.follow_default();
@@ -28234,11 +28188,31 @@ impl App {
         self.loop_tl = pr.quantize.loop_tl;
         self.backend.cmd(Cmd::SetLoop(self.loop_tl));
         self.send_loop_region();
-        self.finish_load(pr, skipped_binds, missing);
+        self.finish_load(pr, skipped_binds);
+    }
+
+    /// v2120: names the assets whose file could not be loaded, for the
+    /// load and save status lines. Empty when none is missing.
+    fn missing_note(&self) -> String {
+        let names: Vec<&str> = self
+            .assets
+            .iter()
+            .filter(|a| a.missing.is_some())
+            .map(|a| a.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return String::new();
+        }
+        format!(
+            " \u{b7} {} file{} missing or unreadable, silent: {}",
+            names.len(),
+            if names.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        )
     }
 
     /// Shared tail of a selective load.
-    fn finish_load(&mut self, pr: &project::Project, skipped_binds: usize, missing: usize) {
+    fn finish_load(&mut self, pr: &project::Project, skipped_binds: usize) {
         self.proj_name = pr.name.clone();
         // v34 R8: the project remembers where its pickers were.
         // W12d: a project file carried from the other OS can name folders
@@ -28255,14 +28229,12 @@ impl App {
         self.backend.cmd(Cmd::Seek { pos: pr.playhead });
         self.push_project();
         self.save_config();
-        self.status = if missing == 0 {
-            format!("loaded project “{}” ({} assets)", pr.name, pr.assets.len())
-        } else {
-            format!(
-                "loaded “{}”: {} asset(s) missing (silent)",
-                pr.name, missing
-            )
-        };
+        self.status = format!(
+            "loaded project \u{201c}{}\u{201d} ({} assets){}",
+            pr.name,
+            pr.assets.len(),
+            self.missing_note()
+        );
         if skipped_binds > 0 {
             self.status = format!(
                 "{} — {} binding(s) skipped (their control is not loaded)",
@@ -70868,6 +70840,7 @@ mod tests {
             pattern: None,
             automation: Some(std::sync::Arc::new(auto)),
             project: false,
+            missing: None,
         });
         app.arr
             .insert(0, 0, crate::arrange::Clip::new(idx as u32, 0));
@@ -130745,6 +130718,9 @@ mod tests {
 
     // v2010: sliders next to the sample editor's number boxes (card t_9458ec46).
     include!("ui/v2010_sample_slider_tests.rs");
+
+    // v2120: a project with missing asset files still saves (card t_e4d2c860).
+    include!("ui/v2120_missing_sample_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");

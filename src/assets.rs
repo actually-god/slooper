@@ -50,6 +50,12 @@ pub struct Asset {
     /// table — there is no un-pin-in-place path. Library files imported
     /// from a rack folder keep `false` and follow the rack's membership.
     pub project: bool,
+    /// v2120: the project's asset file could not be loaded. Holds the file
+    /// string exactly as the project stored it, so a save writes it back and
+    /// the next load finds the file again. `path` stays empty meanwhile:
+    /// sampler slots and pads match on `path`, and must not take this empty
+    /// placeholder for a loaded sample.
+    pub missing: Option<String>,
 }
 
 impl Asset {
@@ -82,6 +88,7 @@ impl Asset {
             pattern: None,
             automation: None,
             project: false,
+            missing: None,
         }
     }
 
@@ -96,6 +103,14 @@ impl Asset {
         self
     }
 
+    /// v2120: silent stand-in for a project asset whose file is gone or
+    /// unreadable. It keeps the asset id, so the clips keep their target.
+    pub fn missing(id: u32, name: String, file: String) -> Asset {
+        let mut a = Asset::audio(id, name, PathBuf::new(), Arc::from(vec![]), false);
+        a.missing = Some(file);
+        a
+    }
+
     /// MIDI pattern asset (imported .mid, MIDI recording, piano roll).
     pub fn midi(id: u32, name: String, path: PathBuf, pattern: Arc<Pattern>, dirty: bool) -> Asset {
         Asset {
@@ -107,6 +122,7 @@ impl Asset {
             pattern: Some(pattern),
             automation: None,
             project: false,
+            missing: None,
         }
     }
 
@@ -127,6 +143,7 @@ impl Asset {
             pattern: None,
             automation: Some(curve),
             project: false,
+            missing: None,
         }
     }
 
