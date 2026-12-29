@@ -175,8 +175,8 @@ Delay Lama, points of 81 missed by both readers, echo on / off:
 | 72 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 
 Moving the 81 points by up to 25 ms at key 48 (14 runs each) gives 2 to 6 misses
-for voiced and 2 to 5 for `truth`, and none for either in the steady figures. The worst steady
-pitch error at any key is 12 cents.
+for voiced and 2 to 5 for `truth`, and none for either in the steady figures. The
+worst steady pitch error at any key is 12 cents.
 
 Level halfway between harmonics at -24 st, median in dB, echo on / off (lower =
 smoother):
