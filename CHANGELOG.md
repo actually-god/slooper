@@ -78,6 +78,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Granular: a *start %* slider** moves where grains read the sample, from
   -100% to +100% of its length, counted from the spot each key picks. Held
   notes follow it. Existing projects and presets keep their sound.
+- **Granular: drag on the waveform.** The grain window has dots for start (on
+  its line), grain length (at the grain's end) and spray (at either edge of the
+  shading). Dragging one moves that setting's slider, and is saved, recorded as
+  automation and undone the same way.
 - **Granular: much wider settings.** Grain 1 to 2000 ms, density 0.1 to 500 Hz,
   spray up to 2000 ms, pitch ±48 semitones, scatter up to 48, and scan speed -4
   to 4, where negative moves backwards. Grain, density and spray have

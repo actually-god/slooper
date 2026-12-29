@@ -661,6 +661,8 @@ its key to the tracks it started on, even if you change the selection first:
 - **granular** — plays clouds of short grains from one rack sample, chosen or
   dropped like the sampler's. It has no key map: the key you play picks where in
   the sample the grains start. Loading a preset keeps the sample you picked.
+  In the waveform, drag the dots to set *start %* (middle), *spray ms* (top) and
+  *grain ms* (bottom); the lines and edges beside them work too.
   *scan speed* below 0 moves held notes backwards through the sample. With
   grains over 200 ms or density over 120 Hz, dense clouds are turned down and
   about 512 grains sound at once at most, shared by the notes you hold.
