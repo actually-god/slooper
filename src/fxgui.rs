@@ -77,6 +77,8 @@ pub struct FxEditor {
     /// v1430: the script used this frame's wheel. The UI layer takes it and
     /// drains egui's smoothed remainder over the following frames.
     pub wheel_claimed: bool,
+    /// Named choice to echo in the status bar this frame.
+    pub(crate) picker_echo: Option<String>,
     // --- user presets (files in `<fx_dir>/user presets/`, see fx.rs) ---
     fx_dir: PathBuf,
     /// Preset names owned by this stem, refreshed on open/save/delete.
@@ -125,6 +127,7 @@ impl FxEditor {
             ctx_menu: None,
             dbl_set: None,
             wheel_claimed: false,
+            picker_echo: None,
             fx_dir,
             preset_list,
             preset_sel: None,
@@ -197,6 +200,7 @@ struct Bridge<'a> {
     dbl_out: &'a mut Option<(usize, f32)>,
     /// v1430: set by `use_wheel` during this draw call.
     wheel_used: bool,
+    picker_echo: &'a mut Option<String>,
 }
 
 /// Label -> param index (see `Bridge::param_by_label`). v550: the decorated
@@ -394,6 +398,17 @@ pub struct ParamRowOut {
     pub norm: f32,
 }
 
+/// Hover text of a stock picker (auto grid and script canvas).
+const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automation for this param";
+
+/// The dropdown for named choices: the auto grid, the hosted PARAMETERS
+/// window and the script canvas all draw this one.
+fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) -> egui::Response {
+    ComboBox::from_id_salt(id)
+        .width(width)
+        .show_index(ui, idx, names.len(), |i| names[i].clone())
+}
+
 /// The single param-row renderer. Callers own persistence: detect a
 /// change with `p_changed(&out.r, before, &mut v)` (the revert guard is
 /// part of the contract) and push `v` where it belongs.
@@ -411,16 +426,14 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
             .round()
             .clamp(0.0, (n - 1) as f32) as usize;
         let mut idx = cur;
-        let rc = ComboBox::from_id_salt(row_id)
-            .width(150.0)
-            .show_index(ui, &mut idx, n, |i| spec.labels[i].clone());
+        let rc = picker(ui, row_id, 150.0, spec.labels, &mut idx);
         probe_record(spec.label, rc.rect);
         // `secondary_clicked` FIRST — `on_hover_text` MOVES the Response
         // (egui 0.36: Response is not Copy; the v53 original kept this
         // order for exactly that reason).
         let secondary = rc.secondary_clicked();
         let tip = if spec.gestures {
-            "pick a choice \u{b7} right-click: automation for this param".to_string()
+            PICKER_TIP.to_string()
         } else {
             let mut tip = format!("{}: {}", spec.label, spec.labels[cur]);
             if !spec.gesture_note.is_empty() {
@@ -1080,6 +1093,74 @@ extern "C" fn tr_use_wheel(ctx: *mut c_void) {
     unsafe { (*ctx.cast::<Bridge>()).wheel_used = true };
 }
 
+extern "C" fn tr_picker(
+    ctx: *mut c_void,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: *const c_char,
+    names: *const *const c_char,
+    n: u32,
+    index: *mut u32,
+) -> u32 {
+    if names.is_null() || n == 0 || index.is_null() {
+        return 0;
+    }
+    let br = unsafe { &mut *(ctx as *mut Bridge) };
+    let names: Vec<String> =
+        unsafe { core::slice::from_raw_parts(names, n as usize) }.iter().map(|&s| cstr(s)).collect();
+    let label = cstr(label);
+    let shown = (unsafe { *index } as usize).min(names.len() - 1);
+    let mut idx = shown;
+    let slot = br.rect(x, y, w, h);
+    let id = Id::new(("fxpicker", x as i32, y as i32));
+    // Laid out like the canvas slider: the control, then its caption.
+    let r = br
+        .ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(slot)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                let width = ui.spacing().slider_width.min(slot.width());
+                let mut combo_slot = slot;
+                combo_slot.set_width(width);
+                let r = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(combo_slot), |ui| {
+                        // A long name is cut short instead of covering the caption.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        picker(ui, id, width, &names, &mut idx)
+                    })
+                    .inner;
+                if label.is_empty() {
+                    return r;
+                }
+                // The caption answers a right-click too, as a slider's does.
+                r | ui.add(egui::Label::new(label.as_str()).extend().selectable(false).sense(Sense::click()))
+            },
+        )
+        .inner;
+    probe_record(&label, r.rect);
+    if r.secondary_clicked() {
+        if let (Some(k), Some(at)) =
+            (br.param_by_label(&label), br.ui.input(|i| i.pointer.interact_pos()))
+        {
+            br.note_ctx(&label, br.inst.param(k), at);
+        }
+    }
+    if r.hovered() {
+        br.ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let _ = r.on_hover_text(format!("{label}: {}\n{PICKER_TIP}", names[shown]));
+    if idx == shown {
+        return 0;
+    }
+    *br.picker_echo = Some(format!("{label}: {}", names[idx]));
+    unsafe { *index = idx as u32 };
+    1
+}
+
 /// v1430: this frame's vertical wheel movement in notches, and Ctrl/Cmd.
 fn wheel_input(ui: &Ui) -> (f32, bool) {
     let points_per_notch = ui.ctx().options(|o| o.input_options.line_scroll_speed);
@@ -1102,8 +1183,9 @@ fn wheel_input(ui: &Ui) -> (f32, bool) {
 /// The vtable every frame hands the effect (all trampolines are stateless;
 /// `ctx` and `n_params` are filled per frame).
 const API_FNS: GuiApiV1 = GuiApiV1 {
-    abi: fx::SLOOPER_GUI_HOST_WHEEL,
+    abi: fx::SLOOPER_GUI_HOST_PICKER,
     use_wheel: tr_use_wheel,
+    picker: tr_picker,
     ctx: core::ptr::null_mut(),
     line: tr_line,
     polyline: tr_polyline,
@@ -1500,7 +1582,12 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         // the host rows or window behind it.
         response.contains_pointer()
     } else {
-        ptr.0.is_some_and(|p| rect.contains(p))
+        // A click in an open dropdown list is not a click on the canvas below.
+        ptr.0.is_some_and(|p| {
+            rect.contains(p)
+                && (!egui::Popup::is_any_open(ui.ctx())
+                    || ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+        })
     };
     let (mx, my) = ptr
         .0
@@ -1551,6 +1638,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         ctx_out: &mut ed.ctx_menu,
         dbl_out: &mut ed.dbl_set,
         wheel_used: false,
+        picker_echo: &mut ed.picker_echo,
     };
     let mut api = API_FNS;
     api.n_params = ed.inst.n_params() as u32;
@@ -2015,5 +2103,43 @@ mod v1430_old_host_tests {
         api.use_wheel = must_not_run;
         assert_eq!(unsafe { fx::gui_wheel(&frame, &api) }, (0.0, false));
         unsafe { fx::gui_use_wheel(&api) };
+    }
+}
+
+#[cfg(test)]
+mod v2020_old_host_tests {
+    use super::*;
+
+    extern "C" fn must_not_run(
+        _: *mut c_void, _: f32, _: f32, _: f32, _: f32, _: *const c_char,
+        _: *const *const c_char, _: u32, _: *mut u32,
+    ) -> u32 {
+        panic!("an old host has no picker entry");
+    }
+
+    /// Stands in for the old host's slider: the user drags it to 1.6.
+    extern "C" fn drag_to_1_6(
+        _: *mut c_void, _: f32, _: f32, _: f32, _: f32, _: *const c_char,
+        value: *mut f32, min: f32, max: f32, _: f32,
+    ) -> u32 {
+        assert_eq!((min, max), (0.0, 2.0));
+        unsafe { *value = 1.6 };
+        1
+    }
+
+    /// A script built against the new header still works on an older host:
+    /// the picker becomes a slider over the choices.
+    #[test]
+    fn v2020_picker_helper_falls_back_on_an_older_host() {
+        let names = [c"a".as_ptr(), c"b".as_ptr(), c"c".as_ptr()];
+        let mut api = API_FNS;
+        api.abi = fx::SLOOPER_GUI_HOST_PICKER - 1;
+        api.picker = must_not_run;
+        api.slider = drag_to_1_6;
+        let slot = [0.0, 0.0, 100.0, 24.0];
+        let pick = |from| unsafe { fx::gui_picker(&api, slot, c"mode", &names, from) };
+        assert_eq!(pick(0), Some(2));
+        assert_eq!(pick(2), None, "the same choice is not a change");
+        assert_eq!(unsafe { fx::gui_picker(&api, slot, c"mode", &[], 0) }, None);
     }
 }
