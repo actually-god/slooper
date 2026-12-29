@@ -55,6 +55,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   cutting mid-wave; this applies to every instrument that previews on its own
   copy. Previews with short, sparse grains now sound like playback, and a held
   key keeps sounding on a track whose play button is off.
+- **Sampler previews in the piano roll no longer stall on long samples.** Each
+  key copied every sample in the key map first, which could drop out the audio
+  with a few minutes of samples in total. The sampler now plays them from the
+  rack without copying, and sounds the same.
 
 ### Before you update
 
