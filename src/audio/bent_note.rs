@@ -35,13 +35,30 @@ pub enum Shifter {
 }
 
 impl Shifter {
-    /// The shifter that comes closer to how `copy` plays its own octaves, on
-    /// most of the keys 48, 60 and 72. `None` when the plugin has crashed.
+    /// The shifter that suits `copy`, judged by how it plays its own octaves:
+    /// tape when that is clearly closer on most of the keys 48, 60 and 72.
+    /// `None` when the plugin has crashed.
     ///
     /// Plays five notes: never call it on the UI or audio thread. Ask once per
     /// patch and keep the answer: where the two are nearly equally close, a
     /// plugin that varies from note to note can change it.
     pub fn pick(copy: &dyn StageEntry, sr: u32, tp: &HostTransport) -> Option<Shifter> {
+        Some(Self::choose(&Self::distances(copy, sr, tp)?))
+    }
+
+    /// Tape also changes the note's timing, which the distances do not show. So
+    /// it has to be clearly closer, not just by the last decibel of two poor
+    /// matches. The factor lies between Nekobi (1.2 on the deciding key) and a
+    /// plain waveform two octaves below its key (1.5); Odin2 has 1.9.
+    pub(super) fn choose(far: &[Option<(f64, f64)>; 3]) -> Shifter {
+        let voiced = far.iter().flatten().filter(|(voice, tape)| *voice < 1.4 * tape).count();
+        if voiced >= 2 { Shifter::Voiced } else { Shifter::Tape }
+    }
+
+    /// What [`Shifter::pick`] goes by. For keys 48, 60 and 72: how far (voiced,
+    /// tape) are from the plugin's own octaves, in dB. `None` for a key without
+    /// a clear pitch.
+    pub fn distances(copy: &dyn StageEntry, sr: u32, tp: &HostTransport) -> Option<[Option<(f64, f64)>; 3]> {
         const KEYS: [u8; 5] = [36, 48, 60, 72, 84];
         let rate = sr as usize;
         // Early in the note: a plucked one has faded within a second. An octave
@@ -56,24 +73,23 @@ impl Shifter {
         if copy.is_dead() {
             return None;
         }
-        let voiced = (1..=3).filter(|&i| {
+        Some([1, 2, 3].map(|i| {
             let held = &takes[i];
             let want = rate as f64 / (440.0 * ((KEYS[i] as f64 - 69.0) / 12.0).exp2());
             let clear = period(held, at, want / 4.5, want * 4.5).filter(|p| p.1 < UNCLEAR);
-            let Some((held_period, _)) = clear else { return false };
+            let (held_period, _) = clear?;
             let (mut tape, mut voice) = (0.0, 0.0);
             for (own, ratio) in [(&takes[i - 1], 0.5), (&takes[i + 1], 2.0)] {
-                let Some(shifted) = shift(held, rate, KEYS[i], &|_| ratio) else { return false };
+                let shifted = shift(held, rate, KEYS[i], &|_| ratio)?;
                 let taped: Vec<f32> =
                     (0..at * 3 / 2).map(|i| read(held, i as f64 * ratio, (1.0 / ratio).min(1.0))).collect();
                 let p = held_period / ratio;
                 let own = levels(own, at, rate, p);
-                tape += distance(&own, &levels(&taped, at, rate, p));
-                voice += distance(&own, &levels(&shifted, at, rate, p));
+                tape += distance(&own, &levels(&taped, at, rate, p)) / 2.0;
+                voice += distance(&own, &levels(&shifted, at, rate, p)) / 2.0;
             }
-            voice < tape
-        });
-        Some(if voiced.count() >= 2 { Shifter::Voiced } else { Shifter::Tape })
+            Some((voice, tape))
+        }))
     }
 }
 
