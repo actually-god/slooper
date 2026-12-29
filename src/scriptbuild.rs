@@ -12,7 +12,7 @@
 //! — parallelism is near-linear up to the core count, so the pool cap is
 //! `min(available_parallelism, 8)` (CI runners have 4; memory stays bounded).
 //!
-//! Three pieces, used by both registries:
+//! Used by both registries:
 //! - [`rustc_command`] — the only way slooper starts rustc.
 //! - [`compile_mutex_for`] — per-ARTIFACT build locks keyed by the staging
 //!   sidecar path (the real shared resource). Same artifact = still fully
@@ -23,12 +23,15 @@
 //!   phase. Loading/validating the built libraries stays SEQUENTIAL on the
 //!   rescan thread: dlopen policy (never dlclose, editor probes, loader
 //!   lock) stays untouched.
+//! - [`flush`], [`damaged`] and [`open_build`] — a cached build that a power
+//!   cut left empty, zeroed or cut short is built again (v2350).
 //!
 //! Keying law (W14 mixed-separator lesson): callers must pass artifact
 //! paths built by the SAME stamped-artifact builder, so equal artifacts
 //! produce byte-equal keys. The registries do exactly that.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,6 +130,126 @@ pub fn compile_mutex_for(out: &Path) -> Arc<Mutex<()>> {
     let mut guard = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+/// Compiles one script (first path) into one artifact (second path).
+pub type BuildFn = fn(&Path, &Path) -> Result<(), String>;
+
+/// Write a finished build to disk before it gets its final name. Without
+/// this a power cut can leave that name on a file of zeros. Best effort: a
+/// failure only loses the guarantee, and [`damaged`] catches the result.
+pub fn flush(tmp: &Path) {
+    // Windows flushes only through a handle opened for writing.
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(tmp) {
+        let _ = f.sync_all();
+    }
+}
+
+/// True when the file cannot be a whole library: empty, zeroed or cut short.
+/// Must run BEFORE the library is opened: the system maps a cut file without
+/// complaint and slooper then dies on SIGBUS or SIGSEGV. Reads only the
+/// headers, so a hole in the middle of a file goes unnoticed.
+pub fn damaged(lib: &Path) -> bool {
+    !headers_match_size(lib).unwrap_or(false)
+}
+
+/// `None` = unreadable, or a header points outside the file.
+fn headers_match_size(lib: &Path) -> Option<bool> {
+    let mut f = std::fs::File::open(lib).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut read = |at: u64, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0; n];
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    };
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let head = read(0, 64)?;
+    if head.starts_with(b"\x7fELF") {
+        if head[4..6] != [2, 1] {
+            return Some(true); // not 64-bit little-endian: left to the loader
+        }
+        // The section table is the last thing in the file. Its entry for the
+        // section names is a string table (type 3) unless the tail is zeroed.
+        let at = u64::from_le_bytes(head[40..48].try_into().ok()?);
+        let (size, count, names) = (u16_at(&head, 58), u16_at(&head, 60), u16_at(&head, 62));
+        let table = read(at, size as usize * count as usize)?;
+        let entry = table.get(size as usize * names as usize..)?;
+        return Some(entry.get(4..8)? == [3, 0, 0, 0]);
+    }
+    if head.starts_with(b"MZ") {
+        let at = u32_at(&head, 60) as u64;
+        let pe = read(at, 24)?;
+        let (count, optional) = (u16_at(&pe, 6), u16_at(&pe, 20));
+        if !pe.starts_with(b"PE\0\0") || count == 0 {
+            return Some(false);
+        }
+        for s in read(at + 24 + optional as u64, count as usize * 40)?.as_chunks::<40>().0 {
+            let (size, start) = (u32_at(s, 16) as u64, u32_at(s, 20) as u64);
+            if start + size > len {
+                return Some(false);
+            }
+            // The last section Windows maps; it never starts with zeros.
+            if s.starts_with(b".reloc\0") && size >= 8 && read(start, 8)? == [0; 8] {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+    Some(!cfg!(any(windows, target_os = "linux")))
+}
+
+/// Open the build at `lib`. `cached` is the script behind a build this scan
+/// did not make itself: if the system refuses that build, it is built once
+/// more and opened again.
+///
+/// A build that still does not open leaves its error in the `.failed` file,
+/// and is then not built again on later scans. The next successful build of
+/// the script removes that file (`prune_stale` in both registries).
+///
+/// # Safety
+/// Opening a library runs its initializers.
+pub unsafe fn open_build(
+    lib: &Path,
+    cached: Option<&Path>,
+    build: BuildFn,
+) -> Result<libloading::Library, String> {
+    let open = || unsafe { libloading::Library::new(lib) }.map_err(|e| e.to_string());
+    let failed = crate::paths::build_sidecar(lib, "failed");
+    let mut res = open();
+    if let (Err(_), Some(src), false) = (&res, cached, failed.is_file()) {
+        build(src, lib)?;
+        res = open();
+    }
+    if let Err(e) = &res {
+        let _ = std::fs::write(failed, e);
+    }
+    res
+}
+
+/// v2350 pins: the ways a finished build goes bad. The last one keeps valid
+/// headers, so only the system's own loader refuses it.
+#[cfg(test)]
+pub(crate) fn test_damage(good: &[u8]) -> [(&'static str, Vec<u8>); 7] {
+    let n = good.len();
+    let zero_from = |at: usize| [&good[..at], &vec![0; n - at][..]].concat();
+    let mut machine = good.to_vec();
+    let at = if good.starts_with(b"MZ") {
+        u32::from_le_bytes(good[60..64].try_into().unwrap()) as usize + 4
+    } else {
+        18
+    };
+    machine[at..at + 2].copy_from_slice(&[0xff, 0x7f]);
+    [
+        ("zeroed", vec![0; n]),
+        ("empty", Vec::new()),
+        ("cut100", good[..100].to_vec()),
+        ("cut4096", good[..4096].to_vec()),
+        ("cuthalf", good[..n / 2].to_vec()),
+        ("zerotail", zero_from(4096)),
+        ("machine", machine),
+    ]
 }
 
 #[cfg(test)]
@@ -324,5 +447,66 @@ mod tests {
         let out = rustc_command().arg("--version").output().expect("rustc starts");
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("rustc"));
+    }
+
+    /// A whole build passes and every damaged one is caught before opening.
+    #[test]
+    fn v2350_damaged_builds_are_told_from_whole_ones() {
+        let dir = std::env::temp_dir().join("sb-v2350-damaged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("one.rs");
+        std::fs::write(&src, "#[no_mangle]\npub extern \"C\" fn v2350() -> u32 { 7 }\n").unwrap();
+        let lib = dir.join(format!("one.{}", crate::paths::dylib_ext()));
+        let out = rustc_command().args(["--crate-type", "cdylib", "-o"]).arg(&lib).arg(&src).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!damaged(&lib), "a whole build must pass, or it is rebuilt on every scan");
+        for (what, bytes) in test_damage(&std::fs::read(&lib).unwrap()) {
+            let p = dir.join(format!("{what}.{}", crate::paths::dylib_ext()));
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(damaged(&p), what != "machine", "{what}");
+        }
+        assert!(damaged(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2350_refused_build_is_rebuilt_once_and_only_once() {
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        fn build(_: &Path, out: &Path) -> Result<(), String> {
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(out, "still not a library").map_err(|e| e.to_string())
+        }
+        let dir = std::env::temp_dir().join("sb-v2350-once");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("one.rs");
+        let open = |lib: &Path, cached| {
+            let e = unsafe { open_build(lib, cached, build) }.expect_err("not a library");
+            assert!(!e.is_empty());
+            BUILDS.load(Ordering::SeqCst)
+        };
+        let lib = dir.join(format!("cached.{}", crate::paths::dylib_ext()));
+        std::fs::write(&lib, "not a library").unwrap();
+        assert_eq!(open(&lib, Some(&src)), 1, "a refused cached build is built again");
+        assert_eq!(open(&lib, Some(&src)), 1, "but not on every scan");
+        // A build this scan just made is not repeated, now or later.
+        let lib = dir.join(format!("fresh.{}", crate::paths::dylib_ext()));
+        std::fs::write(&lib, "not a library").unwrap();
+        assert_eq!(open(&lib, None), 1);
+        assert_eq!(open(&lib, Some(&src)), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No test can cut the power, so this checks the code: both registries
+    /// flush the finished build before it gets its final name.
+    #[test]
+    fn v2350_builds_are_flushed_before_the_rename() {
+        for (file, start) in [("fx.rs", "fn compile_effect("), ("synth.rs", "fn compile_synth(")] {
+            let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file)).unwrap();
+            let body = squeezed(src.split(start).nth(1).unwrap().split("\n}\n").next().unwrap());
+            let flush = body.find("crate::scriptbuild::flush(&tmp);").unwrap_or_else(|| panic!("{file}: no flush"));
+            assert!(flush < body.find("std::fs::rename(&tmp,out)").unwrap(), "{file}: flush comes first");
+        }
     }
 }
