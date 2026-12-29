@@ -9406,7 +9406,7 @@ impl App {
             return;
         }
         let Some(a) = self.assets.get(k) else { return };
-        let key = a.path.to_string_lossy().into_owned();
+        let key = a.edit_key(k);
         // Toggle: clicking the entry that is auditioning stops the click.
         if self.preview_playing.as_deref() == Some(key.as_str()) {
             self.preview_playing = None;
@@ -9750,7 +9750,7 @@ impl App {
 
     /// Samplers address these settings by the same asset index as their PCM.
     fn sampler_asset_edits(&self) -> crate::synth::SamplerAssetEdits {
-        let edits = self.assets.iter().map(|a| self.sample_edits.get(a.path.to_string_lossy().as_ref()));
+        let edits = self.assets.iter().enumerate().map(|(i, a)| self.sample_edits.get(&a.edit_key(i)));
         crate::synth::SamplerAssetEdits {
             loops: Arc::new(edits.clone().map(|e| e.map(|e| crate::synth::HostLoop {
                 on: e.loop_on,
@@ -12170,17 +12170,26 @@ impl App {
     /// v29: rename an asset file (rack rows and project rows share this).
     /// The file moves, the asset entry follows, ids are UNTOUCHED (asset
     /// ids are table indices — renaming never shifts the table).
-    /// v50 R1: re-render asset `key` (a path string) from its pristine
+    /// The asset whose sample edits are stored under `key`.
+    fn se_asset(&self, key: &str) -> Option<usize> {
+        self.assets.iter().enumerate().position(|(i, a)| a.edit_key(i) == key)
+    }
+
+    /// The same, for a rack file row: its loaded asset's key.
+    fn se_file_key(&self, path: &str) -> String {
+        let of = |a: &Asset| a.path.to_string_lossy() == path;
+        let found = self.assets.iter().position(|a| !a.dirty && of(a))
+            .or_else(|| self.assets.iter().position(of));
+        found.map_or_else(|| path.to_owned(), |i| self.assets[i].edit_key(i))
+    }
+
+    /// v50 R1: re-render asset `key` (see `Asset::edit_key`) from its pristine
     /// source through the stored edit; identity edits restore + forget.
     fn se_apply(&mut self, key: &str) {
         let Some(edit) = self.sample_edits.get(key).cloned() else {
             return;
         };
-        let Some(idx) = self
-            .assets
-            .iter()
-            .position(|a| a.path.to_string_lossy() == key)
-        else {
+        let Some(idx) = self.se_asset(key) else {
             return;
         };
         let sr = self.sample_rate.max(48_000);
@@ -12228,11 +12237,7 @@ impl App {
     /// v50 R1: render the edited sample into a NEW wav in the recordings
     /// folder (right-click a folder to choose it) and rescan the racks.
     fn se_save_as(&mut self, key: &str, name: &str) {
-        let Some(idx) = self
-            .assets
-            .iter()
-            .position(|a| a.path.to_string_lossy() == key)
-        else {
+        let Some(idx) = self.se_asset(key) else {
             return;
         };
         let pristine = self
@@ -12271,6 +12276,10 @@ impl App {
     /// freshly-loaded (pristine) assets.
     fn restore_sample_edits(&mut self, edits: &std::collections::BTreeMap<String, SampleEdit>) {
         self.sample_edits = edits.clone();
+        // A slot key names a different asset in the newly loaded table.
+        if self.sample_edit_win.as_ref().is_some_and(|k| k.starts_with("unsaved:")) {
+            self.sample_edit_win = None;
+        }
         self.se_source.clear();
         self.se_names.clear();
         let keys: Vec<String> = self.sample_edits.keys().cloned().collect();
@@ -12298,8 +12307,7 @@ impl App {
         let Some(key) = self.sample_edit_win.clone() else {
             return;
         };
-        let p = PathBuf::from(&key);
-        let Some(ai) = self.assets.iter().position(|a| a.path == p) else {
+        let Some(ai) = self.se_asset(&key) else {
             self.sample_edit_win = None;
             return;
         };
@@ -12323,7 +12331,7 @@ impl App {
             .map(|d| d.len())
             .unwrap_or_else(|| data.len());
         let out_len = data.len();
-        let n_env_targets = self.env_apply_targets(&p).count();
+        let n_env_targets = self.env_apply_targets(&key).count();
         let mut env_apply_all = false;
 
         egui::Window::new(format!("Edit sample \u{2014} {aname}"))
@@ -12750,7 +12758,7 @@ impl App {
             if self.pending_confirm.is_some() {
                 return;
             }
-            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+            let Some(asset) = self.se_asset(key).map(|i| &self.assets[i]) else {
                 return;
             };
             self.pending_confirm = Some(PendingConfirm {
@@ -12783,7 +12791,7 @@ impl App {
         let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
         let pending = self.se_defer.as_deref() == Some(key);
         if ed != cur {
-            let Some(asset_idx) = self.assets.iter().position(|a| a.path.to_string_lossy() == key) else {
+            let Some(asset_idx) = self.se_asset(key) else {
                 return;
             };
             let aname = self.assets[asset_idx].name.clone();
@@ -12936,9 +12944,9 @@ impl App {
     }
 
     /// The header, editor and confirmation use the same eligibility rule.
-    fn env_apply_targets<'a>(&'a self, src: &'a Path) -> impl Iterator<Item = (usize, &'a Asset)> {
-        self.assets.iter().enumerate().filter(move |(_, a)| {
-            a.path != src && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty()
+    fn env_apply_targets<'a>(&'a self, src: &'a str) -> impl Iterator<Item = (usize, &'a Asset)> {
+        self.assets.iter().enumerate().filter(move |(i, a)| {
+            a.edit_key(*i) != src && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty()
         })
     }
 
@@ -13000,8 +13008,8 @@ impl App {
     /// never reads them), so no buffer is re-rendered; a target left with
     /// no edit at all (identity) drops its record like `se_apply` does.
     pub(crate) fn do_env_apply_all(&mut self, src: &std::path::Path, env: &EnvCopy) {
-        let targets: Vec<(usize, String)> = self.env_apply_targets(src)
-            .map(|(i, a)| (i, a.path.to_string_lossy().into_owned()))
+        let targets: Vec<(usize, String)> = self.env_apply_targets(&src.to_string_lossy())
+            .map(|(i, a)| (i, a.edit_key(i)))
             .collect();
         let n = targets.len();
         for (idx, k) in targets {
@@ -27468,10 +27476,13 @@ impl App {
         };
         match res {
             Some(v) => {
+                let old = self.assets[k].edit_key(k);
                 let a = &mut self.assets[k];
                 a.data = Arc::from(v);
                 a.dirty = true;
                 let nm = a.name.clone();
+                let new = a.edit_key(k);
+                self.rekey_path_state(|p| (p == old).then(|| new.clone()));
                 self.wave.remove_asset(k as u32);
                 self.status = if mode == 0 {
                     format!("asset “{nm}”: quantized to the grid")
@@ -27517,7 +27528,20 @@ impl App {
                 }
             }
         }
+        let keys: Vec<String> = self.assets.iter().enumerate().map(|(i, a)| a.edit_key(i)).collect();
+        let slot_keyed = self.assets[k].dirty || self.assets[k].path.as_os_str().is_empty();
         self.assets.remove(k);
+        // Edits stored by table slot go with the removed asset or move down.
+        if slot_keyed {
+            self.forget_path_state(&keys[k]);
+            if self.sample_edit_win.as_ref() == Some(&keys[k]) {
+                self.sample_edit_win = None;
+            }
+        }
+        for (i, old) in keys.iter().enumerate().skip(k + 1) {
+            let new = self.assets[i - 1].edit_key(i - 1);
+            self.rekey_path_state(|p| (p == old).then(|| new.clone()));
+        }
         // Remap the shared rack payload before any drop target can read it.
         if let Some(ctx) = &self.rack_asset_drag_ctx {
             match egui::DragAndDrop::payload::<usize>(ctx).as_deref() {
@@ -27888,8 +27912,7 @@ impl App {
             // itself rides the project JSON), so a reload RE-DERIVES the
             // render over pristine and the editor stays adjustable; the
             // path-keyed edit/source entries follow the new sidecar path.
-            let old_key = a.path.to_string_lossy().into_owned();
-            let edited = self.sample_edits.contains_key(&old_key);
+            let old_key = a.edit_key(ai);
             let src: &[f32] = if self.se_source.contains_key(&old_key) {
                 &self.se_source[&old_key]
             } else {
@@ -27910,10 +27933,9 @@ impl App {
                     return;
                 }
             }
-            if edited {
-                let n = self.assets[ai].path.to_string_lossy().into_owned();
-                self.rekey_path_state(|k| (k == old_key).then(|| n.clone()));
-            }
+            // Also moves an open editor on a sample with no edits yet.
+            let n = self.assets[ai].edit_key(ai);
+            self.rekey_path_state(|k| (k == old_key).then(|| n.clone()));
         }
         let note = self.refresh_open_editor_patches();
         let pr = self.build_project(name.to_string());
@@ -38428,7 +38450,7 @@ fn rack_file_row(
                     .on_hover_text("reverse, ping-pong, fades, pitch, bend, time stretch")
                     .clicked()
             {
-                app.sample_edit_win = Some(fp_disp.clone());
+                app.sample_edit_win = Some(app.se_file_key(&fp_disp));
                 ui.close();
             }
         }
@@ -39901,7 +39923,7 @@ fn rack_project_row(
         let sel = app.sel_asset == Some(k);
         let w = ui.available_width();
         let apath = app.assets.get(k).map(|a| a.path.clone()).unwrap_or_default();
-        let chip = RackSampleChip::from_edit(app.sample_edits.get(apath.to_string_lossy().as_ref()));
+        let chip = RackSampleChip::from_edit(app.assets.get(k).and_then(|a| app.sample_edits.get(&a.edit_key(k))));
         let chip_w = chip.width();
         let row = ui
             .horizontal(|ui| {
@@ -39983,7 +40005,7 @@ fn rack_project_row(
                         )
                         .clicked()
                     {
-                        app.sample_edit_win = Some(apdisp.clone());
+                        app.sample_edit_win = app.assets.get(k).map(|a| a.edit_key(k));
                         ui.close();
                     }
                 }
@@ -44269,7 +44291,8 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
 }
 
 /// Exactly one clip selected: an inline property row under the toolbar —
-/// per-clip **gain** (dB), **fade in** / **fade out** (ms) and length.
+/// per-clip **gain** (dB), **fade in** / **fade out** (ms) and length. The
+/// fades are the sample's own for audio, the clip's for MIDI.
 /// Values write through live; the engine snapshot rides on drag release.
 fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     if app.sel_clips.len() != 1 {
@@ -44286,7 +44309,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     let sr = app.sample_rate.max(1) as f64;
     let span = cl.span(a.samples());
     // v1102: the sample-editor key (audio assets only), read while `a` is live.
-    let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.path.to_string_lossy().into_owned());
+    let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.edit_key(cl.asset as usize));
+    // v2290 (card t_40eb5ad7): an audio clip shows its SAMPLE's fades, the
+    // values the sample editor edits. MIDI clips have only their own.
+    let sample_fades = edit_key.is_some();
     // v1119: capture the post-dock fence before any child can expand its
     // layout rect. The clip and sample groups share this wrapping flow.
     let fence = ui.available_rect_before_wrap().intersect(ui.clip_rect());
@@ -44310,11 +44336,15 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
         )
         .on_hover_text(format!(
-            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n\
-             Gain and fades affect only this clip.{}",
+            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n{}{}",
             span as f64 / sr,
             app.trk_phrase(t),
             k + 1,
+            if sample_fades {
+                "Gain affects only this clip. Fades affect all clips that use this sample."
+            } else {
+                "Gain and fades affect only this clip."
+            },
             if edit_key.is_some() {
                 " Sample tool edits affect all clips that use this sample."
             } else {
@@ -44359,10 +44389,11 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             app.status = format!("{name}: gain {db:+.1} dB");
             app.push_project();
         }
-        for (label, cur, is_in) in [
-            ("fade in", cl.fade_in, true),
-            ("fade out", cl.fade_out, false),
-        ] {
+        let fade_right = edit_key
+            .as_deref()
+            .is_some_and(|key| sample_header_tools::draw_fades(ui, app, cl.asset as usize, key));
+        let clip_fades = [("fade in", cl.fade_in, true), ("fade out", cl.fade_out, false)];
+        for (label, cur, is_in) in clip_fades.into_iter().filter(|_| !sample_fades) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
@@ -44395,7 +44426,11 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         if (cl.gain != 1.0 || cl.fade_in > 0 || cl.fade_out > 0)
             && ui
                 .button("reset")
-                .on_hover_text("Unity gain, no fades")
+                .on_hover_text(if sample_fades {
+                    "Unity gain, and clears the fades saved on this clip \u{b7} the sample's fades stay"
+                } else {
+                    "Unity gain, no fades"
+                })
                 .clicked()
         {
             if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
@@ -44403,7 +44438,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 cl.fade_in = 0;
                 cl.fade_out = 0;
             }
-            app.status = format!("{name}: clip props reset \u{b7} unity gain, no fades");
+            app.status = format!(
+                "{name}: clip props reset \u{b7} unity gain, no {}",
+                if sample_fades { "clip fades \u{b7} sample fades kept" } else { "fades" }
+            );
             app.push_project();
         }
         // v1105 (card t_f5effa73): the configurable sample-tool group, audio
@@ -44420,7 +44458,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             // Do not short-circuit the draw on a caption right-click: every
             // selected tool keeps its slot even on the popup's opening frame.
             let tool_right = sample_header_tools::draw_enabled(ui, app, cl.asset as usize, key, &name, fence);
-            sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right);
+            sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right || fade_right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
         // the selected-clip strip (after reset, so the strip's five existing cells keep
@@ -47272,9 +47310,9 @@ fn grid_context_menu(
                      edits apply to this asset across the project; save-as keeps the original")
                 .clicked()
         {
-            if let Some(a) = app.assets.get(clips[ci].0.asset as usize) {
-                let key = a.path.to_string_lossy().into_owned();
-                app.sample_edit_win = Some(key);
+            let k = clips[ci].0.asset as usize;
+            if let Some(a) = app.assets.get(k) {
+                app.sample_edit_win = Some(a.edit_key(k));
             }
             ui.close();
         }
@@ -53328,8 +53366,12 @@ mod tests {
         };
         let rects = painted_rects(&mut app, &ctx, body);
         let cp = rects[0].center();
+        let grid = app.grid_anchor;
         click_pt(&mut app, &ctx, cp);
         assert!(!app.sel_clips.is_empty(), "click selected the clip");
+        // The clip row appears above the grid and moves the clip down.
+        frame(&mut app, &ctx, vec![]);
+        let cp = cp + egui::vec2(0.0, app.grid_anchor - grid);
         frame(
             &mut app,
             &ctx,
@@ -58120,6 +58162,8 @@ mod tests {
             !v25_hits(&mut app, &ctx, "fade out").is_empty(),
             "fade-out slider present"
         );
+        // v2290: they are the sample's fades, so each has its curve picker.
+        assert_eq!(galley_centers(&mut app, &ctx, "curve: sine", true).len(), 2);
 
         // S splits at the playhead.
         frame_keys(
@@ -87681,9 +87725,15 @@ mod tests {
         let lh = app.track_h(2) / 2.0;
         let ya = top2 + lh * 0.5; // flattened row 2 (track 2, parent)
         let yb = top2 + lh * 1.5; // flattened row 3 (track 2, child)
+        let grid = app.grid_anchor;
         click_pt(&mut app, &ctx, egui::pos2(250.0, ya));
-        v83_ctrl_click(&mut app, &ctx, egui::pos2(250.0, yb));
+        // The clip row appears above the grid and moves the lanes down.
+        frame(&mut app, &ctx, vec![]);
+        let moved_yb = yb + app.grid_anchor - grid;
+        v83_ctrl_click(&mut app, &ctx, egui::pos2(250.0, moved_yb));
+        // Two selected: the clip row is gone and the lanes are back.
         assert_eq!(app.sel_clips.len(), 2);
+        frame(&mut app, &ctx, vec![]);
         let grab = egui::pos2(250.0, yb);
         let drop = egui::pos2(250.0, yb - lh); // exactly one row up
         v83_drag(&mut app, &ctx, grab, &[], drop);
@@ -99743,7 +99793,7 @@ mod tests {
         );
         // Identity label → full-identity tooltip (name · length · place).
         let idl = painted_text_rect(&ctx, &mut app, "kick \u{b7}").expect("strip identity painted");
-        let scope = "Gain and fades affect only this clip";
+        let scope = "Gain affects only this clip. Fades affect all clips";
         let texts2 = hover_until_tip(&mut app, &ctx, idl.center(), &[scope]);
         let tip2 = texts2
             .iter()
@@ -106569,9 +106619,10 @@ mod tests {
             std::sync::Arc::from(pristine.clone()),
             true,
         ));
+        let unsaved = app.assets[0].edit_key(0);
         app.sample_edits
-            .insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
-        app.se_apply("");
+            .insert(unsaved.clone(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply(&unsaved);
         assert!(app.assets[0].data[0] != pristine[0], "rendered in place");
         app.do_save_now("p");
         // AC3: the cache lives under the PROJECT dir (chained joins — the
@@ -106587,7 +106638,7 @@ mod tests {
         assert!(!app.assets[0].dirty, "sidecar write cleared dirty");
         let skey = app.assets[0].path.to_string_lossy().into_owned();
         assert!(app.sample_edits.contains_key(&skey), "edit re-keyed to the sidecar path");
-        assert!(!app.sample_edits.contains_key(""), "dead empty-path key forgotten");
+        assert!(!app.sample_edits.contains_key(&unsaved), "dead unsaved key forgotten");
         // Reload: pristine decodes, the carried edit re-derives the render.
         let pr = crate::project::load(&crate::project::project_path(&proj, "p")).unwrap();
         let mut app2 = headless_app("v202dirty2");
@@ -106667,9 +106718,11 @@ mod tests {
             0,
             "dirty ALONE is not an edit marker (the * stays the * flag)"
         );
+        let take = app.assets.len() - 1;
+        let unsaved = app.assets[take].edit_key(take);
         app.sample_edits
-            .insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
-        app.se_apply("");
+            .insert(unsaved.clone(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply(&unsaved);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(
             galley_centers(&mut app, &ctx, "edit", true).len(),
@@ -130856,6 +130909,7 @@ mod tests {
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
+    include!("ui/v2290_strip_sample_fades_tests.rs");
     include!("ui/v1141_sample_header_pitch_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");

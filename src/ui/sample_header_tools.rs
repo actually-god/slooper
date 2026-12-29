@@ -84,16 +84,16 @@ pub(super) const TOOLS: &[Tool] = &[
     Tool {
         id: "fade-in",
         label: "Sample fade in",
-        help: "Fade up at the start of the sample (not a clip fade)",
+        help: "Fade up at the start of the sample \u{b7} shown beside gain",
         width: None,
-        draw: ToolDraw::Timed(|ui, ed, len_ms| fade_in(ui, ed, "sample fade in", len_ms)),
+        draw: ToolDraw::Timed(|ui, ed, len_ms| fade_in(ui, ed, "fade in", len_ms)),
     },
     Tool {
         id: "fade-out",
         label: "Sample fade out",
-        help: "Fade down at the end of the sample (not a clip fade)",
+        help: "Fade down at the end of the sample \u{b7} shown beside gain",
         width: None,
-        draw: ToolDraw::Timed(|ui, ed, len_ms| fade_out(ui, ed, "sample fade out", len_ms)),
+        draw: ToolDraw::Timed(|ui, ed, len_ms| fade_out(ui, ed, "fade out", len_ms)),
     },
     Tool {
         id: "envelope_adsr",
@@ -503,6 +503,42 @@ fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     button
 }
 
+/// v2290 (card t_40eb5ad7): the tools that show until the user hides them.
+/// The strip draws them beside gain, in `draw_fades`.
+fn default_on(id: &str) -> bool {
+    matches!(id, "fade-in" | "fade-out")
+}
+
+/// Saved in place of an id to record that a default tool is hidden, so an
+/// empty list still means "the defaults".
+fn hidden_id(id: &str) -> String {
+    format!("hide:{id}")
+}
+
+/// The strip's two fades ARE the editor's rows, on the same edit record.
+/// Returns whether either was right-clicked, which opens the checklist.
+pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) -> bool {
+    let mut right = false;
+    for tool in TOOLS.iter().filter(|t| default_on(t.id)) {
+        let ToolDraw::Timed(draw) = tool.draw else { continue };
+        if !is_enabled(app, tool.id) {
+            continue;
+        }
+        let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+        let len_ms = app.se_len_ms(app.assets[asset].data.len());
+        let r = draw(ui, &mut ed, len_ms);
+        right |= r.secondary_clicked() || secondary_on(ui, &r);
+        if r.changed() {
+            app.se_commit(key, ed, false);
+        }
+    }
+    right
+}
+
+const FADE_HELP: &str = "Sample fade length \u{b7} affects every clip that uses this sample \u{b7} \
+    the ring in the sample editor is the same fade";
+const FADE_CURVE_HELP: &str = "fade curve shape: how the gain ramps \u{b7} affects every clip that uses this sample";
+
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
     fade(ui, label, len_ms, &mut ed.fade_in_ms, &mut ed.fade_in)
 }
@@ -511,9 +547,8 @@ pub(super) fn fade_out(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f3
     fade(ui, label, len_ms, &mut ed.fade_out_ms, &mut ed.fade_out)
 }
 
-/// One sample fade renderer for the editor and the header. The caption is
-/// surface-specific; the asset values and both controls are not. The number
-/// and its curve picker share a line whenever the row has room for both.
+/// One sample fade renderer for the editor and the header. The number and its
+/// curve picker share a line whenever the row has room for both.
 fn fade(ui: &mut Ui, label: &str, len_ms: f32, ms: &mut f32, curve: &mut Curve) -> Response {
     let number = Number::within_sample(len_ms);
     let caption_w = text_width(ui, label, egui::TextStyle::Small).max(crate::kit::SE_CAPTION_COL_W);
@@ -529,9 +564,8 @@ fn fade_parts(ui: &mut Ui, label: &str, number: &Number, caption_w: f32, ms: &mu
     let time = number.cell(ui, caption_w, |ui| {
         let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
             .interact(egui::Sense::click())
-            .on_hover_text("Edits the sample itself, not this clip's fade");
-        let help = "Sample fade length (drag the matching handle in the sample editor for the same edit)";
-        caption | number.show(ui, ms, help, |b| b.speed(1.0).suffix(" ms")).0
+            .on_hover_text(FADE_HELP);
+        caption | number.show(ui, ms, FADE_HELP, |b| b.speed(1.0).suffix(" ms")).0
     });
     let before_curve = *curve;
     let picker_w = ui.spacing().combo_width;
@@ -548,7 +582,7 @@ fn fade_parts(ui: &mut Ui, label: &str, number: &Number, caption_w: f32, ms: &mu
             }
         })
         .response)
-        .on_hover_text("fade curve shape: how the gain ramps");
+        .on_hover_text(FADE_CURVE_HELP);
     let mut response = time | picker;
     // ComboBox does not mark its button changed for a menu selection.
     if *curve != before_curve {
@@ -655,13 +689,21 @@ fn loop_trim_ms(ui: &mut Ui, ms: &mut f32, len_ms: f32, help: &str) -> Response 
 /// newer build or a hand edit never errors); `[]` stays empty.
 pub(super) fn load_ids(ids: &[String]) -> std::collections::BTreeSet<String> {
     ids.iter()
-        .filter(|i| TOOLS.iter().any(|t| t.id == i.as_str()))
+        .filter(|i| TOOLS.iter().any(|t| t.id == i.as_str() || (default_on(t.id) && **i == hidden_id(t.id))))
         .cloned()
         .collect()
 }
 
+pub(super) fn is_shown(ids: &std::collections::BTreeSet<String>, id: &str) -> bool {
+    if default_on(id) {
+        !ids.contains(&hidden_id(id))
+    } else {
+        ids.contains(id)
+    }
+}
+
 pub(super) fn is_enabled(app: &App, id: &str) -> bool {
-    app.sample_header_tools.contains(id)
+    is_shown(&app.sample_header_tools, id)
 }
 
 /// Draw the enabled tools for this asset. Edits commit through `se_commit`;
@@ -669,7 +711,7 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
 pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
-        if !is_enabled(app, tool.id) {
+        if default_on(tool.id) || !is_enabled(app, tool.id) {
             continue;
         }
         let stretch = tool.id == STRETCH;
@@ -697,7 +739,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 (r, Some(ed))
             }
             ToolDraw::EnvelopeApplyAll => {
-                let targets = app.env_apply_targets(&app.assets[asset].path).count();
+                let targets = app.env_apply_targets(key).count();
                 let r = super::env_apply_all_button(ui, targets > 0);
                 if r.clicked() {
                     app.request_env_apply_all(key, asset_name, targets);
@@ -734,7 +776,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
         if !stretch {
             continue;
         }
-        if let Some(asset) = app.assets.iter().find(|a| a.path.to_string_lossy() == key) {
+        if let Some(asset) = app.se_asset(key).map(|i| &app.assets[i]) {
             let (source, edited) = app.se_duration_captions(key, asset.data.len());
             let source = crate::kit::caption(ui, source, false).on_hover_text("Original sample duration");
             let edited = crate::kit::caption(ui, edited, false).on_hover_text("Rendered sample duration, after all edits");
@@ -784,7 +826,14 @@ pub(super) fn picker(app: &mut App, anchor: &Response, right_clicked: bool) {
                     ))
                     .changed()
                 {
-                    if on {
+                    if default_on(tool.id) {
+                        app.sample_header_tools.remove(tool.id);
+                        if on {
+                            app.sample_header_tools.remove(&hidden_id(tool.id));
+                        } else {
+                            app.sample_header_tools.insert(hidden_id(tool.id));
+                        }
+                    } else if on {
                         app.sample_header_tools.insert(tool.id.to_owned());
                     } else {
                         app.sample_header_tools.remove(tool.id);
