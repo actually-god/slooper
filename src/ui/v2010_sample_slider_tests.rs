@@ -180,6 +180,30 @@ fn v2010_short_times_are_easy_on_short_and_long_samples() {
 }
 
 #[test]
+fn v2010_times_can_be_typed_past_the_end_of_a_short_sample() {
+    // 0.2 s: the sliders end at 200 ms, the boxes still go up to 60000 ms.
+    let (mut app, ctx, key) = v2010_rig("v2010-typed", 9_600);
+    for editor in [false, true] {
+        if editor {
+            app.sample_edits.clear();
+            v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
+        }
+        for (caption, strip, get, _) in &V2010_NUMBERS[3..7] {
+            let label = if editor { *caption } else { strip.unwrap() };
+            for (typed, kept) in [("6000", 6000.0), ("60000", 60_000.0), ("70000", 60_000.0)] {
+                let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
+                v2010_type(&mut app, &ctx, &n, typed);
+                let stored = get(&app.sample_edits.get(&key).cloned().unwrap_or_default());
+                assert_eq!(stored, Some(kept), "{label}: typing {typed} ms");
+                let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
+                assert_eq!(n.value, kept, "{label}: the box keeps showing it");
+                assert!((n.knob_x - n.rail.max.x).abs() < 12.0, "{label}: the slider rests at its end: {n:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn v2010_showing_the_controls_never_changes_a_value() {
     let (mut app, ctx, key) = v2010_rig("v2010-open", 4_800);
     app.sample_header_tools.extend(["stretch".to_owned(), "envelope_adsr".to_owned()]);
