@@ -1,0 +1,247 @@
+// v2010 (card t_9458ec46): every number in the sample editor has a slider next
+// to its box, in the editor window and in the selected-clip strip. The pins
+// find both from the painted frame and drive them with real pointer input.
+
+const V2010_SCREEN: egui::Vec2 = egui::vec2(1440.0, 853.0);
+
+struct V2010Frame {
+    texts: Vec<(String, egui::Rect, egui::Rect)>,
+    rects: Vec<(egui::Rect, egui::Rect)>,
+}
+
+/// A painted number: its rail, the number's text, and the box around it.
+#[derive(Debug)]
+struct V2010Number {
+    rail: egui::Rect,
+    knob_x: f32,
+    value: f32,
+    text: egui::Rect,
+    clip: egui::Rect,
+}
+
+fn v2010_frame(app: &mut App, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) -> V2010Frame {
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        time: Some(test_time()),
+        events,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+    let mut f = V2010Frame { texts: Vec::new(), rects: Vec::new() };
+    for cs in &out.shapes {
+        match &cs.shape {
+            egui::Shape::Text(t) => {
+                f.texts.push((t.galley.text().trim().to_owned(), t.galley.rect.translate(t.pos.to_vec2()), cs.clip_rect));
+            }
+            egui::Shape::Rect(r) => f.rects.push((r.rect, cs.clip_rect)),
+            _ => {}
+        }
+    }
+    drop(ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point));
+    out.textures_delta.clear();
+    f
+}
+
+/// Read the slider and box to the right of the last painted `label` (the
+/// editor paints after the strip).
+fn v2010_number(app: &mut App, ctx: &egui::Context, size: egui::Vec2, label: &str) -> V2010Number {
+    let f = v2010_frame(app, ctx, size, vec![]);
+    let (_, cap, clip) = f.texts.iter().rev()
+        .find(|(s, r, c)| s == label && r.height() <= 11.0 && c.expand(0.5).contains_rect(*r))
+        .unwrap_or_else(|| panic!("missing caption {label:?} at {size:?}"));
+    let on_row = |r: egui::Rect, c: egui::Rect| {
+        c == *clip && r.min.x >= cap.max.x - 0.5 && (r.center().y - cap.center().y).abs() <= 4.0
+    };
+    let rail_h = ctx.style_of(ctx.theme()).spacing.slider_rail_height;
+    // egui paints the full rail, its fill, then the knob.
+    let (i, (rail, _)) = f.rects.iter().enumerate()
+        .filter(|(_, (r, c))| on_row(*r, *c) && (r.height() - rail_h).abs() < 0.1)
+        .min_by(|a, b| a.1.0.min.x.total_cmp(&b.1.0.min.x).then(a.0.cmp(&b.0)))
+        .unwrap_or_else(|| panic!("{label:?} has no slider"));
+    let knob_x = f.rects[i + 2].0.center().x;
+    let (value, text, _) = f.texts.iter()
+        .filter(|(_, r, c)| on_row(*r, *c) && r.min.x > rail.max.x)
+        .min_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x))
+        .unwrap_or_else(|| panic!("{label:?} has no box"));
+    V2010Number {
+        rail: *rail,
+        knob_x,
+        value: value.parse().unwrap_or_else(|_| panic!("{label:?} box reads {value:?}")),
+        text: *text,
+        clip: *clip,
+    }
+}
+
+fn v2010_drag_rail(app: &mut App, ctx: &egui::Context, n: &V2010Number, to: f32, button: egui::PointerButton) {
+    let y = n.rail.center().y;
+    let at = |t: f32| egui::pos2(egui::lerp(n.rail.x_range(), t), y);
+    frame(app, ctx, vec![moved(at(0.5))]);
+    frame(app, ctx, vec![btn(at(0.5), button, true)]);
+    for t in [0.5 + (to - 0.5) * 0.5, to] {
+        frame(app, ctx, vec![moved(at(t))]);
+    }
+    frame(app, ctx, vec![btn(at(to), button, false)]);
+    frame(app, ctx, vec![moved(egui::pos2(1.0, 1.0))]);
+}
+
+fn v2010_type(app: &mut App, ctx: &egui::Context, n: &V2010Number, typed: &str) {
+    click_pt(app, ctx, n.text.center());
+    frame(app, ctx, vec![]);
+    frame(app, ctx, vec![egui::Event::Text(typed.to_owned())]);
+    let none = egui::Modifiers::NONE;
+    frame(app, ctx, vec![key_ev(egui::Key::Enter, none), key_up(egui::Key::Enter, none)]);
+    frame(app, ctx, vec![]);
+}
+
+type V2010Get = fn(&SampleEdit) -> Option<f32>;
+
+/// (editor caption, strip caption, stored value, a value to type)
+const V2010_NUMBERS: [(&str, Option<&str>, V2010Get, f32); 11] = [
+    ("pitch", Some("pitch"), |e| Some(e.pitch_cents), -350.0),
+    ("start", None, |e| Some(e.bend_start_cents), 700.0),
+    ("end", None, |e| Some(e.bend_end_cents), -1200.0),
+    ("fade in", Some("sample fade in"), |e| Some(e.fade_in_ms), 12.0),
+    ("fade out", Some("sample fade out"), |e| Some(e.fade_out_ms), 34.0),
+    ("attack skip", Some("attack skip"), |e| Some(e.attack_offset_ms), 7.0),
+    ("tail cut", Some("tail cut"), |e| Some(e.tail_cut_ms), 9.0),
+    ("attack", None, |e| e.env_attack_ms, 3.0),
+    ("decay", None, |e| e.env_decay_ms, 40.0),
+    ("sustain", None, |e| e.env_sustain, 0.25),
+    ("release", None, |e| e.env_release_ms, 120.0),
+];
+
+fn v2010_rig(tag: &str, frames: usize) -> (App, egui::Context, String) {
+    let (mut app, ctx, asset, key) = v1105_selected_sample(tag);
+    app.sample_rate = 48_000;
+    app.assets[asset as usize].data = vec![0.25; frames].into();
+    app.sample_header_tools.extend(["pitch", "fade-in", "fade-out", "attack-skip", "tail-cut"].map(str::to_owned));
+    (app, ctx, key)
+}
+
+fn v2010_open(app: &mut App, ctx: &egui::Context, key: &str, size: egui::Vec2) {
+    app.sample_edit_win = Some(key.to_owned());
+    for _ in 0..4 {
+        v2010_frame(app, ctx, size, vec![]);
+    }
+}
+
+#[test]
+fn v2010_every_number_has_a_slider_and_a_box_that_agree() {
+    let (mut app, ctx, key) = v2010_rig("v2010-agree", 48_000);
+    let stored = |app: &App, get: V2010Get| get(&app.sample_edits.get(&key).cloned().unwrap_or_default());
+    for editor in [false, true] {
+        if editor {
+            app.sample_edits.clear();
+            v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
+        }
+        for (caption, strip, get, typed) in V2010_NUMBERS {
+            let Some(label) = (if editor { Some(caption) } else { strip }) else { continue };
+            let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
+            let before = app.sample_edits.get(&key).cloned();
+            v2010_drag_rail(&mut app, &ctx, &n, 0.9, egui::PointerButton::Secondary);
+            assert_eq!(app.sample_edits.get(&key), before.as_ref(), "{label}: a right-drag is not an edit");
+
+            v2010_drag_rail(&mut app, &ctx, &n, 0.8, egui::PointerButton::Primary);
+            let dragged = stored(&app, get).unwrap_or_else(|| panic!("{label}: the slider sets the value"));
+            assert!(dragged != n.value, "{label}: the slider moves the value: {dragged}");
+            let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
+            assert_eq!(n.value, dragged, "{label}: the box shows exactly what the slider set");
+            let knob = n.knob_x;
+
+            v2010_type(&mut app, &ctx, &n, &typed.to_string());
+            assert_eq!(stored(&app, get), Some(typed), "{label}: the box still takes typed values");
+            let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
+            assert_eq!(n.value, typed);
+            assert!((n.knob_x - knob).abs() > 2.0, "{label}: the slider follows the box: {knob} -> {}", n.knob_x);
+        }
+    }
+}
+
+#[test]
+fn v2010_short_times_are_easy_on_short_and_long_samples() {
+    for (secs, len_ms) in [(0.2f64, 200.0f32), (60.0, 60_000.0)] {
+        let (mut app, ctx, key) = v2010_rig("v2010-times", (secs * 48_000.0) as usize);
+        v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
+        for (label, _, get, _) in &V2010_NUMBERS[3..7] {
+            let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
+            let mut set = |t| {
+                v2010_drag_rail(&mut app, &ctx, &n, t, egui::PointerButton::Primary);
+                get(&app.sample_edits.get(&key).cloned().unwrap_or_default()).unwrap()
+            };
+            let quarter = set(0.25);
+            assert!((1.0..=20.0).contains(&quarter), "{label}, {secs} s: a quarter of the slider sets {quarter} ms");
+            assert_eq!(set(1.0), len_ms, "{label}: the slider ends at the sample's length");
+            assert_eq!(set(0.0), 0.0, "{label}: and starts at none");
+        }
+    }
+}
+
+#[test]
+fn v2010_showing_the_controls_never_changes_a_value() {
+    let (mut app, ctx, key) = v2010_rig("v2010-open", 4_800);
+    app.sample_header_tools.extend(["stretch".to_owned(), "envelope_adsr".to_owned()]);
+    // Past the 100 ms slider, past the boxes' own limits, and off the readout's grid.
+    let edit = SampleEdit {
+        pitch_cents: 3000.4,
+        bend_start_cents: -2500.0,
+        bend_end_cents: 0.25,
+        stretch: 6.0,
+        fade_in_ms: 5000.0,
+        fade_out_ms: 1.234,
+        attack_offset_ms: 90_000.0,
+        tail_cut_ms: 0.04,
+        env_decay_ms: Some(7000.0),
+        ..Default::default()
+    };
+    app.sample_edits.insert(key.clone(), edit.clone());
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.sample_edits[&key], edit, "the clip strip leaves the values alone");
+    v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
+    assert_eq!(app.sample_edits[&key], edit, "so does the editor, with attack, sustain and release still on auto");
+    let fade = v2010_number(&mut app, &ctx, V2010_SCREEN, "fade in");
+    assert_eq!(fade.value, 5000.0, "the box shows the real value");
+    v2010_type(&mut app, &ctx, &fade, "6000");
+    assert_eq!(app.sample_edits[&key], SampleEdit { fade_in_ms: 6000.0, ..edit }, "typing past the slider still works");
+}
+
+#[test]
+fn v2010_rows_wrap_without_clipping() {
+    let small = egui::vec2(780.0, 480.0);
+    let (mut app, ctx, key) = v2010_rig("v2010-wrap", 48_000);
+    app.sample_edits.insert(key.clone(), SampleEdit {
+        fade_in_ms: 60_000.0, fade_out_ms: 60_000.0, attack_offset_ms: 60_000.0, tail_cut_ms: 60_000.0,
+        ..Default::default()
+    });
+    let fits = |n: &V2010Number, label: &str| {
+        let clip = n.clip.expand(0.5);
+        assert!(clip.contains_rect(n.rail) && clip.contains_rect(n.text.expand(2.0)), "{label} is cut off: {n:?}");
+        assert!(n.rail.max.x < n.text.min.x, "{label}: slider and box overlap: {n:?}");
+    };
+    for _ in 0..4 {
+        v2010_frame(&mut app, &ctx, small, vec![]);
+    }
+    for label in V2010_NUMBERS.iter().filter_map(|n| n.1) {
+        fits(&v2010_number(&mut app, &ctx, small, label), label);
+    }
+
+    // Drag the editor's right edge in until its rows no longer fit on one line.
+    v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
+    let win = |ctx: &egui::Context| ctx.memory(|m| m.area_rect(egui::Id::new(("sewin", key.clone())))).expect("editor window");
+    let wide = win(&ctx);
+    let edge = egui::pos2(wide.max.x, wide.center().y);
+    v63_drag(&mut app, &ctx, edge, edge - egui::vec2(300.0, 0.0));
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let narrow = win(&ctx);
+    assert!(narrow.width() < wide.width() - 200.0, "the editor got narrower: {wide:?} -> {narrow:?}");
+    let start = v2010_number(&mut app, &ctx, V2010_SCREEN, "start");
+    let end = v2010_number(&mut app, &ctx, V2010_SCREEN, "end");
+    assert!(end.rail.min.y > start.rail.max.y, "the bend row wraps");
+    for (label, ..) in &V2010_NUMBERS[..5] {
+        fits(&v2010_number(&mut app, &ctx, V2010_SCREEN, label), label);
+    }
+}

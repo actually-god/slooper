@@ -16,7 +16,7 @@ pub(super) struct Tool {
     pub label: &'static str,
     pub help: &'static str,
     /// Width to reserve before drawing a composite control. A single widget
-    /// can report its own width to the wrapping row (`None`).
+    /// or a `Number` cell reports its own width to the wrapping row (`None`).
     width: Option<f32>,
     draw: ToolDraw,
 }
@@ -24,6 +24,8 @@ pub(super) struct Tool {
 enum ToolDraw {
     /// Draw against the edit record; changes go through the shared commit path.
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    /// Same, for times whose slider ends at the sample's length (in ms).
+    Timed(fn(&mut Ui, &mut SampleEdit, f32) -> Response),
     EnvelopeAdsr,
     EnvelopeApplyAll,
     /// Playback is an action, not a sample edit.
@@ -55,7 +57,7 @@ pub(super) const TOOLS: &[Tool] = &[
         id: "pitch",
         label: "Pitch",
         help: PITCH_HELP,
-        width: Some(crate::kit::CLIP_SLIDER_W),
+        width: None,
         draw: ToolDraw::Edit(pitch_control),
     },
     Tool {
@@ -70,7 +72,7 @@ pub(super) const TOOLS: &[Tool] = &[
         label: "Stretch",
         help: STRETCH_HELP,
         width: None,
-        draw: ToolDraw::Edit(header_stretch_ratio),
+        draw: ToolDraw::Edit(stretch_cell),
     },
     Tool {
         id: "keep-pitch",
@@ -83,15 +85,15 @@ pub(super) const TOOLS: &[Tool] = &[
         id: "fade-in",
         label: "Sample fade in",
         help: "Fade up at the start of the sample (not a clip fade)",
-        width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
-        draw: ToolDraw::Edit(|ui, ed| fade_in(ui, ed, "sample fade in")),
+        width: None,
+        draw: ToolDraw::Timed(|ui, ed, len_ms| fade_in(ui, ed, "sample fade in", len_ms)),
     },
     Tool {
         id: "fade-out",
         label: "Sample fade out",
         help: "Fade down at the end of the sample (not a clip fade)",
-        width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
-        draw: ToolDraw::Edit(|ui, ed| fade_out(ui, ed, "sample fade out")),
+        width: None,
+        draw: ToolDraw::Timed(|ui, ed, len_ms| fade_out(ui, ed, "sample fade out", len_ms)),
     },
     Tool {
         id: "envelope_adsr",
@@ -161,15 +163,15 @@ pub(super) const TOOLS: &[Tool] = &[
         id: "attack-skip",
         label: "Attack skip",
         help: "Skip the start of the sample in sampler voices only",
-        width: Some(crate::kit::CLIP_SLIDER_W),
-        draw: ToolDraw::Edit(attack_skip),
+        width: None,
+        draw: ToolDraw::Timed(attack_skip),
     },
     Tool {
         id: "tail-cut",
         label: "Tail cut",
         help: "Cut the end of the sample in sampler voices only",
-        width: Some(crate::kit::CLIP_SLIDER_W),
-        draw: ToolDraw::Edit(tail_cut),
+        width: None,
+        draw: ToolDraw::Timed(tail_cut),
     },
     Tool {
         id: "reset",
@@ -252,13 +254,15 @@ fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence:
 }
 
 /// The editor and header use the same value-entry widget and limits.
-pub(super) fn stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+fn stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     let caption = crate::kit::caption(ui, STRETCH, false).on_hover_text(STRETCH_HELP);
     let before = ed.stretch;
     let slider = ui.add_sized(
         [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
         crate::kit::filled_slider(&mut ed.stretch, STRETCH_RANGE)
             .logarithmic(true)
+            // An out-of-range ratio from a project file stays until edited.
+            .clamping(egui::SliderClamping::Edits)
             .text("\u{d7}")
             .custom_formatter(|v, _| format!("{v:.2}")),
     ).on_hover_text(STRETCH_HELP);
@@ -280,7 +284,8 @@ fn text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
     ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), ui.visuals().text_color()).size().x
 }
 
-fn header_stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+/// Stretch as one cell of a wrapping row (editor and header).
+pub(super) fn stretch_cell(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     let sp = ui.spacing();
     let value_w = text_width(ui, "4.00", egui::TextStyle::Button) + 2.0 * sp.button_padding.x;
     let slider_w = sp.slider_width + value_w.max(sp.interact_size.x)
@@ -294,7 +299,7 @@ fn header_stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     }).inner
 }
 
-// Hover-only captions and the drag-only ratio rail do not report a
+// Hover-only captions and the drag-only slider rails do not report a
 // secondary click. Hit-test their visible rects without claiming clicks
 // over the value field or stealing its primary click-to-type gesture.
 fn secondary_on(ui: &Ui, response: &Response) -> bool {
@@ -302,40 +307,142 @@ fn secondary_on(ui: &Ui, response: &Response) -> bool {
         && ui.rect_contains_pointer(response.rect)
 }
 
+/// One number in the sample editor: a slider rail for quick changes and a box
+/// for typing, both bound to the same value.
+pub(super) struct Number {
+    /// What the rail spans. The box accepts everything in `typed`.
+    pub rail: std::ops::RangeInclusive<f32>,
+    pub typed: std::ops::RangeInclusive<f32>,
+    /// Finest nonzero value of a logarithmic rail (0 stays at its left end);
+    /// `None` = linear.
+    pub finest: Option<f32>,
+    /// The rail rounds to what the box can show, so the two always agree.
+    pub decimals: usize,
+    /// Longest usual readout. The box keeps this width, so neither the
+    /// controls after it nor the wrapping move while the value changes.
+    pub widest: &'static str,
+}
+
+fn row_width(ui: &Ui) -> f32 {
+    ui.max_rect().width().min(ui.clip_rect().width())
+}
+
+/// Reserve `width` as ONE cell of a wrapping row, then draw into it.
+fn cell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let width = width.min(row_width(ui));
+    let size = egui::vec2(width, crate::kit::CLIP_ROW_H);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        // Use up what was reserved: a pop-up is offered last frame's size.
+        ui.set_min_width(width);
+        add(ui)
+    }).inner
+}
+
+/// Pitch and time boxes share one width, which keeps the editor's columns.
+const NUMBER_WIDEST: &str = "60000 ms";
+
+impl Number {
+    fn cents() -> Self {
+        let range = -2400.0..=2400.0;
+        Self { rail: range.clone(), typed: range, finest: None, decimals: 0, widest: NUMBER_WIDEST }
+    }
+
+    /// Milliseconds within a sample `len_ms` long. Logarithmic, so short
+    /// times get as much of the rail on a long sample as on a short one.
+    fn within_sample(len_ms: f32) -> Self {
+        Self {
+            rail: 0.0..=len_ms,
+            typed: 0.0..=60_000.0,
+            finest: Some((len_ms / 100.0).min(1.0)),
+            decimals: 1,
+            widest: NUMBER_WIDEST,
+        }
+    }
+
+    fn box_w(&self, ui: &Ui) -> f32 {
+        let sp = ui.spacing();
+        (text_width(ui, self.widest, egui::TextStyle::Button) + 2.0 * sp.button_padding.x).ceil().max(sp.interact_size.x)
+    }
+
+    fn width(&self, ui: &Ui, caption_w: f32) -> f32 {
+        let sp = ui.spacing();
+        caption_w + sp.slider_width + self.box_w(ui) + 2.0 * sp.item_spacing.x
+    }
+
+    /// Keep caption, rail and box together. A row narrower than all three
+    /// shortens the rail instead of clipping the box.
+    pub fn cell<R>(&self, ui: &mut Ui, caption_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let width = self.width(ui, caption_w);
+        let over = (width - row_width(ui)).max(0.0);
+        cell(ui, width, |ui| {
+            let rail = &mut ui.spacing_mut().slider_width;
+            *rail = (*rail - over).max(crate::kit::CLIP_SLIDER_H);
+            add(ui)
+        })
+    }
+
+    /// Draw the rail and the box. True only when the user edited the value:
+    /// a value outside the rail (or the box) is shown, never clamped, and a
+    /// secondary drag on its way to a menu changes nothing.
+    pub fn show(&self, ui: &mut Ui, value: &mut f32, help: &str, look: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>) -> (Response, bool) {
+        let before = *value;
+        let mut slider = crate::kit::filled_slider(value, self.rail.clone())
+            .clamping(egui::SliderClamping::Edits)
+            .max_decimals(self.decimals)
+            .show_value(false);
+        if let Some(finest) = self.finest {
+            slider = slider.logarithmic(true).smallest_positive(finest as f64);
+        }
+        let rail = ui.add(slider).on_hover_text(help);
+        let railed = super::p_changed(&rail, before, value);
+        let before = *value;
+        let box_w = self.box_w(ui);
+        let min_w = std::mem::replace(&mut ui.spacing_mut().interact_size.x, box_w);
+        let field = ui.add(look(egui::DragValue::new(value).range(self.typed.clone()).clamp_existing_to_range(false)))
+            .on_hover_text(help);
+        ui.spacing_mut().interact_size.x = min_w;
+        let typed = super::p_changed(&field, before, value);
+        (rail | field, railed || typed)
+    }
+}
+
 const PITCH_HELP: &str = "whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)";
 const BEND_HELP: &str = "Edit the start and end pitch offsets, choose a curve and preview the sweep";
 
 fn cents(ui: &mut Ui, value: &mut f32, help: &str) -> Response {
-    let before = *value;
-    let response = ui.add(
-        egui::DragValue::new(value)
-            .range(-2400.0..=2400.0)
-            .speed(5.0)
+    Number::cents().show(ui, value, help, |b| {
+        b.speed(5.0)
             .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-            .suffix(" ct"),
-    ).on_hover_text(help);
-    // Secondary drag must not edit the value while reaching for the picker.
-    let _ = super::p_changed(&response, before, value);
-    response
+            .suffix(" ct")
+    }).0
 }
 
 pub(super) fn pitch_control(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
-    let caption = crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W)
-        .interact(egui::Sense::click()).on_hover_text(PITCH_HELP);
-    caption | cents(ui, &mut ed.pitch_cents, PITCH_HELP)
+    Number::cents().cell(ui, crate::kit::SE_CAPTION_COL_W, |ui| {
+        let caption = crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W)
+            .interact(egui::Sense::click()).on_hover_text(PITCH_HELP);
+        caption | cents(ui, &mut ed.pitch_cents, PITCH_HELP)
+    })
 }
 
 /// Render the editor's existing bend row, including its effective curve and
 /// fixed-scale preview. Report whether the curve menu owned the input at the
 /// start of this frame (used only by the compact popup's dismissal policy).
 pub(super) fn bend_controls(ui: &mut Ui, ed: &mut SampleEdit) -> bool {
-    crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
-    cents(ui, &mut ed.bend_start_cents,
-        "pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
-    crate::kit::caption(ui, "end", false);
-    cents(ui, &mut ed.bend_end_cents,
-        "pitch-bend offset at the END of the sample, in cents (the preview's right end)");
-    crate::kit::caption(ui, "curve", false);
+    Number::cents().cell(ui, crate::kit::SE_CAPTION_COL_W, |ui| {
+        crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
+        cents(ui, &mut ed.bend_start_cents,
+            "pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
+    });
+    let end_w = text_width(ui, "end", egui::TextStyle::Small);
+    Number::cents().cell(ui, end_w, |ui| {
+        crate::kit::caption(ui, "end", false);
+        cents(ui, &mut ed.bend_end_cents,
+            "pitch-bend offset at the END of the sample, in cents (the preview's right end)");
+    });
+    // The curve and its preview stay together on the next line.
+    ui.end_row();
+    crate::kit::caption_cell(ui, "curve", crate::kit::SE_CAPTION_COL_W);
     let curve_id = "se_bend_curve";
     let menu_was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(curve_id)));
     egui::ComboBox::from_id_salt(curve_id)
@@ -396,27 +503,39 @@ fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     button
 }
 
-pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
-    fade(ui, label, &mut ed.fade_in_ms, &mut ed.fade_in)
+pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
+    fade(ui, label, len_ms, &mut ed.fade_in_ms, &mut ed.fade_in)
 }
 
-pub(super) fn fade_out(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
-    fade(ui, label, &mut ed.fade_out_ms, &mut ed.fade_out)
+pub(super) fn fade_out(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
+    fade(ui, label, len_ms, &mut ed.fade_out_ms, &mut ed.fade_out)
 }
 
 /// One sample fade renderer for the editor and the header. The caption is
-/// surface-specific; the asset values and both controls are not.
-fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
-    let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
-        .interact(egui::Sense::click())
-        .on_hover_text("Edits the sample itself, not this clip's fade");
-    let before_ms = *ms;
-    let time = ui.add(egui::DragValue::new(ms).range(0.0..=60_000.0).speed(1.0).suffix(" ms"))
-        .on_hover_text("Sample fade length (drag the matching handle in the sample editor for the same edit)");
-    // DragValue also reacts to secondary drags. Those must never edit the sample.
-    let edited_time = super::p_changed(&time, before_ms, ms);
+/// surface-specific; the asset values and both controls are not. The number
+/// and its curve picker share a line whenever the row has room for both.
+fn fade(ui: &mut Ui, label: &str, len_ms: f32, ms: &mut f32, curve: &mut Curve) -> Response {
+    let number = Number::within_sample(len_ms);
+    let caption_w = text_width(ui, label, egui::TextStyle::Small).max(crate::kit::SE_CAPTION_COL_W);
+    let width = number.width(ui, caption_w) + ui.spacing().item_spacing.x + ui.spacing().combo_width;
+    if width <= row_width(ui) {
+        cell(ui, width, |ui| fade_parts(ui, label, &number, caption_w, ms, curve))
+    } else {
+        fade_parts(ui, label, &number, caption_w, ms, curve)
+    }
+}
+
+fn fade_parts(ui: &mut Ui, label: &str, number: &Number, caption_w: f32, ms: &mut f32, curve: &mut Curve) -> Response {
+    let time = number.cell(ui, caption_w, |ui| {
+        let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
+            .interact(egui::Sense::click())
+            .on_hover_text("Edits the sample itself, not this clip's fade");
+        let help = "Sample fade length (drag the matching handle in the sample editor for the same edit)";
+        caption | number.show(ui, ms, help, |b| b.speed(1.0).suffix(" ms")).0
+    });
     let before_curve = *curve;
-    let picker = egui::ComboBox::from_id_salt(("se-curve", label))
+    let picker_w = ui.spacing().combo_width;
+    let picker = cell(ui, picker_w, |ui| egui::ComboBox::from_id_salt(("se-curve", label))
         // Keep the existing ComboBox geometry; use the kit's compact label
         // text so the closed readout fits even in the docked header.
         .selected_text(egui::RichText::new(format!("curve: {}", curve.name())).small())
@@ -428,15 +547,11 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
                 }
             }
         })
-        .response
+        .response)
         .on_hover_text("fade curve shape: how the gain ramps");
-    // ComboBox does not mark its button changed for a menu selection. Also
-    // don't fold in the raw DragValue's changed flag if p_changed rejected it.
-    let mut response = caption | picker;
-    if time.secondary_clicked() {
-        response |= time;
-    }
-    if edited_time || *curve != before_curve {
+    let mut response = time | picker;
+    // ComboBox does not mark its button changed for a menu selection.
+    if *curve != before_curve {
         response.mark_changed();
     }
     response
@@ -514,27 +629,26 @@ pub(super) fn loop_seam_curve(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     combo | cap | preview
 }
 
-pub(super) fn attack_skip(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
-    let cap = crate::kit::caption_cell(ui, "attack skip", crate::kit::SE_CAPTION_COL_W)
-        .interact(egui::Sense::click());
-    cap | loop_trim_ms(ui, &mut ed.attack_offset_ms,
-        "skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected")
+pub(super) fn attack_skip(ui: &mut Ui, ed: &mut SampleEdit, len_ms: f32) -> Response {
+    Number::within_sample(len_ms).cell(ui, crate::kit::SE_CAPTION_COL_W, |ui| {
+        let cap = crate::kit::caption_cell(ui, "attack skip", crate::kit::SE_CAPTION_COL_W)
+            .interact(egui::Sense::click());
+        cap | loop_trim_ms(ui, &mut ed.attack_offset_ms, len_ms,
+            "skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected")
+    })
 }
 
-pub(super) fn tail_cut(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
-    let cap = crate::kit::caption(ui, "tail cut", false).interact(egui::Sense::click());
-    cap | loop_trim_ms(ui, &mut ed.tail_cut_ms,
-        "cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected")
+pub(super) fn tail_cut(ui: &mut Ui, ed: &mut SampleEdit, len_ms: f32) -> Response {
+    let caption_w = text_width(ui, "tail cut", egui::TextStyle::Small);
+    Number::within_sample(len_ms).cell(ui, caption_w, |ui| {
+        let cap = crate::kit::caption(ui, "tail cut", false).interact(egui::Sense::click());
+        cap | loop_trim_ms(ui, &mut ed.tail_cut_ms, len_ms,
+            "cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected")
+    })
 }
 
-fn loop_trim_ms(ui: &mut Ui, ms: &mut f32, help: &str) -> Response {
-    let before = *ms;
-    let r = ui.add(egui::DragValue::new(ms).range(0.0..=60_000.0).speed(1.0).suffix(" ms"))
-        .on_hover_text(help);
-    // Secondary dragging must never edit the sample on the way to its
-    // toolbar menu. The same primary/keyboard rule applies in the editor.
-    let _ = super::p_changed(&r, before, ms);
-    r
+fn loop_trim_ms(ui: &mut Ui, ms: &mut f32, len_ms: f32, help: &str) -> Response {
+    Number::within_sample(len_ms).show(ui, ms, help, |b| b.speed(1.0).suffix(" ms")).0
 }
 
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
@@ -560,16 +674,20 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
         }
         let stretch = tool.id == STRETCH;
         let (r, edit) = match tool.draw {
-            ToolDraw::Edit(draw) => {
+            ToolDraw::Edit(_) | ToolDraw::Timed(_) => {
                 let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+                let len_ms = app.se_len_ms(app.assets[asset].data.len());
+                let mut draw = |ui: &mut Ui| match tool.draw {
+                    ToolDraw::Timed(draw) => draw(ui, &mut ed, len_ms),
+                    ToolDraw::Edit(draw) => draw(ui, &mut ed),
+                    _ => unreachable!("matched above"),
+                };
                 // Reserve a composite's cell so it wraps as a unit before drawing.
                 let r = if let Some(width) = tool.width {
                     let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
-                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        draw(ui, &mut ed)
-                    }).inner
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), draw).inner
                 } else {
-                    draw(ui, &mut ed)
+                    draw(ui)
                 };
                 (r, Some(ed))
             }
@@ -605,11 +723,9 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 (r, None)
             }
         };
-        // Stretch's rail and captions, and disabled buttons such as Auto,
+        // Slider rails, stretch's captions, and disabled buttons such as Auto
         // can open the checklist without a secondary-click response.
-        right |= r.secondary_clicked() || (stretch && secondary_on(ui, &r))
-            || (!r.enabled() && r.contains_pointer()
-                && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
+        right |= r.secondary_clicked() || secondary_on(ui, &r);
         if let Some(ed) = edit.filter(|_| r.changed()) {
             app.se_commit(key, ed, false);
         }
@@ -637,8 +753,8 @@ fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, 
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(crate::kit::scrolled(|ui| {
             let (attack, release) = super::se_auto_env(data, sample_rate.max(48_000) as f64, ed);
-            sample_envelope_controls::ads(ui, ed, attack);
-            sample_envelope_controls::release(ui, ed, release);
+            sample_envelope_controls::attack_decay(ui, ed, attack);
+            sample_envelope_controls::sustain_release(ui, ed, release);
         }));
     if *ed != before {
         r.mark_changed();
