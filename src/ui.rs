@@ -53347,8 +53347,12 @@ mod tests {
         };
         let rects = painted_rects(&mut app, &ctx, body);
         let cp = rects[0].center();
+        let grid = app.grid_anchor;
         click_pt(&mut app, &ctx, cp);
         assert!(!app.sel_clips.is_empty(), "click selected the clip");
+        // The clip row appears above the grid and moves the clip down.
+        frame(&mut app, &ctx, vec![]);
+        let cp = cp + egui::vec2(0.0, app.grid_anchor - grid);
         frame(
             &mut app,
             &ctx,
@@ -87702,9 +87706,15 @@ mod tests {
         let lh = app.track_h(2) / 2.0;
         let ya = top2 + lh * 0.5; // flattened row 2 (track 2, parent)
         let yb = top2 + lh * 1.5; // flattened row 3 (track 2, child)
+        let grid = app.grid_anchor;
         click_pt(&mut app, &ctx, egui::pos2(250.0, ya));
-        v83_ctrl_click(&mut app, &ctx, egui::pos2(250.0, yb));
+        // The clip row appears above the grid and moves the lanes down.
+        frame(&mut app, &ctx, vec![]);
+        let moved_yb = yb + app.grid_anchor - grid;
+        v83_ctrl_click(&mut app, &ctx, egui::pos2(250.0, moved_yb));
+        // Two selected: the clip row is gone and the lanes are back.
         assert_eq!(app.sel_clips.len(), 2);
+        frame(&mut app, &ctx, vec![]);
         let grab = egui::pos2(250.0, yb);
         let drop = egui::pos2(250.0, yb - lh); // exactly one row up
         v83_drag(&mut app, &ctx, grab, &[], drop);
