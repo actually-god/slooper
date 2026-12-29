@@ -43,6 +43,9 @@
 //   scatter — random pitch jitter, semitones (0..12)
 //   scan    — playhead speed: 0 = frozen, 1 = real-time forward (0..2)
 //   shape   — grain window: 0 = square, 1 = Hann (0..1)
+//   start   — offset from the key's start position, % of the sample, wrapping
+//             at both ends (-100..100). Added as each grain spawns, so held
+//             notes follow it too.
 //
 // 8 note-voices / 32 grains, allocation-free DSP (asset copy at span
 // boundary only; process() walks long blocks in 256-sample spans), NaN-guarded.
@@ -292,9 +295,13 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
     let scatter = unsafe { *params.add(6) }.clamp(0.0, 12.0) as f64;
     let scan = unsafe { *params.add(7) }.clamp(0.0, 2.0) as f64;
     let shape = unsafe { *params.add(8) }.clamp(0.0, 1.0) as f64;
+    let start = unsafe { *params.add(9) }.clamp(-100.0, 100.0) as f64 / 100.0;
 
     sync_asset(p, asset);
     let blen = p.buf.len() as f64;
+    // Kept out of `v.pos`: 0.0 there means "not placed yet". At 0 the sum below
+    // is unchanged to the bit.
+    let offset = start * blen;
     let ratio = if p.buf_sr > 1.0 { p.buf_sr / sr } else { 1.0 };
 
     let spawn_every = 1.0 / density;
@@ -358,7 +365,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
                 // is exactly 0.0 -> bit-identical to pre-v490 renders.
                 let elapsed = (v.timer - every).max(0.0);
                 g.pre = elapsed * sr;
-                g.pos = (v.pos + scan * sr * elapsed + spr).rem_euclid(blen.max(1.0));
+                g.pos = (v.pos + offset + scan * sr * elapsed + spr).rem_euclid(blen.max(1.0));
                 g.rate = base_rate * 2.0f64.powf(sc / 12.0);
                 g.age = 0.0;
                 g.len = size * (0.7 + 0.6 * lcg(&mut p.rng));
@@ -426,7 +433,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
     }
 }
 
-static PARAMS: [SynthParamV1; 9] = [
+static PARAMS: [SynthParamV1; 10] = [
     SynthParamV1 { label: c"asset".as_ptr(), min: 0.0, max: 999.0, default: 0.0 },
     SynthParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 1.0, default: 0.8 },
     SynthParamV1 { label: c"grain ms".as_ptr(), min: 2.0, max: 200.0, default: 40.0 },
@@ -436,6 +443,7 @@ static PARAMS: [SynthParamV1; 9] = [
     SynthParamV1 { label: c"scatter st".as_ptr(), min: 0.0, max: 12.0, default: 1.0 },
     SynthParamV1 { label: c"scan speed".as_ptr(), min: 0.0, max: 2.0, default: 0.1 },
     SynthParamV1 { label: c"window shape".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
+    SynthParamV1 { label: c"start %".as_ptr(), min: -100.0, max: 100.0, default: 0.0 },
 ];
 
 pub static DESC: SynthInfoV1 = SynthInfoV1 {
@@ -444,7 +452,7 @@ pub static DESC: SynthInfoV1 = SynthInfoV1 {
     author: c"slooper".as_ptr(),
     description:
         c"Granular clouds over a rack sample: notes are playheads, chords are clusters; spray, scatter, scan, window shape.".as_ptr(),
-    n_params: 9,
+    n_params: 10,
     params: PARAMS.as_ptr(),
     create,
     destroy,
