@@ -1418,7 +1418,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `1`–`4` | select track 1–4 (5–16 via the action list) |
 | `Home` | playhead to the start of the selection (loop / project start when nothing is selected) |
 | `End` | playhead to the end of the selection (loop / project end when nothing is selected) |
-| `Ctrl+S` | save project (name prompt on first save) |
+| `Ctrl+S` | save project (name prompt on first save). Save, save as, the rack search and the three zoom keys are rebindable rows under Settings ▸ global |
 | `Ctrl+Shift+S` | save under a new name |
 | `Delete` or `Backspace` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Neither key acts while a text field has focus. *Delete* is a rebindable row under Settings ▸ editing; Backspace always deletes |
 | `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, sidechain, routing, master volume; not moves from a MIDI controller), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
@@ -1433,6 +1433,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `Ctrl+F` | search the asset rack (also the rack's magnifier button): shows the rack and filters its rows by name or sub-folder as you type, opening collapsed groups that match. `Esc` clears and closes |
+| `Ctrl+=` / `Ctrl+-` | make the whole interface 10 % larger / smaller, from 70 % to 160 % (`Ctrl++` also zooms in). Same value as the scale slider in Settings ▸ GUI |
+| `Ctrl+0` | interface back to 100 % |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
 | `F9` | flip the mixer window between its strip and column layouts ([mixer layouts](#the-mixer-layouts-f9)) — the grid is never touched (fixed alias; the flip also has a rebindable binding row) |
 | `ArrowLeft` / `ArrowRight` | nudge the selection one snap unit earlier / later — selected grid clips (snap off = one sample), the focused piano roll's notes, or the automation curve's selected node while the pointer is over the canvas; **Shift** = one bar (a beat in the roll). Holding the key repeats; the group clamps together at the start (rebindable: *nudge …* rows under editing) |
@@ -1494,15 +1496,16 @@ lives (lock min, lock max; backwards travel is inverted automatically).
 
 **All bindable actions**: per-track **record**, **MIDI record (MREC)**,
 **clear**, **play gate** (×16 each), track select 1–16 (the per-track actions cover the first 16 tracks), select
-next/prev (clamped), **play all**, **stop all**, **export**, **metronome**, **go to
-start**, **go to end** (the skip buttons' keys), and the editing family —
+next/prev (clamped), **play all**, **stop all**, **save**, **save as**, **export**,
+**metronome**, **go to start**, **go to end** (the skip buttons' keys), **rack
+search**, **interface zoom** in / out / 100 %, and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
 **cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**.
 Each runs only from the key in its row, and one key serves clips, piano-roll
 notes and automation nodes. Two fixed keys stay as well: `Backspace` always
-deletes and `F9` always flips the mixer layout. The command palette's key also
-works while you type, unless text fields use that key themselves, such as a
-plain letter. The per-track volume / gain / pan KNOBS bind
+deletes and `F9` always flips the mixer layout. The keys of the command palette,
+save, save as and the rack search also work while you type, unless text fields
+use that key themselves, such as a plain letter. The per-track volume / gain / pan KNOBS bind
 in the **MIDI bindings** window (below) — those bindings travel with the
 project; master volume is the one standard knob that binds HERE, in the
 app-global group. Overdub, per-track import and dependent-mode
@@ -1517,8 +1520,7 @@ Messages that are **not bound to anything** are the ones
   changed, only **Reset to Defaults** gives it `Del` back.
 - The key column takes a key alone or with **Ctrl** (Cmd on a Mac) and/or
   **Shift**: `J`, `Ctrl+J` and `Ctrl+Shift+J` can each run a different action.
-  A combo that is already bound is refused, and so are the fixed shortcuts
-  (`F9`, and `Ctrl` with `S`, `F`, `+`, `-` or `0`). *Undo* and *redo* always include `Ctrl`.
+  A combo that is already bound is refused, and so is `F9`. *Undo* and *redo* always include `Ctrl`.
 - **Reset to Defaults** (asks first) restores every shortcut AND clears the
   app-global MIDI bindings and knob calibrations — per-project bindings in
   the MIDI bindings window are untouched.

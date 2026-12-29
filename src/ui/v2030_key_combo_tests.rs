@@ -162,10 +162,10 @@ fn v2030_shift_arrow_binding_wins_over_the_coarse_nudge() {
     assert!(!app.status.starts_with("nudge:"), "not both: {}", app.status);
 }
 
-/// A combo that still has a hardcoded command is refused, and offering it to
-/// a listening cell does not run that command.
+/// A combo another row holds is refused, and offering it to a listening cell
+/// does not run that row's command.
 #[test]
-fn v2030_fixed_combos_are_refused_and_do_not_run() {
+fn v2030_taken_combos_are_refused_and_do_not_run() {
     let mut app = headless_app("v2030fixed");
     let ctx = egui::Context::default();
     frame_keys(&mut app, &ctx, vec![]);
@@ -175,13 +175,13 @@ fn v2030_fixed_combos_are_refused_and_do_not_run() {
         (Key::S, CTRL_SHIFT, "Ctrl+Shift+S"),
         (Key::F, Modifiers::COMMAND, "Ctrl+F"),
         (Key::Num0, Modifiers::COMMAND, "Ctrl+0"),
+        (Key::K, Modifiers::COMMAND, "Ctrl+K"),
     ] {
         learn(&mut app, &ctx, a, key, m);
-        assert!(app.status.contains(&format!("{name} is a fixed shortcut")), "{}", app.status);
-        assert!(!app.show_save_prompt && app.palette.is_none(), "{name} ran its command");
+        assert!(app.status.contains(&format!("{name} is already bound")), "{}", app.status);
+        let ran = app.show_save_prompt || app.palette.is_some() || app.rack_search.is_some();
+        assert!(!ran, "{name} ran its command");
     }
-    learn(&mut app, &ctx, a, Key::K, Modifiers::COMMAND);
-    assert!(app.status.contains("Ctrl+K is already bound") && app.palette.is_none(), "{}", app.status);
     // The shipped app gets Ctrl+C as a clipboard event with no key.
     frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
     assert!(app.status.contains("Ctrl+C is already bound"), "{}", app.status);
