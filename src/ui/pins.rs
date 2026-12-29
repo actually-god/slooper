@@ -5,6 +5,9 @@
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
 #[path = "../mcp/script/tests.rs"] mod v405_script_pins;
 
+// v2230: test apps do not scan the installed plugin folders.
+#[path = "v2230_scan_dirs_tests.rs"] mod v2230_scan_dirs_pins;
+
 // v500: script-FX automation / value-bind native-range pins (private App fields).
 #[path = "v500_fx_native_range_tests.rs"] mod v500_fx_native_range_pins;
 
@@ -171,6 +174,7 @@
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
+#[path = "v1990_playhead_start_tests.rs"] mod v1990_playhead_start_pins;
 #[path = "v1380_bar1_den_tests.rs"] mod v1380_bar1_den_pins;
 
 // v1590: a save takes the current patch of every open VST3 window.

@@ -91,6 +91,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   conversion had happened.
 - **A saved pitch curve no longer adds pitch-wheel messages.** One was left at
   the end of the note after a reload, and it reached the plugin.
+- **The playhead is easy to drag back to the start.** Dragging past the left
+  edge of the ruler now takes it to that edge instead of leaving it short, and
+  with snap on it snaps to the start from less than a 32nd note away.
 - **Merging MIDI clips keeps each note's pitch curve.**
 - **Parametric EQ opens zoomed all the way out**, showing +30 to -120 dB
   instead of ±30 dB. Zoom in with **+** or `Ctrl`/`Cmd` + wheel.
