@@ -1152,7 +1152,13 @@ extern "C" fn tr_picker(
                 .max_rect(slot)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                let width = ui.spacing().slider_width.min(slot.width());
+                // In a narrow slot the dropdown gives way to its caption, which
+                // would otherwise run into the next column. It stays at least
+                // as wide as a value box.
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let caption = ui.painter().layout_no_wrap(label.clone(), font, Color32::WHITE).size().x;
+                let room = slot.width() - caption - ui.spacing().item_spacing.x;
+                let width = ui.spacing().slider_width.min(room.max(crate::kit::FX_VALUE_BOX_W)).min(slot.width());
                 captioned_picker(ui, id, width, &label, &names, &mut idx)
             },
         )
