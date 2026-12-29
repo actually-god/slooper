@@ -776,8 +776,9 @@ A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
 
 **Edit from the clip row.** With one audio clip selected, its property row
-also has a **sample** caption. Right-click it to choose which more of the
-editor's controls to show there: reverse, pitch, stretch, envelope,
+also has a **sample** caption. Right-click it to choose which of the
+editor's controls to show there. The two fades are on to start with, beside
+gain, and can be hidden. The others are off: reverse, pitch, stretch, envelope,
 loop, trims, save as new asset and more. They change the same sample
 settings as the editor window, so every clip that uses the sample follows.
 

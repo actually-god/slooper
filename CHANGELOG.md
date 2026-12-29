@@ -12,7 +12,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   fade out show the same length and curve as the sample editor, and a change in
   either place affects every clip that uses the sample. MIDI clips keep their
   own fades. Clip fades saved in older projects still play, and **reset**
-  clears them.
+  clears them. Right-click the row's **sample** caption to hide either fade.
+  Merged clips that are not saved yet now each keep their own sample settings.
 
 ### Added
 

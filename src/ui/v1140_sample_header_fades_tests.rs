@@ -9,13 +9,15 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
     let clip = &mut app.arr.tracks[0].lanes[0].clips[0];
     (clip.fade_in, clip.fade_out) = (480, 720);
 
-    // v2290: the fades show with no optional tool enabled, and the checklist
-    // does not offer them a second time.
+    // v2290: the fades show with nothing saved, and the checklist offers to
+    // hide them.
     assert!(app.sample_header_tools.is_empty());
     let anchor = v1105_sample_anchor(&mut app, &ctx);
     v1105_secondary_click(&mut app, &ctx, anchor);
     v1140_text(&mut app, &ctx, "Reverse");
-    assert!(!v1140_fade_galleys(&mut app, &ctx).iter().any(|(s, _)| s.starts_with("Sample fade")));
+    for item in ["Sample fade in", "Sample fade out"] {
+        v1140_text(&mut app, &ctx, item);
+    }
     click_pt(&mut app, &ctx, anchor);
     frame(&mut app, &ctx, vec![]);
     assert!(!app.sample_edits.contains_key(&key), "showing the fades never edits the sample");

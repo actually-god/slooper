@@ -98,7 +98,6 @@ fn v2290_fades_show_with_an_empty_saved_tool_list() {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(app.sample_header_tools.is_empty());
         for label in ["fade in", "fade out"] {
             assert_eq!(galley_centers(&mut app, &ctx, label, true).len(), 1, "{saved:?}: {label} shows once");
             assert_eq!(v2290_shown(&mut app, &ctx, label, true), (0.0, "sine".to_owned()));
@@ -167,41 +166,156 @@ fn v2290_saved_clip_fades_sound_the_same_until_reset() {
     assert!(galley_centers(&mut app, &ctx, "reset", true).is_empty(), "nothing left to reset on the clip");
 }
 
-/// MIDI clips have no sample, and a second unsaved merge has no path of its
-/// own to store an edit under: both keep the fades of the clip itself.
 #[test]
-fn v2290_clips_without_an_editable_sample_keep_their_own_fades() {
-    use crate::assets::Asset;
-    for midi in [true, false] {
-        let mut app = headless_app("v2290-own");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
+fn v2290_midi_clips_keep_their_own_fades() {
+    let mut app = headless_app("v2290-midi");
+    let ctx = egui::Context::default();
+    clear_canvas(&mut app);
+    frame(&mut app, &ctx, vec![]);
+    app.sample_rate = 48_000;
+    let id = app.assets.len() as u32;
+    let pat = std::sync::Arc::new(crate::midipat::Pattern::new(120));
+    app.assets.push(crate::assets::Asset::midi(id, "riff".into(), std::path::PathBuf::new(), pat, false));
+    app.arr.insert(0, 0, Clip::new(id, 0));
+    app.select_one((0, 0, 0));
+    for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
-        app.sample_rate = 48_000;
-        let merge = |id: u32| Asset::audio(id, format!("merge{id}"), std::path::PathBuf::new(), vec![0.5; 96_000].into(), true);
-        let first = app.assets.len() as u32;
-        app.assets.push(merge(first));
-        let id = first + 1;
-        app.assets.push(if midi {
-            let pat = std::sync::Arc::new(crate::midipat::Pattern::new(120));
-            Asset::midi(id, "riff".into(), std::path::PathBuf::new(), pat, false)
-        } else {
-            merge(id)
-        });
-        app.arr.insert(0, 0, Clip::new(id, 0));
-        app.select_one((0, 0, 0));
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert!(galley_centers(&mut app, &ctx, "curve: sine", true).is_empty(), "midi={midi}: no sample curve");
-        for (label, is_in) in [("fade in", true), ("fade out", false)] {
-            // A plain slider: rail, number, then its label.
-            let cap = v1140_text(&mut app, &ctx, label);
-            let rail = egui::pos2(cap.min.x - 100.0, cap.center().y);
-            v63_drag(&mut app, &ctx, rail, rail + egui::vec2(20.0, 0.0));
-            let clip = app.arr.tracks[0].lanes[0].clips[0];
-            assert!((if is_in { clip.fade_in } else { clip.fade_out }) > 0, "midi={midi}: {label} edits the clip");
-        }
-        assert!(app.sample_edits.is_empty(), "midi={midi}: no sample was edited");
     }
+    assert!(galley_centers(&mut app, &ctx, "curve: sine", true).is_empty(), "no sample curve");
+    for (label, is_in) in [("fade in", true), ("fade out", false)] {
+        // A plain slider: rail, number, then its label.
+        let cap = v1140_text(&mut app, &ctx, label);
+        let rail = egui::pos2(cap.min.x - 100.0, cap.center().y);
+        v63_drag(&mut app, &ctx, rail, rail + egui::vec2(20.0, 0.0));
+        let clip = app.arr.tracks[0].lanes[0].clips[0];
+        assert!((if is_in { clip.fade_in } else { clip.fade_out }) > 0, "{label} edits the clip");
+    }
+    assert!(app.sample_edits.is_empty(), "no sample was edited");
+}
+
+/// Merged clips have no file until the project is saved. Each still has its
+/// own sample settings, shared by the strip and the editor.
+#[test]
+fn v2290_each_unsaved_merge_has_its_own_fades() {
+    let mut app = headless_app("v2290-merge");
+    let ctx = egui::Context::default();
+    clear_canvas(&mut app);
+    frame(&mut app, &ctx, vec![]);
+    app.sample_rate = 48_000;
+    app.backend.engine.set_sample_rate(48_000);
+    let source = app.assets.len() as u32;
+    let data: std::sync::Arc<[f32]> = vec![0.5; 9_600].into();
+    app.assets.push(crate::assets::Asset::audio(source, "src".into(), std::path::PathBuf::new(), data, true));
+    for track in [0usize, 1] {
+        for pos in [0u64, 9_600] {
+            app.arr.insert(track, 0, Clip::new(source, pos));
+        }
+        app.sel_clips = vec![(track, 0, 0), (track, 0, 1)];
+        app.merge_selection();
+        assert_eq!(app.arr.tracks[track].lanes[0].clips.len(), 1, "{}", app.status);
+    }
+    let [first, second] = [0usize, 1].map(|t| app.arr.tracks[t].lanes[0].clips[0].asset as usize);
+    assert!([first, second].iter().all(|&a| app.assets[a].path.as_os_str().is_empty()), "both unsaved");
+    let pristine = app.assets[first].data.to_vec();
+
+    app.select_one((1, 0, 0));
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    v2290_type(&mut app, &ctx, "fade in", true, "50");
+    assert_ne!(&app.assets[second].data[..], &pristine[..], "the second merge got the fade");
+    assert_eq!(&app.assets[first].data[..], &pristine[..], "the first did not");
+
+    let edit = v1140_text(&mut app, &ctx, "Edit sample").center();
+    click_pt(&mut app, &ctx, edit);
+    for _ in 0..4 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    park_window(&mut app, &ctx, "Edit sample \u{2014}", egui::vec2(0.0, 140.0));
+    assert_eq!(v2290_shown(&mut app, &ctx, "fade in", false).0, 50.0, "the editor opened the second");
+    v2290_type(&mut app, &ctx, "fade out", false, "20");
+    assert_eq!(v2290_shown(&mut app, &ctx, "fade out", true).0, 20.0);
+    app.sample_edit_win = None;
+
+    app.select_one((0, 0, 0));
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    for label in ["fade in", "fade out"] {
+        assert_eq!(v2290_shown(&mut app, &ctx, label, true).0, 0.0, "{label}: the first is untouched");
+    }
+
+    app.sample_edit_win = Some(app.assets[first].edit_key(first));
+    app.do_save("v2290-merge");
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.sample_edit_win, Some(app.assets[first].edit_key(first)), "the open editor follows the save");
+    let file = crate::project::project_path(&app.projects_dir(), "v2290-merge");
+    app.test_load_all(&file);
+    let fades = |app: &App, a: usize| {
+        let key = app.assets[a].path.to_string_lossy().into_owned();
+        app.sample_edits.get(&key).map(|e| (e.fade_in_ms, e.fade_out_ms))
+    };
+    assert_eq!(fades(&app, second), Some((50.0, 20.0)), "saved with the second");
+    assert_eq!(fades(&app, first), None);
+    assert_ne!(&app.assets[second].data[..], &app.assets[first].data[..], "and still audible");
+}
+
+/// Removing an earlier asset moves the slots, and the edits move with them.
+#[test]
+fn v2290_unsaved_edits_follow_their_asset_when_slots_move() {
+    let mut app = headless_app("v2290-slots");
+    app.sample_rate = 48_000;
+    let base = app.assets.len();
+    for name in ["gone", "kept", "plain"] {
+        let id = app.assets.len() as u32;
+        let data: std::sync::Arc<[f32]> = vec![0.5; 9_600].into();
+        app.assets.push(crate::assets::Asset::audio(id, name.into(), std::path::PathBuf::new(), data, true));
+    }
+    for (k, ms) in [(base, 10.0), (base + 1, 25.0)] {
+        let key = app.assets[k].edit_key(k);
+        app.se_commit(&key, SampleEdit { fade_in_ms: ms, ..Default::default() }, false);
+    }
+    app.remove_asset_at(base);
+    let fade = |app: &App, k: usize| app.sample_edits.get(&app.assets[k].edit_key(k)).map(|e| e.fade_in_ms);
+    assert_eq!((fade(&app, base), fade(&app, base + 1)), (Some(25.0), None));
+    assert_eq!(app.sample_edits.len(), 1, "the removed asset's edit is gone");
+}
+
+#[test]
+fn v2290_the_checklist_hides_and_restores_the_fades() {
+    let (mut app, ctx, _, key) = v1105_selected_sample("v2290-hide");
+    app.sample_rate = 48_000;
+    v2290_type(&mut app, &ctx, "fade in", true, "18");
+    let edit = app.sample_edits[&key].clone();
+    let shown = |app: &mut App, ctx: &egui::Context| {
+        ["fade in", "fade out"].map(|l| !galley_centers(app, ctx, l, true).is_empty())
+    };
+    let tick = |app: &mut App, ctx: &egui::Context, at: egui::Pos2, item: &str| {
+        v1105_secondary_click(app, ctx, at);
+        let item = v1140_text(app, ctx, item).center();
+        click_pt(app, ctx, item);
+        frame(app, ctx, vec![]);
+        // Close the checklist.
+        click_pt(app, ctx, egui::pos2(1400.0, 840.0));
+        frame(app, ctx, vec![]);
+    };
+    assert_eq!(shown(&mut app, &ctx), [true, true]);
+    // Right-click on the fade itself opens the checklist.
+    let on_fade = v2290_row(&mut app, &ctx, "fade in", true)[0].1.center();
+    tick(&mut app, &ctx, on_fade, "Sample fade in");
+    assert_eq!(shown(&mut app, &ctx), [false, true], "{}", app.status);
+    let anchor = v1105_sample_anchor(&mut app, &ctx);
+    tick(&mut app, &ctx, anchor, "Sample fade out");
+    assert_eq!(shown(&mut app, &ctx), [false, false]);
+    assert_eq!(app.sample_edits[&key], edit, "hiding does not change the sample");
+    let saved = crate::config::Config::load().sample_header_tools;
+    let reloaded = sample_header_tools::load_ids(&saved);
+    assert!(!sample_header_tools::is_shown(&reloaded, "fade-in"), "{saved:?}");
+    assert!(!sample_header_tools::is_shown(&reloaded, "fade-out"), "{saved:?}");
+    for item in ["Sample fade in", "Sample fade out"] {
+        let anchor = v1105_sample_anchor(&mut app, &ctx);
+        tick(&mut app, &ctx, anchor, item);
+    }
+    assert_eq!(shown(&mut app, &ctx), [true, true]);
+    assert_eq!(v2290_shown(&mut app, &ctx, "fade in", true).0, 18.0);
 }
