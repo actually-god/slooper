@@ -690,6 +690,13 @@ fn roll_fix_overlaps(
     fix.echo()
 }
 
+/// `len` ticks, or less when a note on the same pitch starts sooner: a clicked
+/// note keeps the remembered length but never runs over its neighbour.
+fn roll_len_before_next(pat: &Pattern, pitch: u8, start: u32, len: u32) -> u32 {
+    let same = pat.notes.iter().filter(|n| n.ch == 0 && n.note == pitch && n.start > start);
+    same.map(|n| n.start - start).min().map_or(len, |gap| gap.min(len))
+}
+
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
 /// the pitch the curve has there. A note without a curve gets a flat one.
 /// `same` = how close in `t` counts as the time of an existing point; never
@@ -919,8 +926,9 @@ enum RollGesture {
     /// v296 (card t_4b38360f): scrubbing the preview START MARKER along
     /// the roll's ruler band (the main ruler's click/drag-to-seek idiom).
     Seek,
-    /// Drag note bodies. `fresh` = the press drew a brand-new note (its
-    /// tail follows the pointer until release). `off` = seconds between
+    /// Drag note bodies. `fresh` = the press drew a brand-new note (it has
+    /// the remembered length until the pointer moves sideways, then its tail
+    /// follows the pointer). `off` = seconds between
     /// the grabbed point and the note start; `base` = that note's start
     /// tick at grab time (the group moves by the pointer's snapped delta).
     Move {
@@ -3446,6 +3454,9 @@ pub struct App {
     snap_draft: String,
     /// v52 R6: wheel-tick velocity trim step for the piano roll.
     roll_vel_step: u8,
+    /// Piano roll: length in ticks of the last note drawn or edge-resized
+    /// (Config mirror); see [`App::roll_click_len`].
+    roll_note_ticks: Option<u32>,
     /// v271 (t_e1e33b3c): velocity-lane view-window height (px) — user
     /// geometry, drag the lane seam to resize (Config mirror, raw storage;
     /// the frame read + setter clamp to VEL_LANE_MIN_H..=VEL_LANE_MAX_H).
@@ -4752,6 +4763,7 @@ impl App {
             auto_snap_custom: valid_snap_custom(cfg.auto_snap_custom, &snap_presets),
             snap_draft: String::new(),
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
+            roll_note_ticks: cfg.roll_note_ticks.map(|t| t.clamp(1, crate::midipat::MAX_NOTE_TICKS)),
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
@@ -9285,6 +9297,15 @@ impl App {
         grid_denom(self.snap_sub, self.snap_custom)
     }
 
+    /// Length in ticks of a note clicked into the piano roll: the last one
+    /// the user drew or edge-resized, else one snap step, else a quarter note.
+    fn roll_click_len(&self) -> u32 {
+        self.roll_note_ticks.unwrap_or_else(|| {
+            let denom = if self.snap_on { self.snap_denom() } else { quantize::BEATS_PER_WHOLE };
+            quantize::denom_ticks(PPQ as u32, denom)
+        })
+    }
+
     /// v389: the quantize-button grid as a whole-note denominator.
     fn q_denom(&self) -> u32 {
         grid_denom(self.q_sub, self.q_custom)
@@ -11502,6 +11523,7 @@ impl App {
             q_custom: valid_snap_custom(self.q_custom, &snap_presets_save),
             auto_snap_custom: valid_snap_custom(self.auto_snap_custom, &snap_presets_save),
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
+            roll_note_ticks: self.roll_note_ticks,
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
             main_toolbar_visibility: main_toolbar::sanitize(&self.main_toolbar_visibility),
@@ -11745,6 +11767,7 @@ impl App {
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
             "roll_vel_step" => self.roll_vel_step = cfg.roll_vel_step,
+            "roll_note_ticks" => self.roll_note_ticks = cfg.roll_note_ticks,
             // v271: raw storage; the frame read clamps to the lane bounds.
             "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
             // v1114: stable-ID map; unknown IDs dropped by the sanitizer.
@@ -21603,6 +21626,16 @@ impl App {
             .interact_pointer_pos()
             .or(if coalesced_press { hover } else { None })
         {
+            // Length a fresh note gets from a sideways drag to `pt`; `None`
+            // while the pointer is still at the press or left of the start.
+            let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
+            let (px_per_sec, scroll) = (px_per_sec, roll.scroll_sec);
+            let drawn_len = |base: u32, off: f64| {
+                let sec = scroll + (pt.x - grid_x0) as f64 / px_per_sec;
+                let tail = tick_of(snap_up(sec));
+                let travel = (sec - t_of(base) - off).abs() * px_per_sec;
+                (travel > slop as f64 && tail > base).then(|| (tail - base).max(min_len_ticks))
+            };
             // v55 (S2): plain right-click OPENS the note menu (grid
             // clip-menu conventions); Shift+right-click keeps the v37
             // instant delete so the old muscle memory still works — the
@@ -22040,20 +22073,25 @@ impl App {
                         } else {
                             // Draw a new note (drag lengthens it).
                             let st = tick_of(snap(sec));
+                            let click_len = self.roll_click_len();
+                            if self.roll_note_ticks.is_none() {
+                                self.roll_note_ticks = Some(click_len);
+                                self.save_config();
+                            }
                             roll.pat.notes.push(crate::midipat::Note {
                                 ch: 0,
                                 note: row,
                                 vel: roll.new_vel,
                                 press: 0,
                                 start: st,
-                                len: min_len_ticks,
+                                len: roll_len_before_next(&roll.pat, row, st, click_len),
                             bend: None,});
                             let idx = roll.pat.notes.len() - 1;
                             roll.sel_notes = vec![idx];
                             roll.drag_notes.clear();
                             roll.gesture = RollGesture::Move {
                                 idx,
-                                off: 0.0,
+                                off: sec - t_of(st),
                                 base: st,
                                 fresh: true,
                             };
@@ -22185,11 +22223,15 @@ impl App {
                             let sec = sec_at(pt.x);
                             let row = (row_at(pt.y).clamp(0, 127)) as u8;
                             if fresh {
-                                // Fresh draw: the tail follows the
-                                // pointer (stretch-draw).
+                                // Fresh draw: a sideways drag sets the
+                                // length. A held button counts as a drag
+                                // too, so travel within click distance of
+                                // the press leaves the length alone.
+                                let len = drawn_len(base, off).unwrap_or_else(|| {
+                                    roll_len_before_next(&roll.pat, row, base, self.roll_click_len())
+                                });
                                 let note = &mut roll.pat.notes[idx];
-                                let tail = tick_of(snap_up(sec));
-                                note.len = tail.saturating_sub(note.start).max(min_len_ticks);
+                                note.len = len;
                                 note.note = row;
                             } else {
                                 let d = tick_of(snap(sec - off).max(0.0)) as i64 - base as i64;
@@ -22713,6 +22755,12 @@ impl App {
                         }
                     }
                 } else if was_move && roll.changed {
+                    if let RollGesture::Move { idx, off, base, fresh: true } = roll.gesture {
+                        if let (Some(n), Some(_)) = (roll.pat.notes.get(idx), drawn_len(base, off)) {
+                            self.roll_note_ticks = Some(n.len.min(crate::midipat::MAX_NOTE_TICKS));
+                            self.save_config();
+                        }
+                    }
                     // v308: the dropped notes win same-pitch ties.
                     let newest = roll.sel_notes.clone();
                     let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
@@ -22725,6 +22773,13 @@ impl App {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
                     }
                 } else if was_resize && roll.changed {
+                    if let RollGesture::Resize { idx, t0, end0, .. } = roll.gesture {
+                        let len = roll.pat.notes.get(idx).map_or(0, |n| n.len);
+                        if len > 0 && len != tick_of(end0) - tick_of(t0) {
+                            self.roll_note_ticks = Some(len.min(crate::midipat::MAX_NOTE_TICKS));
+                            self.save_config();
+                        }
+                    }
                     let newest = roll.sel_notes.clone();
                     let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = "note length changed \u{b7} drag the yellow caps".into();
@@ -77923,6 +77978,7 @@ mod tests {
     include!("ui/v1780_roll_selection_buttons_tests.rs");
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1800_roll_tool_modes_tests.rs");
+    include!("ui/v2000_roll_note_length_tests.rs");
     include!("ui/v1810_roll_advanced_commands_tests.rs");
     include!("ui/v1860_wheel_strip_tests.rs");
     include!("ui/v1820_roll_toolbar_docs_tests.rs");

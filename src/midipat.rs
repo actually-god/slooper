@@ -16,6 +16,9 @@ use std::path::Path;
 
 /// Ticks per quarter note every pattern uses (SMF's universal default).
 pub const PPQ: u16 = 480;
+/// Longest note length the piano roll remembers (1024 whole notes), so a
+/// hand-edited config cannot overflow a note's end.
+pub const MAX_NOTE_TICKS: u32 = 1024 * 4 * PPQ as u32;
 
 /// One note: start/length in ticks, MIDI pitch/velocity/channel, and a
 /// per-note pressure byte (channel aftertouch captured while the note was

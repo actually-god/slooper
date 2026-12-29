@@ -1089,6 +1089,12 @@ pub struct Config {
     /// many points (was hard-wired 5; user asked to choose it).
     #[serde(default = "default_roll_vel_step")]
     pub roll_vel_step: u8,
+    /// Length of the last note drawn or edge-resized in the piano roll, in
+    /// `midipat::PPQ` ticks (480 = a quarter note); a click places the next
+    /// note this long. `None` = nothing drawn yet: one snap step, or a
+    /// quarter note with snap off.
+    #[serde(default)]
+    pub roll_note_ticks: Option<u32>,
     // v273 (t_001da578): the v266 vel-view RANGE fields (vel_view_lo/hi)
     // are RETIRED — the velocity view is ALWAYS 0-127 and the only
     // velocity-view configuration is the lane height below (v271). Old
@@ -1536,6 +1542,7 @@ impl Default for Config {
             q_sub: default_grid_sub(),
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
+            roll_note_ticks: None,
             vel_lane_h: default_vel_lane_h(),
             main_toolbar_visibility: Default::default(),
             roll_toolbar_visibility: Default::default(),
@@ -2558,6 +2565,7 @@ mod tests {
             auto_snap_on: false,
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
+            roll_note_ticks: Some(360),
             vel_lane_h: default_vel_lane_h(),
             main_toolbar_visibility: Default::default(),
             roll_toolbar_visibility: Default::default(),
