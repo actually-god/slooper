@@ -8,16 +8,22 @@ use super::headless_app;
 fn v2230_test_app_scan_skips_system_folders() {
     let mut app = headless_app("v2230scan");
     let sandbox = std::env::temp_dir();
+    // The host may have no plugin folder at all (CI runners do not), so the
+    // default set gets one outside the sandbox through CLAP_PATH.
+    let installed = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let saved = std::env::var_os("CLAP_PATH");
+    std::env::set_var("CLAP_PATH", &installed);
     let system = crate::vsthost::default_vst_dirs();
+    let scanned = app.vst_scan_dirs();
+    match saved {
+        Some(v) => std::env::set_var("CLAP_PATH", v),
+        None => std::env::remove_var("CLAP_PATH"),
+    }
     assert!(
-        system.iter().any(|d| !d.starts_with(&sandbox)) || cfg!(windows),
+        system.contains(&installed) && !installed.starts_with(&sandbox),
         "premise: the app's default set reaches outside the sandbox: {system:?}"
     );
-    let outside: Vec<_> = app
-        .vst_scan_dirs()
-        .into_iter()
-        .filter(|d| !d.starts_with(&sandbox))
-        .collect();
+    let outside: Vec<_> = scanned.into_iter().filter(|d| !d.starts_with(&sandbox)).collect();
     assert!(outside.is_empty(), "a test scan would load installed plugins from {outside:?}");
 
     // A listed folder is still walked, wherever it is, and the rescan uses
