@@ -15080,7 +15080,9 @@ impl App {
                 self.save_config();
             }
             t if t.starts_with("synth:") => {
-                let k: usize = t["synth:".len()..].parse().unwrap_or(0);
+                let rest = &t["synth:".len()..];
+                let full = rest.strip_suffix(":full");
+                let k: usize = full.unwrap_or(rest).parse().unwrap_or(0);
                 let Some(Some(h)) = self.track_synth_inst.get(track).cloned() else {
                     self.status = "set value: this track has no instrument".into();
                     return false;
@@ -15091,7 +15093,7 @@ impl App {
                 // (MCP, native units) calls `apply_synth_script_native`.
                 match h.as_ref() {
                     SynthHandle::Script(i) => {
-                        let _ = i.set_param_norm(k, v);
+                        let _ = if full.is_some() { i.set_param_full(k, v) } else { i.set_param_norm(k, v) };
                     }
                     SynthHandle::Vst(e) => e.set_param(k, v),
                 }
@@ -15514,7 +15516,7 @@ impl App {
                                 if let Some(d) = self.synth_registry.desc(&stem) {
                                     let nm = d.name.clone();
                                     for (k, pd) in d.params.iter().enumerate() {
-                                        es.push((format!("synth:{k}"), pd.label.clone()));
+                                        es.push((pd.target(k), pd.label.clone()));
                                     }
                                     format!("synth \u{b7} {nm}")
                                 } else if let Some(Some(h)) = self.track_synth_inst.get(track) {
@@ -17122,6 +17124,7 @@ impl App {
                         .iter()
                         .find(|(id, _)| id == &ed.target)
                         .map(|(_, l)| l.clone())
+                        .or_else(|| old_range_label(targets, &ed.target))
                         .unwrap_or_else(|| ed.target.clone());
                     // v585 (card t_b954d1be): in BARS mode the length group
                     // gains a DragValue + a "= s @ bpm" reading that ran past
@@ -25703,7 +25706,10 @@ impl App {
                 continue;
             }
             let before = nv;
-            let sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
+            let mut sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
+            if let Some(low) = pd.widened.and_then(|w| w.log) {
+                sl = sl.logarithmic(true).smallest_positive(f64::from(low));
+            }
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
             let note = grain_view::slider_note(&stem, &pd.label).map(|n| format!("{n}\n")).unwrap_or_default();
@@ -25715,12 +25721,12 @@ impl App {
             // slider (owner = this track); double-click = Set value.
             // v507: the slider edits NATIVE units; the value menu / Set-value
             // dialog / automation capture speak the normalized 0..=1 domain.
-            bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), pd.norm(nv));
+            bind_value_controls(&mut resp, self, Some(t), &pd.target(k), pd.norm(nv));
             if p_changed(&resp, before, &mut nv) {
                 inst.set_param(k, nv);
                 self.hold_edit(ui.ctx());
                 self.record_param(crate::history::Place::Synth(t), k, before, nv);
-                self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
+                self.note_auto(t, &pd.target(k), pd.norm(nv));
                 dirty = true;
             }
         }
@@ -28553,7 +28559,7 @@ impl App {
                             .fx_rows
                             .get(tr)
                             .is_some_and(|rows| rows.get(r).is_some()),
-                        PluginTarget::Synth(_i) => {
+                        PluginTarget::Synth(_) | PluginTarget::SynthFull(_) => {
                             self.track_synth.get(tr).is_some_and(|s| s.is_some())
                         }
                     };
@@ -33230,7 +33236,7 @@ fn target_preview_frac(app: &App, track: usize, id: &str) -> f32 {
         _ => {
             // synth:/fx: rows — read the live value when reachable.
             if let Some(rest) = id.strip_prefix("synth:") {
-                let k: usize = rest.parse().unwrap_or(0);
+                let k: usize = rest.strip_suffix(":full").unwrap_or(rest).parse().unwrap_or(0);
                 // v507: script synth params are stored native; the faux
                 // strip wants the normalized position.
                 let raw = app.track_synth_params.get(track).and_then(|p| p.get(k).copied());
@@ -37810,6 +37816,13 @@ fn binding_target_choices(app: &App, t: usize) -> Vec<(String, String)> {
     out
 }
 
+/// v2250: the name of a curve saved before its setting's range grew. Such
+/// targets keep working but are not offered for new curves.
+fn old_range_label(targets: &[(String, String)], id: &str) -> Option<String> {
+    let full = format!("{id}:full");
+    targets.iter().find(|(i, _)| *i == full).map(|(_, l)| format!("{l} (old range)"))
+}
+
 fn auto_targets(app: &App, t: usize) -> Vec<(String, String)> {
     let mut out = vec![
         (
@@ -37847,7 +37860,7 @@ fn auto_targets(app: &App, t: usize) -> Vec<(String, String)> {
     if !stem.is_empty() {
         if let Some(d) = app.synth_registry.desc(&stem) {
             for (k, pd) in d.params.iter().enumerate() {
-                out.push((format!("synth:{k}"), format!("synth \u{b7} {}", pd.label)));
+                out.push((pd.target(k), format!("synth \u{b7} {}", pd.label)));
             }
         } else if let Some(Some(h)) = app.track_synth_inst.get(t) {
             if let SynthHandle::Vst(e) = h.as_ref() {

@@ -417,7 +417,8 @@ pub fn describe_target(t: &str) -> String {
         TARGET_MASTER_VOL => "master volume".into(),
         TARGET_MASTER_TEMPO => "tempo (bpm)".into(),
         _ if t.starts_with("synth:") => {
-            format!("synth param {}", &t["synth:".len()..])
+            let k = &t["synth:".len()..];
+            format!("synth param {}", k.strip_suffix(":full").unwrap_or(k))
         }
         _ if t.starts_with("fx:") => {
             let rest = &t["fx:".len()..];

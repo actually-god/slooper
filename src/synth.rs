@@ -610,19 +610,62 @@ pub struct SynthParamDesc {
     pub min: f32,
     pub max: f32,
     pub default: f32,
+    /// v2250: set when the range is wider than in older versions.
+    pub widened: Option<Widened>,
+}
+
+/// v2250: a setting whose range grew. Curves and MIDI binds saved before that
+/// (`synth:<k>`) hold 0..=1 of the OLD range and must keep playing it, so new
+/// ones use their own target, `synth:<k>:full`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Widened {
+    pub old: (f32, f32),
+    /// `Some(smallest step above 0)`: the slider and the `:full` domain are
+    /// logarithmic, so small values stay easy to set.
+    pub log: Option<f32>,
+}
+
+/// Label, range now, and what changed, for `granular.rs`. An edited copy that
+/// declares other ranges is left alone.
+const GRANULAR_WIDENED: [(&str, (f32, f32), Widened); 6] = [
+    ("grain ms", (1.0, 2000.0), Widened { old: (2.0, 200.0), log: Some(1.0) }),
+    ("density Hz", (0.1, 500.0), Widened { old: (1.0, 120.0), log: Some(0.1) }),
+    ("spray ms", (0.0, 2000.0), Widened { old: (0.0, 100.0), log: Some(0.1) }),
+    ("pitch st", (-48.0, 48.0), Widened { old: (-24.0, 24.0), log: None }),
+    ("scatter st", (0.0, 48.0), Widened { old: (0.0, 12.0), log: None }),
+    ("scan speed", (-4.0, 4.0), Widened { old: (0.0, 2.0), log: None }),
+];
+
+fn widened(synth: &str, label: &str, min: f32, max: f32) -> Option<Widened> {
+    let found = GRANULAR_WIDENED.iter().find(|(l, now, _)| *l == label && *now == (min, max))?;
+    (synth == "granular").then_some(found.2)
 }
 
 impl SynthParamDesc {
-    /// v507: automation / value-bind domain (NORMALIZED 0..=1) -> the
-    /// param's declared native units. Twin of `fx::ParamDesc::denorm`
-    /// (clamped; non-finite or degenerate range collapses to `min`).
-    pub fn denorm(&self, n: f32) -> f32 {
-        denorm_range(self.min, self.max, n)
+    /// v2250: the id new curves and binds of parameter `k` use.
+    pub fn target(&self, k: usize) -> String {
+        format!("synth:{k}{}", if self.widened.is_some() { ":full" } else { "" })
     }
 
-    /// v507: inverse of [`SynthParamDesc::denorm`] (native -> 0..=1).
+    /// Position 0..=1 of a native value in the domain of
+    /// [`SynthParamDesc::target`] (v507; the slider position for a widened
+    /// setting). Inverse of [`Instance::set_param_full`].
     pub fn norm(&self, v: f32) -> f32 {
-        norm_range(self.min, self.max, v)
+        full_norm(self.min, self.max, self.widened, v)
+    }
+}
+
+fn full_denorm(min: f32, max: f32, widened: Option<Widened>, n: f32) -> f32 {
+    match widened.and_then(|w| w.log) {
+        Some(low) if n.is_finite() && n > 0.0 => (low * (max / low).powf(n.min(1.0))).clamp(min, max),
+        _ => denorm_range(min, max, n),
+    }
+}
+
+fn full_norm(min: f32, max: f32, widened: Option<Widened>, v: f32) -> f32 {
+    match widened.and_then(|w| w.log) {
+        Some(low) if v.is_finite() => ((v.max(low) / low).ln() / (max / low).ln()).clamp(0.0, 1.0),
+        _ => norm_range(min, max, v),
     }
 }
 
@@ -708,6 +751,8 @@ pub struct Instance {
     /// (which has no `SynthDesc`) can map the normalized 0..=1 curve domain
     /// onto native units (`set_param_norm`). Immutable after `new`.
     ranges: Box<[(f32, f32)]>,
+    /// v2250: what changed for the settings whose range grew.
+    widened: Box<[Option<Widened>]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
@@ -756,6 +801,7 @@ impl Instance {
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
             ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
+            widened: desc.params.iter().take(MAX_PARAMS).map(|p| p.widened).collect(),
             params: Box::new(core::array::from_fn(|k| {
                 let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
                 AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
@@ -790,6 +836,7 @@ impl Instance {
                     min: self.ranges.get(k).map_or(*v, |r| r.0),
                     max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
+                    widened: self.widened.get(k).copied().flatten(),
                 })
                 .collect(),
         };
@@ -825,9 +872,19 @@ impl Instance {
     /// param `k` first. The ONE seam the RT route and the GUI apply share
     /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
     /// native value written (None = param not declared, nothing written).
+    /// v2250: a widened setting keeps its OLD range here (`synth:<k>`).
     pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
-        let &(min, max) = self.ranges.get(k)?;
+        let &range = self.ranges.get(k)?;
+        let (min, max) = self.widened.get(k).copied().flatten().map_or(range, |w| w.old);
         let v = denorm_range(min, max, n);
+        self.set_param(k, v);
+        Some(v)
+    }
+
+    /// v2250: the same over the whole declared range (`synth:<k>:full`).
+    pub fn set_param_full(&self, k: usize, n: f32) -> Option<f32> {
+        let &(min, max) = self.ranges.get(k)?;
+        let v = full_denorm(min, max, self.widened.get(k).copied().flatten(), n);
         self.set_param(k, v);
         Some(v)
     }
@@ -1467,11 +1524,15 @@ unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
     let params = (0..d.n_params as usize)
         .filter(|_| !d.params.is_null())
         .map(|k| unsafe { &*d.params.add(k) })
-        .map(|p| SynthParamDesc {
-            label: cstr(p.label).unwrap_or_else(|| "p?".to_string()),
-            min: p.min,
-            max: p.max,
-            default: p.default,
+        .map(|p| {
+            let label = cstr(p.label).unwrap_or_else(|| "p?".to_string());
+            SynthParamDesc {
+                widened: widened(&name, &label, p.min, p.max),
+                label,
+                min: p.min,
+                max: p.max,
+                default: p.default,
+            }
         })
         .collect();
     let desc = SynthDesc {

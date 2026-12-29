@@ -14,6 +14,9 @@ pub(super) const START: (usize, &str) = (9, "start %");
 /// The key picks the start position and `START` moves it: show middle C.
 const KEY: u8 = 60;
 
+/// A grain that loops the sample more often than this is drawn as flat lines.
+const MAX_LAPS: f64 = 12.0;
+
 /// The frame range `a..b` of a looping `len`-frame buffer as on-screen pieces.
 fn wrapped(a: f64, b: f64, len: f64) -> Vec<(f64, f64)> {
     if b - a >= len {
@@ -29,19 +32,31 @@ fn wrapped(a: f64, b: f64, len: f64) -> Vec<(f64, f64)> {
 }
 
 /// The grain envelope of `granular.rs` at `t` (0..1 of a `secs`-long grain):
-/// Hann mixed by `shape` with a square that has 1 ms ramps.
+/// Hann mixed by `shape` with a square that has 1 ms ramps, shorter in a grain
+/// too short for them.
 fn envelope(t: f64, secs: f64, shape: f64) -> f64 {
     let hann = 0.5 * (1.0 - (std::f64::consts::TAU * t).cos());
-    let square = (t.min(1.0 - t) / (0.001 / secs)).min(1.0);
+    let square = (t.min(1.0 - t) / (0.001 / secs).min(0.001 / 0.0014)).min(1.0);
     shape * hann + (1.0 - shape) * square
 }
 
 /// Hover text for a slider whose name does not say enough.
 pub(super) fn slider_note(stem: &str, label: &str) -> Option<&'static str> {
-    (stem == "granular" && label == START.1).then_some(
-        "Moves where grains start reading the sample, counted from the spot each key picks and wrapping at \
-         both ends. Held notes follow it: their next grains start at the new spot.",
-    )
+    if stem != "granular" {
+        return None;
+    }
+    match label {
+        l if l == START.1 => Some(
+            "Moves where grains start reading the sample, counted from the spot each key picks and wrapping at \
+             both ends. Held notes follow it: their next grains start at the new spot.",
+        ),
+        "grain ms" | "density Hz" => Some(
+            "With grains over 200 ms or density over 120 Hz, dense clouds are turned down to keep the volume \
+             in check, and at most 512 grains sound at once: held notes share them by starting fewer each.",
+        ),
+        "scan speed" => Some("How fast a held note moves through the sample. Below 0 it moves backwards."),
+        _ => None,
+    }
 }
 
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, desc: &synth::SynthDesc, values: &[f32]) {
@@ -61,7 +76,8 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, desc: &synth::SynthDesc, va
     response.on_hover_text(
         "Where this key's grains read the sample; other keys start elsewhere, and start % moves them all. \
          Outline: one grain (size, pitch and window shape; grains vary around it by 30% in length and by \
-         scatter). Shaded: where spray can put its start. Bottom bar: how far scan moves that start in one second.",
+         scatter). Shaded: where spray can put its start. Bottom bar: how far scan moves that start in one second, \
+         left of it when scan is negative. Flat lines: the grain runs through the whole sample many times.",
     );
     if !ui.is_rect_visible(rect) {
         return;
@@ -108,23 +124,31 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, desc: &synth::SynthDesc, va
             p.hline(band.x_range(), rect.top() + 1.0, egui::Stroke::new(2.0, pal.accent));
         }
     }
-    if scan > 0.0 {
-        for (a, b) in wrapped(start, start + scan * rate, len) {
+    if scan != 0.0 {
+        let to = start + scan * rate;
+        for (a, b) in wrapped(start.min(to), start.max(to), len) {
             p.hline(x(a)..=x(b), rect.bottom() - 1.5, egui::Stroke::new(3.0, pal.warn));
         }
     }
 
+    let y = |t: f64| rect.bottom() - 3.0 - envelope(t, secs, shape) as f32 * (rect.height() - 6.0);
+    let stroke = egui::Stroke::new(1.5, pal.accent);
+    p.vline(x(start), rect.y_range(), egui::Stroke::new(1.0, pal.accent));
+    if span > MAX_LAPS * len {
+        // Each pass is level across the sample; the second half repeats the first.
+        for i in 0..12 {
+            p.hline(rect.x_range(), y((f64::from(i) + 0.5) / 24.0), stroke);
+        }
+        return;
+    }
     // One segment per step, with a step on every loop point so none crosses it.
     let ramp = (0.001 / secs).min(0.5);
     let mut ts: Vec<f64> = (0..=64).map(|i| f64::from(i) / 64.0).chain([ramp, 1.0 - ramp]).collect();
-    ts.extend((1..=64).map(|lap| (f64::from(lap) * len - start) / span).take_while(|&t| t < 1.0));
+    ts.extend((1..).map(|lap| (f64::from(lap) * len - start) / span).take_while(|&t| t < 1.0));
     ts.sort_by(f64::total_cmp);
-    let y = |t: f64| rect.bottom() - 3.0 - envelope(t, secs, shape) as f32 * (rect.height() - 6.0);
-    let stroke = egui::Stroke::new(1.5, pal.accent);
     for pair in ts.windows(2) {
         let (a, b) = (start + pair[0] * span, start + pair[1] * span);
         let lap = ((a + b) * 0.5 / len).floor() * len;
         p.line_segment([egui::pos2(x(a - lap), y(pair[0])), egui::pos2(x(b - lap), y(pair[1]))], stroke);
     }
-    p.vline(x(start), rect.y_range(), egui::Stroke::new(1.0, pal.accent));
 }
