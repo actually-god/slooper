@@ -1420,7 +1420,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `End` | playhead to the end of the selection (loop / project end when nothing is selected) |
 | `Ctrl+S` | save project (name prompt on first save) |
 | `Ctrl+Shift+S` | save under a new name |
-| `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Backspace does the same, and neither key acts while a text field has focus |
+| `Delete` or `Backspace` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Neither key acts while a text field has focus. *Delete* is a rebindable row under Settings ▸ editing; Backspace always deletes |
 | `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, sidechain, routing, master volume; not moves from a MIDI controller), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
@@ -1498,10 +1498,11 @@ next/prev (clamped), **play all**, **stop all**, **export**, **metronome**, **go
 start**, **go to end** (the skip buttons' keys), and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
 **cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**.
-Copy, cut and paste run only from the key in their row (`Ctrl+C`, `Ctrl+X` and
-`Ctrl+V` unless you change them); one key serves clips, piano-roll notes and
-automation nodes. Duplicate, merge, select all, delete, command palette and
-mixer layout keep their fixed key, and the row adds a second one. The per-track volume / gain / pan KNOBS bind
+Each runs only from the key in its row, and one key serves clips, piano-roll
+notes and automation nodes. Two fixed keys stay as well: `Backspace` always
+deletes and `F9` always flips the mixer layout. The command palette's key also
+works while you type, unless text fields use that key themselves, such as a
+plain letter. The per-track volume / gain / pan KNOBS bind
 in the **MIDI bindings** window (below) — those bindings travel with the
 project; master volume is the one standard knob that binds HERE, in the
 app-global group. Overdub, per-track import and dependent-mode
@@ -1512,11 +1513,12 @@ Messages that are **not bound to anything** are the ones
 [MREC](#midi-recording-mrec) records.
 
 - Click the cell again or press `Esc` to cancel; `Del` while a cell listens
-  clears that binding.
+  clears that binding. No cell can learn `Del`, so once the *delete* row is
+  changed, only **Reset to Defaults** gives it `Del` back.
 - The key column takes a key alone or with **Ctrl** (Cmd on a Mac) and/or
   **Shift**: `J`, `Ctrl+J` and `Ctrl+Shift+J` can each run a different action.
   A combo that is already bound is refused, and so are the fixed shortcuts
-  (`F9`, and `Ctrl` with `S`, `K`, `F`, `A`, `D`, `M`, `+`, `-` or `0`). *Undo* and *redo* always include `Ctrl`.
+  (`F9`, and `Ctrl` with `S`, `F`, `+`, `-` or `0`). *Undo* and *redo* always include `Ctrl`.
 - **Reset to Defaults** (asks first) restores every shortcut AND clears the
   app-global MIDI bindings and knob calibrations — per-project bindings in
   the MIDI bindings window are untouched.

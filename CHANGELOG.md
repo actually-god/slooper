@@ -18,6 +18,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   start at `Ctrl+C`, `Ctrl+X` and `Ctrl+V`, and changing one changes it for
   clips, piano roll notes and automation nodes. If you had already given a row
   its own key, that key is now the only one. Text fields keep the system keys.
+- **Duplicate, merge, select all, delete and the command palette do too.** Their
+  rows now start at `Ctrl+D`, `Ctrl+M`, `Ctrl+A`, `Delete` and `Ctrl+K`, and the
+  old key stops when you change one. `Backspace` always deletes.
 
 ### Added
 
