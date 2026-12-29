@@ -8,8 +8,9 @@
 //     Linux:   $XDG_DATA_HOME/slooper/impulses  or  ~/.local/share/...
 //     Windows: %LOCALAPPDATA%\slooper\impulses
 //
-// The folder (plus a README) is created on first use. Index 0 is ALWAYS
-// the built-in synthetic hall so the effect works with zero files. Up to
+// The folder (plus a README) is created on first use. The editor offers
+// what loaded by file name. Index 0 is ALWAYS the built-in synthetic
+// hall so the effect works with zero files. Up to
 // 7 files load (sorted by file name); they are parsed (PCM 16/24/32,
 // IEEE float 32, mono/stereo), resampled to the engine rate, faded, and
 // energy-normalized at create — nothing allocates in `process`.
@@ -46,10 +47,10 @@
 // scale rides the OLA multiply (power of two — exact).
 //
 // Params:
-//   ir   — impulse index (0 = built-in hall)
-//   mix  — dry/wet (0 = dry, 1 = wet)
-//   gain — wet trim
-//   damp — input low-pass Hz feeding the convolver (100..20000)
+//   impulse — index into the loaded impulses (0 = built-in hall)
+//   mix     — dry/wet (0 = dry, 1 = wet)
+//   gain    — wet trim
+//   damp    — input low-pass Hz feeding the convolver (100..20000)
 //
 // No sidechain (v1). NaN-guarded; a non-finite blast resets the engine.
 // ---------------------------------------------------------------------------
@@ -57,6 +58,7 @@
 include!("effect_api.rs");
 
 use core::ffi::{c_void, CStr};
+use std::ffi::CString;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use level_history::{palette::{AXIS, GRID, INPUT as IMPULSE, OUTPUT as WET}, DbPlot, History, PeakCapture, Peaks, Rgba};
 
@@ -363,6 +365,7 @@ fn half_forward(vr: &[f32; FM], vi: &[f32; FM], xr: &mut [f32; NB], xi: &mut [f3
 // Immutable after create. Keep the display data with the same IR the DSP
 // uses, in compact peak bins of the resampled, trimmed, normalized samples.
 struct Ir {
+    name: CString, // the dropdown entry and the plot title
     spectra: Vec<(Box<[f32; NB]>, Box<[f32; NB]>)>, // half-spectrum per FL-hop partition
     samples: usize,
     peaks: Box<[f32]>,
@@ -436,7 +439,7 @@ fn impulses_dir() -> std::path::PathBuf {
     base.join("slooper").join("impulses")
 }
 
-fn make_ir(x: &[f64]) -> Option<Ir> {
+fn make_ir(name: &str, x: &[f64]) -> Option<Ir> {
     if x.is_empty() {
         return None;
     }
@@ -468,7 +471,28 @@ fn make_ir(x: &[f64]) -> Option<Ir> {
         x[i * x.len() / n..(i + 1) * x.len() / n]
             .iter().map(|v| (*v as f32).abs()).fold(0.0, f32::max)
     }).collect();
-    Some(Ir { spectra, samples: x.len(), peaks })
+    Some(Ir { name: CString::new(name).unwrap_or_default(), spectra, samples: x.len(), peaks })
+}
+
+const README: &str = "\
+slooper convolver impulses
+
+Drop .wav files here, then rescan the effects or restart slooper. The
+impulse dropdown in the convolver window lists the built-in hall and the
+first 7 .wav files in this folder, sorted by name.
+
+Files are resampled to the engine rate, cut to 1.2 s with a fade and
+then energy-normalized, so a short and a long IR sit at the same loudness
+(the peak level is NOT equalized between files). Stereo files are summed
+to mono. PCM 8/16/24/32 and IEEE float.
+";
+
+/// FNV-1a of every README earlier versions wrote. Those are replaced; a
+/// file the user edited matches none of them and stays.
+const OLD_READMES: [u64; 3] = [0xa6d0_5963_0271_cc47, 0xba79_76e2_0914_3d89, 0x2a86_0a43_3314_aee9];
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -478,28 +502,18 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let dir = impulses_dir();
     let _ = std::fs::create_dir_all(&dir);
     let readme = dir.join("README.txt");
-    if !readme.exists() {
-        let _ = std::fs::write(
-            &readme,
-            "slooper convolver impulses\n\
-             \n\
-             Drop any .wav file here and rescan the effects (or reopen the\
-             convolver editor): the convolver effect lists every file and the\
-             `ir` slider picks one. Files are resampled to the engine rate\
-             and truncated to 1.2 s (with a fade), then energy-normalized\
-             so a short and a long IR sit at the same loudness (the peak\
-             level is NOT equalized between files).\n\
-             \n\
-             Index 0 is always the built-in synthetic hall. The first 7 .wav\
-             files in this folder (sorted by name) load as indexes 1..7.\n\
-             Stereo IRs are summed to mono. PCM 8/16/24/32 and IEEE float.\n",
-        );
+    let write = match std::fs::read(&readme) {
+        Ok(old) => OLD_READMES.contains(&fnv1a(&old)),
+        Err(_) => !readme.exists(),
+    };
+    if write {
+        let _ = std::fs::write(&readme, README);
     }
 
     let mut irs = Vec::new();
     // Index 0: built-in hall.
     let hall = tidy(builtin_ir(sr), sr);
-    if let Some(ir) = make_ir(&hall) {
+    if let Some(ir) = make_ir("Built-in hall", &hall) {
         irs.push(ir);
     }
     // Files.
@@ -521,7 +535,8 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         if let Some((x, hz)) = load_wav(&path) {
             let mono = resample(&x, hz, sr);
             let mono = tidy(mono, sr);
-            if let Some(ir) = make_ir(&mono) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(ir) = make_ir(&name, &mono) {
                 irs.push(ir);
             }
         }
@@ -722,13 +737,15 @@ fn ir_index(index: f32, irs: &[Ir]) -> usize {
 /// two copies drifted once already; they never get a second drift point.
 #[cfg(windows)]
 const DESC_TEXT: &core::ffi::CStr =
-    c"Convolution reverb. Drop .wav impulses into %LOCALAPPDATA%\\slooper\\impulses - index 0 is a built-in hall. Editor lists what loaded.";
+    c"Convolution reverb with a built-in hall. Drop your own .wav impulses into %LOCALAPPDATA%\\slooper\\impulses and rescan the effects.";
 #[cfg(not(windows))]
 const DESC_TEXT: &core::ffi::CStr =
-    c"Convolution reverb. Drop .wav impulses into ~/.local/share/slooper/impulses - index 0 is a built-in hall. Editor lists what loaded.";
+    c"Convolution reverb with a built-in hall. Drop your own .wav impulses into ~/.local/share/slooper/impulses and rescan the effects.";
+
+const IMPULSE_LABEL: &CStr = c"impulse";
 
 static PARAMS: [EffectParamV1; 4] = [
-    EffectParamV1 { label: c"ir (index)".as_ptr(), min: 0.0, max: (MAX_IR - 1) as f32, default: 0.0 },
+    EffectParamV1 { label: IMPULSE_LABEL.as_ptr(), min: 0.0, max: (MAX_IR - 1) as f32, default: 0.0 },
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 0.35 },
     EffectParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 2.0, default: 1.0 },
     EffectParamV1 { label: c"damp Hz".as_ptr(), min: 100.0, max: 20000.0, default: 14000.0 },
@@ -783,7 +800,9 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
 }
-// Read-only canvas above the host preset strip's usual parameter rows.
+// The impulse dropdown and two plots, above the host's parameter rows. The
+// dropdown is drawn here because only the instance knows which files loaded;
+// the host leaves out its own row for that param.
 // Shape and wet history have separate time axes.
 extern "C" fn viz_create(_sr: f64) -> *mut c_void {
     Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
@@ -812,18 +831,32 @@ fn plot_grid(api: &GuiApiV1, bounds: [f32; 4], rows: &[&CStr]) -> Option<DbPlot>
     Some(plot)
 }
 
-fn draw_impulse(api: &GuiApiV1, ir: &Ir, index: usize, sr: f64, [left, top, width, height]: [f32; 4]) {
+/// `name` cut short to `width` points at the caption size.
+fn fit_name(api: &GuiApiV1, name: &CStr, width: f32) -> String {
+    let full = name.to_string_lossy();
+    let mut kept = full.chars().count();
+    let mut text = full.to_string();
+    while kept > 0 && CString::new(text.as_str()).is_ok_and(|s| (api.text_width)(api.ctx, 12.0, s.as_ptr()) > width) {
+        kept -= 1;
+        text = full.chars().take(kept).chain(['\u{2026}']).collect();
+    }
+    text
+}
+
+fn draw_impulse(api: &GuiApiV1, ir: &Ir, sr: f64, [left, top, width, height]: [f32; 4]) {
     if plot_grid(api, [left, top, width, height], &[c"0", c"-20", c"-40", c"-60", c"-80"]).is_none() {
         return;
     }
-    let title = if index == 0 { "Built-in hall - IR peak (dBFS)".to_owned() } else { format!("IR {index} - peak (dBFS)") };
-    if let Ok(text) = std::ffi::CString::new(title) {
+    let unit = c" - IR peak (dBFS)";
+    let room = left + width - 10.0 - (api.text_width)(api.ctx, 12.0, unit.as_ptr());
+    let title = fit_name(api, &ir.name, room) + &unit.to_string_lossy();
+    if let Ok(text) = CString::new(title) {
         caption(api, 10.0, top - 17.0, 0, IMPULSE, &text);
     }
     caption(api, left, top + height + 12.0, 0, AXIS, c"0 ms");
     let ms = ir.samples as f64 * 1000.0 / sr;
     let places = if ms < 1.0 { 3 } else { 0 };
-    if let Ok(text) = std::ffi::CString::new(format!("{ms:.places$} ms")) {
+    if let Ok(text) = CString::new(format!("{ms:.places$} ms")) {
         caption(api, left + width, top + height + 12.0, 2, AXIS, &text);
     }
     let n = ir.peaks.len();
@@ -838,22 +871,29 @@ fn draw_impulse(api: &GuiApiV1, ir: &Ir, index: usize, sr: f64, [left, top, widt
     (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.4, r, g, b, a);
 }
 
-extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api_ptr: *const GuiApiV1) {
     if state.is_null() { return; }
     let state = state.cast::<Instance>();
     let (irs, history, frame, api, sr) = unsafe {
-        (&(*state).irs, &(*state).history, &*frame, &*api, (*state).ir_sample_rate)
+        (&(*state).irs, &(*state).history, &*frame, &*api_ptr, (*state).ir_sample_rate)
     };
     unsafe { *gui.cast::<*const History>() = history; }
     history.set_open(true);
 
     let left = 44.0;
     let right = frame.width - 12.0;
-    let height = (frame.height - 100.0) * 0.5;
-    let index = ir_index((api.get_param)(api.ctx, 0), irs);
-    draw_impulse(api, &irs[index], index, sr, [left, 31.0, right - left, height]);
+    let height = (frame.height - 134.0) * 0.5;
+    // Shows what plays: the same rule `process` applies to a saved index.
+    let mut index = ir_index((api.get_param)(api.ctx, 0), irs);
+    let names: Vec<_> = irs.iter().map(|ir| ir.name.as_ptr()).collect();
+    let slot = [10.0, 8.0, right - 10.0, 26.0];
+    if let Some(i) = unsafe { gui_picker(api_ptr, slot, IMPULSE_LABEL, &names, index as u32) } {
+        (api.set_param)(api.ctx, 0, i as f32);
+        index = i as usize;
+    }
+    draw_impulse(api, &irs[index], sr, [left, 65.0, right - left, height]);
 
-    let top = 76.0 + height;
+    let top = 110.0 + height;
     let bottom = top + height;
     let Some(plot) = plot_grid(api, [left, top, right - left, height], &[c"0", c"-20", c"-40", c"-60"]) else { return; };
     caption(api, 10.0, top - 17.0, 0, WET, c"Wet level (peak dBFS)");
@@ -865,7 +905,7 @@ extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFr
 static VIZ: EffectGuiV1 = EffectGuiV1 {
     abi: SLOOPER_EFFECT_GUI_ABI,
     want_width: 420.0,
-    want_height: 258.0,
+    want_height: 292.0,
     create: viz_create,
     draw: viz_draw,
     destroy: viz_destroy,

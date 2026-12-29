@@ -71,6 +71,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Pitch shifter mode is a dropdown** with *shift*, *correct* and *tune*,
   instead of a slider from 0 to 2. Effect scripts can draw the same dropdown
   with `gui_picker`.
+- **Convolver impulses are picked by file name** from a dropdown, instead of a
+  slider from 0 to 7. Only impulses that loaded are listed, and the plot title
+  shows the same name.
 
 ## [0.25.0] — 2026-12-28
 
