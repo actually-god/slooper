@@ -88,7 +88,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       track.gain | track.pan | track.mute | master.vol | master.tempo | \
                       synth:<param> | fx:<row>:<param>. On Granular's grain, density, spray, \
                       pitch, scatter and scan, synth:<param> spans the older, smaller range; add \
-                      `:full` (synth:<param>:full) for all of it. Node values must sit inside the \
+                      `:full` (synth:<param>:full) for all of it (logarithmic for grain, density and spray). Node values must sit inside the \
                       target's range (vol 0..2, gain 0..3.162, pan -1..1, mute 0..1, tempo \
                       20..300, plugin params 0..1). Length: `len_samples` | `len_seconds` | \
                       `len_bars`. Everything is validated BEFORE anything is written; the ack \

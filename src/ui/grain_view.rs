@@ -14,9 +14,6 @@ pub(super) const START: (usize, &str) = (9, "start %");
 /// The key picks the start position and `START` moves it: show middle C.
 const KEY: u8 = 60;
 
-/// A grain that loops the sample more often than this is drawn as flat lines.
-const MAX_LAPS: f64 = 12.0;
-
 /// The frame range `a..b` of a looping `len`-frame buffer as on-screen pieces.
 fn wrapped(a: f64, b: f64, len: f64) -> Vec<(f64, f64)> {
     if b - a >= len {
@@ -52,7 +49,7 @@ pub(super) fn slider_note(stem: &str, label: &str) -> Option<&'static str> {
         ),
         "grain ms" | "density Hz" => Some(
             "With grains over 200 ms or density over 120 Hz, dense clouds are turned down to keep the volume \
-             in check, and at most 512 grains sound at once: held notes share them by starting fewer each.",
+             in check, and about 512 grains sound at once at most: held notes share them by starting fewer each.",
         ),
         "scan speed" => Some("How fast a held note moves through the sample. Below 0 it moves backwards."),
         _ => None,
@@ -134,7 +131,8 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, desc: &synth::SynthDesc, va
     let y = |t: f64| rect.bottom() - 3.0 - envelope(t, secs, shape) as f32 * (rect.height() - 6.0);
     let stroke = egui::Stroke::new(1.5, pal.accent);
     p.vline(x(start), rect.y_range(), egui::Stroke::new(1.0, pal.accent));
-    if span > MAX_LAPS * len {
+    // A grain that loops the sample more than 12 times is drawn as flat lines.
+    if span > 12.0 * len {
         // Each pass is level across the sample; the second half repeats the first.
         for i in 0..12 {
             p.hline(rect.x_range(), y((f64::from(i) + 0.5) / 24.0), stroke);

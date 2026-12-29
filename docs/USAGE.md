@@ -663,7 +663,7 @@ its key to the tracks it started on, even if you change the selection first:
   the sample the grains start. Loading a preset keeps the sample you picked.
   *scan speed* below 0 moves held notes backwards through the sample. With
   grains over 200 ms or density over 120 Hz, dense clouds are turned down and
-  at most 512 grains sound at once, shared by the notes you hold.
+  about 512 grains sound at once at most, shared by the notes you hold.
 - **Other script synths** — use **Rescan scripts** in **SYNTHS** after
   adding a Rust script to the configured synth folder. They compile on
   first load and share the preset and parameter controls of effect scripts.
