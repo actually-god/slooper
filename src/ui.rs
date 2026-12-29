@@ -1014,10 +1014,10 @@ struct ProjSnap {
 /// before combos has a bare name here that already meant Ctrl+key.
 const HISTORY_SLOTS: [usize; 2] = [108, 109];
 
-/// The clipboard slots: copy, cut, paste. They act on what the user is on:
-/// the focused piano roll's notes, the automation node under the pointer,
-/// else the clips.
-const CLIPBOARD_SLOTS: [usize; 3] = [97, 98, 99];
+/// The edit slots a focused piano roll has its own action for: copy, cut,
+/// paste, duplicate, select all, delete. Elsewhere they act on what the
+/// pointer is on (automation node, mixer tracks), else on the clips.
+const ROLL_EDIT_SLOTS: [usize; 6] = [97, 98, 99, 93, 95, 96];
 
 /// v377: the history combo in this frame's events, read from the rebindable
 /// Undo/Redo slots: `Some(false)` = undo, `Some(true)` = redo (the redo
@@ -1029,9 +1029,9 @@ fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Optio
         i.events.iter().find_map(|e| {
             let (key, modifiers, _) = key_bind::press_event(e, i.modifiers)?;
             let press = KeyBind::from_press(key, &modifiers)?;
-            // An old table may hold Ctrl+C here, from when copy was fixed to
-            // it: copy still wins.
-            if CLIPBOARD_SLOTS.iter().any(|s| keys[*s] == Some(press)) {
+            // An old table may hold Ctrl+C or Ctrl+D here, from when those
+            // were fixed to another command: that command still wins.
+            if ROLL_EDIT_SLOTS.iter().any(|s| keys[*s] == Some(press)) {
                 return None;
             }
             if undo == Some(press) {
@@ -1158,9 +1158,16 @@ const SHORTCUT_DEFAULTS: [Option<KeyBind>; N_ACTIONS] = {
     // to 92..104) ships unbound except the keys that moved here from a
     // hardcoded branch, so each is rebindable.
     a[92] = Some(KeyBind::bare(egui::Key::S)); // split clips at playhead
+    a[93] = Some(KeyBind::ctrl(egui::Key::D)); // duplicate
+    a[94] = Some(KeyBind::ctrl(egui::Key::M)); // merge
+    a[95] = Some(KeyBind::ctrl(egui::Key::A)); // select all
+    // Delete. No cell can learn this key, so its saved name only ever loads
+    // back as this default. Backspace always deletes too.
+    a[96] = Some(KeyBind::bare(egui::Key::Delete));
     a[97] = Some(KeyBind::ctrl(egui::Key::C)); // copy
     a[98] = Some(KeyBind::ctrl(egui::Key::X)); // cut
     a[99] = Some(KeyBind::ctrl(egui::Key::V)); // paste
+    a[100] = Some(KeyBind::ctrl(egui::Key::K)); // command palette
     // v363 (card t_07fb45bd): the nudge quartet — the arrow keys.
     a[104] = Some(KeyBind::bare(egui::Key::ArrowLeft));
     a[105] = Some(KeyBind::bare(egui::Key::ArrowRight));
@@ -5373,16 +5380,14 @@ impl App {
             self.request_save(shift);
         }
 
-        // v47 R3: Ctrl/Cmd+K — the command palette. Checked BEFORE the
-        // text-focus guard like save, because the toggle must also CLOSE
-        // the palette while its own query box holds the keyboard.
-        let pal = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K));
-        if pal {
-            // v210: the CommandPalette slot calls the SAME seam.
+        // v47 R3: the command palette's key. Checked BEFORE the text-focus
+        // guard like save, because the toggle must also CLOSE the palette
+        // while its own query box holds the keyboard.
+        if self.palette_key(ctx) {
             self.toggle_palette();
         }
 
-        // v1370: Ctrl/Cmd+F — the rack search. Like Ctrl+K it runs before the
+        // v1370: Ctrl/Cmd+F — the rack search. Like the palette it runs before the
         // text-focus guard; dialogs and learn modes keep their keys. The
         // bare-binding scan below skips Ctrl presses (v210), so a slot bound
         // to plain F never fires with it.
@@ -5426,14 +5431,14 @@ impl App {
         // let Space start the transport, Home/End seek and Delete wipe the
         // selection BEHIND them whenever no text field of theirs held focus
         // (the save prompt never grabs focus at all). Same swallow-all
-        // idiom as the confirm gate; Ctrl+S / Ctrl+K already ran above.
+        // idiom as the confirm gate; save and the palette already ran above.
         if self.key_modal_open() {
             return;
         }
         // The piano roll owns the keyboard while it has focus: no
         // transport, no clip keys, no select-all behind it (space starting
         // the transport mid-edit was the user complaint). The roll reads
-        // its own copy/cut/paste, Ctrl+A and Delete inside its window code.
+        // its own edit keys (`ROLL_EDIT_SLOTS`) inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
             // v2240: undo and redo are the same from every window.
             if self.learning_slot.is_none()
@@ -5527,36 +5532,12 @@ impl App {
             return;
         }
 
-        let call = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
-        if call {
-            // v670 (card t_f1f702e9): over the MIXER the selection that
-            // Ctrl+A widens is the TRACK set (the Ctrl/Shift-click set of
-            // `select_track_click`), not the clips parked behind it.
-            if self.pointer_over_mixer(ctx) {
-                self.select_all_tracks();
-            } else {
-                self.select_all_clips();
+        // Select all, duplicate, merge.
+        for a in [MidiAction::SelectAllClips, MidiAction::DuplicateSelection, MidiAction::MergeSelection] {
+            if self.edit_combo(ctx, a) {
+                self.run_edit_shortcut(a, ctx);
+                return;
             }
-            return;
-        }
-
-        // Ctrl+D duplicates the selection at the playhead (documented).
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
-            // v630: pointer on the automation canvas = duplicate the NODE.
-            if ctx
-                .pointer_hover_pos()
-                .is_some_and(|h| self.auto_canvas_has(h))
-            {
-                self.auto_duplicate_node();
-            } else {
-                self.duplicate_selection();
-            }
-            return;
-        }
-        // v46: Ctrl+M merges the selected clips (one kind) into one asset.
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
-            self.merge_selection();
-            return;
         }
         // v210 (card t_7f56fc97): the bare-S split that used to live HERE
         // is now slot 140 (SplitSelection) with `S` as its DEFAULT key —
@@ -5698,7 +5679,7 @@ impl App {
                 .filter(|p| !(widget_focus && matches!(p.key, egui::Key::Space | egui::Key::Enter)))
                 .collect()
         });
-        // The fixed keys below (F9, Escape, Delete) ignore Shift.
+        // The fixed keys below (F9, Escape) ignore Shift.
         let pressed_keys: Vec<egui::Key> = presses.iter().filter(|p| !p.ctrl).map(|p| p.key).collect();
         let fired: Vec<KeyBind> =
             presses.iter().map(|p| key_bind::effective(&self.short_keys, *p)).collect();
@@ -5761,10 +5742,8 @@ impl App {
         // (the toolbar's gated Remove body — the file on disk is never
         // touched; a clips-die asset still asks first), as do the sampler
         // map's selected lane and the hovered FX-chain row.
-        if pressed_keys
-            .iter()
-            .any(|k| matches!(k, egui::Key::Delete | egui::Key::Backspace))
-        {
+        let delete = fired.iter().any(|p| self.is_delete_key(*p));
+        if delete {
             let hover = ctx.pointer_hover_pos();
             if self.delete_key_hover_target()
                 || hover.is_some_and(|h| self.delete_key_auto_node(h))
@@ -5777,11 +5756,7 @@ impl App {
         // clearing bindings (learn modes above already swallowed the key if
         // they were open, and typing focus returned earlier). The assets
         // themselves stay in the rack; only the placements disappear.
-        if !self.sel_clips.is_empty()
-            && pressed_keys
-                .iter()
-                .any(|k| matches!(k, egui::Key::Delete | egui::Key::Backspace))
-        {
+        if delete && !self.sel_clips.is_empty() {
             self.delete_selection();
             return; // swallow the key
         }
@@ -5794,8 +5769,11 @@ impl App {
             // v363: the nudge quartet fires from its own scan below (it
             // needs Shift = coarse and auto-repeat, which this
             // press-edge list drops by design).
-            // v377: the history pair is handled above.
-            if NUDGE_SLOTS.contains(&i) || HISTORY_SLOTS.contains(&i) {
+            // v377: the history pair is handled above, as is the palette.
+            if NUDGE_SLOTS.contains(&i)
+                || HISTORY_SLOTS.contains(&i)
+                || MidiAction::ALL[i] == MidiAction::CommandPalette
+            {
                 continue;
             }
             if let Some(k) = self.short_keys[i] {
@@ -5808,6 +5786,7 @@ impl App {
                         MidiAction::CopyClips | MidiAction::CutClips | MidiAction::PasteClips => {
                             self.clipboard_key(a, ctx.pointer_hover_pos());
                         }
+                        MidiAction::DuplicateSelection | MidiAction::SelectAllClips => self.run_edit_shortcut(a, ctx),
                         _ => self.fire_midi_action(a),
                     }
                 }
@@ -5853,21 +5832,101 @@ impl App {
             || ctx.text_edit_focused()
     }
 
-    /// Copy, cut, paste: which of them this frame's presses ask a focused
-    /// roll for. As for the mixer key (v760), Space stays the roll's preview
-    /// key even if rebound, and Enter on a focused button presses that button.
-    fn roll_clipboard_keys(&self, ctx: &egui::Context) -> [bool; 3] {
-        if self.keys_taken(ctx) {
-            return [false; 3];
+    /// Does this press (see [`key_bind::effective`]) delete? The delete row's
+    /// key does, and Backspace always.
+    fn is_delete_key(&self, press: KeyBind) -> bool {
+        press == KeyBind::bare(egui::Key::Backspace)
+            || self.short_keys[MidiAction::idx(MidiAction::DeleteSelection)] == Some(press)
+    }
+
+    /// Select all, duplicate or merge outside the roll, on what the pointer
+    /// is on.
+    fn run_edit_shortcut(&mut self, a: MidiAction, ctx: &egui::Context) {
+        match a {
+            // v670 (card t_f1f702e9): over the MIXER the selection to widen is
+            // the TRACK set (the Ctrl/Shift-click set of `select_track_click`),
+            // not the clips parked behind it.
+            MidiAction::SelectAllClips if self.pointer_over_mixer(ctx) => self.select_all_tracks(),
+            // v630: pointer on the automation canvas = duplicate the NODE.
+            MidiAction::DuplicateSelection
+                if ctx.pointer_hover_pos().is_some_and(|h| self.auto_canvas_has(h)) =>
+            {
+                self.auto_duplicate_node();
+            }
+            _ => self.fire_midi_action(a),
         }
+    }
+
+    /// Was this action's key pressed, if that key is a Ctrl combo? Auto-repeat
+    /// counts, and so does Shift or Alt on top, unless that Shift combo is
+    /// bound itself. Plain keys go through the slot loop.
+    fn edit_combo(&self, ctx: &egui::Context, a: MidiAction) -> bool {
+        let Some(k) = self.short_keys[MidiAction::idx(a)].filter(|k| k.ctrl) else { return false };
+        !self.widget_has_key(ctx, k.key)
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    let Some((key, m, _)) = key_bind::press_event(e, i.modifiers) else { return false };
+                    let p = KeyBind { key, ctrl: m.command || m.ctrl, shift: m.shift };
+                    p == k || (p.unshifted() == k && !self.short_keys.contains(&Some(p)))
+                })
+            })
+    }
+
+    /// Space previews in a focused roll; Space and Enter press a focused button.
+    fn widget_has_key(&self, ctx: &egui::Context, key: egui::Key) -> bool {
+        let button = ctx.memory(|m| m.focused().is_some()) && !ctx.text_edit_focused();
+        match key {
+            egui::Key::Space => button || self.piano_roll.as_ref().is_some_and(|r| r.focused),
+            egui::Key::Enter => button,
+            _ => false,
+        }
+    }
+
+    /// Was the palette's key pressed? A key no text field reads works over
+    /// dialogs, text fields and the palette itself; any other, such as a
+    /// plain letter, only where the ordinary bindings do.
+    fn palette_key(&self, ctx: &egui::Context) -> bool {
+        let a = MidiAction::CommandPalette;
+        let Some(k) = self.short_keys[MidiAction::idx(a)] else { return false };
+        let plain = |i: &egui::InputState| key_presses(i).any(|p| key_bind::effective(&self.short_keys, p) == k);
+        (self.edit_combo(ctx, a) || (!k.ctrl && !self.widget_has_key(ctx, k.key) && ctx.input(plain)))
+            && !(k.used_by_text_fields() && self.keys_taken(ctx))
+    }
+
+    /// Which of [`ROLL_EDIT_SLOTS`] this frame's presses ask a focused roll
+    /// for. As for the mixer key (v760), Space stays the roll's preview
+    /// key even if rebound, and Enter on a focused button presses that button.
+    fn roll_edit_keys(&self, ctx: &egui::Context) -> [bool; 6] {
         let widget_focus = ctx.memory(|m| m.focused().is_some());
-        let pressed: Vec<KeyBind> = ctx.input(|i| {
-            key_presses(i)
-                .filter(|p| p.key != egui::Key::Space && !(p.key == egui::Key::Enter && widget_focus))
-                .map(|p| key_bind::effective(&self.short_keys, p))
-                .collect()
+        let pressed: Vec<KeyBind> = if self.keys_taken(ctx) {
+            Vec::new()
+        } else {
+            ctx.input(|i| {
+                key_presses(i)
+                    .filter(|p| p.key != egui::Key::Space && !(p.key == egui::Key::Enter && widget_focus))
+                    .map(|p| key_bind::effective(&self.short_keys, p))
+                    .collect()
+            })
+        };
+        // Delete and Backspace delete in the roll whatever modifier is held.
+        // v1710: a held key acts once, so removing a curve point never runs on
+        // into deleting its note.
+        let delete = ctx.input(|i| {
+            i.events.iter().filter_map(|e| key_bind::press_event(e, i.modifiers)).any(|(key, _, repeat)| {
+                !repeat
+                    && matches!(key, egui::Key::Delete | egui::Key::Backspace)
+                    && self.is_delete_key(KeyBind::bare(key))
+            })
         });
-        CLIPBOARD_SLOTS.map(|s| self.short_keys[s].is_some_and(|k| pressed.contains(&k)))
+        ROLL_EDIT_SLOTS.map(|s| {
+            let a = MidiAction::ALL[s];
+            self.short_keys[s].is_some_and(|k| pressed.contains(&k))
+                || match a {
+                    MidiAction::DuplicateSelection | MidiAction::SelectAllClips => self.edit_combo(ctx, a),
+                    MidiAction::DeleteSelection => delete,
+                    _ => false,
+                }
+        })
     }
 
     /// How a copy or cut echo names the next step: the bound paste key, or
@@ -6361,7 +6420,7 @@ impl App {
         self.auto_insert_clip(t0.clamp(0.0, len as f64) as i64);
     }
 
-    /// v630/v1000: Ctrl+D on the automation canvas - duplicate at the next
+    /// v630/v1000: the duplicate key on the automation canvas - duplicate at the next
     /// custom snap line, or one relative unit later (built-in subdivision,
     /// else a beat in bars mode, else 10 ms).
     fn auto_duplicate_node(&mut self) {
@@ -6399,7 +6458,7 @@ impl App {
         }
     }
 
-    /// v630: the shared node-paste body (paste and Ctrl+D): place the
+    /// v630: the shared node-paste body (paste and duplicate): place the
     /// clipboard nodes at `t0 + offset`, bumping a collision to the next free
     /// sample (curve times stay strictly increasing - the v363 nudge law),
     /// dropping any that would fall past the curve end.
@@ -6714,7 +6773,7 @@ impl App {
         self.echo_mixer_view();
     }
 
-    /// v210 (card t_7f56fc97): the ONE palette toggle — the Ctrl+K branch
+    /// v210 (card t_7f56fc97): the ONE palette toggle — the key branch
     /// and the rebindable CommandPalette slot now share this seam (the
     /// inline pair used to be duplicated knowledge of the tuple shape).
     fn toggle_palette(&mut self) {
@@ -9793,7 +9852,7 @@ impl App {
         self.status = "all solos cleared".to_string();
     }
 
-    /// Ctrl+A: select every placed clip on every configured track.
+    /// Select every placed clip on every configured track.
     fn select_all_clips(&mut self) {
         let mut ids = Vec::new();
         for t in 0..self.n_tracks {
@@ -9818,7 +9877,7 @@ impl App {
             .is_some_and(|p| self.mix_panel_rect.contains(p))
     }
 
-    /// v670: Ctrl+A over the mixer — every configured track joins the
+    /// v670: select-all over the mixer — every configured track joins the
     /// track selection. The active track and the Shift anchor stay put (the
     /// `select_track_click` invariant: `selected` is always a member).
     fn select_all_tracks(&mut self) {
@@ -10310,7 +10369,7 @@ impl App {
         );
     }
 
-    /// Ctrl+D (documented): copy + paste the selection at the playhead.
+    /// Duplicate: copy + paste the selection at the playhead.
     fn duplicate_selection(&mut self) {
         if self.sel_clips.is_empty() {
             self.status = "duplicate: select clips first".into();
@@ -19217,25 +19276,7 @@ impl App {
             && self.pending_confirm.is_none()
             && !self.key_modal_open()
         {
-            let [c, x, v] = self.roll_clipboard_keys(ui.ctx());
-            let (a, d, dup) = ui.ctx().input(|i| {
-                (
-                    i.modifiers.command && i.key_pressed(egui::Key::A),
-                    // v1710: a held key acts once, so removing a curve point
-                    // never runs on into deleting its note.
-                    i.events.iter().any(|e| {
-                        matches!(e, egui::Event::Key {
-                            key: egui::Key::Delete | egui::Key::Backspace,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        })
-                    }),
-                    // v630: Ctrl+D - the grid's duplicate, for notes (the
-                    // focused roll swallowed it: handle_shortcuts returns early).
-                    i.modifiers.command && i.key_pressed(egui::Key::D),
-                )
-            });
+            let [c, x, v, dup, a, d] = self.roll_edit_keys(ui.ctx());
             if c {
                 // v64: ONE copy implementation shared with the RMB menu row.
                 if roll.sel_notes.is_empty() {
@@ -23182,7 +23223,7 @@ impl App {
         k
     }
 
-    /// The roll's Ctrl+A and its toolbar's **Select all notes** (v1780).
+    /// The roll's select-all key and its toolbar's **Select all notes** (v1780).
     fn roll_select_all(&mut self, roll: &mut PianoRoll) {
         roll.sel_notes = (0..roll.pat.notes.len()).collect();
         roll.sel_nb_pt = None;
@@ -23299,7 +23340,7 @@ impl App {
         self.os_clip_seed = Some(format!("slooper: copied {k} note(s)"));
     }
 
-    /// v630 (card t_1b939db9): ONE source for the roll's Ctrl+D (keyboard and
+    /// v630 (card t_1b939db9): ONE source for the roll's duplicate (keyboard and
     /// the RMB row): copy the selection through the v64 seam and paste it
     /// DIRECTLY AFTER the selection's last note-off (the originals stay, the
     /// copy ends up selected). Not at the playhead like the grid: a playhead
@@ -32137,7 +32178,7 @@ fn windows_menu_body(ui: &mut egui::Ui, app: &mut App) {
     // everything in this menu (and every settings
     // category) — offer it right where people look.
     if ui
-        .button("search commands (Ctrl+K)\u{2026}")
+        .button(format!("search commands{}\u{2026}", menu_key(&app.short_keys, MidiAction::CommandPalette)))
         .on_hover_text("one box: windows, layouts, settings categories.")
         .clicked()
     {
@@ -46801,11 +46842,11 @@ fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, keys: &[
             ui.close();
         }
     });
-    // v630: Duplicate rides the same two seams as Ctrl+D.
+    // v630: Duplicate rides the same two seams as its key.
     let mut dp = 0u8;
     ui.add_enabled_ui(has_sel, |ui| {
         if ui
-            .button("Duplicate notes  (Ctrl+D)")
+            .button(format!("Duplicate notes{}", menu_key(keys, MidiAction::DuplicateSelection)))
             .on_hover_text(
                 "Copy the selected note(s) and place the copy right after them \u{b7} \
                  the originals stay",
@@ -47108,6 +47149,9 @@ fn grid_context_menu(
         }
         let key = |a| menu_key(&app.short_keys, a);
         let (copy, cut) = (format!("Copy{}", key(MidiAction::CopyClips)), format!("Cut{}", key(MidiAction::CutClips)));
+        let dup = format!("Duplicate{}", key(MidiAction::DuplicateSelection));
+        let merge = format!("Merge into one asset{}", key(MidiAction::MergeSelection));
+        let del = format!("Delete{}", key(MidiAction::DeleteSelection));
         if ui.button(copy).on_hover_text("copy the selected clips to the clipboard").clicked() {
             app.clipboard_copy();
             ui.close();
@@ -47117,7 +47161,7 @@ fn grid_context_menu(
             app.delete_selection();
             ui.close();
         }
-        if ui.button("Duplicate  (Ctrl+D)").on_hover_text("copy the selection into new clips in place").clicked() {
+        if ui.button(dup).on_hover_text("copy the selection into new clips in place").clicked() {
             app.duplicate_selection();
             ui.close();
         }
@@ -47168,7 +47212,7 @@ fn grid_context_menu(
         // v46: merge the whole selection (one kind) into a single asset.
         if app.sel_clips.len() >= 2
             && ui
-                .button("Merge into one asset  (Ctrl+M)")
+                .button(merge)
                 .on_hover_text(
                     "Merge every selected clip into ONE new asset, laid out \
                      exactly as it sits: earliest start to latest end, \
@@ -47181,7 +47225,7 @@ fn grid_context_menu(
             ui.close();
         }
         if ui
-            .button("Delete  (Del)")
+            .button(del)
             .on_hover_text("delete the selected clips")
             .clicked()
         {
@@ -47332,12 +47376,13 @@ fn grid_context_menu(
             ui.close();
         }
     }
+    let all_key = app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)]
+        .map_or_else(String::new, |k| format!(" (key: {})", k.label()));
     if ui
         .button("Select all clips")
-        .on_hover_text(
-            "select EVERY clip on EVERY track (key: Ctrl+A) \u{b7} replaces the current \
-             selection",
-        )
+        .on_hover_text(format!(
+            "select EVERY clip on EVERY track{all_key} \u{b7} replaces the current selection"
+        ))
         .clicked()
     {
         app.select_all_clips();
@@ -50148,8 +50193,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      other key does anything). A bound action fires on every \
                      matching message (value/velocity ignored). The key column \
                      works the same way: click, then press the new key, alone or \
-                     with Ctrl and/or Shift (Esc cancels); Delete clears that cell's binding and is never \
-                     bindable itself. Keys are ignored while a text field has \
+                     with Ctrl and/or Shift (Esc cancels); Delete clears that cell's binding, so no \
+                     cell can learn it. Keys are ignored while a text field has \
                      focus.",
                 ),
             );
@@ -50823,9 +50868,9 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
 
 /// v210: the edit-command rows — everything that only ever had a hardcoded
 /// key (split, clipboard, palette, mix page, loop/snap) is now a slot row
-/// here, app-global like the rest of this menu. For duplicate, merge,
-/// select all, delete, the palette and the mix page the row adds a second key
-/// to a fixed one; every other row holds the only key.
+/// here, app-global like the rest of this menu. The mix page's row
+/// adds a second key to the fixed F9, and Backspace deletes whatever the
+/// delete row holds; every other row holds the only key.
 const SETTINGS_EDITING_ROWS: [MidiAction; 18] = [
     MidiAction::SplitSelection,
     MidiAction::DuplicateSelection,
@@ -51513,8 +51558,8 @@ mod tests {
             .collect();
         assert_eq!(
             keyed,
-            vec![90, 91, 92, 97, 98, 99, 104, 105, 106, 107, 108, 109],
-            "only GotoStart/GotoEnd/SplitSelection + copy/cut/paste + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
+            (90..=100).chain(104..=109).collect::<Vec<_>>(),
+            "only GotoStart/GotoEnd + the edit family up to the palette + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
         let mut seen: Vec<KeyBind> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
@@ -114830,7 +114875,7 @@ mod tests {
         }
         assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(KeyBind::bare(egui::Key::S)));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
-        assert_eq!(n, 21, "exactly the 11 + S + copy/cut/paste + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
+        assert_eq!(n, 26, "exactly the 11 + S + duplicate/merge/select all/delete + copy/cut/paste + palette + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
         // re-shuffle (not via a documented migration) goes red.
         assert_eq!(MidiAction::idx(MidiAction::GotoStart), 90);
@@ -130798,6 +130843,8 @@ mod tests {
     include!("ui/v1640_preview_velocity_tests.rs");
     include!("ui/v1990_granular_window_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
+    include!("ui/v2390_edit_keys_tests.rs");
+    include!("ui/v2390_unchanged_keys_tests.rs");
     include!("ui/v1660_preview_follow_tests.rs");
     include!("ui/v1670_note_route_tests.rs");
 

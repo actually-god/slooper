@@ -88,7 +88,7 @@ const ACTIONS: &[Action] = &[
         help: "Replace the selected audio or MIDI clips with one new asset, keeping their timeline positions.",
         default_visible: false,
         paint: paint_merge,
-        shortcut: |_| Some("Ctrl+M".to_owned()),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::MergeSelection)].map(KeyBind::label),
         disabled_reason: |app| app.merge_selection_info().err(),
         run: App::merge_selection,
     },
@@ -131,8 +131,7 @@ const ACTIONS: &[Action] = &[
         help: "Replace the selection with every placed clip on every arranger track.",
         default_visible: false,
         paint: paint_select_all,
-        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)]
-            .map_or_else(|| "Ctrl+A".into(), |key| format!("Ctrl+A / {}", key.label()))),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)].map(KeyBind::label),
         disabled_reason: |app| app.arr.tracks.iter().take(app.n_tracks)
             .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
             .then_some("No clips to select on the arranger."),
@@ -156,7 +155,7 @@ const ACTIONS: &[Action] = &[
         help: "Duplicate the selected clips at the playhead on the target track.",
         default_visible: false,
         paint: paint_duplicate,
-        shortcut: |_| Some("Ctrl+D".into()),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::DuplicateSelection)].map(KeyBind::label),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
     },
@@ -166,7 +165,7 @@ const ACTIONS: &[Action] = &[
         help: "Remove the selected arranger clips. The source assets stay in the rack.",
         default_visible: false,
         paint: paint_delete,
-        shortcut: |_| Some(key_display(egui::Key::Delete)),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::DeleteSelection)].map(KeyBind::label),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select arranger clips first to delete them."),
         run: App::delete_selection,
     },
@@ -188,8 +187,7 @@ const ACTIONS: &[Action] = &[
         help: "Search windows, layouts and settings categories.",
         default_visible: false,
         paint: paint_palette,
-        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::CommandPalette)]
-            .map_or_else(|| "Ctrl+K".into(), |key| format!("Ctrl+K / {}", key.label()))),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::CommandPalette)].map(KeyBind::label),
         disabled_reason: |_| None,
         run: App::toggle_palette,
     },
@@ -232,10 +230,10 @@ const ACTIONS: &[Action] = &[
     Action {
         id: "select_all_tracks",
         label: "Select all tracks",
-        help: "Select every arranger track (Ctrl+A over the mixer does the same). Clip selection is unchanged.",
+        help: "Select every arranger track. The key does this while the pointer is on the mixer. Clip selection is unchanged.",
         default_visible: false,
         paint: paint_select_all_tracks,
-        shortcut: |_| Some("Ctrl+A".into()),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)].map(KeyBind::label),
         disabled_reason: |app| if app.n_tracks == 0 {
             Some("No tracks to select.")
         } else {
@@ -451,7 +449,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Copy the selected notes and place the copy right after them. The originals stay.",
     default_visible: true,
     paint: paint_duplicate,
-    shortcut: |_| Some("Ctrl+D".into()),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::DuplicateSelection)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_duplicate_notes(cx.roll),
 }, Action {
@@ -460,7 +458,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Delete the selected notes, or the selected legacy glide. A selected curve point goes before its note.",
     default_visible: true,
     paint: paint_delete,
-    shortcut: |_| Some(key_display(egui::Key::Delete)),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::DeleteSelection)].map(KeyBind::label),
     // A selected curve point always has its note selected.
     disabled_reason: |cx| (cx.roll.sel_notes.is_empty() && cx.roll.selected_glide().is_none())
         .then_some("nothing selected \u{b7} select notes or a legacy glide first"),
@@ -489,7 +487,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Select every note in the pattern.",
     default_visible: true,
     paint: paint_select_all,
-    shortcut: |_| Some("Ctrl+A".into()),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.pat.notes.is_empty().then_some(NO_NOTES_IN_PATTERN),
     run: |cx| cx.app.roll_select_all(cx.roll),
 }, Action {
