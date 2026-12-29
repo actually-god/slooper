@@ -12,7 +12,8 @@
 //! — parallelism is near-linear up to the core count, so the pool cap is
 //! `min(available_parallelism, 8)` (CI runners have 4; memory stays bounded).
 //!
-//! Two pieces, used by both registries:
+//! Three pieces, used by both registries:
+//! - [`rustc_command`] — the only way slooper starts rustc.
 //! - [`compile_mutex_for`] — per-ARTIFACT build locks keyed by the staging
 //!   sidecar path (the real shared resource). Same artifact = still fully
 //!   serialized (that was the global lock's actual job); different artifacts
@@ -29,8 +30,28 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// The `rustc` to run, without a window of its own. Every rustc start goes
+/// through here (pin: `v2330_every_rustc_start_is_hidden`).
+///
+/// slooper is a GUI program on Windows and has no console, so Windows gives
+/// a console child such as rustc a new, visible one: the first launch, which
+/// builds every bundled script, was covered by an empty terminal. With
+/// `CREATE_NO_WINDOW` that console exists but is never shown, and the linker
+/// rustc starts inherits it.
+pub fn rustc_command() -> Command {
+    #[allow(unused_mut)] // only the Windows build changes it
+    let mut cmd = Command::new("rustc");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
+    cmd
+}
 
 /// Upper bound on simultaneous rustc children. Beyond ~8 the measured
 /// compiles stop speeding up (0.48 s -> 0.41 s) while every child keeps a
@@ -237,5 +258,71 @@ mod tests {
         t.join().unwrap();
         t2.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Source with comment lines and all whitespace removed, so neither a
+    /// commented-out line nor a line break inside a call can fool a needle.
+    fn squeezed(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+            .collect()
+    }
+
+    #[test]
+    fn v2330_every_rustc_start_is_hidden() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Every use of the program name as a whole string, in any file: it
+        // may start rustc only in the helper. A variable holding the name
+        // is caught too. Needles are split so this test never matches itself.
+        let names = [concat!("\"ru", "stc\""), concat!("\"ru", "stc.exe\"")];
+        let mut starts = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).expect("src tree readable") {
+                let p = e.expect("dir entry").path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let code = squeezed(&std::fs::read_to_string(&p).expect("source readable"));
+                    for name in names {
+                        for (at, _) in code.match_indices(name) {
+                            // Searching an error text for the word is fine.
+                            if !code[..at].ends_with("contains(") {
+                                starts.push(p.strip_prefix(&root).unwrap().to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            starts,
+            [PathBuf::from("scriptbuild.rs")],
+            "start rustc through scriptbuild::rustc_command(), or Windows shows a console window"
+        );
+
+        // The three known callers use it, and it asks for no window.
+        for (file, calls) in [("fx.rs", 2), ("synth.rs", 1)] {
+            let code = squeezed(&std::fs::read_to_string(root.join(file)).unwrap());
+            let n = code.matches(concat!("=rustc_", "command()")).count();
+            assert_eq!(n, calls, "{file}: rustc_command() calls");
+        }
+        let me = std::fs::read_to_string(root.join("scriptbuild.rs")).unwrap();
+        let body = me.split(concat!("pub fn rustc_", "command()")).nth(1).unwrap();
+        let body = squeezed(body.split("\n}\n").next().unwrap());
+        assert!(
+            body.contains("#[cfg(windows)]")
+                && body.contains(concat!("cmd.creation_", "flags(windows::"))
+                && body.contains(concat!("CREATE_NO_", "WINDOW.0);")),
+            "rustc_command() lost its no-window flag: {body}"
+        );
+    }
+
+    #[test]
+    fn v2330_rustc_command_runs_rustc() {
+        let out = rustc_command().arg("--version").output().expect("rustc starts");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("rustc "));
     }
 }

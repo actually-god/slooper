@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::ffi::{CStr, OsStr};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::scriptbuild::rustc_command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -936,7 +936,7 @@ fn rustc_probe_cached(force: bool) -> bool {
             }
         }
     }
-    let ok = Command::new("rustc")
+    let ok = rustc_command()
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2024,7 +2024,7 @@ fn compile_effect(src: &Path, out: &Path) -> Result<(), String> {
             .unwrap_or("slooper_effect"),
     );
     let tmp = crate::paths::build_sidecar(out, "tmp");
-    let output = Command::new("rustc")
+    let output = rustc_command()
         .args([
             "--edition",
             "2021",
