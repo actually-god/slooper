@@ -29,6 +29,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Dragging a clip you hadn't selected no longer moves it to another track.**
+  Pressing it showed the clip row, which pushed the grid down under the
+  pointer. The row now waits until you let go of the button.
 - **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
   machines, Remote Desktop, no GPU driver) by drawing with Direct3D 12. It
   used to exit at launch without any message; a startup failure now shows one.

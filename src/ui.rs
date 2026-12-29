@@ -78,6 +78,7 @@ pub(crate) mod mcp_bindings;
 /// selected-clip header strip.
 mod sample_header_tools;
 mod sample_envelope_controls;
+mod clip_row;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -44046,9 +44047,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         main_toolbar::visibility_picker(app, &band, ui.rect_contains_pointer(band.rect.intersect(rect)));
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
-            clip_props_strip(ui, app);
-        });
+        clip_row::clip_row(ui, app, rect2);
         // Mixer layouts live in the mixer window; neither replaces the grid.
         let sr = app.sample_rate.max(1) as f64;
         let total = app.total_len().max(1);
@@ -129901,7 +129900,7 @@ mod tests {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
         let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
-        let seam = &cp[cp.find(concat!("clip_props_", "strip(ui, app);")).unwrap()
+        let seam = &cp[cp.find(concat!("clip_row::", "clip_row(ui, app, rect2);")).unwrap()
             ..cp.find(concat!("let sr = app.", "sample_rate.max(1) as f64;")).unwrap()];
         assert!(!seam.contains(concat!("ui.sepa", "rator()")), "no rule row between the clip strip and the ruler");
     }
