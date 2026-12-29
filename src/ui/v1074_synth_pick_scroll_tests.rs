@@ -2,7 +2,7 @@
 //! `ui_root` frames, v1074 pins overflow and folder-control reachability
 //! (including horizontal overflow for long paths); v1250 verifies the
 //! floating chrome and walks a long list via wheel and thumb drag.
-use super::tests::{frame, headless_app, test_time};
+use super::tests::{frame, fresh_ctx, headless_app, test_time};
 use super::*;
 
 type G = (String, egui::Rect, egui::Rect);
@@ -66,31 +66,30 @@ struct Run {
     outer: egui::Rect,
 }
 
-fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run {
+fn picker_app(tag: &str) -> App {
     // The path row must fit at 560 px but overflow at the 240 px floor.
-    run_with_synth_dir(
-        tag, rect, wheel_v, wheel_h,
+    picker_app_with_synth_dir(
+        tag,
         std::path::PathBuf::from("slooper-v1089-layout-fixture").join("native-synths"),
     )
 }
 
-/// Open the real picker and wheel `wheel_v` frames vertically, then `wheel_h`
-/// frames horizontally. Control the painted script-directory path after boot:
-/// `headless_app` seeds it under TMPDIR, whose length is not part of the pin.
-fn run_with_synth_dir(
-    tag: &str,
-    rect: Option<[f32; 4]>,
-    wheel_v: usize,
-    wheel_h: usize,
-    synth_dir: std::path::PathBuf,
-) -> Run {
+/// Control the painted script-directory path after boot: `headless_app` seeds
+/// it under TMPDIR, whose length is not part of the pin.
+fn picker_app_with_synth_dir(tag: &str, synth_dir: std::path::PathBuf) -> App {
     let mut app = headless_app(tag);
     app.synth_registry.set_dir_for_layout_test(synth_dir);
-    let ctx = egui::Context::default();
+    app
+}
+
+/// Open the real picker unscrolled in a new context and wheel `wheel_v` frames
+/// vertically, then `wheel_h` frames horizontally.
+fn run(app: &mut App, tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run {
+    let ctx = fresh_ctx(app);
     let sz = egui::vec2(1440.0, 853.0);
     app.vst_scanned = true;
     app.synth_pick = Some(0);
-    frame(&mut app, &ctx, vec![]);
+    frame(app, &ctx, vec![]);
     let kind = DynKind::Synths(0);
     let at = app.dyn_wins.iter().position(|d| d.kind == kind).expect("synths registered");
     if let Some(r) = rect {
@@ -101,7 +100,7 @@ fn run_with_synth_dir(
     }
     let mut last = (Vec::new(), Vec::new());
     for _ in 0..4 {
-        last = run_frame(&mut app, &ctx, sz, vec![]);
+        last = run_frame(app, &ctx, sz, vec![]);
     }
     let w = app.dyn_wins[at].rect;
     let outer = egui::Rect::from_min_size(egui::pos2(w[0], w[1]), egui::vec2(w[2], w[3]));
@@ -120,15 +119,15 @@ fn run_with_synth_dir(
         .expect("synth header galley painted");
     if wheel_v + wheel_h == 0 {
         // The shared floating track is intentionally invisible away from its viewport.
-        run_frame(&mut app, &ctx, sz, vec![egui::Event::PointerMoved(anchor)]);
+        run_frame(app, &ctx, sz, vec![egui::Event::PointerMoved(anchor)]);
     }
     for i in 0..(wheel_v + wheel_h) {
         // 1-line steps: a big delta saturates the scroll in ONE frame and the
         // sweep would only ever sample the two ends.
         let d = if i < wheel_v { egui::vec2(0.0, -1.0) } else { egui::vec2(-1.0, 0.0) };
-        run_frame(&mut app, &ctx, sz, wheel(anchor, d));
+        run_frame(app, &ctx, sz, wheel(anchor, d));
     }
-    last = run_frame(&mut app, &ctx, sz, vec![]);
+    last = run_frame(app, &ctx, sz, vec![]);
     let (content, viewport): (egui::Vec2, egui::Vec2) = ctx
         .data(|d| d.get_temp(egui::Id::new(SYNTPICK_SCROLL_EXTENT)))
         .expect("synth scroll extent published");
@@ -177,7 +176,8 @@ const VNEEDLES: [&str; 3] = [
 /// list fits and must not paint a vertical bar.
 #[test]
 fn v1074_synth_pick_overflow_polarity() {
-    let d = run("v1074-overflow", Some([40.0, 40.0, 560.0, 120.0]), 0, 0);
+    let mut app = picker_app("v1074-overflow");
+    let d = run(&mut app, "short", Some([40.0, 40.0, 560.0, 120.0]), 0, 0);
     eprintln!("v1074 short: content {:?} viewport {:?} outer {:?} vbars {:?}", d.content, d.viewport, d.outer, d.vbars);
     assert!(
         d.content.y > d.viewport.y + 1.0,
@@ -186,7 +186,7 @@ fn v1074_synth_pick_overflow_polarity() {
         d.viewport
     );
     assert!(!d.vbars.is_empty(), "the overflowing short open paints a vertical bar");
-    let t = run("v1074tall", Some([40.0, 40.0, 560.0, 760.0]), 0, 0);
+    let t = run(&mut app, "tall", Some([40.0, 40.0, 560.0, 760.0]), 0, 0);
     eprintln!("v1074 tall: content {:?} viewport {:?}", t.content, t.viewport);
     assert!(
         t.content.y <= t.viewport.y + 1.0 && t.content.x <= t.viewport.x + 1.0,
@@ -199,10 +199,11 @@ fn v1074_synth_pick_overflow_polarity() {
 
 #[test]
 fn v1089_synth_pick_long_path_scrolls_only_horizontally() {
-    let t = run_with_synth_dir(
-        "v1089long", Some([40.0, 40.0, 560.0, 760.0]), 0, 0,
+    let mut app = picker_app_with_synth_dir(
+        "v1089long",
         std::path::PathBuf::from("gate-scratch".repeat(10)).join("native-synths"),
     );
+    let t = run(&mut app, "long", Some([40.0, 40.0, 560.0, 760.0]), 0, 0);
     assert!(
         t.content.x > t.viewport.x + 1.0 && t.content.y <= t.viewport.y + 1.0,
         "the long path overflows only horizontally: {:?} vs {:?}", t.content, t.viewport,
@@ -218,7 +219,9 @@ fn v1089_synth_pick_long_path_scrolls_only_horizontally() {
 /// and the published extent covers the full natural content.
 #[test]
 fn v1074_synth_pick_floor_reaches_every_control() {
-    let top = run("v1074top", Some(FLOOR), 0, 0);
+    // One app; every run opens the picker again, unscrolled.
+    let mut app = picker_app("v1074floor");
+    let top = run(&mut app, "top", Some(FLOOR), 0, 0);
     eprintln!("v1074 floor: content {:?} viewport {:?} outer {:?}", top.content, top.viewport, top.outer);
     assert!(
         top.content.y > top.viewport.y + 1.0,
@@ -233,7 +236,7 @@ fn v1074_synth_pick_floor_reaches_every_control() {
     );
     let mut hit_v = [false; 3];
     for wheels in 0usize..=16 {
-        let r = run("v1074v", Some(FLOOR), wheels, 0);
+        let r = run(&mut app, "v", Some(FLOOR), wheels, 0);
         for (n, h) in VNEEDLES.iter().zip(hit_v.iter_mut()) {
             if shown(&r.texts, n) {
                 *h = true;
@@ -250,7 +253,7 @@ fn v1074_synth_pick_floor_reaches_every_control() {
     let mut hit_h = false;
     'h_sweep: for wv in 4usize..=14 {
         for wh in [0usize, 2, 4, 6, 8, 12] {
-            let r = run("v1074h", Some(FLOOR), wv, wh);
+            let r = run(&mut app, "h", Some(FLOOR), wv, wh);
             if shown(&r.texts, "Rescan scripts") {
                 hit_h = true;
                 break 'h_sweep;
@@ -258,8 +261,8 @@ fn v1074_synth_pick_floor_reaches_every_control() {
         }
     }
     assert!(hit_h, "the Rescan-scripts button never became visible across the floor two-axis sweep");
-    let d = run("v1074def", None, 0, 0);
-    let end = run("v1074end", Some(FLOOR), 24, 0);
+    let d = run(&mut app, "def", None, 0, 0);
+    let end = run(&mut app, "end", Some(FLOOR), 24, 0);
     assert!(
         end.content.y >= d.content.y - 2.0,
         "extent {:?} covers the full natural content {:?}",

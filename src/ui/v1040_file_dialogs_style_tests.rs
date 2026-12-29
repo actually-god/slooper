@@ -54,8 +54,9 @@ fn v1040_file_dialog_controls_share_one_style() {
         ("load", &v1040_seed_load, "LOAD PROJECT"),
         ("opts", &v1040_seed_opts, "Load project"),
     ];
+    let mut app = headless_app("v1040");
     for (label, seed, title) in cases {
-        let (v, ctx) = v1037_open(&format!("f{label}"), seed);
+        let (v, ctx) = v1037_open(&mut app, seed);
         let st = ctx.global_style().visuals.strong_text_color();
         let t = v1037_find(&v, title);
         assert_eq!(t.1, 18.0, "{label}: title is the 18 px heading");
@@ -67,7 +68,7 @@ fn v1040_file_dialog_controls_share_one_style() {
         ("save", &v1040_seed_save, "Save"),
         ("opts", &v1040_seed_opts, "Import"),
     ] {
-        let (v, ctx) = v1037_open(&format!("p{label}"), seed);
+        let (v, ctx) = v1037_open(&mut app, seed);
         // windows paint last: the dialog button is the LAST galley of that text
         // (the main GUI has its own "Export" / "Save" toolbar items).
         let t = v.iter().rev().find(|(s, ..)| s == btn).unwrap_or_else(|| panic!("{btn} not painted"));
@@ -90,10 +91,10 @@ fn v1040_file_dialog_controls_share_one_style() {
         );
     }
     // text boxes: the 19 px SAVE PROJECT row height on both file-dialog boxes.
-    let (sv, sctx) = v1037_open("fsave2", &v1040_seed_save);
+    let (sv, sctx) = v1037_open(&mut app, &v1040_seed_save);
     let bx = sctx.global_style().visuals.extreme_bg_color;
     let h = v1037_box(&sv, bx, "proj").height();
-    let (ev, _) = v1037_open("fexp2", &v1040_seed_export);
+    let (ev, _) = v1037_open(&mut app, &v1040_seed_export);
     let eh = v1037_box(&ev, bx, "/tmp/v1040.wav").height();
     assert!((h - eh).abs() < 0.5, "export path box {eh} vs save name box {h}");
     assert!((h - 19.0).abs() < 0.5, "text box row is 19 px, got {h}");
@@ -102,7 +103,7 @@ fn v1040_file_dialog_controls_share_one_style() {
         ("export", &v1040_seed_export as Seed, "Whole project = every sounding track, all lanes, mixer trims, pans, effects and the master chain. Per-track and selection exports skip the master chain."),
         ("opts", &v1040_seed_opts, "Tracks, clips and assets always load \u{2014} these are the setup slices."),
     ] {
-        let (v, ctx) = v1037_open(&format!("n{label}"), seed);
+        let (v, ctx) = v1037_open(&mut app, seed);
         let n = v
             .iter()
             .find(|(s, ..)| s.replace('\n', " ").trim() == note)

@@ -51461,6 +51461,25 @@ mod tests {
         TEST_CLOCK_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64 * 0.015625
     }
 
+    /// A new egui context for an app that already painted into another one.
+    /// Starting an app costs far more than a frame, so the layout sweeps
+    /// reuse one app and open every window in a new context. This drops
+    /// what the app remembers about the old context: the theme and fonts it
+    /// installed there, and where its windows were. Which windows are open
+    /// is up to the caller.
+    pub(in crate::ui) fn fresh_ctx(app: &mut App) -> egui::Context {
+        app.side_wins = crate::config::SideWins::default();
+        app.theme_state = crate::theme::ThemeState::with_no_theme(crate::theme::no_theme_env());
+        app.edo_fonts_installed_gen = app.edo_fonts_gen.wrapping_sub(1);
+        app.dyn_wins.clear();
+        app.float_rect_req.clear();
+        app.float_rect_hold.clear();
+        app.win_float_layers.clear();
+        app.dock_rects = vec![[0.0; 4]; 4];
+        app.dock_collapsed = vec![false; 4];
+        egui::Context::default()
+    }
+
     pub(in crate::ui) fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -82490,10 +82509,12 @@ mod tests {
             ("fold853", egui::vec2(853.0, 600.0)),
             ("min", egui::vec2(560.0, 380.0)),
         ] {
+            // One open editor per size: se_apply always renders from the
+            // unedited source, so no case sees the one before it.
+            let mut app = headless_app("v592pin");
+            let ctx = egui::Context::default();
+            let key = v63_open_editor(&mut app, &ctx, "v592pin");
             for (name, ed) in &cases {
-                let mut app = headless_app("v592pin");
-                let ctx = egui::Context::default();
-                let key = v63_open_editor(&mut app, &ctx, "v592pin");
                 app.sample_edits.insert(key.clone(), ed.clone());
                 app.se_apply(&key);
                 let mut it = (Vec::new(), Vec::new());

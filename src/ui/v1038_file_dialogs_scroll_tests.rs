@@ -12,35 +12,41 @@
 //     viewport -> both ride the shared `kit::floating_scroll` (law 6) and publish
 //     (content, viewport) via `publish_scroll_extent`.
 
-fn v1038_export(state: &str, sz: egui::Vec2) -> (App, egui::Context) {
-    let ctx = egui::Context::default();
-    let mut app = headless_app(&format!("v1038e-{state}-{}x{}", sz.x, sz.y));
-    v1009_isolate(&mut app);
+/// Open EXPORT alone in `state`, in a new context.
+fn v1038_export(app: &mut App, state: &str, sz: egui::Vec2) -> egui::Context {
+    v1009_isolate(app);
+    let ctx = fresh_ctx(app);
     app.export_path = "/tmp/v1038-out.wav".into();
     app.export_sel = state == "sel-empty";
     app.export_whole = state == "whole";
     app.export_tracks = state == "tracks";
     app.show_export = true;
-    let _ = v1036_frames(&mut app, &ctx, sz);
-    (app, ctx)
+    let _ = v1036_frames(app, &ctx, sz);
+    ctx
 }
 
-fn v1038_load(tag: &str, n: usize, sz: egui::Vec2) -> (App, egui::Context) {
-    let dir = crate::paths::data_dir().join(format!("v1038-{tag}"));
+/// Save `n` projects into a new folder. The saving app must not be the one
+/// under test: saving renames the open project.
+fn v1038_projects(saver: &mut App, n: usize) -> std::path::PathBuf {
+    let dir = crate::paths::data_dir().join(format!("v1038-{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    saver.project_dir = dir.to_string_lossy().into_owned();
     for i in 0..n {
-        let mut a0 = headless_app("v1038loadseed");
-        a0.project_dir = dir.to_string_lossy().into_owned();
-        a0.do_save(&format!("v1038proj{i:02}"));
+        saver.do_save(&format!("v1038proj{i:02}"));
     }
-    let ctx = egui::Context::default();
-    let mut app = headless_app(&format!("v1038l-{tag}"));
-    v1009_isolate(&mut app);
+    assert_eq!(crate::project::list_projects(&dir).len(), n, "every project saved");
+    dir
+}
+
+/// Open LOAD PROJECT alone on `dir`, in a new context.
+fn v1038_load(app: &mut App, dir: &std::path::Path, sz: egui::Vec2) -> egui::Context {
+    v1009_isolate(app);
+    let ctx = fresh_ctx(app);
     app.project_dir = dir.to_string_lossy().into_owned();
     app.show_load = true;
-    let _ = v1036_frames(&mut app, &ctx, sz);
-    (app, ctx)
+    let _ = v1036_frames(app, &ctx, sz);
+    ctx
 }
 
 /// The scroll area is a REAL scroller: wheeled to the far end its viewport
@@ -68,15 +74,16 @@ fn v1038_export_scroll_extent_covers_content() {
     let sub = egui::vec2(560.0, 380.0);
     let short = egui::vec2(780.0, 200.0);
     let big = egui::vec2(1440.0, 853.0);
+    let mut app = headless_app("v1038e");
     for state in ["default", "whole", "tracks", "sel-empty"] {
         // default window: everything fits -> NO bar on either axis.
-        let (_a, ctx) = v1038_export(state, big);
+        let ctx = v1038_export(&mut app, state, big);
         let e = v1036_extent(&ctx, "export_scroll_extent").expect("export extent published");
         eprintln!("v1038 export {state} @big: content {:?} viewport {:?}", e.0, e.1);
         assert_eq!(v1036_overflows(e), (false, false), "export {state} @big: fits -> no bar: {e:?}");
         // the floor + sub-floor: the viewport always stays on screen.
         for (sl, sz) in [("floor", floor), ("sub", sub), ("short", short)] {
-            let (mut app, ctx) = v1038_export(state, sz);
+            let ctx = v1038_export(&mut app, state, sz);
             let e = v1036_extent(&ctx, "export_scroll_extent").unwrap();
             eprintln!("v1038 export {state} @{sl}: content {:?} viewport {:?}", e.0, e.1);
             assert!(e.1.y <= sz.y, "export {state} @{sl}: viewport {:?} off-screen {sz:?}", e.1);
@@ -87,7 +94,7 @@ fn v1038_export_scroll_extent_covers_content() {
         }
     }
     // the short window MUST overflow (else the bar path is untested).
-    let (_a, ctx) = v1038_export("tracks", short);
+    let ctx = v1038_export(&mut app, "tracks", short);
     let e = v1036_extent(&ctx, "export_scroll_extent").unwrap();
     assert!(v1036_overflows(e).1, "export tracks @short must overflow (bar path exercised): {e:?}");
 }
@@ -99,15 +106,19 @@ fn v1038_load_scroll_extent_covers_content() {
     let short = egui::vec2(780.0, 200.0);
     let narrow = egui::vec2(300.0, 600.0);
     let big = egui::vec2(1440.0, 853.0);
+    let mut saver = headless_app("v1038save");
+    let mut app = headless_app("v1038l");
     // few projects, roomy window: fits -> no bar.
-    let (_a, ctx) = v1038_load("few", 2, big);
+    let few = v1038_projects(&mut saver, 2);
+    let ctx = v1038_load(&mut app, &few, big);
     let e = v1036_extent(&ctx, "load_scroll_extent").expect("load extent published");
     eprintln!("v1038 load few @big: content {:?} viewport {:?}", e.0, e.1);
     assert_eq!(v1036_overflows(e), (false, false), "load few @big: fits -> no bar: {e:?}");
     // many projects: the list overflows vertically at every size and every
     // row stays reachable (wheel to the end).
+    let many = v1038_projects(&mut saver, 16);
     for (sl, sz) in [("big", big), ("floor", floor), ("sub", sub), ("short", short)] {
-        let (mut app, ctx) = v1038_load(&format!("many-{sl}"), 16, sz);
+        let ctx = v1038_load(&mut app, &many, sz);
         let e = v1036_extent(&ctx, "load_scroll_extent").unwrap();
         eprintln!("v1038 load many @{sl}: content {:?} viewport {:?}", e.0, e.1);
         assert!(e.0.y > 16.0 * 24.0, "load @{sl}: content extent is the FULL list (16 rows): {e:?}");
@@ -116,7 +127,8 @@ fn v1038_load_scroll_extent_covers_content() {
     }
     // narrower than the 390 px rows: a horizontal bar appears and the row
     // right edge becomes reachable.
-    let (_a, ctx) = v1038_load("many-narrow", 4, narrow);
+    let four = v1038_projects(&mut saver, 4);
+    let ctx = v1038_load(&mut app, &four, narrow);
     let e = v1036_extent(&ctx, "load_scroll_extent").unwrap();
     eprintln!("v1038 load @narrow: content {:?} viewport {:?}", e.0, e.1);
     assert!(e.1.x <= narrow.x, "load @narrow: viewport {:?} wider than screen", e.1);
@@ -128,8 +140,10 @@ fn v1038_load_scroll_extent_covers_content() {
 #[test]
 fn v1038_small_file_forms_need_no_scroll() {
     let sub = egui::vec2(560.0, 380.0);
-    let own_clipped = |label: &str, seed: &dyn Fn(&mut App), base: &dyn Fn(&mut App)| {
-        let (g, _) = super::v1033_overlap_pins::v1033_own(label, sub, seed, base);
+    let mut saver = headless_app("v1038slicesave");
+    let mut app = super::v1033_overlap_pins::v1033_app("v1038-small-form");
+    let mut own_clipped = |label: &str, seed: &dyn Fn(&mut App), base: &dyn Fn(&mut App)| {
+        let (g, _) = super::v1033_overlap_pins::v1033_own(&mut app, sub, seed, base);
         assert!(g.len() >= 4, "{label}: ownership floor, got {}", g.len());
         let clip = g.iter().map(|(_, _, c)| *c).max_by(|a, b| (a.width() * a.height()).partial_cmp(&(b.width() * b.height())).unwrap()).unwrap();
         for (s, r, c) in &g {
@@ -143,9 +157,8 @@ fn v1038_small_file_forms_need_no_scroll() {
     let dir = crate::paths::data_dir().join("v1038-slices");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut a0 = headless_app("v1038slicesave");
-    a0.project_dir = dir.to_string_lossy().into_owned();
-    a0.do_save("v1038opt");
+    saver.project_dir = dir.to_string_lossy().into_owned();
+    saver.do_save("v1038opt");
     let p = crate::project::project_path(&dir, "v1038opt");
     own_clipped(
         "v1038slices",
