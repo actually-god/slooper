@@ -729,6 +729,8 @@ Click exactly **one clip** and a property row appears under the grid
 toolbar: **gain** (dB; scales the clip — audio samples and MIDI note
 velocities alike), **fade in** / **fade out** (ms), plus clip length.
 **reset** returns the clip to unity gain and no clip fades.
+The row appears, changes or goes when you let go of the mouse button, so the
+grid stays put while you click or drag in it.
 
 On an audio clip, fade in and fade out are the **sample's** fades: the same
 values, with the same curve pickers, as in the sample editor. A change in one
