@@ -3,7 +3,8 @@
 //
 // A private copy of the plugin plays the note alone and unbent, faster than
 // real time; the curve is then applied to that audio. Two shifters:
-//   grain = pitch-synchronous overlap-add: keeps formants and note timing.
+//   voiced = keeps formants and note timing. This is slooper's own
+//           `audio::voice_shift`, on the same take it is compared with.
 //   tape  = variable-rate read of a longer render: works on any sound, moves
 //           formants, and speeds the sound's own motion with the pitch. This is
 //           slooper's own `audio::bent_note`. It is measured against another
@@ -11,8 +12,14 @@
 // `wheel` is the path before that design: the curve as MIDI pitch bend.
 //
 //   cargo run --profile citest --example bent_note_probe -- <plugin> <V2|V3|CLAP> [key] [wav dir]
-//   Delay Lama needs WINELOADER (docs/host-notes.md). Set PROBE_HARMONIC=1
-//   for harmonic resynthesis instead of grain, and PROBE_ECHO_OFF=1 for Delay=0.
+//   Delay Lama needs WINELOADER (docs/host-notes.md). PROBE_ECHO_OFF=1 sets
+//   Delay=0. PROBE_SHIFTER replaces `voiced`:
+//     grain    = pitch-synchronous overlap-add, the first prototype
+//     harmonic = harmonic resynthesis, the second
+//     truth    = a synthetic voice at exactly the right pitch, with the
+//                instrument's own levels and vibrato, to test the readers
+//     off60, octave, rough = the same voice 60 cents sharp, an octave low, or
+//                with every other period 4% short: they must object
 //
 // Columns, per plateau or glide of the curve, from nine points each:
 //   err    = sounded pitch minus (unbent pitch at that moment + curve), cents,
@@ -21,8 +28,13 @@
 //            spectral envelope at the same frequencies up to 4 kHz, overall
 //            level removed: small = same vowel. The `scale` lines say what a
 //            figure is worth.
+// The `steady` lines read the same points with the instrument's own vibrato
+// straightened as well as the curve. At -24 st the readers need up to a quarter
+// of a second, more than a vibrato cycle, and misread even `truth` without it.
+// `halfway` is the level halfway between harmonics: high = rough.
 use slooper::arrange::Clip;
-use slooper::audio::bent_note::BentNote;
+use slooper::audio::bent_note::{BentNote, Shifter};
+use slooper::audio::voice_shift::shift;
 use slooper::audio::{stage_edo_probe, EdoRes};
 use slooper::hosttransport::HostTransport;
 use slooper::midipat::{NBPt, Note, NoteBend, Pattern};
@@ -281,7 +293,12 @@ fn tape_pos(n: usize, st: &dyn Fn(usize) -> f64) -> Vec<f64> {
 /// Undo the curve around sample `c`: a sound that follows it comes out at the
 /// unbent pitch, and a glide stops smearing the reading.
 fn unbend(y: &[f32], c: usize, half: usize, st: &dyn Fn(usize) -> f64) -> Vec<f32> {
-    let step = |p: f64| (-st(p.max(0.0) as usize) / 12.0).exp2();
+    straighten(y, c, half, &|i| (-st(i) / 12.0).exp2())
+}
+
+/// `half` samples each side of `c`, read at a speed of `speed(sample)`.
+fn straighten(y: &[f32], c: usize, half: usize, speed: &dyn Fn(usize) -> f64) -> Vec<f32> {
+    let step = |p: f64| speed(p.max(0.0) as usize);
     let (mut left, mut right) = (Vec::new(), Vec::new());
     let (mut p, mut q) = (c as f64, c as f64);
     for _ in 0..half {
@@ -348,8 +365,12 @@ fn comb(x: &[f32], f0: f64) -> (f64, f64) {
 }
 
 fn db_levels(x: &[f32], at: usize, f0: f64) -> Vec<(f64, f64)> {
-    let w = 8192;
-    let s = &x[at - w / 2..at + w / 2];
+    levels(&x[at - 4096..at + 4096], f0)
+}
+
+/// Levels in dB of the harmonics of `f0` up to 4 kHz in all of `s`.
+fn levels(s: &[f32], f0: f64) -> Vec<(f64, f64)> {
+    let w = s.len();
     (1..)
         .map(|k| k as f64 * f0)
         .take_while(|f| *f < 4000.0)
@@ -381,6 +402,48 @@ fn colour(y: &[(f64, f64)], dry: &[(f64, f64)]) -> f64 {
         .collect();
     let mean = d.iter().sum::<f64>() / d.len().max(1) as f64;
     (d.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / d.len().max(1) as f64).sqrt()
+}
+
+/// The period at any sample of `x`, vibrato included.
+fn periods(x: &[f32], guess: f64) -> impl Fn(usize) -> f64 {
+    let mut last = guess;
+    let grid: Vec<f64> = (0..x.len() / 240 + 2)
+        .map(|i| {
+            last = yin(x, i * 240, guess / 1.5, guess * 1.5).filter(|v| v.1 < 0.4).map_or(last, |v| v.0);
+            last
+        })
+        .collect();
+    move |i| {
+        let j = (i / 240).min(grid.len() - 2);
+        grid[j] + (grid[j + 1] - grid[j]) * (i as f64 / 240.0 - j as f64).min(1.0)
+    }
+}
+
+/// A synthetic voice, `period(sample)` long, bent by `ratio(sample)`, with the
+/// harmonic levels `dry` (Hz, dB) at every pitch. Shares no code with the
+/// shifters. `rough` shortens every other period by 4%.
+fn voice(dry: &[(f64, f64)], period: &dyn Fn(usize) -> f64, ratio: &dyn Fn(usize) -> f64, rough: bool) -> Vec<f32> {
+    let (mut phase, mut odd) = (0.0, false);
+    (0..LEN)
+        .map(|i| {
+            let f = SR as f64 / period(i) * ratio(i) * if rough && odd { 1.04 } else { 1.0 };
+            phase += f / SR as f64;
+            if phase >= 1.0 {
+                phase -= 1.0;
+                odd = !odd;
+            }
+            let y: f64 = (1..=(4000.0 / f) as usize)
+                .map(|k| {
+                    let hz = k as f64 * f;
+                    let j = dry.partition_point(|v| v.0 < hz).clamp(1, dry.len() - 1);
+                    let (a, b) = (dry[j - 1], dry[j]);
+                    let db = a.1 + (b.1 - a.1) * ((hz - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+                    10f64.powf(db / 20.0) * (TAU * k as f64 * phase).cos()
+                })
+                .sum();
+            (y * 1e-4 * ratio(i).sqrt()) as f32
+        })
+        .collect()
 }
 
 fn wav(path: &Path, x: &[f32]) {
@@ -449,9 +512,26 @@ fn main() {
     println!("render {speed:.0}x real time | key {key} sounds at {:.1} Hz | period dip {dip:.3}", SR as f64 / guess);
 
     let t = Instant::now();
-    let resynth = std::env::var_os("PROBE_HARMONIC").is_some();
-    let method = if resynth { "harmonic" } else { "grain" };
-    let grained = if resynth { harmonic(&dry, guess, &st) } else { grain(&dry, guess, &st) };
+    let method = std::env::var("PROBE_SHIFTER").unwrap_or("voiced".into());
+    let method = method.as_str();
+    let ratio = |i: usize| (st(i) / 12.0).exp2();
+    let grained = match method {
+        "voiced" => shift(&dry, SR, key, &ratio).expect("no clear pitch"),
+        "grain" => grain(&dry, guess, &st),
+        "harmonic" => harmonic(&dry, guess, &st),
+        control => {
+            let off = match control {
+                "truth" | "rough" => 1.0,
+                "off60" => (0.05f64).exp2(),
+                "octave" => 0.5,
+                _ => panic!("PROBE_SHIFTER={control}?"),
+            };
+            let own = periods(&dry, guess);
+            let (c, f) = (SR, SR as f64 / own(SR));
+            let levels = levels(&straighten(&dry, c, 4096, &|j| own(j) / own(c)), f);
+            voice(&levels, &own, &|i| ratio(i) * off, control == "rough")
+        }
+    };
     let g_ms = t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64;
     let pos = tape_pos(LEN, &st);
     drain(&*e);
@@ -463,7 +543,7 @@ fn main() {
     pat.note_bends = vec![nb.clone()];
     let t = Instant::now();
     let note = BentNote::new(&pat, &Clip::new(0, 0), 0, SR as u32, TickCtx::legacy()).expect("the clip plays it");
-    let mut taped = note.render(&*e, &HostTransport::idle()).expect("the plugin crashed");
+    let mut taped = note.render(&*e, &HostTransport::idle(), Shifter::Tape).expect("the plugin crashed");
     let tape_ms = t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64;
     println!("cost per second of note: {method} {g_ms:.1} ms, tape {tape_ms:.1} ms with its plugin render, sounds for {:.2} s", taped.len() as f64 / SR as f64);
     taped.resize(LEN, 0.0);
@@ -481,6 +561,11 @@ fn main() {
     drain(&*live);
     let wheel = play(&*live, key, LEN, LEN, &raw);
 
+    let (dry_t, src_t) = (periods(&dry, guess), periods(&src, guess));
+    // Moves all 81 points, to tell a wrong pitch from an unlucky reading.
+    let nudge: usize = std::env::var("PROBE_NUDGE").map_or(0, |v| v.parse().expect("samples"));
+    let mut steady = [0usize; 3];
+    let mut steady_figs: [Vec<f64>; 5] = Default::default();
     let tape_ref = |i: usize| yin(&src, pos[i] as usize, guess / 1.5, guess * 1.5);
     let dry_ref = |i: usize| yin(&dry, i, guess / 1.5, guess * 1.5);
     let spots: [(&str, f64); 9] = [
@@ -505,13 +590,13 @@ fn main() {
         pulls
     });
     let (mut pitch_period, mut pitch_spectrum, mut colours) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut repeats, mut vowels) = (Vec::new(), Vec::new());
+    let (mut repeats, mut vowels, mut rough) = (Vec::new(), Vec::new(), Vec::new());
     for (name, at) in spots {
         print!("{name:<16}");
         for (k, y) in [&wheel, &grained, &taped].into_iter().enumerate() {
             let (mut errs, mut cols) = (Vec::new(), Vec::new());
             for q in -4..=4 {
-                let i = ((at + q as f64 * 0.004) * LEN as f64) as usize;
+                let i = ((at + q as f64 * 0.004) * LEN as f64) as usize + nudge;
                 let base = if k == 2 { tape_ref(i) } else { dry_ref(i) };
                 let (Some((p0, _)), Some((d0, _))) = (base, dry_ref(i)) else { continue };
                 // Wide enough to hold both a followed and an ignored curve.
@@ -556,6 +641,27 @@ fn main() {
                 second[k][0] += (e2.abs() < 50.0) as usize;
                 second[k][1] += 1;
                 both[k] += (e.abs() >= 50.0 && e2.abs() >= 50.0) as usize;
+                // Again, with the vibrato straightened too.
+                let own = |j: usize| if k == 2 { src_t(pos[j.min(LEN)] as usize) } else { dry_t(j) };
+                let speed = |j: usize| own(j) / own(i) / (st(j) / 12.0).exp2();
+                let f_own = SR as f64 / own(i);
+                let v = yin(&straighten(y, i, half, &speed), half, lo, hi).map_or(9999.0, |f| 1200.0 * (own(i) / f.0).log2());
+                let (v2, gap) = comb(&straighten(y, i, span(1.0), &speed), f_own);
+                steady[k] += (v.abs() >= 50.0 && v2.abs() >= 50.0) as usize;
+                if k == 1 {
+                    // Four periods each, over the same stretch of the note.
+                    let w = 2.0 * p0 * (1.0 / ratio).max(1.0);
+                    let mut bent = levels(&straighten(y, i, (w * ratio) as usize, &speed), f_own);
+                    bent.iter_mut().for_each(|v| v.0 *= ratio);
+                    let flat = levels(&straighten(&dry, i, w as usize, &|j| own(j) / own(i)), f_own);
+                    for (all, v) in steady_figs.iter_mut().zip([v.abs(), v2.abs(), colour(&bent, &flat), gap]) {
+                        all.push(v);
+                    }
+                    if name == "hold -24" {
+                        steady_figs[4].push(gap);
+                        rough.push(sub);
+                    }
+                }
                 if k == 1 && (e.abs() >= 50.0 || e2.abs() >= 50.0) {
                     odd.push(format!("{name} at {:.2} s: period reader {e:.0}, spectrum reader {e2:.0} cents; halfway level {sub:.0} dB (unbent {dry_sub:.0})", i as f64 / SR as f64));
                 }
@@ -585,6 +691,11 @@ fn main() {
         }
     };
     println!("{method} absolute pitch error, cents: period {}, spectrum {}", fmt(&mut pitch_period), fmt(&mut pitch_spectrum));
+    println!("{method} halfway level at -24 st, dB: {}", fmt(&mut rough));
+    println!("steady, missed by both readers: wheel {}, {method} {}, tape {}", steady[0], steady[1], steady[2]);
+    for (what, v) in ["period reader, cents", "spectrum reader, cents", "colour, dB", "halfway, dB", "halfway at -24 st, dB"].iter().zip(&mut steady_figs) {
+        println!("steady, {method} {what}: {}", fmt(v));
+    }
     println!("pitch-aware colour dB: {method} {}, same-note repeats {}, Vowel -0.10 {}", fmt(&mut colours), fmt(&mut repeats), fmt(&mut vowels));
     // Jumps: is there a click?
     let jumps = [("0 -> -12", 0.48), ("-24 -> +24", 0.78)];
@@ -647,34 +758,9 @@ fn main() {
         println!("after key {prev} rang out: cents at 50/100/200/400/800 ms = {}", c.join(" "));
     }
     // Which shifter? The right answer exists: the plugin's own octaves.
-    let mut miss = [0.0; 2];
-    drain(&*e);
-    let held = play(&*e, key, SR * 3, SR * 3, &[]);
-    for (k, oct) in [(key - 12, -1.0f64), (key + 12, 1.0)] {
-        drain(&*e);
-        let own = play(&*e, k, SR * 2, SR * 2, &[]);
-        let ratio = oct.exp2();
-        let p = yin(&held, SR, guess / 1.5, guess * 1.5).map_or(guess, |v| v.0) / ratio;
-        let f_own = SR as f64 / yin(&own, SR, p / 1.2, p * 1.2).map_or(p, |v| v.0);
-        let own = db_levels(&own, SR, f_own);
-        let top = own.iter().fold(-200.0f64, |m, v| m.max(v.1));
-        let tape: Vec<f32> = (0..SR * 3 / 2).map(|i| sinc(&held, i as f64 * ratio, (1.0 / ratio).min(1.0)) as f32).collect();
-        let shifted = [grain(&held[..SR * 2], guess, &|_| oct * 12.0), tape];
-        for (m, y) in miss.iter_mut().zip(&shifted) {
-            // Level counts too: a shifter that loses the sound is no match.
-            let d: Vec<f64> = own
-                .iter()
-                .zip(db_levels(y, SR, SR as f64 / p))
-                .filter(|(o, _)| o.1 > top - 45.0)
-                .map(|(o, y)| (o.1 - y.1).powi(2))
-                .collect();
-            *m += (d.iter().sum::<f64>() / d.len().max(1) as f64).sqrt() / 2.0;
-        }
-    }
-    println!(
-        "distance from the plugin's own octaves: grain {:.1} dB, tape {:.1} dB -> {}",
-        miss[0], miss[1], if miss[0] < miss[1] { "grain" } else { "tape" }
-    );
+    let t = Instant::now();
+    let pick = Shifter::pick(&*e, SR as u32, &HostTransport::idle()).expect("the plugin crashed");
+    println!("shifter for this patch: {pick:?}, chosen in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     // One voice or many: a held key, then a fifth on top of it.
     drain(&*e);
     let two = play(&*e, key, SR, SR, &[(SR / 4, [0x90, key + 7, 100])]);

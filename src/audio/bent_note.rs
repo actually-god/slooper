@@ -1,12 +1,14 @@
 // v1930 (card t_410c0abd): one bent note, rendered offline without the plugin's
-// pitch wheel (docs/PITCH-BEND-DESIGN.md, step 3). A private copy of the plugin
-// plays the note alone and unbent, then the result is read back at a varying
-// speed that follows the note's curve, like tape.
+// pitch wheel (docs/PITCH-BEND-DESIGN.md, steps 3 and 4). A private copy of the
+// plugin plays the note alone and unbent, then the audio is bent along the
+// note's curve: read back at a varying speed, like tape, or (v1950) shifted with
+// its formants kept, for instruments that sing.
 //
 // Not connected to export, playback or preview yet (steps 5 to 7).
 
 use std::sync::LazyLock;
 
+use super::voice_shift::{period, shift, UNCLEAR};
 use super::{midi3_raw, stage_midi_events, MidiEv};
 use crate::arrange::Clip;
 use crate::midipat::{bake_seg, bend_to_st, Note, Pattern};
@@ -21,6 +23,89 @@ const SILENCE: f32 = 1e-5;
 /// plugin hosts can queue.
 const BEFORE_PER_BLOCK: usize = 256;
 
+/// How a bent note gets its pitch. Chosen once per instrument patch, so that a
+/// melody keeps one character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shifter {
+    /// Varying speed. Exact on any sound, but moves formants, and speeds up the
+    /// sound's own motion with its pitch.
+    Tape,
+    /// Keeps formants (the vowel) and timing. Needs a sound with one clear pitch.
+    Voiced,
+}
+
+impl Shifter {
+    /// The shifter that comes closer to how `copy` plays its own octaves, on
+    /// most of the keys 48, 60 and 72. `None` when the plugin has crashed.
+    ///
+    /// Plays five notes: never call it on the UI or audio thread. Ask once per
+    /// patch and keep the answer: where the two are nearly equally close, a
+    /// plugin that varies from note to note can change it.
+    pub fn pick(copy: &dyn StageEntry, sr: u32, tp: &HostTransport) -> Option<Shifter> {
+        const KEYS: [u8; 5] = [36, 48, 60, 72, 84];
+        let rate = sr as usize;
+        // Early in the note: a plucked one has faded within a second. An octave
+        // up, tape has used up twice this time.
+        let at = rate / 4;
+        let takes = KEYS.map(|key| {
+            copy.all_notes_off();
+            rest(copy, rate, tp);
+            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, tp)
+        });
+        copy.all_notes_off();
+        if copy.is_dead() {
+            return None;
+        }
+        let voiced = (1..=3).filter(|&i| {
+            let held = &takes[i];
+            let want = rate as f64 / (440.0 * ((KEYS[i] as f64 - 69.0) / 12.0).exp2());
+            let clear = period(held, at, want / 4.5, want * 4.5).filter(|p| p.1 < UNCLEAR);
+            let Some((held_period, _)) = clear else { return false };
+            let (mut tape, mut voice) = (0.0, 0.0);
+            for (own, ratio) in [(&takes[i - 1], 0.5), (&takes[i + 1], 2.0)] {
+                let Some(shifted) = shift(held, rate, KEYS[i], &|_| ratio) else { return false };
+                let taped: Vec<f32> =
+                    (0..at * 3 / 2).map(|i| read(held, i as f64 * ratio, (1.0 / ratio).min(1.0))).collect();
+                let p = held_period / ratio;
+                let own = levels(own, at, rate, p);
+                tape += distance(&own, &levels(&taped, at, rate, p));
+                voice += distance(&own, &levels(&shifted, at, rate, p));
+            }
+            voice < tape
+        });
+        Some(if voiced.count() >= 2 { Shifter::Voiced } else { Shifter::Tape })
+    }
+}
+
+/// Level in dB of every harmonic up to 4 kHz around sample `at`, for a sound
+/// with a period near `guess`. Looks at eight periods, short enough for vibrato,
+/// or fewer on a very low note. `x` has to reach half as far again as `at`.
+fn levels(x: &[f32], at: usize, sr: usize, guess: f64) -> Vec<f64> {
+    let period = period(x, at, guess / 1.2, guess * 1.2).map_or(guess, |p| p.0);
+    let half = ((4.0 * period) as usize).min(at / 2);
+    let x = &x[at - half..at + half];
+    (1..=(4000.0 * guess / sr as f64) as usize)
+        .map(|k| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, v) in x.iter().enumerate() {
+                let w = 0.5 - 0.5 * (std::f64::consts::PI * i as f64 / half as f64).cos();
+                let (sin, cos) = (std::f64::consts::TAU * k as f64 * i as f64 / period).sin_cos();
+                re += *v as f64 * w * cos;
+                im += *v as f64 * w * sin;
+            }
+            20.0 * (re.hypot(im) / half as f64).max(1e-9).log10()
+        })
+        .collect()
+}
+
+/// RMS difference in dB over the harmonics that matter in `own`. Overall level
+/// counts too: a shifter that loses the sound is no match.
+fn distance(own: &[f64], other: &[f64]) -> f64 {
+    let top = own.iter().fold(f64::MIN, |m, v| m.max(*v));
+    let d: Vec<f64> = own.iter().zip(other).filter(|v| *v.0 > top - 45.0).map(|v| (v.0 - v.1).powi(2)).collect();
+    (d.iter().sum::<f64>() / d.len().max(1) as f64).sqrt()
+}
+
 /// One note of a pattern clip, worked out for rendering: when it plays, its
 /// effective pitch curve, and the controller messages it needs.
 ///
@@ -30,6 +115,8 @@ pub struct BentNote {
     /// Timeline sample of the note-on, where the rendered audio starts.
     pub on: u64,
     sr: u32,
+    /// The key the plugin is sent.
+    key: u8,
     /// Pitch offset in semitones for every sample from note-on to note-off.
     /// The last one holds through the release.
     bend: Vec<f32>,
@@ -86,58 +173,49 @@ impl BentNote {
                 None => before.push(msg),
             }
         }
-        Some(BentNote { on, sr, bend, before, events })
+        Some(BentNote { on, sr, key, bend, before, events })
     }
 
     /// Render the note on `copy`, a private copy of the instrument at this
     /// note's sample rate ([`super::spawn_synth_copy`]). The audio starts at
     /// [`BentNote::on`] with the plugin's latency removed, and ends when the
     /// release is silent. `tp` is the transport at `on`. `None` when the plugin
-    /// has crashed.
+    /// has crashed. A note without a clear pitch is always bent like tape.
     ///
     /// Takes milliseconds to seconds: never call it on the UI or audio thread.
     /// A copy can be used again, but it keeps controller values this note set
     /// (pedals and the wheel are reset).
-    pub fn render(&self, copy: &dyn StageEntry, tp: &HostTransport) -> Option<Vec<f32>> {
+    pub fn render(&self, copy: &dyn StageEntry, tp: &HostTransport, shifter: Shifter) -> Option<Vec<f32>> {
         let sr = self.sr as usize;
         let len = self.bend.len() - 1;
         let end = len + TAIL_S * sr;
-        // Where the tape is at each sample of output.
-        let speed = |i: usize| (self.bend[i.min(len)] as f64 / 12.0).exp2();
-        let mut pos = Vec::with_capacity(end + 1);
-        let mut at = 0.0;
-        for i in 0..=end {
-            pos.push(at);
-            at += speed(i);
-        }
+        let ratio = |i: usize| (self.bend[i.min(len)] as f64 / 12.0).exp2();
 
-        // Release what still rings from the note before, set the controllers,
-        // then wait for silence. That also gives them a second to settle.
-        copy.all_notes_off();
-        for msgs in self.before.chunks(BEFORE_PER_BLOCK) {
-            let msgs: Vec<_> = msgs.iter().map(|m| (0, *m)).collect();
-            copy.process_with_midi(&[0.0; VST_BLOCK], &mut [0.0; VST_BLOCK], &msgs);
-        }
-        play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp });
-
-        // On the tape every message moves to where it will be read at its time.
-        let events: Vec<_> = self
-            .events
-            .iter()
-            .filter(|e| e.0 < end)
-            .map(|&(i, msg)| (pos[i].round() as usize, msg))
-            .collect();
-        let tape = play(copy, &events, pos[len].ceil() as usize, pos[end].ceil() as usize, sr, tp);
+        let voiced = match shifter {
+            Shifter::Voiced => shift(&self.record(copy, tp, &|i| i), sr, self.key, &ratio),
+            Shifter::Tape => None,
+        };
+        let mut out = voiced.unwrap_or_else(|| {
+            // Where the tape is at each sample of output. On the tape every
+            // message moves to where it will be read at its time.
+            let mut pos = Vec::with_capacity(end + 1);
+            let mut at = 0.0;
+            for i in 0..=end {
+                pos.push(at);
+                at += ratio(i);
+            }
+            let tape = self.record(copy, tp, &|i| pos[i].round() as usize);
+            pos[..end]
+                .iter()
+                .take_while(|p| **p < tape.len() as f64)
+                .enumerate()
+                .map(|(i, p)| read(&tape, *p, (1.0 / ratio(i)).min(1.0)))
+                .collect()
+        });
         if copy.is_dead() {
             return None;
         }
-
-        let mut out: Vec<f32> = pos[..end]
-            .iter()
-            .take_while(|p| **p < tape.len() as f64)
-            .enumerate()
-            .map(|(i, p)| read(&tape, *p, (1.0 / speed(i)).min(1.0)))
-            .collect();
+        out.truncate(end);
         if out.len() == end {
             let fade = sr / 200;
             for (i, x) in out.iter_mut().rev().take(fade).enumerate() {
@@ -146,6 +224,28 @@ impl BentNote {
         }
         Some(out)
     }
+
+    /// Play the note unbent, with sample `i` of the note at sample `place(i)`.
+    fn record(&self, copy: &dyn StageEntry, tp: &HostTransport, place: &dyn Fn(usize) -> usize) -> Vec<f32> {
+        let sr = self.sr as usize;
+        let len = self.bend.len() - 1;
+        let end = len + TAIL_S * sr;
+        // Release what still rings from the note before, set the controllers,
+        // then wait for silence. That also gives them a second to settle.
+        copy.all_notes_off();
+        for msgs in self.before.chunks(BEFORE_PER_BLOCK) {
+            let msgs: Vec<_> = msgs.iter().map(|m| (0, *m)).collect();
+            copy.process_with_midi(&[0.0; VST_BLOCK], &mut [0.0; VST_BLOCK], &msgs);
+        }
+        rest(copy, sr, tp);
+        let events: Vec<_> = self.events.iter().filter(|e| e.0 < end).map(|&(i, msg)| (place(i), msg)).collect();
+        play(copy, &events, place(len) + 1, place(end) + 1, sr, tp)
+    }
+}
+
+/// Wait until `copy` has been silent for a second.
+fn rest(copy: &dyn StageEntry, sr: usize, tp: &HostTransport) {
+    play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp });
 }
 
 /// The clip's glides as one line of (timeline sample, semitones) for notes on

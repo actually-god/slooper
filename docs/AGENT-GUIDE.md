@@ -72,7 +72,9 @@ src/            application source (Rust 2021 edition)
   audio/bent_note.rs
                   v1930: one bent note rendered offline on a private plugin
                   copy, without the pitch wheel (not connected yet; steps in
-                  docs/PITCH-BEND-DESIGN.md)
+                  docs/PITCH-BEND-DESIGN.md). v1950: `Shifter::pick` chooses per
+                  patch between tape and audio/voice_shift.rs, which keeps
+                  the vowel
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
                   — `play_len > avail` renders a silent extension);

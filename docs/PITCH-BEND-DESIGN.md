@@ -1,6 +1,6 @@
 # Pitch curves that work on every instrument: design
 
-Status: steps 1 to 3 are built, but nothing uses the renderer yet: curves still
+Status: steps 1 to 4 are built, but nothing uses the renderer yet: curves still
 go out as pitch bend. Card t_12d994b1, 2026-12-28.
 Probe: `examples/bent_note_probe.rs`.
 
@@ -150,6 +150,52 @@ phase; the measured arrival was 0–18 ms and the sample step 0.24–2.85x nearb
 steps in the echo-off runs. Set a discontinuity budget in the implementation,
 using a short amplitude crossfade if needed without changing the pitch clock.
 
+### The built shifter (v1950)
+
+`src/audio/voice_shift.rs` replaces both prototypes. Like `harmonic` it reads the
+note's harmonic levels as a curve over Hz and samples that at the new pitch. New:
+the harmonics get the phases of a resonant filter (all in phase they made one
+spike per period, up to full scale at -24 st), levels are averaged over one
+period of a low note, and a jump crossfades from the old pitch to the new.
+
+**The readers above cannot judge key 48.** At -24 st they need up to a quarter of
+a second, and Delay Lama's vibrato is faster than that. As a check the probe
+builds `truth`: a synthetic voice at exactly the right pitch, with Delay Lama's
+own levels and vibrato. Those readers fail it as well. So the probe now also
+prints `steady` figures, with the instrument's vibrato straightened as well as
+the curve. These find `truth` right within 0.3 cents, and still object to a voice
+60 cents sharp (81 of 81 points), an octave low (79) or with uneven periods (69).
+
+Delay Lama, points of 81 missed by both readers, echo on / off:
+
+| Key | voiced | `truth` | voiced, steady | `truth`, steady |
+|---|---|---|---|---|
+| 48 | **3 / 3** | 2 / 4 | 0 / 0 | 0 / 0 |
+| 60 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| 72 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+Moving the 81 points by up to 25 ms at key 48 (14 runs each) gives 2 to 6 misses
+for voiced and 2 to 5 for `truth`, and none for either in the steady figures. The
+worst steady pitch error at any key is 12 cents.
+
+Level halfway between harmonics at -24 st, median in dB, echo on / off (lower =
+smoother):
+
+| Key | grain | voiced | grain, steady | voiced, steady |
+|---|---|---|---|---|
+| 48 | -5.5 / -8.4 | -2.1 / 0.2 | -5.5 / 3.3 | -25.1 / -28.1 |
+| 60 | -1.7 / 0.0 | -4.7 / -1.6 | -14.6 / -22.6 | -24.0 / -38.3 |
+| 72 | -26.2 / -23.4 | -25.0 / -28.4 | -32.2 / -40.5 | -34.3 / -43.7 |
+
+Without straightening, vibrato fills the gaps between harmonics and hides the
+difference: `truth` itself reads 0.3 / 1.0 dB at key 48.
+
+Colour: 5.9 dB or less in every place of the curve, measured as in the first
+vowel table. Single points still read up to 10.3 dB, and `truth` up to 9.6. With
+vibrato straightened no point is above 2.7 dB. Cost: 31 to 187 ms per second of
+note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
+`harmonic` prototype). Nobody has listened to it yet.
+
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
 "Distance" is how far each shifter's octave up and down is from the plugin's own
@@ -171,12 +217,22 @@ Lama. On the seven others tape's median error was under 1 cent wherever a pitch
 could be read. The choice was the same at keys 48, 60 and 72, except for Nekobi,
 which picks tape at 72.
 
+**What v1950 picks** (`Shifter::pick`, D2: compared a quarter second into the
+note, majority of three keys): the same for seven of the eight, and **tape for
+Nekobi**. There the two are nearly equally far off, 0.1, 1.4 and 2.8 dB apart at
+keys 48, 60 and 72 in favour of tape, and neither is close to the plugin's own
+octaves (6 to 11 dB). Its filter moves, so the answer depends on the moment: at
+0.5 s it can go the other way. A margin that turns Nekobi would also turn Odin2,
+so there is none. Delay Lama is decided by 23 dB or more, the other six by 2 dB
+or more. KR-106 varies from note to note by about as much as its two shifters
+differ, so the choice has to be made once per patch and kept.
+
 ## 3. Decisions
 
 | # | Decision |
 |---|---|
 | D1 | **Every** hosted instrument uses this path, including those whose wheel works. One law, no per-plugin list. |
-| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, voiced (grain or harmonic) and tape are compared with those octaves, and the majority wins. No clear pitch means tape. |
+| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, voiced and tape are compared with those octaves, and the majority wins. No clear pitch means tape. |
 | D3 | A note's **effective curve** = its drawn curve, or else the legacy glide in force while it sounds (a glide's last value holds until the next glide, as today), plus its tuning offset (section 7). After note-off the last value holds through the release. |
 | D4 | The copy also replays the pattern's CC, pressure, per-note aftertouch and recorded wheel messages, so the bent note gets the same expression. |
 | D5 | If the audio is not ready, or a copy cannot be opened, the note plays **unbent** on the live plugin and the status line says so. It never falls back to the wheel and is never silent. |
@@ -215,7 +271,8 @@ curve):
 |---|---|
 | Plugin render | 145x to 2,230x real time |
 | Tape | 35 to 47 ms |
-| Grain | 45 to 170 ms, worst on low notes |
+| Voiced (v1950) | 31 to 187 ms, worst on low notes |
+| Choosing the shifter | 0.2 to 0.6 s, once per patch |
 | Opening a private copy | 1 to 200 ms, once per instrument |
 
 Tape at +24 st needs up to four times as much plugin audio.
@@ -332,6 +389,10 @@ In order. Each is one card.
    choices match section 2.
    Compare early in the note: at 1 s Dexed's patch has faded and the figures are
    poor.*
+   **Built in v1950**: `src/audio/voice_shift.rs`, `Shifter::pick`. Two checks
+   are not met as written, see "The built shifter" in section 2: at key 48 the
+   old readers miss 3 points (they miss a perfect voice there too), and Nekobi
+   picks tape. The caller has to keep the choice per patch.
 5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message
    from a curve in an export; a bent note over a held note leaves the held note's
    pitch alone.*
@@ -358,6 +419,8 @@ cargo run --profile citest --example bent_note_probe -- \
   "$HOME/.vst/yabridge/Delay Lama.so" V2 60 /path/to/an/existing/folder
 ```
 
-The last argument is optional and saves `unbent`, `wheel`, `grain` and `tape` as
-WAV files. Set `PROBE_HARMONIC=1 PROBE_ECHO_OFF=1` to reproduce the echo-off
-follow-up and save `harmonic` instead of `grain`.
+The last argument is optional and saves `unbent`, `wheel`, `voiced` and `tape` as
+WAV files. `PROBE_ECHO_OFF=1` turns Delay Lama's echo off. `PROBE_SHIFTER` puts
+something else in the place of `voiced`: the prototypes `grain` and `harmonic`,
+or the reader checks `truth`, `off60`, `octave` and `rough`. `PROBE_NUDGE` moves
+the points by that many samples.

@@ -47,6 +47,8 @@ pub mod routing;
 pub mod note_route;
 /// v1930: one bent note rendered offline, without the plugin's pitch wheel.
 pub mod bent_note;
+/// v1950: change a note's pitch and keep its formants.
+pub mod voice_shift;
 #[cfg(windows)]
 mod wasapi;
 // W12a: pure lost-stream recovery tables (pinned on every OS). WASAPI
@@ -15446,6 +15448,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
     include!("v1930_bent_note_tests.rs");
+    include!("v1950_voice_shift_tests.rs");
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
 }
