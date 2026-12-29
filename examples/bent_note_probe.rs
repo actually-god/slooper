@@ -761,6 +761,13 @@ fn main() {
     let t = Instant::now();
     let pick = Shifter::pick(&*e, SR as u32, &HostTransport::idle()).expect("the plugin crashed");
     println!("shifter for this patch: {pick:?}, chosen in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+    let far = Shifter::distances(&*e, SR as u32, &HostTransport::idle()).expect("the plugin crashed");
+    for (key, d) in [48, 60, 72].iter().zip(far) {
+        match d {
+            Some((voice, tape)) => println!("key {key}, dB from its own octaves: voiced {voice:.1}, tape {tape:.1}"),
+            None => println!("key {key}: no clear pitch"),
+        }
+    }
     // One voice or many: a held key, then a fifth on top of it.
     drain(&*e);
     let two = play(&*e, key, SR, SR, &[(SR / 4, [0x90, key + 7, 100])]);
