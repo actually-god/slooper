@@ -384,7 +384,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
-                UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                UNDO-DESIGN.md (undo/redo: one history of snapshots + edits,
+                how to make a control undoable, scope, bound),
                 PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
                 wheel: design, probe results and what is built so far),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
