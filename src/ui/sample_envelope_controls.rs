@@ -1,36 +1,44 @@
 //! Shared per-recording envelope controls for Edit sample and the clip header.
 
+use super::sample_header_tools::Number;
 use crate::sample_edit::SampleEdit;
 use crate::xfcurve::XfCurve;
 use egui::{Response, RichText, Ui};
 
-pub(super) fn ads(ui: &mut Ui, ed: &mut SampleEdit, auto_attack: f64) {
-    for (value, fallback, label, units, max, speed, decimals, help) in [
-        (&mut ed.env_attack_ms, auto_attack as f32, "attack ", " ms", crate::synth::ENV_MAX_MS, 0.1, 1,
-            "amplitude attack ramp at each note start (sampler playback only \u{b7} clips unaffected); auto = the shortest ramp that hides a start click and keeps a sharp attack; NOT attack skip"),
-        (&mut ed.env_decay_ms, 0.0, "decay ", " ms", crate::synth::ENV_MAX_MS, 0.5, 1,
-            "time from the attack peak down to the sustain level (auto = 0: no decay stage)"),
-        (&mut ed.env_sustain, 1.0, "sustain ", "", 1.0, 0.005, 2,
-            "level held after the decay, 0..1 (auto = 1: full level, no audible decay)"),
-    ] {
-        time_or_level(ui, value, fallback, label, units, max, speed, decimals, help);
-    }
+pub(super) fn attack_decay(ui: &mut Ui, ed: &mut SampleEdit, auto_attack: f64) {
+    time(ui, &mut ed.env_attack_ms, auto_attack as f32, "attack", 0.1,
+        "amplitude attack ramp at each note start (sampler playback only \u{b7} clips unaffected); auto = the shortest ramp that hides a start click and keeps a sharp attack; NOT attack skip");
+    time(ui, &mut ed.env_decay_ms, 0.0, "decay", 0.5,
+        "time from the attack peak down to the sustain level (auto = 0: no decay stage)");
 }
 
-pub(super) fn release(ui: &mut Ui, ed: &mut SampleEdit, auto_release: f64) {
-    time_or_level(ui, &mut ed.env_release_ms, auto_release as f32, "release ", " ms", crate::synth::ENV_MAX_MS, 0.5, 1,
+pub(super) fn sustain_release(ui: &mut Ui, ed: &mut SampleEdit, auto_release: f64) {
+    let level = Number { rail: 0.0..=1.0, typed: 0.0..=1.0, finest: None, decimals: 2, widest: WIDEST };
+    field(ui, &mut ed.env_sustain, 1.0, "sustain", "", &level, 0.005,
+        "level held after the decay, 0..1 (auto = 1: full level, no audible decay)");
+    time(ui, &mut ed.env_release_ms, auto_release as f32, "release", 0.5,
         "ramp-out on note-off, tail cut and sample end (sampler playback only); auto = the shortest end-click ramp");
 }
 
-#[expect(clippy::too_many_arguments, reason = "DragValue range, formatting and hover are explicit in each field spec")]
-fn time_or_level(ui: &mut Ui, value: &mut Option<f32>, fallback: f32, label: &str, units: &str, max: f32, speed: f64, decimals: usize, help: &str) {
-    let before = value.unwrap_or(fallback);
-    let mut next = before;
+/// Longest usual readout: the automatic release tops out at 10 ms.
+const WIDEST: &str = "10.0 ms (auto)";
+
+fn time(ui: &mut Ui, value: &mut Option<f32>, fallback: f32, label: &str, speed: f64, help: &str) {
+    let range = 0.0..=crate::synth::ENV_MAX_MS;
+    let ms = Number { rail: range.clone(), typed: range, finest: Some(0.1), decimals: 1, widest: WIDEST };
+    field(ui, value, fallback, label, " ms", &ms, speed, help);
+}
+
+/// An unset value shows the automatic one, marked "(auto)", until it is edited.
+#[expect(clippy::too_many_arguments, reason = "the unit, box speed and hover are explicit in each field")]
+fn field(ui: &mut Ui, value: &mut Option<f32>, fallback: f32, label: &str, units: &str, number: &Number, speed: f64, help: &str) {
+    let mut next = value.unwrap_or(fallback);
     let suffix = if value.is_some() { units.to_owned() } else { format!("{units} (auto)") };
-    let response = ui.add(egui::DragValue::new(&mut next)
-        .range(0.0..=max).speed(speed).max_decimals(decimals).prefix(label).suffix(suffix))
-        .on_hover_text(help);
-    if super::p_changed(&response, before, &mut next) {
+    let edited = number.cell(ui, crate::kit::SE_CAPTION_COL_W, |ui| {
+        crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W).on_hover_text(help);
+        number.show(ui, &mut next, help, |b| b.speed(speed).max_decimals(number.decimals).suffix(suffix)).1
+    });
+    if edited {
         *value = Some(next);
     }
 }

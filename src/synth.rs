@@ -648,6 +648,21 @@ pub struct SynthDesc {
     pub params: Vec<SynthParamDesc>,
 }
 
+impl SynthDesc {
+    /// The first setting is a rack sample picked by table index (sampler,
+    /// granular).
+    pub fn plays_sample(&self) -> bool {
+        self.params.first().is_some_and(|p| p.label == "asset")
+    }
+
+    /// v1990: a sampler, whose sound is the track's key map. "asset" and
+    /// "root note" seed the map's first slot; a script with only "asset"
+    /// (granular) never reads a map.
+    pub fn has_key_map(&self) -> bool {
+        self.plays_sample() && self.params.get(1).is_some_and(|p| p.label == "root note")
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SynthFns {
     create: extern "C" fn(sample_rate: f64, host: *const SynthHostV1) -> *mut core::ffi::c_void,

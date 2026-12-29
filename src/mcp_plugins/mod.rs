@@ -91,6 +91,8 @@ struct PMeta {
     unit: u32,
     step: f32,
     labels: Vec<String>,
+    /// See `fx::choice_index`.
+    floor: bool,
 }
 
 /// `SLOOPER_UNIT_*` -> name (docs/EFFECT-SUITE.md / effect_api.rs codes).
@@ -132,15 +134,7 @@ fn meta_json(i: usize, m: &PMeta) -> Value {
 /// enum -> the chosen label; declared unit -> engineering text.
 fn human(m: &PMeta, v: f32) -> String {
     if !m.labels.is_empty() {
-        let n = m.labels.len();
-        let idx = if n == 1 || (m.max - m.min).abs() < 1e-9 {
-            0
-        } else {
-            (((v - m.min) / (m.max - m.min)) * (n as f32 - 1.0))
-                .round()
-                .clamp(0.0, (n - 1) as f32) as usize
-        };
-        return m.labels[idx.min(n - 1)].clone();
+        return m.labels[fx::choice_index(v, m.min, m.max, m.labels.len(), m.floor)].clone();
     }
     fx::fmt_param_value(v, m.unit)
 }
@@ -261,6 +255,7 @@ fn target_read(app: &App, tgt: &Target) -> Result<(String, Vec<PMeta>, Vec<f32>)
                     unit: 0,
                     step: 0.0,
                     labels: Vec::new(),
+                    floor: false,
                 })
                 .collect();
             Ok((stem, metas, inst.values()))
@@ -290,6 +285,7 @@ fn target_read(app: &App, tgt: &Target) -> Result<(String, Vec<PMeta>, Vec<f32>)
                     unit: p.unit,
                     step: p.step,
                     labels: p.labels.clone(),
+                    floor: p.floor,
                 })
                 .collect();
             let n = desc.params.len();
@@ -561,6 +557,7 @@ fn plugins_list(app: &mut App, args: &Value) -> ToolResult {
                             unit: p.unit,
                             step: p.step,
                             labels: p.labels.clone(),
+                            floor: p.floor,
                         }))
                         .collect::<Vec<_>>(),
                 }));
@@ -585,6 +582,7 @@ fn plugins_list(app: &mut App, args: &Value) -> ToolResult {
                             unit: 0,
                             step: 0.0,
                             labels: Vec::new(),
+                            floor: false,
                         }))
                         .collect::<Vec<_>>(),
                 }));

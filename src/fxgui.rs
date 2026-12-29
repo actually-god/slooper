@@ -201,6 +201,8 @@ struct Bridge<'a> {
     /// v1430: set by `use_wheel` during this draw call.
     wheel_used: bool,
     picker_echo: &'a mut Option<String>,
+    /// Bit k: this draw call drew a picker for param k.
+    picker_params: u32,
 }
 
 /// Label -> param index (see `Bridge::param_by_label`). v550: the decorated
@@ -368,6 +370,9 @@ pub struct ParamRowSpec<'a> {
     pub step: f32,
     /// Plugin/script-declared choices: non-empty renders a picker.
     pub labels: &'a [String],
+    /// Picker: a value between two choices shows the lower one (the script
+    /// drops the fraction). See `fx::choice_index`.
+    pub floor: bool,
     /// Stock editors: double-click = set value, right-click = automation.
     /// Hosted windows pass false (their menus live elsewhere).
     pub gestures: bool,
@@ -409,6 +414,31 @@ fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) ->
         .show_index(ui, idx, names.len(), |i| names[i].clone())
 }
 
+/// [`picker`] with the param's name after it, as on a slider. `ui` lays out
+/// left to right. The response covers both, so the name answers a right-click.
+fn captioned_picker(
+    ui: &mut Ui,
+    id: Id,
+    width: f32,
+    caption: egui::RichText,
+    names: &[String],
+    idx: &mut usize,
+) -> egui::Response {
+    let mut slot = ui.available_rect_before_wrap();
+    slot.set_width(width);
+    let r = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+            // A long name is cut short instead of covering the caption.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            picker(ui, id, width, names, idx)
+        })
+        .inner;
+    if caption.is_empty() {
+        return r;
+    }
+    r | ui.add(egui::Label::new(caption).extend().selectable(false).sense(Sense::click()))
+}
+
 /// The single param-row renderer. Callers own persistence: detect a
 /// change with `p_changed(&out.r, before, &mut v)` (the revert guard is
 /// part of the contract) and push `v` where it belongs.
@@ -421,12 +451,13 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
     };
     let n = spec.labels.len();
     if n > 0 {
-        let pos = (*v - spec.v_min) / span;
-        let cur = (pos * (n - 1) as f32)
-            .round()
-            .clamp(0.0, (n - 1) as f32) as usize;
+        let cur = crate::fx::choice_index(*v, spec.v_min, spec.v_max, n, spec.floor);
         let mut idx = cur;
-        let rc = picker(ui, row_id, 150.0, spec.labels, &mut idx);
+        // As wide as a slider with its value box: the captions line up.
+        let width = ui.spacing().slider_width + ui.spacing().item_spacing.x + crate::kit::FX_VALUE_BOX_W;
+        let rc = ui
+            .horizontal(|ui| captioned_picker(ui, row_id, width, spec.label.into(), spec.labels, &mut idx))
+            .inner;
         probe_record(spec.label, rc.rect);
         // `secondary_clicked` FIRST — `on_hover_text` MOVES the Response
         // (egui 0.36: Response is not Copy; the v53 original kept this
@@ -1123,29 +1154,39 @@ extern "C" fn tr_picker(
                 .max_rect(slot)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                let width = ui.spacing().slider_width.min(slot.width());
-                let mut combo_slot = slot;
-                combo_slot.set_width(width);
-                let r = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(combo_slot), |ui| {
-                        // A long name is cut short instead of covering the caption.
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        picker(ui, id, width, &names, &mut idx)
-                    })
-                    .inner;
-                if label.is_empty() {
-                    return r;
-                }
-                // The caption answers a right-click too, as a slider's does.
-                r | ui.add(egui::Label::new(label.as_str()).extend().selectable(false).sense(Sense::click()))
+                // As wide as a slider; longer names get the room the caption leaves.
+                // In a narrow slot the dropdown gives way to its caption, which
+                // would otherwise run into the next column. It stays at least
+                // as wide as a value box.
+                let sp = ui.spacing();
+                let (slider_w, gap) = (sp.slider_width, sp.item_spacing.x);
+                let chrome = 2.0 * sp.button_padding.x + sp.icon_spacing + sp.icon_width;
+                let text_w = |s: &str, style: egui::TextStyle| {
+                    let font = style.resolve(ui.style());
+                    ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, Color32::WHITE)).size().x.ceil()
+                };
+                let widest = names.iter().map(|s| text_w(s, egui::TextStyle::Button)).fold(0.0, f32::max);
+                let room = slot.width() - gap - text_w(&label, egui::TextStyle::Body);
+                let width = (widest + chrome)
+                    .max(slider_w)
+                    .min(room.max(crate::kit::FX_VALUE_BOX_W))
+                    .min(slot.width());
+                // The canvas is dark in both themes, so the caption is light in both.
+                let tone = if ui.visuals().dark_mode {
+                    ui.visuals().text_color()
+                } else {
+                    egui::Visuals::dark().text_color()
+                };
+                let caption = egui::RichText::new(label.as_str()).color(tone);
+                captioned_picker(ui, id, width, caption, &names, &mut idx)
             },
         )
         .inner;
     probe_record(&label, r.rect);
+    let param = br.param_by_label(&label);
+    br.picker_params |= param.and_then(|k| 1u32.checked_shl(k as u32)).unwrap_or(0);
     if r.secondary_clicked() {
-        if let (Some(k), Some(at)) =
-            (br.param_by_label(&label), br.ui.input(|i| i.pointer.interact_pos()))
-        {
+        if let (Some(k), Some(at)) = (param, br.ui.input(|i| i.pointer.interact_pos())) {
             br.note_ctx(&label, br.inst.param(k), at);
         }
     }
@@ -1352,13 +1393,14 @@ pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>)
                 let w = (ui.available_width() - 8.0).max(floor.x);
                 canvas_ui(ui, ed, Vec2::new(w, h));
             } else {
+                let mut drawn = 0;
                 if let Some(canvas) = &ed.custom {
                     // Use the viewport budget, not the ScrollArea content
                     // width: a wide preset row must not stretch the graph.
                     let size = Vec2::new(body_w - 8.0, FxEditor::visualizer_height(canvas));
-                    canvas_ui(ui, ed, size);
+                    drawn = canvas_ui(ui, ed, size);
                 }
-                auto_ui(ui, ed);
+                auto_ui(ui, ed, drawn);
             }
         },
     );
@@ -1551,8 +1593,9 @@ impl FxEditor {
     }
 }
 
-/// Draw either script canvas through the same frame and ABI bridge.
-fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
+/// Draw either script canvas through the same frame and ABI bridge. Returns
+/// the params it drew a picker for, one bit each.
+fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
     let custom = ed.custom.as_ref().expect("canvas_ui requires a script canvas");
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 3.0, KIT_BG);
@@ -1639,6 +1682,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         dbl_out: &mut ed.dbl_set,
         wheel_used: false,
         picker_echo: &mut ed.picker_echo,
+        picker_params: 0,
     };
     let mut api = API_FNS;
     api.n_params = ed.inst.n_params() as u32;
@@ -1648,6 +1692,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
             .gui
             .draw(custom.gs, ed.inst.state_ptr(), &frame, &api)
     };
+    let drawn = bridge.picker_params;
     // A used wheel stops here: the enclosing scroll body reads it after this.
     if bridge.wheel_used && wheel != 0.0 {
         ui.input_mut(|i| {
@@ -1656,10 +1701,12 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         });
         ed.wheel_claimed = true;
     }
+    drawn
 }
 
-/// The default editor: label | slider | value, one row per param.
-fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
+/// The default editor: label | slider | value, one row per param. `drawn`
+/// has a bit for each param the canvas above already shows as a picker.
+fn auto_ui(ui: &mut Ui, ed: &mut FxEditor, drawn: u32) {
     // v1034 (card t_11da752f, UI sweep native-fx-header): the header was
     // FOUR stacked bands above the first slider — preset strip, separator,
     // description caption, SECOND separator. The caption stays under the
@@ -1684,6 +1731,9 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
     // readout; v1..v3 scripts declare neither and render as plain
     // sliders.
     for (k, p) in ed.desc.params.iter().enumerate() {
+        if 1u32.checked_shl(k as u32).is_some_and(|bit| drawn & bit != 0) {
+            continue;
+        }
         let mut v = ed.inst.param(k);
         let before = v;
         let spec = ParamRowSpec {
@@ -1698,6 +1748,7 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
             log_scale: p.min > 0.0 && p.max / p.min > 50.0,
             step: p.step,
             labels: &p.labels,
+            floor: p.floor,
             gestures: true,
             echo_hint: "",
             gesture_note: "",
@@ -1717,6 +1768,9 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
         if crate::ui::p_changed(&out.r, before, &mut v) {
             ed.inst.set_param(k, v);
             ed.pending.push((k, v));
+            if !p.labels.is_empty() {
+                ed.picker_echo = Some(format!("{}: {}", p.label, out.readout));
+            }
         }
     }
 }
@@ -1890,7 +1944,7 @@ mod convolver_tests {
         frame(&mut ed, vec![]);
         let rows = KIT_PROBE.lock().unwrap().borrow().clone();
         let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(labels, ["ir (index)", "mix", "gain", "damp Hz"]);
+        assert_eq!(labels, ["impulse", "mix", "gain", "damp Hz"]);
         assert!(ed.pending.is_empty(), "opening the editor must not rewrite saved values");
         for (k, value) in saved.into_iter().enumerate() {
             assert_eq!(ed.inst.param(k), value);
@@ -2022,6 +2076,7 @@ mod v550_tests {
             unit: 0,
             step: 0.0,
             labels: vec![],
+            floor: false,
         }
     }
 

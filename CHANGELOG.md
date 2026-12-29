@@ -6,6 +6,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Added
+
+- **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
+  Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
+  actions. Existing shortcuts are kept.
+- **Undo covers effect chains.** `Ctrl+Z` reverts adding, removing, moving or
+  muting an effect or plugin. A removed plugin comes back in its slot with its
+  settings.
+
 ### Fixed
 
 - **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
@@ -14,11 +23,24 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Exports use the preset a VST2 or CLAP plugin is playing.** After you picked
   a preset in the plugin's own window, an export could play the old sound,
   because it copied the knob positions but not the rest of the patch.
+- **The Granular window has its own controls again.** It hid the gain slider and
+  the preset bar and showed the sampler's key map, which Granular never plays.
+  An audio file dropped from your file manager while the window is open now
+  becomes its sample; it used to land in that map and change nothing.
 - **A CLAP plugin reopened from its saved state keeps that state's knob
   values.** slooper used to send it the default ones.
 - **Piano roll:** a click places a note as long as the last one you drew or
   resized, also after a restart. With snap off it used to be almost too short
   to see.
+- **Piano roll:** dragging the start or end of a selected note now changes every
+  selected note by the same amount. It used to change only the note you dragged.
+- **Granular synth previews in the piano roll no longer stall or click.** Each
+  key you pressed or dragged across made a private copy of the whole sample,
+  which could drop out the audio with samples of a few minutes. Letting go of
+  a held key, or dragging to another row, now fades over 5 ms instead of
+  cutting mid-wave; this applies to every instrument that previews on its own
+  copy. Previews with short, sparse grains now sound like playback, and a held
+  key keeps sounding on a track whose play button is off.
 
 ### Before you update
 
@@ -27,8 +49,27 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   more synthetic. Held notes stay louder for the first few seconds, then keep
   fading instead of settling into a quiet loop. Check any mix that uses it.
 
+### Added
+
+- **Granular: a *start %* slider** moves where grains read the sample, from
+  -100% to +100% of its length, counted from the spot each key picks. Held
+  notes follow it. Existing projects and presets keep their sound.
+
 ### Changed
 
+- **One undo for the project and the piano roll.** `Ctrl+Z` takes back the
+  latest change whichever window you are in, note edits included. It used to
+  reach notes only while the roll had focus. Saved note edits can still be
+  undone after you close the roll; closing without saving discards them.
+- **Ctrl+Z covers the mixer.** Volume, gain, pan, mute, solo, sidechain keys and
+  their levels, routing and the master volume can be undone and redone. One
+  fader drag is one step. Moves from a MIDI controller are not recorded.
+- **Undo covers built-in effects and instruments.** `Ctrl+Z` takes back a slider
+  you moved, a value you typed or a preset you loaded, in order with your other
+  edits. Knobs you turn on a MIDI controller are not added to the history.
+- **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
+  cut and the envelope now have a slider next to the box you type in. The fade,
+  skip and cut sliders end at the length of the sample.
 - **Piano license.** The new piano is MIT-licensed, like slooper itself. Its
   string model is adapted from
   [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).
@@ -53,6 +94,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Pitch shifter mode is a dropdown** with *shift*, *correct* and *tune*,
   instead of a slider from 0 to 2. Effect scripts can draw the same dropdown
   with `gui_picker`.
+- **More effect settings are dropdowns** instead of sliders: Auto Pan *pan
+  shape*, *vol shape* and *host*, Stereo Spread *flip R*, and *voices* in the
+  Chorus and the Flanger. Dropdowns in the standard effect and plugin parameter
+  windows now show the name of their setting.
+- **Convolver impulses are picked by file name** from a dropdown, instead of a
+  slider from 0 to 7. Only impulses that loaded are listed, and the plot title
+  shows the same name.
 
 ## [0.25.0] — 2026-12-28
 

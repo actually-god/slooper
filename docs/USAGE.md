@@ -658,6 +658,9 @@ its key to the tracks it started on, even if you change the selection first:
   out, or a custom curve you save as a named preset; a live shape preview
   sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
   trim controls for one sample live in [Editing samples](#editing-samples).
+- **granular** — plays clouds of short grains from one rack sample, chosen or
+  dropped like the sampler's. It has no key map: the key you play picks where in
+  the sample the grains start. Loading a preset keeps the sample you picked.
 - **Other script synths** — use **Rescan scripts** in **SYNTHS** after
   adding a Rust script to the configured synth folder. They compile on
   first load and share the preset and parameter controls of effect scripts.
@@ -746,6 +749,10 @@ sample-properties window for that asset: **reverse**, **ping-pong**,
 The audition button is next to the sample information at the top. In a
 short window, scroll the body to reach the loop and save-as controls.
 
+Every number has a slider and a box. Drag the slider for a quick change, or
+click the box and type. The fade, skip and cut sliders end at the length of
+the sample; the box accepts up to 60000 ms.
+
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 
 Sample edits are saved with the project. If two clips use the same asset,
@@ -823,6 +830,11 @@ new asset:
   or drag a note's edge later, to set a new length. Before you have placed
   anything, a note is one snap step long, or a quarter note with snap off. A
   clicked note stops early where the next note on the same pitch starts.
+- **Resize several notes** — select them, then drag the start or end of one.
+  Every selected note gets longer or shorter by the same amount. They all stop
+  when one of them reaches the shortest length (one snap step) or the start of
+  the pattern. Dragging the edge of a note that is not selected changes only
+  that note.
 - **Paint a line of notes** — hold **Shift** and drag with the left button,
   or click the **Paint notes** pencil on the piano roll's own toolbar, the
   icon row above its controls (right-click that row to show or hide its
@@ -945,8 +957,8 @@ Shown by default:
 | **Paste notes** | `Ctrl+V` | paste the note clipboard at the roll's playhead, in any track's roll |
 | **Duplicate notes** | `Ctrl+D` | place a copy of the selected notes right after them |
 | **Delete notes** | `Delete` | delete the selected notes, or the selected legacy glide. A selected pitch-curve point goes first |
-| **Undo note edit** | `Ctrl+Z` | undo the last edit in this roll. The project keeps its own history |
-| **Redo note edit** | `Ctrl+Y` | redo the last undone edit in this roll |
+| **Undo** | `Ctrl+Z` | undo the latest change, in this roll or anywhere else in the project |
+| **Redo** | `Ctrl+Y` | redo the latest undone change |
 | **Select all notes** | `Ctrl+A` | select every note |
 | **Deselect notes** | `Esc` | clear the selection. The button leaves an active mode on; `Esc` turns the mode off first |
 | **Quantize notes** | – | snap every note's start to the nearest line of the grid toolbar's **quantize** setting (ties round up), and its length to the nearest step, never below one |
@@ -967,6 +979,10 @@ Hidden by default:
 | **Join notes** | – | make one note out of the selected notes of each pitch, from the first start to the last end, with the first note's velocity and pitch curve. A pitch stays as it is when an unselected note of that pitch lies between them |
 | **Legato** | – | make each selected note, or every note when none is selected, end where the next one starts, or at an unselected note of the same pitch if that comes first. The last notes keep their length |
 | **Zoom to fit** | – | zoom and scroll to the selected notes, or to all of them. Changes no notes |
+
+Note edits can be undone after you close the roll, as long as you saved them:
+undo then changes the saved pattern. Closing the roll without saving discards
+the edits made since the last save, along with their undo steps.
 
 The roll's playhead is the start marker while stopped, and the moving bar
 during a preview. The Undo, Redo and arrow keys are defaults; you can change
@@ -996,7 +1012,7 @@ the note body, no separate lane to discover:
   at that time, ready to drag; a note without a curve gets a flat one.
 - **Remove a point**: **right-click** its dot, or click the dot and press
   **Delete** (or Backspace). The note stays. The first and last points
-  can't be removed; clear the curve instead. `Ctrl + Z` in the roll undoes
+  can't be removed; clear the curve instead. `Ctrl + Z` undoes
   either change.
 - **Shape a segment**: grab a dot and a **curve type** selector (straight /
   settle / rush) pops up in the roll's toolbar row. The
@@ -1390,8 +1406,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+S` | save project (name prompt on first save) |
 | `Ctrl+Shift+S` | save under a new name |
 | `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Backspace does the same, and neither key acts while a text field has focus |
-| `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
-| `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
+| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, sidechain, routing, master volume; not moves from a MIDI controller), settings of built-in effects and instruments (a drag is one step; last 100 steps; cleared by project load / asset removal) |
+| `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
@@ -1409,8 +1425,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
 instead (with a pitch-curve point selected, `Delete` removes that point) —
 `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
-answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
-edits (the roll keeps its own history, separate from the project's). `Space` stays
+answers in the status line). `Ctrl+Z` / `Ctrl+Shift+Z` are the same undo and redo
+as everywhere else. `Space` stays
 the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still
 move the playhead. The [piano-roll toolbar](#piano-roll-toolbar) lists each
 button with its key.
@@ -1480,6 +1496,11 @@ Messages that are **not bound to anything** are the ones
 
 - Click the cell again or press `Esc` to cancel; `Del` while a cell listens
   clears that binding.
+- The key column takes a key alone or with **Ctrl** (Cmd on a Mac) and/or
+  **Shift**: `J`, `Ctrl+J` and `Ctrl+Shift+J` can each run a different action.
+  A combo that is already bound is refused, and so are the fixed shortcuts
+  (`F9`, and `Ctrl` with `S`, `K`, `F`, `C`, `X`, `V`, `A`, `D`, `M`, `+`, `-`
+  or `0`). *Undo* and *redo* always include `Ctrl`.
 - **Reset to Defaults** (asks first) restores every shortcut AND clears the
   app-global MIDI bindings and knob calibrations — per-project bindings in
   the MIDI bindings window are untouched.
@@ -1664,7 +1685,7 @@ fresh when you reopen.
 | Transient | input and output level over 3 s |
 | Delay | left and right echo timing and decay from the settings; wet level and ducking over 3 s |
 | Echo + Reverb | input level trace and an animated echo and tail pattern drawn from the knobs |
-| Convolver | the impulse response; wet level over 3 s |
+| Convolver | the impulse response you pick in the **impulse** dropdown; wet level over 3 s |
 | Chorus | each voice's left and right delay time over 3 s |
 | Flanger | left and right comb response as it sweeps |
 | Phaser | left and right notch response as it sweeps |

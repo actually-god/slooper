@@ -45,7 +45,7 @@ fn v1730_roll_action_entry_reads_the_app_and_pastes_where_ctrl_v_does() {
         r.sel_notes = vec![0];
     }
     app.roll_clip = None;
-    app.short_keys[MidiAction::idx(MidiAction::PasteClips)] = Some(egui::Key::J);
+    app.short_keys[MidiAction::idx(MidiAction::PasteClips)] = Some(KeyBind::bare(egui::Key::J));
     frame(&mut app, &ctx, vec![]);
     // The button row alone, with the roll moved out of the app as it is while
     // the roll window draws. Returns the icon's (centre, disabled, shortcut).

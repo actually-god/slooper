@@ -101,9 +101,12 @@ fn v1167_closed_fade_curve_labels_fit_both_surfaces_at_minimum_width() {
             };
             let ms = text.iter().find(|(s, r)| on_row(*r) && (s.ends_with(" ms") || s.trim() == "ms"))
                 .unwrap_or_else(|| panic!("{label}: missing visible ms field on the fade row")).1;
-            assert!(text.iter().any(|(s, r)| s == "curve: linear" && on_row(*r) && r.min.x > ms.max.x),
-                "{label}: missing fully visible closed curve label next to ms; row: {:?}",
-                text.iter().filter(|(_, r)| on_row(*r)).collect::<Vec<_>>());
+            // The narrowest header has no room for both: the picker then
+            // takes the next line, still in full.
+            let below = |r: egui::Rect| r.min.x >= caption.min.x - 1.0
+                && (0.0..=crate::kit::CLIP_ROW_H).contains(&(r.min.y - caption.max.y));
+            assert!(text.iter().any(|(s, r)| s == "curve: linear" && (on_row(*r) && r.min.x > ms.max.x || below(*r))),
+                "{label}: missing fully visible closed curve label with ms; texts: {text:?}");
         }
     };
     // The longest shape name and widest allowed time exercise the existing

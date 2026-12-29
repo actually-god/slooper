@@ -89,13 +89,13 @@ fn v1120_toolbar_paint_reuses_snap_cursor_and_one_roll_undo() {
     assert_eq!(v386_frame_cursor(&mut app, &ctx, vec![moved(a)]), ROLL_PAINT_CURSOR);
     let (_, _, toggle, selected) = v1120_paint_icon(&mut app, &ctx).unwrap();
     assert!(toggle == Toggled::True && selected, "selected chrome persists after moving off the icon");
-    let undo = app.piano_roll.as_ref().unwrap().hist.undo_len();
+    let undo = app.hist.undo_len();
     drag_pt(&mut app, &ctx, a, b);
     frame(&mut app, &ctx, vec![]);
     let roll = app.piano_roll.as_ref().unwrap();
     let got: Vec<_> = roll.pat.notes.iter().map(|n| (n.note, n.start, n.len)).collect();
     assert_eq!(got, (2..=6).map(|k| (60, k * 120, 120)).collect::<Vec<_>>());
-    assert_eq!(roll.hist.undo_len(), undo + 1);
+    assert_eq!(app.hist.undo_len(), undo + 1);
     assert!(app.status.contains("painted 5 note(s)"), "stroke echo: {}", app.status);
     assert_eq!(n_clips(&app), 1, "roll painting never edits the arranger");
 

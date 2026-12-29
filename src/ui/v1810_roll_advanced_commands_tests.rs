@@ -25,7 +25,7 @@ fn v1810_rig(tag: &str, notes: &[(u8, u32, u32)]) -> (App, egui::Context) {
     app.sample_rate = 48_000;
     v1810_show(&mut app);
     v1780_project_edit(&mut app, &ctx);
-    app.piano_roll.as_mut().unwrap().hist.reset();
+    app.roll_rebase();
     frame(&mut app, &ctx, vec![]);
     (app, ctx)
 }
@@ -33,7 +33,7 @@ fn v1810_rig(tag: &str, notes: &[(u8, u32, u32)]) -> (App, egui::Context) {
 fn v1810_edit(app: &mut App, ctx: &egui::Context, f: impl FnOnce(&mut PianoRoll)) {
     let r = app.piano_roll.as_mut().unwrap();
     f(r);
-    r.hist.reset();
+    app.roll_rebase();
     for _ in 0..2 {
         frame(app, ctx, vec![]);
     }
@@ -47,14 +47,14 @@ fn v1810_seek(app: &mut App, ctx: &egui::Context, tick: u32) {
     assert_eq!(v1780_roll(app).playhead_tick, tick);
 }
 
-/// Click `label`: one roll undo step that a single Ctrl+Z takes back and
+/// Click `label`: one undo step that a single Ctrl+Z takes back and
 /// Ctrl+Y replays, with the project left alone. Returns the status.
 fn v1810_one_step(app: &mut App, ctx: &egui::Context, label: &str) -> String {
     let (before, hist) = (v1780_roll(app).pat.clone(), v1780_hist(app));
     let status = v1770_click(app, ctx, label);
     let (after, sel_after) = (v1780_roll(app).pat.clone(), v1780_roll(app).sel_notes.clone());
     assert_ne!(after.notes, before.notes, "{label}: {status}");
-    assert_eq!(v1780_hist(app), [hist[0] + 1, 0, hist[2], hist[3]], "{label}: one step, project untouched");
+    assert_eq!(v1780_hist(app), [hist[0] + 1, 0], "{label}: one step");
     let same = |a: &Pattern, b: &Pattern| (&a.notes, &a.note_bends, &a.bends) == (&b.notes, &b.note_bends, &b.bends);
     for (key, want) in [(egui::Key::Z, &before), (egui::Key::Y, &after)] {
         app.piano_roll.as_mut().unwrap().focused = true;

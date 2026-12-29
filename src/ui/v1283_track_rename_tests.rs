@@ -158,7 +158,7 @@ fn v1283_typing_does_not_reach_app_shortcuts() {
     assert!(app.track_rename.is_some(), "dialog open");
     assert!(app.key_modal_open(), "keyboard-modal");
     let playing = app.backend.engine.transport_on();
-    let keys: Vec<egui::Key> = app.short_keys.iter().flatten().copied().collect();
+    let keys: Vec<egui::Key> = app.short_keys.iter().flatten().map(|b| b.key).collect();
     assert!(keys.contains(&egui::Key::Space), "Space is bound: {keys:?}");
     for k in [egui::Key::Space, egui::Key::Delete, egui::Key::M, egui::Key::R] {
         v1283_key(&mut app, &ctx, k, Default::default());

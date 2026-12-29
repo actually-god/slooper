@@ -38,6 +38,7 @@ pub use api::{
     SLOOPER_SYNC_ABI, SLOOPER_UNIT_BEATS, SLOOPER_UNIT_DB, SLOOPER_UNIT_HZ, SLOOPER_UNIT_MS,
     SLOOPER_UNIT_PERCENT, SLOOPER_UNIT_SAMPLES, SLOOPER_UNIT_SEMITONES, SLOOPER_UNIT_SECONDS,
     SLOOPER_UNIT_TIMES, SLOOPER_GUI_HOST_WHEEL, SLOOPER_GUI_HOST_PICKER,
+    SLOOPER_PARAM_FLOOR,
 };
 #[cfg(test)]
 pub(crate) use api::{gui_picker, gui_use_wheel, gui_wheel};
@@ -981,6 +982,18 @@ pub struct ParamDesc {
     /// plain slider). The auto window shows the current label instead of
     /// a number.
     pub labels: Vec<String>,
+    /// The script drops the fraction of this enum value
+    /// (`SLOOPER_PARAM_FLOOR`) instead of rounding it.
+    pub floor: bool,
+}
+
+/// The choice an enum value plays, of `n` spread evenly over `min..=max`.
+pub fn choice_index(v: f32, min: f32, max: f32, n: usize, floor: bool) -> usize {
+    let last = n.saturating_sub(1) as f32;
+    // Multiplied first: whole-number choices then come out exact.
+    let pos = (v - min) * last / (max - min).max(1e-9);
+    let pos = if floor { pos.floor() } else { pos.round() };
+    pos.clamp(0.0, last) as usize
 }
 
 impl ParamDesc {
@@ -1688,10 +1701,19 @@ impl Registry {
         }
     }
 
-    /// For tests ABOUT compiling: run rustc for every script instead of
-    /// reusing a build another test already made (see `shared_builds`).
+    /// For tests ABOUT compiling: run rustc for each of the test's own
+    /// scripts. Unmodified bundled effects still reuse a build another test
+    /// already made (see `shared_builds`).
     #[cfg(test)]
     pub(crate) fn real_builds(mut self) -> Self {
+        self.build = shared_builds::build_own;
+        self
+    }
+
+    /// For the test that checks the bundled effects themselves: run rustc
+    /// for every script in the folder.
+    #[cfg(test)]
+    fn real_builds_with_bundled(mut self) -> Self {
         self.build = compile_effect;
         self
     }
@@ -2213,6 +2235,7 @@ unsafe fn validate(
             unit: 0,
             step: 0.0,
             labels: Vec::new(),
+            floor: false,
         });
     }
     // Tier-6 ABI v4: per-param display metadata. Only v4 scripts get here
@@ -2228,6 +2251,7 @@ unsafe fn validate(
         for (k, pd) in params.iter_mut().enumerate().take(d.n_params as usize) {
             let m = unsafe { &*param_meta.add(k) };
             pd.unit = m.unit;
+            pd.floor = m.flags & SLOOPER_PARAM_FLOOR != 0;
             if m.step.is_finite() && m.step > 0.0 {
                 pd.step = m.step;
             }
@@ -2567,7 +2591,7 @@ mod tests {
             return; // CI without rustc: nothing to verify
         }
         let dir = temp_dir("examples");
-        let mut reg = Registry::open(dir.clone()).real_builds();
+        let mut reg = Registry::open(dir.clone()).real_builds_with_bundled();
         reg.rescan();
         let want = ["template", "parametric_eq", "space_echo"];
         for name in want {
@@ -3049,6 +3073,7 @@ mod tests {
                     unit: 0,
                     step: 0.0,
                     labels: vec![],
+                    floor: false,
                 },
                 ParamDesc {
                     label: "b".into(),
@@ -3058,6 +3083,7 @@ mod tests {
                     unit: 0,
                     step: 0.0,
                     labels: vec![],
+                    floor: false,
                 },
             ],
             sidechain: false,
@@ -5949,7 +5975,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
     /// Native Suite tier 2 CAPABILITY PIN (docs/EFFECT-SUITE.md: folder file
     /// scan): the convolver must load `.wav` impulses from the impulses
-    /// folder and the `ir` slider must select them. A delta IR has to
+    /// folder and the `impulse` param must select them. A delta IR has to
     /// reproduce its input as a one-hop-delayed single blip with NO tail
     /// — that only happens if WAV parse, normalization, FFT tables and
     /// partitioned convolution are all real. Index 0 (built-in hall)
@@ -6064,7 +6090,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // it must never get re-inlined into the DESC statics (that is
         // how the two copies drifted apart before).
         assert_eq!(
-            src.matches("Editor lists what loaded.").count(),
+            src.matches("Drop your own .wav impulses into").count(),
             2,
             "description sentence duplicated — second drift point detected"
         );
@@ -6072,19 +6098,19 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let lines: Vec<&str> = src.lines().collect();
         let win = lines
             .iter()
-            .position(|l| l.contains("%LOCALAPPDATA%\\\\slooper\\\\impulses - index 0"))
+            .position(|l| l.contains("%LOCALAPPDATA%\\\\slooper\\\\impulses and rescan"))
             .expect("windows folder hint in DESC_TEXT");
         let nix = lines
             .iter()
-            .position(|l| l.contains("~/.local/share/slooper/impulses - index 0"))
+            .position(|l| l.contains("~/.local/share/slooper/impulses and rescan"))
             .expect("unix folder hint in DESC_TEXT");
         assert_eq!(lines[win - 2].trim(), "#[cfg(windows)]", "windows hint lost its cfg guard");
         assert_eq!(lines[nix - 2].trim(), "#[cfg(not(windows))]", "unix hint lost its cfg guard");
         assert!(lines[win].contains("Convolution reverb") && lines[nix].contains("Convolution reverb"));
         // One copy of each hint, and the old cfg-less Linux literal is
         // gone from every description position.
-        assert_eq!(src.matches("~/.local/share/slooper/impulses - index 0").count(), 1);
-        assert_eq!(src.matches("%LOCALAPPDATA%\\\\slooper\\\\impulses - index 0").count(), 1);
+        assert_eq!(src.matches("~/.local/share/slooper/impulses and rescan").count(), 1);
+        assert_eq!(src.matches("%LOCALAPPDATA%\\\\slooper\\\\impulses and rescan").count(), 1);
     }
 
     #[test]
@@ -6542,6 +6568,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(c.param_meta(4).unit, SLOOPER_UNIT_HZ, "chorus tone");
         assert_eq!(c.param_meta(6).unit, SLOOPER_UNIT_TIMES, "chorus out");
         assert_eq!(c.param_meta(7).step, 1.0, "chorus voices integer step");
+        assert_eq!(c.param_meta(7).labels, vec!["1", "2", "3", "4"], "chorus voices picker");
         assert!(c.is_stereo(), "chorus keeps its v3-era stereo path");
         drop(c);
         let cr = reg.create_instance("crush", 48000.0, &[]).unwrap();
@@ -6571,7 +6598,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(mb.param_meta(13).labels, vec!["compress", "maximise"]);
         drop(mb);
         let sp = reg.create_instance("spread", 48000.0, &[]).unwrap();
-        assert_eq!(sp.param_meta(4).labels, vec!["off", "flip R"], "spread flip toggle");
+        assert_eq!(sp.param_meta(4).labels, vec!["off", "on"], "spread flip toggle");
         assert!(sp.is_stereo(), "spread keeps its v3-era stereo path");
         drop(sp);
         let voc = reg.create_instance("vocoder", 48000.0, &[]).unwrap();
@@ -8011,7 +8038,9 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         }
         let dir = temp_dir("v461maps");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
-        std::fs::copy(root.join("crush.rs"), dir.join("crush.rs")).unwrap();
+        // Its own file name: a rescan restores the text of an edited stock file.
+        let p = dir.join("v461fx.rs");
+        std::fs::copy(root.join("crush.rs"), &p).unwrap();
         let mine = dir.join(".build").to_string_lossy().into_owned();
         let maps = || {
             std::fs::read_to_string("/proc/self/maps")
@@ -8022,17 +8051,16 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         };
         let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
-        assert!(reg.desc("crush").is_some(), "crush must load");
+        assert_eq!(reg.desc("v461fx").expect("v461fx must load").name, "Crusher");
         let n1 = maps();
         assert!(n1 > 0, "the loaded artifact is mapped");
         reg.rescan();
         reg.rescan();
         assert_eq!(maps(), n1, "an unchanged rescan must not add mappings");
-        let p = dir.join("crush.rs");
-        let mut t = std::fs::read_to_string(&p).unwrap();
-        t.push_str("\n// v461 edit\n");
-        std::fs::write(&p, t).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, t.replace("c\"Crusher\"", "c\"Crusher v461 edit\"")).unwrap();
         reg.rescan();
+        assert_eq!(reg.desc("v461fx").expect("the edit must load").name, "Crusher v461 edit");
         assert!(maps() > n1, "an edited script maps a new stamped artifact");
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);

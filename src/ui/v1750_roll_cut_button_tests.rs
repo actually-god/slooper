@@ -38,7 +38,7 @@ fn v1750_docked_cut_button_matches_ctrl_x_in_one_undo_step() {
     assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes, full);
 
     select(&mut app);
-    let undo = app.piano_roll.as_ref().unwrap().hist.undo_len();
+    let undo = app.hist.undo_len();
     assert!(!v1120_roll_icon(&mut app, &ctx, "Cut notes").unwrap().1, "a selection enables it");
     click_pt(&mut app, &ctx, icons[1].center());
     let status = app.status.clone();
@@ -46,10 +46,10 @@ fn v1750_docked_cut_button_matches_ctrl_x_in_one_undo_step() {
     let r = app.piano_roll.as_ref().unwrap();
     assert_eq!((r.pat.notes.clone(), app.roll_clip.clone(), status), by_key, "same result as Ctrl+X");
     assert!(r.sel_notes.is_empty());
-    assert_eq!(r.hist.undo_len(), undo + 1, "one undo step");
+    assert_eq!(app.hist.undo_len(), undo + 1, "one undo step");
     v377_combo(&mut app, &ctx, egui::Key::Z, false);
     let r = app.piano_roll.as_ref().unwrap();
-    assert_eq!((&r.pat.notes, r.hist.undo_len()), (&full, undo), "one Ctrl+Z restores every note");
+    assert_eq!((&r.pat.notes, app.hist.undo_len()), (&full, undo), "one Ctrl+Z restores every note");
 }
 
 #[test]
@@ -61,10 +61,10 @@ fn v1750_cut_button_is_disabled_with_a_reason_when_nothing_is_selected() {
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["no notes selected"]);
     assert!(tips.iter().any(|s| s.contains("Cut notes (key: Ctrl+X)") && s.contains("no notes selected")),
             "hover gives the shortcut and the reason: {tips:?}");
-    let undo = app.piano_roll.as_ref().unwrap().hist.undo_len();
+    let undo = app.hist.undo_len();
     click_pt(&mut app, &ctx, icon.center());
     frame(&mut app, &ctx, vec![]);
     let r = app.piano_roll.as_ref().unwrap();
-    assert_eq!((r.pat.notes.len(), r.hist.undo_len()), (3, undo), "a disabled click changes nothing");
+    assert_eq!((r.pat.notes.len(), app.hist.undo_len()), (3, undo), "a disabled click changes nothing");
     assert!(app.roll_clip.is_none());
 }

@@ -171,7 +171,7 @@ fn v1370_ctrl_f_opens_focuses_and_filters() {
     let (mut app, ctx) = rig("v1370key");
     let saved = app.rack_collapsed.clone();
     app.show_rack = false;
-    app.short_keys[MidiAction::idx(MidiAction::ToggleLoop)] = Some(egui::Key::F);
+    app.short_keys[MidiAction::idx(MidiAction::ToggleLoop)] = Some(KeyBind::bare(egui::Key::F));
     let looping = app.loop_tl;
 
     key(&mut app, &ctx, egui::Key::F, egui::Modifiers::COMMAND);

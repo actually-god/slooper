@@ -8,7 +8,10 @@ use crate::{kit, midi, synth, tune};
 const PARAMS: [(usize, &str); 6] =
     [(0, "asset"), (2, "grain ms"), (4, "spray ms"), (5, "pitch st"), (7, "scan speed"), (8, "window shape")];
 
-/// The start position is picked by the key, not by a slider: show middle C.
+/// Looked up apart from `PARAMS`: an edited copy of the older script lacks it.
+pub(super) const START: (usize, &str) = (9, "start %");
+
+/// The key picks the start position and `START` moves it: show middle C.
 const KEY: u8 = 60;
 
 /// The frame range `a..b` of a looping `len`-frame buffer as on-screen pieces.
@@ -33,20 +36,32 @@ fn envelope(t: f64, secs: f64, shape: f64) -> f64 {
     shape * hann + (1.0 - shape) * square
 }
 
+/// Hover text for a slider whose name does not say enough.
+pub(super) fn slider_note(stem: &str, label: &str) -> Option<&'static str> {
+    (stem == "granular" && label == START.1).then_some(
+        "Moves where grains start reading the sample, counted from the spot each key picks and wrapping at \
+         both ends. Held notes follow it: their next grains start at the new spot.",
+    )
+}
+
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, desc: &synth::SynthDesc, values: &[f32]) {
     if values.len() < desc.params.len() || PARAMS.iter().any(|&(k, l)| desc.params.get(k).is_none_or(|p| p.label != l)) {
         return;
     }
     let [asset, size_ms, spray_ms, pitch, scan, shape] =
         PARAMS.map(|(k, _)| f64::from(values[k].clamp(desc.params[k].min, desc.params[k].max)));
+    let offset = match desc.params.get(START.0) {
+        Some(p) if p.label == START.1 => f64::from(values[START.0].clamp(p.min, p.max)) / 100.0,
+        _ => 0.0,
+    };
 
     ui.label(kit::section_title(format!("Grain window \u{b7} key {}", midi::note_name(KEY))));
     let w = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, kit::GRAIN_VIEW_H), egui::Sense::hover());
     response.on_hover_text(
-        "Where this key's grains read the sample; other keys start elsewhere. Outline: one grain \
-         (size, pitch and window shape; grains vary around it by 30% in length and by scatter). Shaded: where spray \
-         can put its start. Bottom bar: how far scan moves that start in one second.",
+        "Where this key's grains read the sample; other keys start elsewhere, and start % moves them all. \
+         Outline: one grain (size, pitch and window shape; grains vary around it by 30% in length and by \
+         scatter). Shaded: where spray can put its start. Bottom bar: how far scan moves that start in one second.",
     );
     if !ui.is_rect_visible(rect) {
         return;
@@ -78,7 +93,8 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, desc: &synth::SynthDesc, va
         0 => 48_000.0,
         sr => f64::from(sr),
     };
-    let start = (tune::tune_key(KEY) + 69.0).clamp(0.0, 127.0) / 127.0 * len * 0.999;
+    let picked = (tune::tune_key(KEY) + 69.0).clamp(0.0, 127.0) / 127.0 * len * 0.999;
+    let start = (picked + offset * len).rem_euclid(len);
     let secs = size_ms / 1000.0;
     let span = secs * rate * (pitch / 12.0).exp2();
     let x = |frame: f64| rect.left() + (frame / len) as f32 * rect.width();

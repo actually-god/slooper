@@ -17,7 +17,7 @@ fn v1760_docked_copy_button_matches_ctrl_c_and_keeps_the_pattern() {
     let starts = by_key.0.as_ref().expect("Ctrl+C filled the note clipboard").iter().map(|n| (n.note, n.start));
     assert_eq!(starts.collect::<Vec<_>>(), [(64, 0), (67, 480)]);
 
-    let undo = app.piano_roll.as_ref().unwrap().hist.undo_len();
+    let undo = app.hist.undo_len();
     assert!(!v1120_roll_icon(&mut app, &ctx, "Copy notes").unwrap().1, "a selection enables it");
     click_pt(&mut app, &ctx, icons[1].center());
     let status = app.status.clone();
@@ -25,7 +25,7 @@ fn v1760_docked_copy_button_matches_ctrl_c_and_keeps_the_pattern() {
     assert_eq!((app.roll_clip.clone(), status), by_key, "same result as Ctrl+C");
     let r = app.piano_roll.as_ref().unwrap();
     assert_eq!(r.pat.notes, full, "the pattern is unchanged");
-    assert_eq!((&r.sel_notes[..], r.hist.undo_len()), (&[1, 2][..], undo), "selection kept, no undo step");
+    assert_eq!((&r.sel_notes[..], app.hist.undo_len()), (&[1, 2][..], undo), "selection kept, no undo step");
 }
 
 #[test]

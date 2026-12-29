@@ -88,93 +88,26 @@ mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
+mod param_history;
 mod roll_commands;
+mod roll_history;
 use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
 mod paint_erase;
 mod instrument_output;
+mod key_bind;
+use key_bind::{key_display, KeyBind, MIXER_LAYOUT_KEY};
 mod note_routing;
+mod mixer_undo;
+use mixer_undo::Ctl;
+use crate::history::Bus;
 mod save_patches;
+mod chain_edits;
+use chain_edits::ChainOp;
 mod track_rename;
 mod fm_view;
 mod additive_view;
 mod grain_view;
 mod tri_view;
-
-/// Fixed mixer-layout alias. Decode old saved assignments to this key so
-/// they can be discarded after slot migration; never learn it as a shortcut.
-const MIXER_LAYOUT_KEY: egui::Key = egui::Key::F9;
-
-/// Key names recognized in a saved shortcut table.
-/// v108: Home/End joined this list — SHORTCUT_DEFAULTS has bound them since
-/// v35 (the go-to pair, documented as rebindable), but their absence here
-/// meant `key_from_name` dropped them on EVERY load: a config carried
-/// Home/End bindings silently lost them at the next restart (exposed by the
-/// v108 settings round-trip pin). Delete stays out deliberately (see below).
-const KEY_CANDIDATES: [egui::Key; 57] = [
-    egui::Key::Num0,
-    egui::Key::Num1,
-    egui::Key::Num2,
-    egui::Key::Num3,
-    egui::Key::Num4,
-    egui::Key::Num5,
-    egui::Key::Num6,
-    egui::Key::Num7,
-    egui::Key::Num8,
-    egui::Key::Num9,
-    egui::Key::Space,
-    egui::Key::Enter,
-    egui::Key::Tab,
-    // Delete is deliberately NOT a candidate: it is reserved for clearing
-    // bindings (it unbinds the cell being edited in both columns) and can
-    // never be bound to an action. Configs persisted by builds where it was
-    // assignable drop the binding to unbound on load.
-    egui::Key::A,
-    egui::Key::B,
-    egui::Key::C,
-    egui::Key::D,
-    egui::Key::E,
-    egui::Key::F,
-    egui::Key::G,
-    egui::Key::H,
-    egui::Key::I,
-    egui::Key::J,
-    egui::Key::K,
-    egui::Key::L,
-    egui::Key::M,
-    egui::Key::N,
-    egui::Key::O,
-    egui::Key::P,
-    egui::Key::Q,
-    egui::Key::R,
-    egui::Key::S,
-    egui::Key::T,
-    egui::Key::U,
-    egui::Key::V,
-    egui::Key::W,
-    egui::Key::X,
-    egui::Key::Y,
-    egui::Key::Z,
-    egui::Key::F1,
-    egui::Key::F2,
-    egui::Key::F3,
-    egui::Key::F4,
-    egui::Key::F5,
-    egui::Key::F6,
-    egui::Key::F7,
-    egui::Key::F8,
-    MIXER_LAYOUT_KEY, // legacy input only; see load_short_keys
-    egui::Key::F10,
-    egui::Key::F11,
-    egui::Key::F12,
-    egui::Key::Home,
-    egui::Key::End,
-    // v363 (card t_07fb45bd): the arrow-key nudge defaults must survive a
-    // config round-trip (key_from_name resolves ONLY candidates).
-    egui::Key::ArrowLeft,
-    egui::Key::ArrowRight,
-    egui::Key::ArrowUp,
-    egui::Key::ArrowDown,
-];
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -183,36 +116,6 @@ struct MidiLine {
     type_name: &'static str,
     describe: String,
     raw_hex: String,
-}
-
-fn key_debug(k: egui::Key) -> String {
-    format!("{k:?}")
-}
-
-/// Short display form of a key for the shortcut rows.
-fn key_display(k: egui::Key) -> String {
-    match k {
-        egui::Key::Num0 => "0".into(),
-        egui::Key::Num1 => "1".into(),
-        egui::Key::Num2 => "2".into(),
-        egui::Key::Num3 => "3".into(),
-        egui::Key::Num4 => "4".into(),
-        egui::Key::Num5 => "5".into(),
-        egui::Key::Num6 => "6".into(),
-        egui::Key::Num7 => "7".into(),
-        egui::Key::Num8 => "8".into(),
-        egui::Key::Num9 => "9".into(),
-        egui::Key::Space => "space".into(),
-        other => format!("{other:?}"),
-    }
-}
-
-/// Parse a persisted key name back into an `egui::Key` (None if unknown).
-fn key_from_name(s: &str) -> Option<egui::Key> {
-    KEY_CANDIDATES
-        .iter()
-        .find(|k| format!("{k:?}") == s)
-        .copied()
 }
 
 // --- per-loop level controls ---------------------------------------------
@@ -618,14 +521,14 @@ struct AutoEdit {
     /// (node arming / click-add stand down); committed or cleared on release.
     stroke: Vec<(f32, f32)>,
     /// v406: this editor's own undo history over `(target, nodes)` — the
-    /// roll-buffer idiom (`roll_hist_observe`): snapshot-at-rest, ONE entry
+    /// `App::history_observe` rule: snapshot-at-rest, ONE entry
     /// per finished edit (a whole stroke = one step).
     hist: crate::history::History<(String, Vec<crate::automation::Node>)>,
 }
 
 impl AutoEdit {
     /// v406 (card t_cc79bf38): the editor's own undo watcher — twin of
-    /// `roll_hist_observe`. Seeds on first sight; afterwards commits ONE
+    /// `App::history_observe`. Seeds on first sight; afterwards commits ONE
     /// entry per finished edit (state differs from the base AND no pointer
     /// button is down; `force` commits a pending change right now).
     fn hist_observe(&mut self, pointer_down: bool, force: bool) {
@@ -695,6 +598,25 @@ fn roll_fix_overlaps(
 fn roll_len_before_next(pat: &Pattern, pitch: u8, start: u32, len: u32) -> u32 {
     let same = pat.notes.iter().filter(|n| n.ch == 0 && n.note == pitch && n.start > start);
     same.map(|n| n.start - start).min().map_or(len, |gap| gap.min(len))
+}
+
+/// The selected notes as they are now: what a move or resize drag works from.
+fn roll_selected_notes(pat: &Pattern, sel: &[usize]) -> Vec<(usize, crate::midipat::Note)> {
+    sel.iter().filter_map(|&i| pat.notes.get(i).map(|n| (i, *n))).collect()
+}
+
+/// How far the dragged edge of `notes` really moves when the pointer asks for
+/// `d` ticks. They all get the same change, so the first note to reach
+/// `min_len` or tick 0 stops the group. A note already shorter than `min_len`
+/// can still grow.
+fn roll_resize_delta(notes: &[(usize, crate::midipat::Note)], tail: bool, d: i64, min_len: u32) -> i64 {
+    let room = notes.iter().map(|(_, n)| n.len.saturating_sub(min_len) as i64).min().unwrap_or(0);
+    if tail {
+        d.max(-room)
+    } else {
+        let first = notes.iter().map(|(_, n)| n.start as i64).min().unwrap_or(0);
+        d.clamp(-first, room)
+    }
 }
 
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
@@ -804,9 +726,9 @@ struct PianoRoll {
     /// REBUILT on selection gestures — `pat.sort()` runs at save only, so
     /// indices stay valid while the window is open.
     sel_notes: Vec<usize>,
-    /// Snapshot of the selected notes when a move-drag grabs: the group
-    /// moves rigidly from these bases regardless of what the selection
-    /// did mid-drag.
+    /// Snapshot of the selected notes when a move or resize drag grabs: the
+    /// group changes from these bases regardless of what the selection did
+    /// mid-drag.
     drag_notes: Vec<(usize, crate::midipat::Note)>,
     /// True while the roll owns ordinary edit keys and blocks bare Space
     /// from toggling main transport. Global commands use their own guards.
@@ -862,9 +784,8 @@ struct PianoRoll {
     /// where the roll's preview (button / SPACE) begins and where the bar
     /// rests while stopped. Set by clicking/dragging the roll's ruler band.
     start_tick: u32,
-    /// v377 (card t_ab112cd0): this roll buffer's own undo history (note
-    /// edits are buffer-local until SAVE; the stack dies with the roll).
-    hist: crate::history::History<Pattern>,
+    /// v2240: what the app's undo history knows about this buffer.
+    hist: roll_history::RollHist,
 }
 
 impl PianoRoll {
@@ -938,13 +859,12 @@ enum RollGesture {
         fresh: bool,
     },
     /// Drag one note's edge: `edge` 0 = head (moves start, end pinned),
-    /// 1 = tail (end follows the pointer). `t0`/`end0` = note boundaries
-    /// in seconds at grab time.
+    /// 1 = tail (end follows the pointer). Every note in `drag_notes` gets
+    /// the same change. `grab` = the pressed point in seconds.
     Resize {
         idx: usize,
         edge: u8,
-        t0: f64,
-        end0: f64,
+        grab: f64,
     },
     /// Rubber-band box from `from` to the pointer (replaces the selection).
     Marquee {
@@ -1079,7 +999,7 @@ struct ProjSnap {
     value_binds: Vec<crate::config::ValueBind>,
     midi_binds: [Option<MidiBind>; N_ACTIONS],
     knob_cal: Vec<Option<MidiAxisCal>>,
-    short_keys: [Option<egui::Key>; N_ACTIONS],
+    short_keys: [Option<KeyBind>; N_ACTIONS],
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
     /// v424: the tempo-map sections AFTER section 0 (section 0 is the
@@ -1089,32 +1009,40 @@ struct ProjSnap {
     tempo_den: u32,
 }
 
-/// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
-/// the rebindable Undo/Redo slots: `Some(false)` = undo, `Some(true)` =
-/// redo (the redo slot's key, OR Shift + the undo key — the fixed alias).
-/// Requires the command modifier (a bare key is never history); key
-/// auto-repeat is accepted so a held Ctrl+Z keeps stepping back.
-fn undo_combo(ctx: &egui::Context, keys: &[Option<egui::Key>; N_ACTIONS]) -> Option<bool> {
-    let uk = keys[MidiAction::idx(MidiAction::Undo)];
-    let rk = keys[MidiAction::idx(MidiAction::Redo)];
+/// The two history slots. They hold Ctrl combos only: a saved table from
+/// before combos has a bare name here that already meant Ctrl+key.
+const HISTORY_SLOTS: [usize; 2] = [108, 109];
+
+/// v377: the history combo in this frame's events, read from the rebindable
+/// Undo/Redo slots: `Some(false)` = undo, `Some(true)` = redo (the redo
+/// slot's combo, OR Shift + the undo combo unless a slot is bound to that).
+/// Key auto-repeat is accepted so a held Ctrl+Z keeps stepping back.
+fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Option<bool> {
+    let [undo, redo] = HISTORY_SLOTS.map(|s| keys[s]);
     ctx.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } if modifiers.command => {
-                if Some(*key) == uk {
-                    Some(modifiers.shift)
-                } else if Some(*key) == rk && !modifiers.shift {
-                    Some(true)
-                } else {
-                    None
-                }
+        i.events.iter().find_map(|e| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
+            let press = KeyBind::from_press(*key, modifiers)?;
+            if undo == Some(press) {
+                Some(false)
+            } else if redo == Some(press)
+                || (press.shift && undo == Some(press.unshifted()) && !keys.contains(&Some(press)))
+            {
+                Some(true)
+            } else {
+                None
             }
-            _ => None,
         })
+    })
+}
+
+/// This frame's key-down edges as combos (no auto-repeat, no Alt).
+fn key_presses(i: &egui::InputState) -> impl Iterator<Item = KeyBind> + '_ {
+    i.events.iter().filter_map(|e| match e {
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+            KeyBind::from_press(*key, modifiers)
+        }
+        _ => None,
     })
 }
 
@@ -1175,48 +1103,6 @@ fn apply_vel_curve(
     (n_set, n_under)
 }
 
-/// v377: roll-buffer twin of `App::history_observe` — the per-roll stack
-/// watches `pat` (bpm excluded: the roll mirrors the project tempo every
-/// frame, which is not an edit) and commits ONE entry per finished edit.
-/// `force` commits a pending change even mid-gesture (undo pressed first).
-fn roll_hist_observe(roll: &mut PianoRoll, pointer_down: bool, force: bool) {
-    // bpm (project tempo mirror) and len_ticks (derived from the notes
-    // after every `changed` frame) are NOT edits: normalise them on the
-    // base so only real content differences commit.
-    let (bpm, len) = (roll.pat.bpm, roll.pat.len_ticks);
-    match roll.hist.base_mut() {
-        None => {
-            roll.hist.seed(roll.pat.clone());
-            return;
-        }
-        Some(b) => {
-            b.bpm = bpm;
-            b.len_ticks = len;
-        }
-    }
-    if roll.hist.base() != Some(&roll.pat) && (force || !pointer_down) {
-        roll.hist.commit(roll.pat.clone());
-    }
-}
-
-/// True when the roll's Undo has nothing to step back to; an edit not yet
-/// committed counts as a step (the command commits it first).
-fn roll_undo_unavailable(roll: &PianoRoll) -> bool {
-    roll.hist.undo_len() == 0 && !roll_hist_dirty(roll)
-}
-
-/// True when the roll's Redo has nothing to replay; committing a pending edit
-/// drops the redo stack.
-fn roll_redo_unavailable(roll: &PianoRoll) -> bool {
-    roll.hist.redo_len() == 0 || roll_hist_dirty(roll)
-}
-
-/// An edit `roll_hist_observe` has not committed yet. Only valid after it ran
-/// this frame: that is what lines the base's tempo and length up.
-fn roll_hist_dirty(roll: &PianoRoll) -> bool {
-    roll.hist.base().is_some_and(|b| *b != roll.pat)
-}
-
 /// The roll half of Escape, shared with its toolbar's **Deselect notes**
 /// (v1780) and a Select-mode press on empty grid (v1800): lets go of the
 /// notes, the glide and the curve point. Returns the status echo, or `None`
@@ -1244,35 +1130,34 @@ pub const N_ACTIONS: usize = MidiAction::ALL.len();
 /// actions (0–3), select 1–16 (4–19), per-track rec/clear/play × 16
 /// (20–67, MIDI-bound), metronome + selection + transport (68–72), then the
 /// value-driven knob ranges (never key-bound).
-const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
+const SHORTCUT_DEFAULTS: [Option<KeyBind>; N_ACTIONS] = {
     let mut a = [None; N_ACTIONS];
-    a[0] = Some(egui::Key::R); // record (selected)
-    a[1] = Some(egui::Key::C); // clear (selected)
-    a[3] = Some(egui::Key::E); // export prompt
-    a[4] = Some(egui::Key::Num1);
-    a[5] = Some(egui::Key::Num2);
-    a[6] = Some(egui::Key::Num3);
-    a[7] = Some(egui::Key::Num4);
-    a[68] = Some(egui::Key::M); // metronome on / off
-    a[71] = Some(egui::Key::Space); // play / stop all (transport toggle)
+    a[0] = Some(KeyBind::bare(egui::Key::R)); // record (selected)
+    a[1] = Some(KeyBind::bare(egui::Key::C)); // clear (selected)
+    a[3] = Some(KeyBind::bare(egui::Key::E)); // export prompt
+    a[4] = Some(KeyBind::bare(egui::Key::Num1));
+    a[5] = Some(KeyBind::bare(egui::Key::Num2));
+    a[6] = Some(KeyBind::bare(egui::Key::Num3));
+    a[7] = Some(KeyBind::bare(egui::Key::Num4));
+    a[68] = Some(KeyBind::bare(egui::Key::M)); // metronome on / off
+    a[71] = Some(KeyBind::bare(egui::Key::Space)); // play / stop all (transport toggle)
                                     // v35 R3: the go-to pair — Home / End (rebindable in Settings).
                                     // v255: relocated 138/139 -> 90/91 by the knob-region drop.
-    a[90] = Some(egui::Key::Home);
-    a[91] = Some(egui::Key::End);
+    a[90] = Some(KeyBind::bare(egui::Key::Home));
+    a[91] = Some(KeyBind::bare(egui::Key::End));
     // v210 (card t_7f56fc97): the edit family (old 140..152, v255-relocated
     // to 92..104) ships unbound EXCEPT the bare `S` that has always split —
     // it moves from a hardcoded branch into this table so the key is
     // honestly rebindable.
-    a[92] = Some(egui::Key::S); // split clips at playhead
+    a[92] = Some(KeyBind::bare(egui::Key::S)); // split clips at playhead
     // v363 (card t_07fb45bd): the nudge quartet — the arrow keys.
-    a[104] = Some(egui::Key::ArrowLeft);
-    a[105] = Some(egui::Key::ArrowRight);
-    a[106] = Some(egui::Key::ArrowUp);
-    a[107] = Some(egui::Key::ArrowDown);
-    // v377 (card t_ab112cd0): the history pair — fires with Ctrl/Cmd held
-    // (never as a bare key), see `undo_combo`.
-    a[108] = Some(egui::Key::Z); // undo
-    a[109] = Some(egui::Key::Y); // redo
+    a[104] = Some(KeyBind::bare(egui::Key::ArrowLeft));
+    a[105] = Some(KeyBind::bare(egui::Key::ArrowRight));
+    a[106] = Some(KeyBind::bare(egui::Key::ArrowUp));
+    a[107] = Some(KeyBind::bare(egui::Key::ArrowDown));
+    // v377 (card t_ab112cd0): the history pair, see `undo_combo`.
+    a[108] = Some(KeyBind::ctrl(egui::Key::Z)); // undo
+    a[109] = Some(KeyBind::ctrl(egui::Key::Y)); // redo
     a
 };
 
@@ -1280,7 +1165,7 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
 /// persisted table. `null` now means "no recorded intent" (see
 /// [`load_short_keys`]); a deliberate Delete-unbind persists as this
 /// marker so the default cannot silently resurrect it. Not a key name
-/// (`key_from_name` never resolves it), so an OLD app reading a new
+/// (`KeyBind::parse` never resolves it), so an OLD app reading a new
 /// file treats it as unparseable → unbound: identical behavior.
 pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 
@@ -1288,7 +1173,7 @@ pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 /// used to fork this exact three-arm logic; now they share ONE seam.
 ///
 /// This fixes the dead advertised defaults: a pre-v108 loader dropped
-/// Home/End on every load (they were missing from KEY_CANDIDATES) and
+/// Home/End on every load (its key-name list lacked them) and
 /// the next save_config baked those holes into the file as explicit
 /// nulls; a full-width ("trusted") table then treated nulls as
 /// DELIBERATE unbinds forever — every config written between v35 and
@@ -1300,24 +1185,24 @@ pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 /// * the [`SHORTCUT_UNBOUND`] marker means "user cleared this cell";
 /// * a saved F9 is also unbound, after remapping its legacy slot. The
 ///   fixed mixer shortcut owns that key, so do not fill the slot with a default.
-fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<egui::Key>; N_ACTIONS] {
-    let migrated = crate::midi::migrate_shortcuts(
-        &cfg_shortcuts
-            .iter()
-            .map(|s| {
-                s.as_deref()
-                    .filter(|s| *s != SHORTCUT_UNBOUND)
-                    .and_then(key_from_name)
-            })
-            .collect::<Vec<_>>(),
-    );
+///   A combo with a hardcoded command is unbound the same way.
+/// * a bare name in an Undo/Redo slot means Ctrl+key ([`HISTORY_SLOTS`]).
+fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<KeyBind>; N_ACTIONS] {
+    // Migrate the saved names, not the parsed keys: the unbound marker has to
+    // move to its action's new slot too.
+    let saved = crate::midi::migrate_shortcuts(cfg_shortcuts);
     core::array::from_fn(|i| {
-        if matches!(cfg_shortcuts.get(i), Some(Some(s)) if s == SHORTCUT_UNBOUND) {
+        let name = saved[i].as_deref();
+        if name == Some(SHORTCUT_UNBOUND) {
             return None;
         }
-        match migrated[i] {
-            Some(MIXER_LAYOUT_KEY) => None,
-            key => key.or(SHORTCUT_DEFAULTS[i]),
+        match name.and_then(KeyBind::parse) {
+            // A user's rebound history key is kept, whatever the combo.
+            Some(b) if HISTORY_SLOTS.contains(&i) && b.key != MIXER_LAYOUT_KEY => {
+                Some(KeyBind { ctrl: true, ..b })
+            }
+            Some(b) if b.reserved() => None,
+            b => b.or(SHORTCUT_DEFAULTS[i]),
         }
     })
 }
@@ -3487,9 +3372,12 @@ pub struct App {
 
     // --- project content (GUI master copies; engine holds Arc snapshots) ---
     arr: Arrangement,
-    /// v377 (card t_ab112cd0): the project undo/redo history (arrangement +
-    /// binding tables; docs/UNDO-DESIGN.md).
-    hist: crate::history::History<ProjSnap>,
+    /// v377 (card t_ab112cd0): the undo/redo history: project snapshots and,
+    /// in the same order, edits to anything outside them (v2060;
+    /// docs/UNDO-DESIGN.md).
+    hist: crate::history::History<ProjSnap, App>,
+    /// v2240: which piano roll edits were saved, and to what.
+    roll_log: roll_history::RollLog,
     assets: Vec<Asset>,
     // Only set by a rack drag. egui owns the payload and its lifetime;
     // keep its context so asset-table edits can remap the in-flight index.
@@ -4122,6 +4010,9 @@ pub struct App {
     /// v62: per-track selected VST2 factory program (-1 = none). Seeded
     /// from config, pushed by the PARAMETERS combo, captured on save.
     track_synth_program: Vec<i32>,
+    /// v1990: saved sample files not in the asset table yet (see
+    /// `restore_synth_samples`), kept so a save does not lose them.
+    track_synth_sample: Vec<Option<String>>,
     /// v103 (card t_62c5a14e): per-track pitch-bend RANGE in semitones
     /// (0 = off). The UI table is the single truth — a hosted plugin
     /// never reports its RPN0 — mirrored to Config/Project and pushed to
@@ -4180,10 +4071,13 @@ pub struct App {
     fx_dir_edit: String,
     fx_note: String,
     fx_save_pending: bool,
+    /// v2180: gesture state of `App::edit_gesture` (undo grouping).
+    edit_hold: Option<Option<egui::Id>>,
+    edit_released: bool,
 
     // --- MIDI bindings: one slot per entry of MidiAction::ALL ---
     midi_binds: [Option<MidiBind>; N_ACTIONS],
-    short_keys: [Option<egui::Key>; N_ACTIONS],
+    short_keys: [Option<KeyBind>; N_ACTIONS],
     learning_slot: Option<usize>,
     midi_learning_slot: Option<usize>,
     knob_learn: Option<KnobLearn>,
@@ -4391,6 +4285,20 @@ fn smap_note_at(x0: f32, x: f32) -> u8 {
         }
     }
     SMAP_WHITE_KEYS[wi as usize]
+}
+
+/// v1990: older versions kept a granular track's sample file only in the
+/// first slot of a sampler map. `None` for a synth that plays the map itself.
+fn map_sample(
+    synths: &synth::Registry,
+    stem: Option<&str>,
+    map: Option<&crate::config::SamplerMapSave>,
+) -> Option<String> {
+    let desc = synths.desc(stem?)?;
+    if !desc.plays_sample() || desc.has_key_map() {
+        return None;
+    }
+    map?.slots.first().map(|s| s.asset.clone())
 }
 
 /// v90: which mapping target a rack-asset drop hit inside the key-map
@@ -4601,6 +4509,15 @@ impl App {
             track_synth_params.push(cfg.track_synth_params.get(t).cloned().unwrap_or_default());
             track_synth_inst.push(None);
         }
+        let track_synth_sample = (0..MAX_LOOPS)
+            .map(|t| {
+                if cfg.track_synth_samples.is_empty() {
+                    let map = cfg.sampler_maps.get(t).and_then(|m| m.as_ref());
+                    return map_sample(&synth_registry, track_synth[t].as_deref(), map);
+                }
+                cfg.track_synth_samples.get(t).cloned().flatten()
+            })
+            .collect();
         Self {
             backend,
             status: "starting…".into(),
@@ -4783,6 +4700,7 @@ impl App {
             },
             arr: Arrangement::new(),
             hist: Default::default(),
+            roll_log: Default::default(),
             assets: Vec::new(),
             rack_asset_drag_ctx: None,
             wave: WaveCache::default(),
@@ -5044,6 +4962,8 @@ impl App {
             fx_dir_edit: fx_dir.display().to_string(),
             fx_note: String::new(),
             fx_save_pending: false,
+            edit_hold: None,
+            edit_released: false,
             midi_binds,
             short_keys,
             learning_slot: None,
@@ -5075,6 +4995,7 @@ impl App {
             params_prog_sync_at: 0.0,
             params_preset_sync_at: 0.0,
             params_preset_locs: Vec::new(),
+            track_synth_sample,
             track_synth_program: (0..MAX_LOOPS)
                 .map(|t| cfg.track_synth_programs.get(t).copied().unwrap_or(-1))
                 .collect(),
@@ -5401,7 +5322,7 @@ impl App {
         // v377 (card t_ab112cd0): the history detector runs FIRST every
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
-        let down = ctx.input(|i| i.pointer.any_down());
+        let down = self.edit_gesture(ctx);
         // v1252: a paint stroke is one undo step, so it commits only once ended
         // (v1275: so is a sweep delete).
         let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some();
@@ -5414,6 +5335,15 @@ impl App {
         // inside kit::confirm, so nothing here needs to let it through.
         if self.pending_confirm.is_some() {
             return;
+        }
+
+        // A listening key cell owns the keyboard, so it runs before every
+        // fixed command: Ctrl+S offered to a cell must not also save.
+        if let Some(slot) = self.learning_slot {
+            if self.knob_learn.is_none() && !ctx.text_edit_focused() && !self.key_modal_open() {
+                self.learn_key(ctx, slot);
+                return; // swallow all keys while learning
+            }
         }
 
         // Save and command-palette shortcuts run before the TextEdit focus
@@ -5566,6 +5496,17 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v2240: undo and redo are the same from every window.
+            if self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+            {
+                if let Some(redo) = undo_combo(ctx, &self.short_keys) {
+                    self.undo_key(redo, ctx.pointer_hover_pos());
+                    return;
+                }
+            }
             // v680 (card t_a8643b2c): the playhead go-to pair is the ONE
             // transport pair the roll has no key of its own for (Space is
             // its preview transport) — Home / End used to be DEAD while the
@@ -5582,19 +5523,15 @@ impl App {
                     self.short_keys[MidiAction::idx(MidiAction::GotoEnd)],
                 );
                 let hit = ctx.input(|i| {
-                    i.events.iter().find_map(|e| match e {
-                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                            if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
-                        {
-                            if Some(*key) == gs {
-                                Some(true)
-                            } else if Some(*key) == ge {
-                                Some(false)
-                            } else {
-                                None
-                            }
+                    key_presses(i).find_map(|p| {
+                        let b = Some(key_bind::effective(&self.short_keys, p));
+                        if b == gs {
+                            Some(true)
+                        } else if b == ge {
+                            Some(false)
+                        } else {
+                            None
                         }
-                        _ => None,
                     })
                 });
                 if let Some(to_start) = hit {
@@ -5607,12 +5544,12 @@ impl App {
                 // Space remains the roll's preview key even if rebound.
                 let mix = self.short_keys[MidiAction::idx(MidiAction::ToggleMixPage)];
                 let widget_focus = ctx.memory(|m| m.focused().is_some());
-                let flip = ctx.input(|i| i.events.iter().any(|e| matches!(e,
-                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt
-                            && (*key == MIXER_LAYOUT_KEY
-                                || (Some(*key) == mix && *key != egui::Key::Space
-                                    && !(*key == egui::Key::Enter && widget_focus))))));
+                let flip = ctx.input(|i| key_presses(i).any(|p| {
+                    (p.key == MIXER_LAYOUT_KEY && !p.ctrl)
+                        || (Some(key_bind::effective(&self.short_keys, p)) == mix
+                            && p.key != egui::Key::Space
+                            && !(p.key == egui::Key::Enter && widget_focus))
+                }));
                 if flip {
                     self.fire_midi_action(MidiAction::ToggleMixPage);
                 }
@@ -5751,58 +5688,6 @@ impl App {
             return; // swallow all keys while the knob wizard is open
         }
 
-        // Learn mode: the next key press becomes the slot's new binding.
-        if let Some(slot) = self.learning_slot {
-            let key = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } => Some(*key),
-                    _ => None,
-                })
-            });
-            if let Some(k) = key {
-                if k == egui::Key::Escape {
-                    self.learning_slot = None; // cancel
-                    self.midi_learning_slot = None;
-                    // v179: the cell blanking is easy to miss — echo it.
-                    self.status =
-                        format!("key learn cancelled: {}", MidiAction::ALL[slot].status_label(&self.arr));
-                } else if k == egui::Key::Delete {
-                    // Delete is reserved: it can never be bound. Pressing it
-                    // while a key cell listens unbinds that slot (blank),
-                    // mirroring the MIDI column's Delete-to-clear.
-                    self.short_keys[slot] = None;
-                    self.learning_slot = None;
-                    self.save_config();
-                    self.status = format!("cleared binding: {}", MidiAction::ALL[slot].status_label(&self.arr));
-                } else if k == MIXER_LAYOUT_KEY {
-                    self.status = format!("{} is reserved for mixer layout — try another key", key_display(k));
-                } else {
-                    match self.short_keys.iter().position(|s| *s == Some(k)) {
-                        Some(s) if s != slot => {
-                            self.status =
-                                format!("{} is already bound — try another key", key_display(k));
-                        }
-                        _ => {
-                            self.short_keys[slot] = Some(k);
-                            self.learning_slot = None;
-                            self.save_config();
-                            self.status = format!(
-                                "bound key {} > {}",
-                                key_display(k),
-                                MidiAction::ALL[slot].status_label(&self.arr)
-                            );
-                        }
-                    }
-                }
-            }
-            return; // swallow all keys while learning
-        }
-
         // v29 R7: a switch-binding listener swallows keys too (Escape
         // cancels; the next MIDI message commits).
         if self.value_learning.is_some() {
@@ -5846,22 +5731,11 @@ impl App {
 
         // v377 (card t_ab112cd0): Ctrl/Cmd+Z / Ctrl/Cmd+Y (or Ctrl+Shift+Z)
         // — the history pair. Reads the rebindable Undo/Redo slots; sits
-        // AFTER the confirm / text-focus / roll-focus / learn-mode guards
-        // above (all of which return before here), so a dialog, a typing
-        // field, the roll's own stack or a key-learn cell always wins.
+        // AFTER the confirm / text-focus / learn-mode guards above (all of
+        // which return before here), so a dialog, a typing field or a
+        // key-learn cell always wins. A focused roll took the same step above.
         if let Some(redo) = undo_combo(ctx, &self.short_keys) {
-            // v406 (card t_cc79bf38): over the automation manager's canvas the
-            // combo steps THAT editor's own stack (its curve is buffer-local
-            // until SAVE, like the roll's) — the v363 nudge routing law.
-            let hover = ctx.input(|i| i.pointer.hover_pos());
-            if self.auto_undo_step(redo, hover) {
-                return;
-            }
-            if redo {
-                self.redo_project();
-            } else {
-                self.undo_project();
-            }
+            self.undo_key(redo, ctx.pointer_hover_pos());
             return; // swallow the key
         }
 
@@ -5870,35 +5744,25 @@ impl App {
         // frame). Press edges come from the event list so auto-repeat never
         // re-fires an action.
         //
-        // v210 (card t_7f56fc97): MODIFIER GUARD — a press with Ctrl/Cmd/Alt
-        // held is CONTROL TRAFFIC, never a bare-binding fire. Before this,
-        // Ctrl+Num1 ghost-fired "select track 2" and every new bare-key
-        // default (S for split!) would have leaked through its Ctrl combo
-        // (Ctrl+S would have split AND saved). Shift does not block this scan.
-        let pressed_keys: Vec<egui::Key> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => Some(*key),
-                    _ => None,
-                })
-                .collect()
-        });
+        // v210 (card t_7f56fc97): MODIFIER GUARD — a Ctrl/Cmd press fires
+        // only a slot bound to that combo, never the bare key's slot (Ctrl+S
+        // would split AND save), and an Alt press fires nothing. Shift on a
+        // plain key is ignored unless a slot is bound to it.
+        //
         // v680 (card t_a8643b2c): a Tab-focused widget (button, checkbox,
         // slider) activates on Space / Enter inside egui itself — the same
         // press must not ALSO fire a bound transport / edit slot (one key,
         // two actions: the button's click AND play/stop).
         let widget_focus = ctx.memory(|m| m.focused().is_some());
-        let pressed_keys: Vec<egui::Key> = pressed_keys
-            .into_iter()
-            .filter(|k| !(widget_focus && matches!(k, egui::Key::Space | egui::Key::Enter)))
-            .collect();
+        let presses: Vec<KeyBind> = ctx.input(|i| {
+            key_presses(i)
+                .filter(|p| !(widget_focus && matches!(p.key, egui::Key::Space | egui::Key::Enter)))
+                .collect()
+        });
+        // The fixed keys below (F9, Escape, Delete) ignore Shift.
+        let pressed_keys: Vec<egui::Key> = presses.iter().filter(|p| !p.ctrl).map(|p| p.key).collect();
+        let fired: Vec<KeyBind> =
+            presses.iter().map(|p| key_bind::effective(&self.short_keys, *p)).collect();
 
         // v25: GUI zoom on the keyboard — Ctrl/Cmd +/− steps 10 %,
         // Ctrl/Cmd+0 snaps back to 100 %. The Settings ▸ GUI slider's keys;
@@ -5984,23 +5848,26 @@ impl App {
         }
 
         // Slot order matters: selection slots fire first so transport actions
-        // in the same frame see the updated selection. Keys are unique across
-        // slots (learn mode rejects duplicates), so at most one slot matches a
-        // physical key.
+        // in the same frame see the updated selection. Combos are unique
+        // across slots (learn mode rejects duplicates), so at most one slot
+        // matches a press.
         for i in 0..N_ACTIONS {
             // v363: the nudge quartet fires from its own scan below (it
             // needs Shift = coarse and auto-repeat, which this
             // press-edge list drops by design).
-            // v377: the history pair is a COMBO-only action (Ctrl/Cmd held,
-            // handled above) — a bare Z/Y press must never step history.
-            if NUDGE_SLOTS.contains(&i)
-                || matches!(MidiAction::ALL[i], MidiAction::Undo | MidiAction::Redo)
-            {
+            // v377: the history pair is handled above.
+            if NUDGE_SLOTS.contains(&i) || HISTORY_SLOTS.contains(&i) {
                 continue;
             }
             if let Some(k) = self.short_keys[i] {
-                if pressed_keys.contains(&k) {
-                    self.fire_midi_action(MidiAction::ALL[i]);
+                if fired.contains(&k) {
+                    let a = MidiAction::ALL[i];
+                    // v2200: a mute KEY is undoable, a mute pad is not.
+                    match a {
+                        MidiAction::PlaySelected => self.mix_edit(Bus::Track(self.selected), Ctl::Mute, |app| app.fire_midi_action(a)),
+                        MidiAction::PlayLoop(t) => self.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.fire_midi_action(a)),
+                        _ => self.fire_midi_action(a),
+                    }
                 }
             }
         }
@@ -6010,6 +5877,62 @@ impl App {
         for (dx, dy, coarse) in self.nudge_presses(ctx) {
             self.nudge_selection(dx, dy, coarse, hover);
         }
+    }
+
+    /// Learn mode: the next key press, with Ctrl/Cmd and Shift if held,
+    /// becomes the slot's new binding.
+    fn learn_key(&mut self, ctx: &egui::Context, slot: usize) {
+        // egui delivers Ctrl+C/X/V as clipboard events without a key.
+        let press = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if !key_bind::is_modifier(*key) => Some((*key, *modifiers)),
+                egui::Event::Copy => Some((egui::Key::C, egui::Modifiers::COMMAND)),
+                egui::Event::Cut => Some((egui::Key::X, egui::Modifiers::COMMAND)),
+                egui::Event::Paste(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = press else { return };
+        // Nothing later in the frame (a focused roll) may act on it as well.
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+            egui::Event::Key { pressed: true, .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
+        let action = MidiAction::ALL[slot].status_label(&self.arr);
+        if key == egui::Key::Escape {
+            self.learning_slot = None; // cancel
+            self.midi_learning_slot = None;
+            // v179: the cell blanking is easy to miss — echo it.
+            self.status = format!("key learn cancelled: {action}");
+            return;
+        }
+        if key == egui::Key::Delete {
+            // Delete is reserved: it can never be bound. Pressing it
+            // while a key cell listens unbinds that slot (blank),
+            // mirroring the MIDI column's Delete-to-clear.
+            self.short_keys[slot] = None;
+            self.learning_slot = None;
+            self.save_config();
+            self.status = format!("cleared binding: {action}");
+            return;
+        }
+        let Some(mut bind) = KeyBind::from_press(key, &modifiers) else {
+            self.status = "Alt can't be part of a shortcut — try Ctrl or Shift".into();
+            return;
+        };
+        bind.ctrl |= HISTORY_SLOTS.contains(&slot) && key != MIXER_LAYOUT_KEY;
+        let name = bind.label();
+        self.status = if !bind.ctrl && key == MIXER_LAYOUT_KEY {
+            format!("{name} is reserved for mixer layout — try another key")
+        } else if bind.reserved() || !key_bind::bindable(key) {
+            format!("{name} is a fixed shortcut — try another key")
+        } else if self.short_keys.iter().enumerate().any(|(s, b)| s != slot && *b == Some(bind)) {
+            format!("{name} is already bound — try another key")
+        } else {
+            self.short_keys[slot] = Some(bind);
+            self.learning_slot = None;
+            self.save_config();
+            format!("bound key {name} > {action}")
+        };
     }
 
     /// Close one v760 surface, giving context menus priority over dialogs.
@@ -6121,9 +6044,9 @@ impl App {
 
     /// v363 (card t_07fb45bd): this frame's nudge key presses as
     /// `(dx, dy, coarse)` — slot order Left/Right/Up/Down, Shift = coarse.
-    /// Unlike the bare-binding list this KEEPS auto-repeat (hold an arrow
-    /// to keep nudging) and Shift, but shares the v210 modifier guard
-    /// (Ctrl/Cmd/Alt = control traffic) and every modal swallow: a
+    /// Unlike the binding list this KEEPS auto-repeat (hold an arrow to keep
+    /// nudging) and reads Shift as coarse unless a slot is bound to that Shift
+    /// combo, but shares the v210 modifier guard and every modal swallow: a
     /// TextEdit, the command palette (it owns ArrowUp/Down), a confirm
     /// dialog and all learn modes. Callers: `handle_shortcuts` (grid /
     /// automation) and the piano-roll key block.
@@ -6149,11 +6072,12 @@ impl App {
                         pressed: true,
                         modifiers,
                         ..
-                    } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
-                        let d = NUDGE_SLOTS
-                            .iter()
-                            .position(|s| self.short_keys[*s] == Some(*key))?;
-                        Some((DIRS[d].0, DIRS[d].1, modifiers.shift))
+                    } => {
+                        let p = KeyBind::from_press(*key, modifiers)?;
+                        let coarse = p.shift && !self.short_keys.contains(&Some(p));
+                        let bind = if coarse { p.unshifted() } else { p };
+                        let d = NUDGE_SLOTS.iter().position(|s| self.short_keys[*s] == Some(bind))?;
+                        Some((DIRS[d].0, DIRS[d].1, coarse))
                     }
                     _ => None,
                 })
@@ -6670,6 +6594,11 @@ impl App {
     /// commits a pending mid-gesture change right now (undo pressed while
     /// a button is held must still capture it).
     fn history_observe(&mut self, pointer_down: bool, force: bool) {
+        // v2060: the same rule ends a gesture's recorded edits.
+        if force || !pointer_down {
+            self.hist.seal();
+        }
+        self.roll_hist_tick(pointer_down, force);
         if self.hist.base().is_none() {
             let s = self.hist_snap();
             self.hist.seed(s);
@@ -6712,39 +6641,66 @@ impl App {
     /// empty AND no finished-but-uncommitted edit is pending (the command
     /// itself commits that edit first). Drives the toolbar's disabled state.
     fn undo_unavailable(&self) -> bool {
-        self.hist.undo_len() == 0 && !self.hist_dirty()
+        self.hist.undo_len() == 0 && !self.edit_unfiled()
     }
 
     pub(crate) fn undo_project(&mut self) {
-        self.history_observe(false, true);
-        match self.hist.undo().cloned() {
-            Some(s) => {
-                self.history_apply(s);
-                self.status = format!(
-                    "undo \u{b7} {} step(s) left \u{b7} Ctrl+Shift+Z redoes",
-                    self.hist.undo_len()
-                );
-            }
-            None => self.status = "nothing to undo".into(),
-        }
+        self.history_step(false);
     }
 
     /// True when Redo has nothing to replay: the project redo stack is empty.
     /// A finished-but-uncommitted edit counts as unavailable too: the command
     /// commits it first, which forks history and drops the redo stack.
     fn redo_unavailable(&self) -> bool {
-        self.hist.redo_len() == 0 || self.hist_dirty()
+        self.hist.redo_len() == 0 || self.edit_unfiled()
+    }
+
+    /// Is there an edit the history has not filed yet?
+    fn edit_unfiled(&self) -> bool {
+        self.hist.pending() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
     }
 
     pub(crate) fn redo_project(&mut self) {
+        self.history_step(true);
+    }
+
+    /// v2060: one step over the newest entry, whatever kind it is.
+    fn history_step(&mut self, redo: bool) {
+        use crate::history::{Applied, Step};
+        let verb = if redo { "redo" } else { "undo" };
         self.history_observe(false, true);
-        match self.hist.redo().cloned() {
-            Some(s) => {
-                self.history_apply(s);
-                self.status = format!("redo \u{b7} {} step(s) to redo", self.hist.redo_len());
+        let what = match self.hist.step(redo) {
+            None => {
+                self.status = format!("nothing to {verb}");
+                return;
             }
-            None => self.status = "nothing to redo".into(),
-        }
+            Some(Step::State) => {
+                if let Some(s) = self.hist.base().cloned() {
+                    self.history_apply(s);
+                }
+                String::new()
+            }
+            Some(Step::Edits(mut e)) => {
+                let label = e.label();
+                let applied = e.apply(self, redo);
+                self.hist.settle(e, redo, &applied);
+                match applied {
+                    Applied::Done => format!("{label} \u{b7} "),
+                    Applied::Busy(why) | Applied::Gone(why) => {
+                        self.status = format!("cannot {verb} {label}: {why}");
+                        return;
+                    }
+                }
+            }
+        };
+        self.status = if redo {
+            format!("redo \u{b7} {what}{} step(s) to redo", self.hist.redo_len())
+        } else {
+            format!(
+                "undo \u{b7} {what}{} step(s) left \u{b7} Ctrl+Shift+Z redoes",
+                self.hist.undo_len()
+            )
+        };
     }
 
     /// v335 (card t_a4c0609e): THE flip seam — F9, the rebindable
@@ -7061,7 +7017,7 @@ impl App {
         if names.is_empty() {
             return; // never echo a state change that did not happen
         }
-        self.set_track_route(t, m, master);
+        self.mix_edit(Bus::Track(t), Ctl::Route, |app| app.set_track_route(t, m, master));
         if !shift {
             self.route_anchor = Some((t, slot));
         }
@@ -7089,7 +7045,7 @@ impl App {
         if self.trk_route[t] == 0 && !self.trk_route_master[t] {
             return;
         }
-        self.set_track_route(t, 0, false);
+        self.mix_edit(Bus::Track(t), Ctl::Route, |app| app.set_track_route(t, 0, false));
         self.status = format!("route {} > None", self.arr.track_label(t, crate::arrange::LabelForm::Phrase("")));
     }
 
@@ -7315,6 +7271,7 @@ impl App {
         // v272 (card t_caf1b643): FX_MASTER rides the same seam — the
         // master chain is script-only (v272 law), so this is its ONLY
         // append path.
+        let undoing = self.chain_begin();
         if i == FX_MASTER {
             self.master_fx_rows.push(ChainRow::Script {
                 stem: stem.to_string(),
@@ -7332,6 +7289,7 @@ impl App {
                 .desc(stem)
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| stem.to_string());
+            self.chain_log(i, ChainOp::Add(self.master_fx_rows.len() - 1), &name, undoing);
             self.status = format!("added \u{201c}{name}\u{201d} to the MASTER chain");
             return;
         }
@@ -7352,6 +7310,7 @@ impl App {
             .desc(stem)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| stem.to_string());
+        self.chain_log(i, ChainOp::Add(self.fx_rows[i].len() - 1), &name, undoing);
         self.status = format!("added \u{201c}{name}\u{201d} to {} chain", self.trk_phrase(i));
     }
 
@@ -7473,7 +7432,7 @@ impl App {
             return; // no-op run — never write or echo
         };
         let names: Vec<String> = changed.iter().map(|&d| self.trk_tag(d).into_owned()).collect();
-        self.set_sc_send_mask(t, m);
+        self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, m));
         self.fx_save_pending = true;
         if !shift {
             self.sc_anchor = Some((t, s));
@@ -7493,7 +7452,7 @@ impl App {
         if t >= MAX_LOOPS || self.sc_send[t] == 0 {
             return; // already clear — echo nothing
         }
-        self.set_sc_send_mask(t, 0);
+        self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, 0));
         self.fx_save_pending = true;
         self.sc_anchor = None;
         self.status = format!("sidechain: {} no longer keyed by anything", self.trk_tag(t));
@@ -7524,7 +7483,7 @@ impl App {
             return; // no-op run — never write or echo
         };
         let names: Vec<String> = changed.iter().map(|&d| self.trk_phrase(d).into_owned()).collect();
-        self.set_slot_sc_src(t, k, m);
+        self.edit_slot_keys(t, k, m);
         self.fx_save_pending = true;
         if !shift {
             self.sc_slot_anchor = Some((t, k, s));
@@ -7549,7 +7508,7 @@ impl App {
             return; // already on the default feed — echo nothing
         }
         let name = self.fx_slot_name(t, k);
-        self.set_slot_sc_src(t, k, 0);
+        self.edit_slot_keys(t, k, 0);
         self.fx_save_pending = true;
         self.sc_slot_anchor = None;
         self.status = format!("sc \"{name}\" listens to the track's sidechain row again");
@@ -8444,6 +8403,7 @@ impl App {
                             0.0
                         },
                         labels: &d.enum_labels,
+                        floor: false,
                         gestures: false,
                         echo_hint: "changes apply live",
                         gesture_note: "double-click: set value \u{b7} right-click: automation",
@@ -8635,6 +8595,7 @@ impl App {
             e.name,
             self.trk_phrase(i)
         );
+        let undoing = self.chain_begin();
         self.fx_rows[i].push(ChainRow::Vst {
             state: None,
             path: e.path.to_string_lossy().into_owned(),
@@ -8651,6 +8612,7 @@ impl App {
         let row = self.fx_rows[i].len() - 1;
         self.vst_pending_gui.push((i, row));
         self.rebuild_fx(i);
+        self.chain_log(i, ChainOp::Add(row), &e.name, undoing);
         self.save_config();
     }
 
@@ -8678,6 +8640,8 @@ impl App {
             for row in self.fx_rows[i].iter_mut() {
                 if let ChainRow::Vst {
                     name,
+                    params,
+                    state,
                     entry,
                     open_rx,
                     ..
@@ -8700,6 +8664,7 @@ impl App {
                                         .and_then(|p| e.programs().get(p).cloned())
                                 });
                                 let restored = restored.flatten();
+                                Self::refresh_landed_row(&*e, params, state);
                                 *entry = Some(e);
                                 self.vst_note = if let Some(r) = restored {
                                     format!(
@@ -8834,8 +8799,9 @@ impl App {
         if i == FX_MASTER {
             if k < self.master_fx_rows.len() {
                 let label = chain_row_label(&self.master_fx_rows[k]);
-                self.master_fx_rows.remove(k);
-                self.rebuild_master_fx();
+                let undoing = self.chain_begin();
+                let (out, _) = self.chain_take(i, k);
+                self.chain_log(i, ChainOp::Remove(k), &label, undoing.removed(out));
                 self.save_config();
                 self.status = format!(
                     "removed \u{201c}{label}\u{201d} from the MASTER chain"
@@ -8847,22 +8813,11 @@ impl App {
             // v80: echo what left the chain (the held/reaped plugin teardown
             // is invisible by design — the status line is its announcement).
             let label = chain_row_label(&self.fx_rows[i][k]);
-            self.fx_rows[i].remove(k);
-            self.rebuild_fx(i);
-            // v115: rows below k slid UP — curves, bindings, live views and
-            // pending loads ride the same map (positional targets are the
-            // only identity they ever had).
-            let echo = self
-                .remap_fx_rows(i, &|r| {
-                    if r < k {
-                        Some(r)
-                    } else if r == k {
-                        None
-                    } else {
-                        Some(r - 1)
-                    }
-                })
-                .note();
+            // v115: rows below k slide UP; curves, bindings, live views and
+            // pending loads ride the same map (inside `chain_take`).
+            let undoing = self.chain_begin();
+            let (out, echo) = self.chain_take(i, k);
+            self.chain_log(i, ChainOp::Remove(k), &label, undoing.removed(out));
             self.save_config();
             self.status = format!("removed \u{201c}{label}\u{201d} from {} chain{echo}", self.trk_phrase(i));
         }
@@ -8886,8 +8841,9 @@ impl App {
                 return;
             }
             let label = chain_row_label(&self.master_fx_rows[k]);
-            self.master_fx_rows.swap(k, j);
-            self.rebuild_master_fx();
+            let undoing = self.chain_begin();
+            self.chain_shift(i, k, j);
+            self.chain_log(i, ChainOp::Move { from: k, to: j }, &label, undoing);
             self.save_config();
             self.status = format!(
                 "moved \u{201c}{label}\u{201d} {} the MASTER chain",
@@ -8911,21 +8867,11 @@ impl App {
             return;
         }
         let label = chain_row_label(&self.fx_rows[i][k]);
-        self.fx_rows[i].swap(k, j);
-        self.rebuild_fx(i);
-        // v115: the swap moves two rows — anything targeting either must
+        // v115: the swap moves two rows; anything targeting either must
         // follow or the curve silently drives the other plugin.
-        let echo = self
-            .remap_fx_rows(i, &|r| {
-                if r == k {
-                    Some(j)
-                } else if r == j {
-                    Some(k)
-                } else {
-                    Some(r)
-                }
-            })
-            .note();
+        let undoing = self.chain_begin();
+        let echo = self.chain_shift(i, k, j);
+        self.chain_log(i, ChainOp::Move { from: k, to: j }, &label, undoing);
         self.save_config();
         self.status = format!(
             "moved \u{201c}{label}\u{201d} {} the {} chain{echo}",
@@ -8939,48 +8885,30 @@ impl App {
     /// its state persist, the editor still opens); the RT and offline
     /// passes simply skip it. Echoes both directions (v72/v76 doctrine).
     fn toggle_fx_bypass(&mut self, i: usize, k: usize) {
-        // v272: the master row table mutes under its own seam.
-        if i == FX_MASTER {
-            let Some(row) = self.master_fx_rows.get_mut(k) else {
-                return;
-            };
-            let now = match row {
-                ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => {
-                    *bypass = !*bypass;
-                    *bypass
-                }
-            };
-            let label = chain_row_label(row);
-            self.rebuild_master_fx();
-            self.save_config();
-            self.status = if now {
-                format!(
-                    "muted \u{201c}{label}\u{201d} on the MASTER chain \u{b7} audio passes through"
-                )
-            } else {
-                format!("unmuted \u{201c}{label}\u{201d} on the MASTER chain")
-            };
-            return;
-        }
-        let Some(row) = self.fx_rows[i].get_mut(k) else {
+        // v272: FX_MASTER mutes on the master row table.
+        let rows = if i == FX_MASTER { &self.master_fx_rows } else { &self.fx_rows[i] };
+        let now = match rows.get(k) {
+            Some(ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. }) => !*bypass,
+            None => return,
+        };
+        let undoing = self.chain_begin();
+        let Some(label) = self.chain_mute(i, k, now) else {
             return;
         };
-        let now = match row {
-            ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => {
-                *bypass = !*bypass;
-                *bypass
-            }
-        };
-        let label = chain_row_label(row);
-        self.rebuild_fx(i);
+        self.chain_log(i, ChainOp::Mute { slot: k, on: now }, &label, undoing);
         self.save_config();
-        self.status = if now {
-            format!(
+        self.status = match (i == FX_MASTER, now) {
+            (true, true) => {
+                format!("muted \u{201c}{label}\u{201d} on the MASTER chain \u{b7} audio passes through")
+            }
+            (true, false) => format!("unmuted \u{201c}{label}\u{201d} on the MASTER chain"),
+            (false, true) => format!(
                 "muted \u{201c}{label}\u{201d} on {} \u{b7} audio passes through",
                 self.trk_phrase(i)
-            )
-        } else {
-            format!("unmuted \u{201c}{label}\u{201d} on {}", self.trk_phrase(i))
+            ),
+            (false, false) => {
+                format!("unmuted \u{201c}{label}\u{201d} on {}", self.trk_phrase(i))
+            }
         };
     }
 
@@ -9090,10 +9018,13 @@ impl App {
             Some((list(LabelForm::Compact), list(LabelForm::Tag), *sc_last_amount))
         });
         let mut sc_edit = None;
+        let mut moved: Vec<(usize, f32, f32)> = Vec::new(); // v2180: undo
         if let Some(ed) = self.fx_editor.as_mut() {
             if ed.loop_i != t || ed.slot != r {
                 return;
             }
+            let mut before = [0.0; fx::MAX_PARAMS];
+            ed.inst.read_params(&mut before);
             sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, full, last_amount)| {
                 crate::fxgui::SidechainRow { source, full, last_amount: *last_amount }
             }));
@@ -9140,15 +9071,27 @@ impl App {
                     for (k, v) in pend {
                         if let Some(p) = params.get_mut(k) {
                             *p = v;
+                            moved.push((k, before[k], v));
                         }
                     }
                     self.fx_save_pending = true;
                 }
             }
         }
+        if !moved.is_empty() && param_history::user_acted(ui.ctx()) {
+            self.hold_edit(ui.ctx());
+            for (k, old, new) in moved {
+                self.record_param(param_history::slot_place(t, r), k, old, new);
+            }
+        }
+        let duck_was = self.fx_live[t].get(r).and_then(|f| f.as_ref()?.sc_duck_amount());
         if let Some(edit) = sc_edit.filter(|edit| !edit.duck || self.set_slot_sc_duck_amount(t, r, edit.active)) {
             if let ChainRow::Script { sc_last_amount, .. } = &mut self.fx_rows[t][r] {
                 *sc_last_amount = edit.remember;
+            }
+            if let Some(old) = duck_was.filter(|_| edit.duck) {
+                self.hold_edit(ui.ctx());
+                self.record_duck(t, r, old, edit.active);
             }
             self.fx_save_pending = true;
             let state = if edit.active == 0.0 {
@@ -9215,6 +9158,9 @@ impl App {
                     })
                     .collect()
             };
+            if map.iter().any(|m| m.is_none()) {
+                self.chain_forget(i);
+            }
             self.fx_rows[i].retain(|r| match r {
                 ChainRow::Script { stem, .. } => self.fx_registry.desc(stem).is_some(),
                 ChainRow::Vst { .. } => true,
@@ -9231,6 +9177,7 @@ impl App {
             ChainRow::Vst { .. } => true,
         });
         if self.master_fx_rows.len() != before {
+            self.chain_forget(FX_MASTER);
             self.rebuild_master_fx();
         }
     }
@@ -9850,7 +9797,7 @@ impl App {
     /// main-toolbar icon (v1129).
     fn unsolo_all(&mut self) {
         for k in 0..MAX_LOOPS {
-            self.backend.engine.set_track_solo(k, false);
+            self.mix_edit(Bus::Track(k), Ctl::Solo, |app| app.backend.engine.set_track_solo(k, false));
         }
         self.status = "all solos cleared".to_string();
     }
@@ -11461,7 +11408,7 @@ impl App {
             mcp_read_only: self.mcp_read_only,
             shortcuts: (0..N_ACTIONS)
                 .map(|i| match self.short_keys[i] {
-                    Some(k) => Some(key_debug(k)),
+                    Some(k) => Some(k.saved()),
                     // Preserve an empty default-keyed slot (e.g. cleared
                     // by Delete or a legacy F9 migration) on the next load.
                     // Slots without a default can stay null.
@@ -11619,6 +11566,7 @@ impl App {
                 .map(|s| s.as_deref().map(crate::config::b64_encode))
                 .collect(),
             track_synth_programs: self.synth_programs_for_save(),
+            track_synth_samples: self.synth_samples_for_save(),
             track_bend_ranges: self.track_bend_range.clone(),
             edo_n: self.edo_n,
             edo_root: self.edo_root,
@@ -11695,7 +11643,17 @@ impl App {
             "shortcuts" => {
                 // v206: identical loader as App::new — ONE seam, no fork
                 // (migrate → marker → nulls-self-heal-to-defaults).
-                self.short_keys = load_short_keys(&cfg.shortcuts);
+                let keys = load_short_keys(&cfg.shortcuts);
+                // Refuse a taken combo as a listening cell does. A duplicate
+                // that an old config already holds does not block other edits.
+                for (i, b) in keys.iter().enumerate() {
+                    let Some(bind) = b.filter(|_| *b != self.short_keys[i]) else { continue };
+                    if let Some(other) = keys.iter().enumerate().position(|(j, k)| j != i && *k == *b) {
+                        let [a, o] = [i, other].map(|s| MidiAction::ALL[s].status_label(&self.arr));
+                        return Err(format!("shortcuts: {} is bound to both {a} and {o}", bind.saved()));
+                    }
+                }
+                self.short_keys = keys;
             }
             "midi" => {
                 // v255: identical loader as App::new — ONE seam, and the
@@ -11711,19 +11669,19 @@ impl App {
             "trk_vol" => {
                 for i in 0..MAX_LOOPS {
                     let v = cfg.trk_vol.get(i).copied().unwrap_or(VOL_UNITY_MIDI);
-                    self.set_trk_vol(i, v);
+                    self.mix_edit(Bus::Track(i), Ctl::Vol, |app| app.set_trk_vol(i, v));
                 }
             }
             "trk_gain" => {
                 for i in 0..MAX_LOOPS {
                     let v = cfg.trk_gain.get(i).copied().unwrap_or(GAIN_UNITY_MIDI);
-                    self.set_trk_gain(i, v);
+                    self.mix_edit(Bus::Track(i), Ctl::Gain, |app| app.set_trk_gain(i, v));
                 }
             }
             "trk_pan" => {
                 for i in 0..MAX_LOOPS {
                     let v = cfg.trk_pan.get(i).copied().unwrap_or(PAN_CENTRE_MIDI);
-                    self.set_trk_pan(i, v);
+                    self.mix_edit(Bus::Track(i), Ctl::Pan, |app| app.set_trk_pan(i, v));
                 }
             }
             "trk_color" => {
@@ -11765,7 +11723,7 @@ impl App {
             "loop_mode" => self.loop_mode = cfg.loop_mode,
             "loop_area_start" => self.loop_area.0 = cfg.loop_area_start,
             "loop_area_end" => self.loop_area.1 = cfg.loop_area_end,
-            "master_vol" => self.set_master_midi(cfg.master_vol),
+            "master_vol" => self.mix_edit(Bus::Master, Ctl::Vol, |app| app.set_master_midi(cfg.master_vol)),
             "monitor_on" => self.monitor_enabled = cfg.monitor_on,
             "midi_live" => {
                 self.midi_live = cfg.midi_live;
@@ -11848,22 +11806,24 @@ impl App {
             "sc_send" => {
                 for t in 0..MAX_LOOPS {
                     let m = cfg.sc_send.get(t).copied().unwrap_or(0);
-                    self.set_sc_send_mask(t, m);
+                    self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, m));
                 }
             }
             "sc_recv_gain" => {
                 // Rebuild the v97 receive table + engine atomics exactly as
                 // App::new seeds them (v260: self-pair entries are the
                 // retired v99 sender trim — deserialized, IGNORED).
-                for i in 0..MAX_LOOPS * MAX_LOOPS {
-                    self.sc_recv_gain[i] = 1.0;
-                }
+                let mut want = vec![1.0f32; MAX_LOOPS * MAX_LOOPS];
                 for r in &cfg.sc_recv_gain {
                     let (t, s) = (r.t as usize, r.s as usize);
                     if t < MAX_LOOPS && s < MAX_LOOPS && t != s {
-                        let g = r.gain.max(0.0);
-                        self.sc_recv_gain[t * MAX_LOOPS + s] = g;
-                        self.backend.engine.set_sc_recv_gain(t, s, g);
+                        want[t * MAX_LOOPS + s] = r.gain.max(0.0);
+                    }
+                }
+                for (i, g) in want.into_iter().enumerate() {
+                    if self.sc_recv_gain[i] != g {
+                        let (t, s) = (i / MAX_LOOPS, i % MAX_LOOPS);
+                        self.mix_edit(Bus::Track(t), Ctl::KeyLevel(s), |app| app.set_sc_level(t, s, g));
                     }
                 }
             }
@@ -12294,6 +12254,12 @@ impl App {
         }
     }
 
+    /// Length of a rendered sample in ms, on the clock its edits render at.
+    /// The fade, skip and cut sliders end here.
+    fn se_len_ms(&self, frames: usize) -> f32 {
+        (frames as f64 * 1000.0 / self.sample_rate.max(48_000) as f64) as f32
+    }
+
     /// Both stretch surfaces describe the pristine and actually rendered
     /// buffers, not a ratio estimate or the selected clip's trim length.
     fn se_duration_captions(&self, key: &str, out_len: usize) -> (String, String) {
@@ -12654,16 +12620,18 @@ impl App {
                     sample_header_tools::reverse_toggle(ui, &mut ed);
                     sample_header_tools::pingpong_toggle(ui, &mut ed);
                 });
-                ui.horizontal(|ui| {
+                // v2010: every row wraps, because its slider and box need the room.
+                let len_ms = self.se_len_ms(out_len);
+                ui.horizontal_wrapped(|ui| {
                     sample_header_tools::pitch_control(ui, &mut ed);
-                    sample_header_tools::stretch_ratio(ui, &mut ed);
+                    sample_header_tools::stretch_cell(ui, &mut ed);
                     sample_header_tools::keep_pitch_toggle(ui, &mut ed);
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
                 ui.horizontal_wrapped(|ui| sample_header_tools::bend_controls(ui, &mut ed));
                 ui.separator();
-                ui.horizontal(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in"));
-                ui.horizontal(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out"));
+                ui.horizontal_wrapped(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in", len_ms));
+                ui.horizontal_wrapped(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out", len_ms));
                 // Sampler-only edits: the same controls also run in the header.
                 // The existing commit below publishes the HostLoop and HostTrim tables.
                 ui.separator();
@@ -12671,22 +12639,25 @@ impl App {
                     sample_header_tools::loop_toggle(ui, &mut ed);
                     sample_header_tools::loop_seam_curve(ui, &mut ed);
                 });
-                ui.horizontal(|ui| {
-                    sample_header_tools::attack_skip(ui, &mut ed);
-                    sample_header_tools::tail_cut(ui, &mut ed);
+                ui.horizontal_wrapped(|ui| {
+                    sample_header_tools::attack_skip(ui, &mut ed, len_ms);
+                    sample_header_tools::tail_cut(ui, &mut ed, len_ms);
                 });
                 // ---- v1075 (card t_11f2375d, sampler envelope series): per-recording
                 // amplitude envelope. The header shares these controls and their
-                // commit path; preserve the editor's two aligned rows.
+                // commit path; the editor lays them out in three aligned rows.
                 ui.separator();
                 let (auto_a, auto_r) = se_auto_env(&data, sr, &ed);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::kit::caption_cell(ui, "envelope", crate::kit::SE_CAPTION_COL_W);
-                    sample_envelope_controls::ads(ui, &mut ed, auto_a);
+                    sample_envelope_controls::attack_decay(ui, &mut ed, auto_a);
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
-                    sample_envelope_controls::release(ui, &mut ed, auto_r);
+                    sample_envelope_controls::sustain_release(ui, &mut ed, auto_r);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
                     sample_envelope_controls::curve(ui, &mut ed);
                     sample_envelope_controls::auto(ui, &mut ed, "auto");
                     env_apply_all = env_apply_all_button(ui, n_env_targets > 0).clicked();
@@ -12850,17 +12821,19 @@ impl App {
                 if (ed.stretch - cur.stretch).abs() > 1e-6 {
                     v.push(format!("stretch \u{d7}{:.2}", ed.stretch));
                 }
+                // The sliders set tenths; whole times stay whole.
+                let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
                 if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in != cur.fade_in {
                     v.push(format!(
-                        "fade in {:.0} ms \u{b7} {}",
-                        ed.fade_in_ms,
+                        "fade in {} ms \u{b7} {}",
+                        tenths(ed.fade_in_ms),
                         ed.fade_in.name()
                     ));
                 }
                 if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out != cur.fade_out {
                     v.push(format!(
-                        "fade out {:.0} ms \u{b7} {}",
-                        ed.fade_out_ms,
+                        "fade out {} ms \u{b7} {}",
+                        tenths(ed.fade_out_ms),
                         ed.fade_out.name()
                     ));
                 }
@@ -12883,10 +12856,10 @@ impl App {
                         .then(|| trim.effective_ms(self.assets[asset_idx].data.len(), f64::from(rate)));
                     let echo = |label, request: f32, effective: Option<f64>| match effective {
                         Some(ms) if (ms - f64::from(request)).abs() > 1e-6 => {
-                            format!("{label} {request:.0} ms requested ({ms:.2} ms effective)")
+                            format!("{label} {} ms requested ({ms:.2} ms effective)", tenths(request))
                         }
-                        Some(_) => format!("{label} {request:.0} ms"),
-                        None => format!("{label} {request:.0} ms requested"),
+                        Some(_) => format!("{label} {} ms", tenths(request)),
+                        None => format!("{label} {} ms requested", tenths(request)),
                     };
                     if attack_changed {
                         v.push(echo("attack skip", trim.attack_ms, effective.map(|(attack, _)| attack)));
@@ -14106,7 +14079,10 @@ impl App {
         } else {
             Some(stem.to_string())
         };
+        // v2180: this swap is not recorded, so the old settings' steps go.
+        self.hist.forget(|p| p == crate::history::Place::Synth(t));
         self.track_synth_params[t].clear();
+        self.track_synth_sample[t] = None;
         self.track_synth_state[t] = None;
         // The hosted editor opens on load only when the picker requested it.
         let is_vst = !stem.is_empty() && vst_synth_decode(stem).is_some();
@@ -14137,8 +14113,66 @@ impl App {
             .create_instance("piano", self.sample_rate as f64, &[])
             .map(|i| std::sync::Arc::new(SynthHandle::Script(i)));
         self.backend.cmd(Cmd::SetDefaultSynth(dflt));
+        self.restore_synth_samples();
         for t in 0..MAX_LOOPS {
             self.rebuild_track_synth(t);
+        }
+    }
+
+    /// Does track `t` play one picked sample without a key map (granular)?
+    fn track_plays_one_sample(&self, t: usize) -> bool {
+        let stem = self.track_synth.get(t).and_then(|s| s.as_deref());
+        stem.and_then(|s| self.synth_registry.desc(s))
+            .is_some_and(|d| d.plays_sample() && !d.has_key_map())
+    }
+
+    /// v1990: the file behind such a track's "asset" value, if it is loaded.
+    fn synth_sample_path(&self, t: usize) -> Option<String> {
+        let k = *self.track_synth_params.get(t)?.first()? as usize;
+        let a = self.assets.get(k).filter(|a| !a.is_midi() && !a.is_auto())?;
+        Some(a.path.to_string_lossy().into_owned()).filter(|p| !p.is_empty())
+    }
+
+    fn synth_samples_for_save(&self) -> Vec<Option<String>> {
+        (0..MAX_LOOPS)
+            .map(|t| {
+                let playing = self.track_plays_one_sample(t).then(|| self.synth_sample_path(t));
+                playing.flatten().or_else(|| self.track_synth_sample[t].clone())
+            })
+            .collect()
+    }
+
+    /// v1990: load the saved samples and point each track's "asset" value at
+    /// its place in this session's table. A file that is gone selects no
+    /// sample, so the old index cannot pick up another track's.
+    fn restore_synth_samples(&mut self) {
+        // Decided before anything loads: loading fills indices that other
+        // tracks' old values may name.
+        let mut todo = Vec::new();
+        for t in 0..MAX_LOOPS {
+            if self.track_synth_sample[t].is_none() || !self.track_plays_one_sample(t) {
+                continue;
+            }
+            if self.synth_sample_path(t).is_some() {
+                self.track_synth_sample[t] = None;
+            } else {
+                todo.push(t);
+            }
+        }
+        let dirs = self.rack_res_dirs();
+        for t in todo {
+            let saved = self.track_synth_sample[t].clone().unwrap_or_default();
+            let found = self.warm_sample_asset(&saved, &dirs);
+            let k = found.and_then(|p| self.assets.iter().position(|a| a.path == p));
+            let Some(desc) = self.track_synth[t].as_deref().and_then(|s| self.synth_registry.desc(s)) else {
+                continue;
+            };
+            let mut vals = synth::seed_values(&self.track_synth_params[t], desc);
+            vals[0] = k.map_or(desc.params[0].max, |k| k as f32);
+            self.track_synth_params[t] = vals;
+            if k.is_some() {
+                self.track_synth_sample[t] = None;
+            }
         }
     }
 
@@ -14375,7 +14409,11 @@ impl App {
             self.status = format!("set value: \u{201c}{txt}\u{201d} is not a number");
             return false;
         };
-        self.apply_target_value(track, target, v)
+        // Typed by the user, so undoable (MIDI bindings are not). Each recorder
+        // ignores the other's targets: v2180 parameters, v2200 mixer.
+        self.record_target(track, target, |app| {
+            app.mix_edit_target(track, target, |app| app.apply_target_value(track, target, v))
+        })
     }
 
     /// v29 R7: drive every value binding this message matches. Knob
@@ -14635,20 +14673,9 @@ impl App {
         let SynthHandle::Script(inst) = handle.as_ref() else {
             return;
         };
-        // Only the bundled sampler (first param "asset") reads the map;
-        // other scripts must never have map state reported on them.
-        let sampler = self
-            .track_synth
-            .get(t)
-            .cloned()
-            .flatten()
-            .and_then(|stem| {
-                self.synth_registry
-                    .desc(&stem)
-                    .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
-            })
-            .unwrap_or(false);
-        if !sampler {
+        // Only a sampler reads the map; other scripts must never have map
+        // state reported on them.
+        if !self.mcp05_is_sampler_track(t) {
             return;
         }
         match self.sampler_maps.get(t).cloned().flatten() {
@@ -14683,9 +14710,9 @@ impl App {
         }
     }
 
-    /// v51: the single asset a sampler track plays, from the synth
-    /// window's picker / drop zone / OS drop. Param 0 ALWAYS follows
-    /// (legacy fallback + persisted values); when the track has a
+    /// v51: the single asset a sampler or granular track plays, from the
+    /// synth window's picker / drop zone / OS drop. Param 0 ALWAYS follows
+    /// (legacy fallback + persisted values); when a sampler track has a
     /// non-empty key map, slot 0 follows too so the map editor shows
     /// exactly what the engine plays.
     fn sampler_set_asset(&mut self, t: usize, k: usize) {
@@ -14699,6 +14726,11 @@ impl App {
         if let Some(vals) = self.track_synth_params.get_mut(t) {
             vals.clear();
             vals.extend_from_slice(&inst.values());
+        }
+        if !self.mcp05_is_sampler_track(t) {
+            self.track_synth_sample[t] = None;
+            self.save_config();
+            return;
         }
         if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
             if let Some(slot) = m.slots.first_mut() {
@@ -14991,7 +15023,8 @@ impl App {
     /// automation-domain apply (after `ParamDesc::denorm`) and the MCP
     /// native-unit setter. False = not a script row / no such param.
     fn apply_fx_script_native(&mut self, track: usize, r: usize, i: usize, v: f32) -> bool {
-        let Some(ChainRow::Script { params, .. }) = self.fx_rows[track].get_mut(r) else {
+        let rows = if track == FX_MASTER { &mut self.master_fx_rows } else { &mut self.fx_rows[track] };
+        let Some(ChainRow::Script { params, .. }) = rows.get_mut(r) else {
             return false;
         };
         let Some(p) = params.get_mut(i) else {
@@ -15040,7 +15073,7 @@ impl App {
             TARGET_TRACK_MUTE => {
                 let want_on = v < 0.5;
                 if self.backend.engine.track_on(track) != want_on {
-                    self.backend.cmd(Cmd::ToggleTrackOn { i: track });
+                    self.set_mute(track, !want_on);
                 }
             }
             TARGET_TRACK_SOLO => {
@@ -16817,9 +16850,16 @@ impl App {
         }
     }
 
-    /// v406 (card t_cc79bf38): Ctrl+Z / Ctrl+Y with the pointer over the
-    /// automation manager's canvas steps the editor's own history. `false`
-    /// = not ours (pointer elsewhere / no manager) — the project stack runs.
+    /// v2240: the undo and redo keys, whichever window has the keyboard.
+    fn undo_key(&mut self, redo: bool, hover: Option<egui::Pos2>) {
+        if !self.auto_undo_step(redo, hover) {
+            self.history_step(redo);
+        }
+    }
+
+    /// v406 (card t_cc79bf38): the automation manager still has a history of
+    /// its own, reached with the pointer over its canvas. v2240: only while
+    /// its entry is the newest; `false` = the global history steps.
     fn auto_undo_step(&mut self, redo: bool, hover: Option<egui::Pos2>) -> bool {
         let over = self.auto_edit.is_some()
             && hover
@@ -16832,6 +16872,14 @@ impl App {
             return false;
         };
         ed.hist_observe(true, true);
+        let own = ed.hist.next_stamp(redo);
+        self.history_observe(false, true);
+        if self.hist.next_stamp(redo) > own {
+            return false;
+        }
+        let Some(ed) = self.auto_edit.as_mut() else {
+            return false;
+        };
         let step = if redo { ed.hist.redo() } else { ed.hist.undo() }.cloned();
         self.status = match step {
             Some((target, nodes)) => {
@@ -19096,9 +19144,9 @@ impl App {
             Some((bpm, _)) => bpm.clamp(20, 999) as u16,
             None => self.bpm().clamp(20, 999) as u16,
         };
-        // v377 (card t_ab112cd0): the roll buffer's own history — one
-        // entry per finished note edit (docs/UNDO-DESIGN.md).
-        roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
+        // v2240: an arrow-key nudge landed earlier in this same frame; record
+        // it now so the toolbar's Undo and Redo read right.
+        self.roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
         let sr = self.sample_rate.max(1);
         let sec_per_beat = 60.0 / roll.pat.bpm.max(20) as f64;
         // Snap OFF (main header checkbox) = one sample, not a subdivision.
@@ -19186,12 +19234,6 @@ impl App {
                     i.modifiers.command && i.key_pressed(egui::Key::D),
                 )
             });
-            // v377: Ctrl+Z / Ctrl+Y while the roll owns the keyboard steps the
-            // ROLL's stack (note edits are buffer-local until SAVE), never
-            // the project's — `handle_shortcuts` returned early for us.
-            if let Some(redo) = undo_combo(ui.ctx(), &self.short_keys) {
-                self.roll_history_step(&mut roll, redo);
-            }
             if c {
                 // v64: ONE copy implementation shared with the RMB menu row.
                 if roll.sel_notes.is_empty() {
@@ -19677,20 +19719,8 @@ impl App {
             // v38 R6: a destructive button says it landed.
             self.status = "pattern cleared \u{b7} the clip on the grid plays empty now too".into();
         }
-        // Recompute the edited length from note ends and CC/pressure positions.
-        // Keep a sixteenth-note minimum instead of rounding to whole bars.
         if roll.changed {
-            let end = roll
-                .pat
-                .notes
-                .iter()
-                .map(|n| n.start + n.len.max(1))
-                .max()
-                .unwrap_or(0)
-                .max(roll.pat.ccs.iter().map(|m| m.at).max().unwrap_or(0))
-                .max(roll.pat.press.iter().map(|m| m.at).max().unwrap_or(0))
-                .max((PPQ as u32) / 4);
-            roll.pat.len_ticks = end;
+            roll.pat.len_ticks = roll_history::edited_len(&roll.pat);
         }
         if preview {
             // v296: the preview starts at the roll's START MARKER.
@@ -19731,10 +19761,7 @@ impl App {
             self.status = ECHO_PREVIEW_STOPPED.into();
         }
         if save {
-            match roll.edit_asset {
-                Some(id) => self.update_piano_roll_asset(&mut roll.pat, id),
-                None => self.save_piano_roll(&mut roll.pat, sel),
-            }
+            self.roll_save(&mut roll, sel);
             roll.sel_notes.clear();
         }
         if !open {
@@ -19742,7 +19769,7 @@ impl App {
             // leaving quit as the only escape). v38 R4: closing also
             // stops anything the roll was auditioning.
             self.stop_previews();
-            self.status = "piano roll closed (unsaved changes are kept until quit)".into();
+            self.status = "piano roll closed \u{b7} unsaved note edits are discarded".into();
             return;
         }
         // After painting (so drag_stopped can commit first), clear any gesture
@@ -19755,7 +19782,11 @@ impl App {
             roll.gesture = RollGesture::None;
             roll.drag_notes.clear();
         }
+        let step = roll.hist.step.take();
         self.piano_roll = Some(roll);
+        if let Some(redo) = step {
+            self.history_step(redo);
+        }
     }
 
     /// v35: piano roll body — ONE body shared by the floating window and
@@ -21704,6 +21735,9 @@ impl App {
                                 &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
                                 &mut roll.nb_pts, i,
                             );
+                            // A left drag may be in flight: its indices are
+                            // stale now, so it must not write any more.
+                            roll.drag_notes.clear();
                             // v101 (pb-2): deleted note → its curve must
                             // leave the audible lane too (see delete-key).
                             // v105: unconditional bake — clearing the last
@@ -22017,17 +22051,15 @@ impl App {
                             if !roll.sel_notes.contains(&idx) {
                                 roll.sel_notes = vec![idx];
                             }
-                            roll.gesture = RollGesture::Resize {
-                                idx,
-                                edge,
-                                t0: n0,
-                                end0: n1,
-                            };
+                            roll.drag_notes = roll_selected_notes(&roll.pat, &roll.sel_notes);
+                            roll.gesture = RollGesture::Resize { idx, edge, grab: sec };
                             // v38 R6: the grab says what it grabbed.
-                            self.status = format!(
-                                "resizing {nm} \u{b7} drag the end, release commits",
-                                nm = note_name(roll.pat.notes[idx].note)
-                            );
+                            let what = match roll.drag_notes.len() {
+                                0 | 1 => note_name(roll.pat.notes[idx].note),
+                                n => format!("{n} notes"),
+                            };
+                            self.status =
+                                format!("resizing {what} \u{b7} drag the end, release commits");
                         } else {
                             // Body press: classic selection semantics.
                             if mods.command {
@@ -22047,15 +22079,8 @@ impl App {
                             // Group move: snapshot every selected
                             // note; drag moves them all.
                             if roll.sel_notes.contains(&idx) {
-                                let notes: Vec<(usize, crate::midipat::Note)> = roll
-                                    .sel_notes
-                                    .iter()
-                                    .filter_map(|i| {
-                                        roll.pat.notes.get(*i).copied().map(|n| (*i, n))
-                                    })
-                                    .collect();
                                 let base = roll.pat.notes[idx].start;
-                                roll.drag_notes = notes;
+                                roll.drag_notes = roll_selected_notes(&roll.pat, &roll.sel_notes);
                                 roll.gesture = RollGesture::Move {
                                     idx,
                                     off: sec - n0,
@@ -22285,25 +22310,33 @@ impl App {
                             roll.changed = true;
                         }
                     }
-                    RollGesture::Resize {
-                        idx,
-                        edge,
-                        t0,
-                        end0,
-                    } => {
-                        if idx < roll.pat.notes.len() && in_grid(pt) {
+                    RollGesture::Resize { idx, edge, grab } => {
+                        // An edit that removed notes mid-drag emptied the
+                        // snapshot: its indices are stale.
+                        let held = roll.drag_notes.iter().find(|(i, _)| *i == idx).map(|(_, n)| *n);
+                        if let Some(n) = held.filter(|_| in_grid(pt)) {
                             let sec = sec_at(pt.x);
-                            let note = &mut roll.pat.notes[idx];
-                            let st = tick_of(t0);
-                            let en = tick_of(end0);
-                            if edge == 1 {
-                                let cand = tick_of(snap_up(sec).max(t0 + step_sec));
-                                note.len = cand.saturating_sub(st).max(min_len_ticks);
+                            let tail = edge == 1;
+                            // Back at the press means no change, also when
+                            // the press was beside the edge or off the grid.
+                            let still = (slop as f64 / px_per_sec).min(step_sec * 0.5);
+                            let d = if (sec - grab).abs() <= still {
+                                0
+                            } else if tail {
+                                tick_of(snap_up(sec)) as i64 - (n.start + n.len) as i64
                             } else {
-                                let cand = tick_of(snap(sec).max(0.0))
-                                    .min(en.saturating_sub(min_len_ticks));
-                                note.start = cand;
-                                note.len = (en - cand).max(min_len_ticks);
+                                tick_of(snap(sec)) as i64 - n.start as i64
+                            };
+                            let d = roll_resize_delta(&roll.drag_notes, tail, d, min_len_ticks);
+                            for (i, n) in &roll.drag_notes {
+                                if let Some(cur) = roll.pat.notes.get_mut(*i) {
+                                    if tail {
+                                        cur.len = (n.len as i64 + d) as u32;
+                                    } else {
+                                        cur.start = (n.start as i64 + d) as u32;
+                                        cur.len = (n.len as i64 - d) as u32;
+                                    }
+                                }
                             }
                             roll.changed = true;
                         }
@@ -22795,16 +22828,24 @@ impl App {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
                     }
                 } else if was_resize && roll.changed {
-                    if let RollGesture::Resize { idx, t0, end0, .. } = roll.gesture {
-                        let len = roll.pat.notes.get(idx).map_or(0, |n| n.len);
-                        if len > 0 && len != tick_of(end0) - tick_of(t0) {
-                            self.roll_note_ticks = Some(len.min(crate::midipat::MAX_NOTE_TICKS));
-                            self.save_config();
+                    let mut resized = 0;
+                    if let RollGesture::Resize { idx, .. } = roll.gesture {
+                        let was = roll.drag_notes.iter().find(|(i, _)| *i == idx).map(|(_, n)| n.len);
+                        if let (Some(was), Some(n)) = (was, roll.pat.notes.get(idx)) {
+                            if n.len != was {
+                                resized = roll.drag_notes.len();
+                                self.roll_note_ticks = Some(n.len.min(crate::midipat::MAX_NOTE_TICKS));
+                                self.save_config();
+                            }
                         }
                     }
                     let newest = roll.sel_notes.clone();
                     let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
-                    self.status = "note length changed \u{b7} drag the yellow caps".into();
+                    self.status = match resized {
+                        0 => "note length unchanged \u{b7} drag the yellow caps".into(),
+                        1 => "note length changed \u{b7} drag the yellow caps".into(),
+                        n => format!("{n} note lengths changed \u{b7} drag the yellow caps"),
+                    };
                     if !adj.is_empty() {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
                     }
@@ -23083,7 +23124,8 @@ impl App {
     /// In-place edit-save: overwrite the MIDI asset the roll was opened
     /// from (file + in-memory pattern), refresh the engine. No new asset,
     /// no new clip — every clip already pointing at it plays the update.
-    fn update_piano_roll_asset(&mut self, pat: &mut Pattern, id: u32) {
+    /// `false` = not written; the status line says why.
+    fn update_piano_roll_asset(&mut self, pat: &mut Pattern, id: u32) -> bool {
         // v308: the persisted pattern must equal the reloaded one — the
         // safety net behind every edit path (paste, MCP, imports).
         let fixed = pat.resolve_same_pitch_overlaps().echo();
@@ -23092,12 +23134,12 @@ impl App {
             Some(a) => a,
             None => {
                 self.status = "piano roll: the edited asset no longer exists".into();
-                return;
+                return false;
             }
         };
         if let Err(e) = pat.save_mid(&a.path) {
             self.status = format!("piano roll: {e}");
-            return;
+            return false;
         }
         let name = a.name.clone();
         a.pattern = Some(Arc::new(pat.clone()));
@@ -23107,6 +23149,7 @@ impl App {
         if !fixed.is_empty() {
             self.status.push_str(&format!(" \u{b7} {fixed}"));
         }
+        true
     }
 
     /// v359: the roll's note-delete body (v38 R6 Delete key), shared with
@@ -23135,35 +23178,6 @@ impl App {
         roll.pat.bake_bends();
         roll.pat.compact_note_bends();
         k
-    }
-
-    /// The roll's undo/redo keys and its toolbar's pair (v1780): one step on
-    /// the ROLL's stack, never the project's.
-    fn roll_history_step(&mut self, roll: &mut PianoRoll, redo: bool) {
-        roll_hist_observe(roll, true, true);
-        let step = if redo { roll.hist.redo() } else { roll.hist.undo() }.cloned();
-        match step {
-            Some(p) => {
-                let bpm = roll.pat.bpm;
-                roll.pat = p;
-                roll.pat.bpm = bpm;
-                roll.changed = true;
-                roll.sel_notes.clear();
-                roll.drag_notes.clear();
-                roll.gesture = RollGesture::None;
-                roll.sel_bend = None;
-                roll.sel_nb_pt = None;
-                self.status = format!(
-                    "roll {} \u{b7} {} step(s) left",
-                    if redo { "redo" } else { "undo" },
-                    roll.hist.undo_len()
-                );
-            }
-            None => self.status = format!("roll: nothing to {}", if redo { "redo" } else { "undo" }),
-        }
-        // Line the new base up with today's tempo (this never commits), so
-        // the toolbar's buttons read the right state in this same frame.
-        roll_hist_observe(roll, true, false);
     }
 
     /// The roll's Ctrl+A and its toolbar's **Select all notes** (v1780).
@@ -23495,7 +23509,14 @@ impl App {
             match rb.edit_asset {
                 // Backed buffer: apply in place first, exactly the SAVE
                 // button's path (asset + engine + undo all follow it).
-                Some(aid) => self.update_piano_roll_asset(&mut rb.pat, aid),
+                Some(aid) => {
+                    // A failed write must not cost the notes: stay here.
+                    let saved = self.roll_save(&mut rb, 0);
+                    if !saved && self.assets.get(aid as usize).is_some() {
+                        self.piano_roll = Some(rb);
+                        return;
+                    }
+                }
                 None => {
                     self.status = "piano roll: unsaved fresh pattern \u{b7} SAVE it (or close \
                                    the roll) before switching"
@@ -23510,7 +23531,7 @@ impl App {
         rb.pat = pat;
         rb.wheel_vel.target = None;
         rb.wheel_vel.remainder = 0.0;
-        rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
+        rb.hist.reset(); // v2240: another pattern is another session
         rb.tool = None;
         rb.edit_asset = Some(id);
         rb.changed = false;
@@ -23528,8 +23549,9 @@ impl App {
     }
 
     /// Bounce the piano roll: unique .mid in the primary folder, new asset,
-    /// clip on `track` at the playhead (snapped), rack refreshed.
-    fn save_piano_roll(&mut self, pat: &mut Pattern, track: usize) {
+    /// clip on `track` at the playhead (snapped), rack refreshed. Returns the
+    /// new asset, `None` if the file could not be written.
+    fn save_piano_roll(&mut self, pat: &mut Pattern, track: usize) -> Option<u32> {
         // Resolve same-pitch overlaps before the SMF write so reload agrees
         // with the in-memory pattern.
         let _ = pat.resolve_same_pitch_overlaps();
@@ -23550,7 +23572,7 @@ impl App {
         };
         if let Err(e) = pat.save_mid(&path) {
             self.status = format!("piano roll: {e}");
-            return;
+            return None;
         }
         let id = self.assets.len() as u32;
         let name = path
@@ -23578,6 +23600,7 @@ impl App {
             self.trk_phrase(track),
             lane + 1
         );
+        Some(id)
     }
 
     /// Audition through a private copy of this track’s synth and key map.
@@ -23767,12 +23790,15 @@ impl App {
         let parsed = Self::synth_preset_store(&stem).load_json::<crate::config::SynthPresetSave>(&name);
         match parsed {
             Ok(rec) => {
-                let vals = synth::seed_values(&rec.values, &desc);
-                if let Some(h) = self.track_synth_inst[t].as_ref() {
+                let mut vals = synth::seed_values(&rec.values, &desc);
+                self.keep_picked_sample(t, &mut vals);
+                if let Some(h) = self.track_synth_inst[t].clone() {
                     if let SynthHandle::Script(i) = h.as_ref() {
+                        let old = i.values();
                         for (k, v) in vals.iter().enumerate() {
                             i.set_param(k, *v);
                         }
+                        self.record_params(crate::history::Place::Synth(t), &old, &i.values());
                         // Canonical table refresh (same shape as the
                         // slider-commit path) so save/project carry it.
                         self.track_synth_params[t] = i.values();
@@ -23804,17 +23830,30 @@ impl App {
             Err(e) => self.status = format!("synth preset delete failed: {e}"),
         }
     }
+    /// v1990: a preset holds sliders. Its "asset" value is an index into the
+    /// asset table of the session that saved it, so the picked sample stays.
+    fn keep_picked_sample(&self, t: usize, vals: &mut [f32]) {
+        if !self.track_plays_one_sample(t) {
+            return;
+        }
+        if let Some(SynthHandle::Script(i)) = self.track_synth_inst[t].as_deref() {
+            vals[0] = i.values()[0];
+        }
+    }
     fn synth_preset_defaults(&mut self, t: usize) {
         let Some((stem, desc)) = self.synth_preset_ctx(t) else {
             self.status = Self::NO_SCRIPT_SYNTH.into();
             return;
         };
-        let vals = synth::seed_values(&[], &desc);
-        if let Some(h) = self.track_synth_inst[t].as_ref() {
+        let mut vals = synth::seed_values(&[], &desc);
+        self.keep_picked_sample(t, &mut vals);
+        if let Some(h) = self.track_synth_inst[t].clone() {
             if let SynthHandle::Script(i) = h.as_ref() {
+                let old = i.values();
                 for (k, v) in vals.iter().enumerate() {
                     i.set_param(k, *v);
                 }
+                self.record_params(crate::history::Place::Synth(t), &old, &i.values());
                 self.track_synth_params[t] = i.values();
             }
         }
@@ -23976,24 +24015,27 @@ impl App {
     /// (normalized) target seam.
     pub(crate) fn mcp05_fx_set_param(&mut self, t: usize, r: usize, k: usize, v: f32) -> bool {
         let t = t.min(self.n_tracks - 1);
-        if self.apply_fx_script_native(t, r, k, v) {
-            return true;
-        }
-        self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
+        let target = format!("fx:{r}:{k}");
+        self.own_step(|app| {
+            app.record_target(t, &target, |app| {
+                app.apply_fx_script_native(t, r, k, v) || app.apply_target_value(t, &target, v)
+            })
+        })
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
         // v507: MCP speaks NATIVE units for script synths (own seam);
         // hosted synths keep the (normalized) target seam.
         let t = t.min(self.n_tracks - 1);
         if let Some(Some(h)) = self.track_synth_inst.get(t).cloned() {
-            if let SynthHandle::Script(i) = h.as_ref() {
-                if k >= i.values().len() {
-                    return false;
+            if let SynthHandle::Script(_) = h.as_ref() {
+                let target = format!("synth:{k}");
+                let ok = self.own_step(|app| {
+                    app.record_target(t, &target, |app| app.apply_synth_script_native(t, k, v))
+                });
+                if ok {
+                    self.save_config();
                 }
-                i.set_param(k, v);
-                self.track_synth_params[t] = i.values();
-                self.save_config();
-                return true;
+                return ok;
             }
         }
         self.apply_target_value(t, &format!("synth:{k}"), v)
@@ -24019,7 +24061,11 @@ impl App {
             None => return Err("chain slot does not exist".into()),
         }
         .ok_or_else(|| "effect script is not installed".to_string())?;
+        let all = || (0..desc.params.len()).map(|k| inst.param(k)).collect::<Vec<f32>>();
+        let old = all();
         let applied = fx::apply_preset_pairs(&inst, &desc, pairs).len();
+        let new = all();
+        self.own_step(|app| app.record_params(param_history::slot_place(t, r), &old, &new));
         if let Some(ChainRow::Script { params, .. }) = self.fx_rows.get_mut(t).and_then(|v| v.get_mut(r)) {
             *params = (0..desc.params.len()).map(|k| inst.param(k)).collect();
         }
@@ -24036,9 +24082,7 @@ impl App {
             .cloned()
             .flatten()
             .and_then(|stem| {
-                self.synth_registry
-                    .desc(&stem)
-                    .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
+                self.synth_registry.desc(&stem).map(|d| d.has_key_map())
             })
             .unwrap_or(false)
     }
@@ -24090,7 +24134,12 @@ impl App {
     /// The roll's own in-place commit (sort, save .mid, table swap,
     /// push_project → SetMidiAssets).
     pub(crate) fn mcp05_pattern_commit(&mut self, id: usize, mut pat: crate::midipat::Pattern) {
-        self.update_piano_roll_asset(&mut pat, id as u32);
+        let old = self.assets.get(id).and_then(|a| a.pattern.clone());
+        if self.update_piano_roll_asset(&mut pat, id as u32) {
+            if let Some(old) = old {
+                self.record_asset_notes(id as u32, old, Arc::new(pat));
+            }
+        }
     }
     pub(crate) fn mcp05_synth_preset_list(&self, stem: &str) -> Vec<String> {
         Self::list_synth_presets(stem)
@@ -24100,7 +24149,7 @@ impl App {
         self.synth_preset_save(t);
     }
     pub(crate) fn mcp05_synth_preset_load(&mut self, t: usize, name: &str) {
-        self.synth_preset_apply(t, name);
+        self.own_step(|app| app.synth_preset_apply(t, name));
     }
     pub(crate) fn mcp05_synth_preset_dir(&self, stem: &str) -> PathBuf {
         Self::synth_preset_dir(stem)
@@ -24265,14 +24314,17 @@ impl App {
                 // Synth: fields first, then the SAME rebuild path a project
                 // load uses (async VST land, script seed+create, per-track
                 // default piano for unbound MIDI tracks all live there).
+                self.hist.forget(|p| p == crate::history::Place::Synth(t));
                 self.track_synth[t] = tpl.synth.clone();
                 self.track_synth_params[t] = tpl.synth_params.clone();
+                self.track_synth_sample[t] = None;
                 self.track_synth_state[t] = tpl
                     .synth_state
                     .as_deref()
                     .and_then(crate::config::b64_decode);
                 self.rebuild_track_synth(t);
                 self.fx_rows[t] = tpl.chain.iter().filter_map(chain_row_from_save).collect();
+                self.chain_forget(t);
                 self.rebuild_fx(t);
                 // Mixer writes go through the setters (they push to the
                 // engine + automation note — a direct array poke would be
@@ -25340,7 +25392,7 @@ impl App {
     }
 
     /// The synth slider window doubles as a SAMPLER editor when the
-    /// bound script's first parameter is the asset picker.
+    /// bound script plays the track's key map.
     fn sampler_editor_open(&self) -> Option<usize> {
         let t = self.synth_win?;
         let stem = self.track_synth.get(t)?.clone()?;
@@ -25350,11 +25402,7 @@ impl App {
         ) {
             return None;
         }
-        let desc = self.synth_registry.desc(&stem)?;
-        desc.params
-            .first()
-            .is_some_and(|p| p.label == "asset")
-            .then_some(t)
+        self.synth_registry.desc(&stem)?.has_key_map().then_some(t)
     }
 
     /// Auto sliders for a track's live synth instance (values ride the
@@ -25373,8 +25421,7 @@ impl App {
         let is_sampler = self
             .synth_registry
             .desc(&stem)
-            .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
-            .unwrap_or(false);
+            .is_some_and(|d| d.has_key_map());
         // v1284/v1302/v1304: a synth view adds to the control viewport instead of eating it.
         let view_h = if matches!(stem.as_str(), "fm" | "additive" | "granular" | "tri_osc") { crate::kit::FM_BLOCK_H } else { 0.0 };
         let (open, _) = self.dyn_window(
@@ -25489,7 +25536,10 @@ impl App {
         // audio (the bundled sampler): give it a named picker and a
         // drop target instead of a blind 0..63 id slider — the user
         // could not tell which asset any id was, let alone pick one.
-        let sampler = desc.params.first().is_some_and(|p| p.label == "asset");
+        let picks_sample = desc.plays_sample();
+        // v1990: only the sampler trades its gain slider and preset bar for
+        // the key map; granular picks a sample too but has no map.
+        let sampler = desc.has_key_map();
 
         // v65: the SAMPLER window carries the richer v56 key-map preset
         // bar already; painting the generic bar too would stack TWO bars
@@ -25550,8 +25600,13 @@ impl App {
         }
         // The strongest/widest caption defines the sampler's config column.
         // Keep the asset picker at its existing x, including at narrow widths.
-        let sampler_col = if sampler { crate::kit::dialog_label_col(ui, &["sample:"]) } else { 0.0 };
-        if sampler {
+        // Without a key map the picker lines up with the preset bar instead.
+        let sampler_col = if sampler {
+            crate::kit::dialog_label_col(ui, &["sample:"])
+        } else {
+            crate::presetbar::LABEL_COL
+        };
+        if picks_sample {
             let cur = vals.first().copied().unwrap_or(0.0).round() as usize;
             let cur_name = audio_assets
                 .iter()
@@ -25581,7 +25636,7 @@ impl App {
                             // `changed` on a pick — watch the popup rows.
                             if ui
                                 .selectable_label(cur == *k, format!("#{k} {name}"))
-                                .on_hover_text("switch the sampler to this sample")
+                                .on_hover_text(format!("switch the {stem} to this sample"))
                                 .clicked()
                             {
                                 picked = Some(*k);
@@ -25628,7 +25683,7 @@ impl App {
                 if audio_assets.iter().any(|(k, _)| *k == a) {
                     self.sampler_set_asset(t, a);
                     self.status = format!(
-                        "{} sampler: {}",
+                        "{} {stem}: {}",
                         self.trk_phrase(t),
                         audio_assets
                             .iter()
@@ -25639,8 +25694,8 @@ impl App {
                 }
             }
 
-            // The drop dispatcher in `ui_root` passes OS files to
-            // `sampler_map_files_dropped`; this panel only paints the target.
+            // The drop dispatcher in `ui_root` handles OS files; this panel
+            // only paints the target.
             ui.separator();
         }
         // v1284/v1302/v1303/v1304: per-synth view (FM, additive, granular, tri_osc), above the output plots.
@@ -25653,7 +25708,7 @@ impl App {
         }
         self.synth_output.show(ui, &self.backend.engine, t, &inst);
         for (k, pd) in desc.params.iter().enumerate() {
-            if sampler && k == 0 {
+            if picks_sample && k == 0 {
                 continue; // the picker replaces the raw id slider
             }
             let mut nv = vals.get(k).copied().unwrap_or(pd.default);
@@ -25670,8 +25725,9 @@ impl App {
             let sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
+            let note = grain_view::slider_note(&stem, &pd.label).map(|n| format!("{n}\n")).unwrap_or_default();
             let mut resp = ui.add(sl).on_hover_text(format!(
-                "{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
+                "{note}{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
                 pd.label, pd.min, pd.max
             ));
             // v20 R3: right-click = automation asset for this
@@ -25681,16 +25737,18 @@ impl App {
             bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), pd.norm(nv));
             if p_changed(&resp, before, &mut nv) {
                 inst.set_param(k, nv);
+                self.hold_edit(ui.ctx());
+                self.record_param(crate::history::Place::Synth(t), k, before, nv);
                 self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
                 dirty = true;
             }
         }
-        // v52 R2: the key map is part of the SAMPLER's main GUI, and the
-        // drum kit is NOT — it only shows for non-sampler plugins.
+        // The sampler alone has a key map. Neither sample picker window
+        // includes the drum kit.
         if sampler {
             self.sampler_map_inline(ui, t, sampler_col);
         }
-        if !sampler {
+        if !picks_sample {
         // --- v30-batch-2: drum kit lives IN the plugin GUI ---------
         // (moved out of the synth picker; the pattern builder fires THESE pads).
         // The pattern builder ("Drums") fires THESE pads. The kit is
@@ -28083,6 +28141,9 @@ impl App {
             // v51: sampler key maps are synth setup too.
             self.sampler_maps[t] = pr.sampler_maps.get(t).cloned().flatten();
             self.track_synth_params[t] = pr.track_synth_params.get(t).cloned().unwrap_or_default();
+            // Used only if the "asset" value names no sample in the project.
+            self.track_synth_sample[t] =
+                map_sample(&self.synth_registry, self.track_synth[t].as_deref(), self.sampler_maps[t].as_ref());
             // v22: patches are REAL project state — decode the chunk the
             // project carried (the v20 "session-only" rule here is what
             // made plugin edits evaporate).
@@ -28311,6 +28372,25 @@ impl App {
         }
     }
 
+    /// Point one automation curve at `target`. `None` = nothing to change,
+    /// `Some(false)` = its file could not be written. The caller publishes
+    /// with [`App::publish_auto_assets`].
+    fn retarget_curve(&mut self, id: usize, target: String) -> Option<bool> {
+        let asset = self.assets.get_mut(id)?;
+        let curve = asset.automation.clone().filter(|c| c.target != target)?;
+        let nu = std::sync::Arc::new(crate::automation::Automation { target, ..(*curve).clone() });
+        asset.automation = Some(nu.clone());
+        // Persistence: `.slauto` IS the durable medium (project saves
+        // re-read the file) — an in-memory-only rewrite would resurrect
+        // the stale target on restart.
+        Some(matches!(nu.to_json().map(|s| std::fs::write(&asset.path, s)), Ok(Ok(()))))
+    }
+
+    fn publish_auto_assets(&mut self) {
+        let auto: Vec<_> = self.assets.iter().map(|a| a.automation.clone()).collect();
+        self.backend.cmd(Cmd::SetAutoAssets(std::sync::Arc::new(auto)));
+    }
+
     /// v115: per-chain-edit tally from `remap_fx_rows` — feeds the status
     /// echo so a layout shift that moved routing is never silent.
     fn remap_fx_rows(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) -> FxRemap {
@@ -28386,25 +28466,10 @@ impl App {
                 Some(n) => format!("fx:{n}:{j}"),
                 None => format!("fx:gone:{j}"),
             };
-            let Some(curve) = self.assets.get(*id as usize).and_then(|a| a.automation.clone())
-            else {
-                continue;
-            };
-            if curve.target == nu_target {
-                continue;
-            }
-            let nu = std::sync::Arc::new(crate::automation::Automation {
-                target: nu_target,
-                ..(*curve).clone()
-            });
-            let path = self.assets[*id as usize].path.clone();
-            self.assets[*id as usize].automation = Some(nu.clone());
-            // Persistence: `.slauto` IS the durable medium (project saves
-            // re-read the file) — an in-memory-only rewrite would resurrect
-            // the stale target on restart.
-            match nu.to_json().map(|s| std::fs::write(&path, s)) {
-                Ok(Ok(())) => {}
-                _ => out.file_fails += 1,
+            match self.retarget_curve(*id as usize, nu_target) {
+                None => continue,
+                Some(true) => {}
+                Some(false) => out.file_fails += 1,
             }
             if mapped.is_none() {
                 out.orphaned += 1;
@@ -28414,13 +28479,7 @@ impl App {
             touched = true;
         }
         if touched {
-            let auto = std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.automation.clone())
-                    .collect::<Vec<_>>(),
-            );
-            self.backend.cmd(Cmd::SetAutoAssets(auto));
+            self.publish_auto_assets();
         }
         // (3) live views + pending loads that hold a ROW INDEX (same trap
         // class v110 fixed for MCP relocation; now every mutator shares it).
@@ -28444,6 +28503,27 @@ impl App {
         if let Some(GuiTarget::Chain(t2, r)) = self.params_win {
             if t2 == t {
                 self.params_win = map(r).map(|n| GuiTarget::Chain(t2, n));
+            }
+        }
+        // An open plugin window and a running window check stay with their
+        // slot too: with two copies of one plugin in the chain they would
+        // otherwise end up on the other copy.
+        let moved: Vec<(usize, usize)> =
+            self.fx_vst_editors.keys().copied().filter(|&(t2, r)| t2 == t && map(r) != Some(r)).collect();
+        let windows: Vec<_> =
+            moved.into_iter().filter_map(|k| Some((map(k.1), self.fx_vst_editors.remove(&k)?))).collect();
+        for (to, w) in windows {
+            if let Some(n) = to {
+                self.fx_vst_editors.insert((t, n), w);
+            }
+        }
+        // The check of a removed slot still finishes (its verdict is cached for
+        // the plugin file) but points at no slot, so it opens nothing.
+        for (target, ..) in self.editor_probes.iter_mut() {
+            if let GuiTarget::Chain(t2, r) = target {
+                if *t2 == t && *r != usize::MAX {
+                    *r = map(*r).unwrap_or(usize::MAX);
+                }
             }
         }
         self.vst_pending_gui.retain_mut(|(t2, r)| {
@@ -28843,11 +28923,11 @@ impl App {
             }
             MidiAction::RecSelected => self.toggle_record_all(self.selected),
             MidiAction::ClearSelected => self.clear_track(self.selected),
-            MidiAction::PlaySelected => self.backend.cmd(Cmd::ToggleTrackOn { i: self.selected }),
+            MidiAction::PlaySelected => self.set_mute(self.selected, self.backend.engine.track_on(self.selected)),
             MidiAction::Export => self.show_export = true,
             MidiAction::RecLoop(i) => self.toggle_record_track(i),
             MidiAction::ClearLoop(i) => self.clear_track(i),
-            MidiAction::PlayLoop(i) => self.backend.cmd(Cmd::ToggleTrackOn { i }),
+            MidiAction::PlayLoop(i) => self.set_mute(i, self.backend.engine.track_on(i)),
             MidiAction::Metronome => {
                 // v182: the shortcut shares the button's seam — one echo for
                 // both entry points (strip = single source of truth).
@@ -30299,6 +30379,17 @@ impl App {
                 // slot (rack-dedup).
                 let paths = std::mem::take(&mut self.os_drops);
                 self.sampler_map_files_dropped(t, &paths);
+            } else if let Some(t) = self.synth_win.filter(|&t| self.track_plays_one_sample(t)) {
+                // v1990: the first audio file becomes the sample; any
+                // others are handled below as usual.
+                if let Some(i) = self.os_drops.iter().position(|p| crate::assets::is_audio_file(p)) {
+                    let path = self.os_drops.remove(i);
+                    if let Some(k) = self.ensure_asset(&path) {
+                        self.sampler_set_asset(t, k);
+                        let stem = self.track_synth[t].clone().unwrap_or_default();
+                        self.status = format!("{} {stem}: {}", self.trk_phrase(t), self.assets[k].name);
+                    }
+                }
             } else if let Some(t) = self.synth_win {
                 // v34 R5: the open SYNTHS window's drum kit pad rows are
                 // OS-drop targets too — the pad under the pointer adopts
@@ -34026,7 +34117,7 @@ const SYNTPICK_SCROLL_EXTENT: &str = "synthpick_scroll_extent";
 /// `v596_sample_edit_body_scrolls_when_it_cannot_fit` covers the fitted and
 /// constrained cases; v1103 added room for the labeled bend preview.
 const SE_WIN_W: f32 = 680.0;
-const SE_WIN_H: f32 = 652.0;
+const SE_WIN_H: f32 = 700.0;
 
 /// v1075 (card t_11f2375d): the AUTO envelope the engine will use for the
 /// recording shown in the editor, as `(attack_ms, release_ms)` — the SAME
@@ -40041,11 +40132,7 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App, lean: bool) {
         )
         .on_hover_text("dB");
     if p_changed(&msl, before, &mut mv) {
-        app.master_dirty = true; // v35 R1
-        app.master_midi = mv.clamp(0, 127) as u8;
-        let amp = vol_amp(app.master_midi);
-        app.note_auto(0, crate::automation::TARGET_MASTER_VOL, amp);
-        app.levels_dirty = true;
+        app.mix_edit(Bus::Master, Ctl::Vol, |app| app.set_master_midi(mv.clamp(0, 127) as u8));
     }
     // v174 (TS-020): master fader commits echo name + value (same law as
     // the track faders; a per-frame drag echo would swamp the status line).
@@ -40074,9 +40161,11 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App, lean: bool) {
         .on_hover_text("Reset master volume to 0 dB")
         .clicked()
     {
-        app.master_dirty = true; // v35 R1
-        app.master_midi = VOL_UNITY_MIDI;
-        app.levels_dirty = true;
+        app.mix_edit(Bus::Master, Ctl::Vol, |app| {
+            app.master_dirty = true; // v35 R1
+            app.master_midi = VOL_UNITY_MIDI;
+            app.levels_dirty = true;
+        });
         // v174 (TS-020): the reset echoes its outcome (v72 contract).
         app.status = "master: volume reset to 0 dB".into();
     }
@@ -41347,7 +41436,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             // Same contract as the strip (v0.11 R5): record the value
             // the click MOVES TO (1 = muted).
             app.note_auto(t, crate::automation::TARGET_TRACK_MUTE, if on { 1.0 } else { 0.0 });
-            app.backend.cmd(Cmd::ToggleTrackOn { i: t });
+            app.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.set_mute(t, on));
             // v174 (TS-020): parity echo with the dock strip (v72 contract).
             app.status = format!("{}: {}", app.trk_phrase(t), if on { "muted" } else { "unmuted" });
         }
@@ -41384,7 +41473,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
             // observe it, the NULL backend never drains the queue).
-            app.backend.engine.set_track_solo(t, !sol);
+            app.mix_edit(Bus::Track(t), Ctl::Solo, |app| app.backend.engine.set_track_solo(t, !sol));
         // v72 echo contract, mute-language (strip parity).
         app.status = format!(
             "{}: {}",
@@ -41452,13 +41541,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let mut echo_f = false;
     if p_changed(&rv, vshow, &mut vv) {
         app.fader_live = Some((t, KIND_VOL));
-        app.set_trk_vol(t, vv);
+        app.mix_edit(Bus::Track(t), Ctl::Vol, |app| app.set_trk_vol(t, vv));
         app.levels_dirty = true;
         echo_f |= !rv.dragged();
     }
     if p_changed(&rg, gshow, &mut gg) {
         app.fader_live = Some((t, KIND_GAIN));
-        app.set_trk_gain(t, gg);
+        app.mix_edit(Bus::Track(t), Ctl::Gain, |app| app.set_trk_gain(t, gg));
         app.levels_dirty = true;
         echo_f |= !rg.dragged();
     }
@@ -41504,7 +41593,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     });
     if p_changed(&rp, pshow, &mut pv) {
         app.fader_live = Some((t, KIND_PAN));
-        app.set_trk_pan(t, pv);
+        app.mix_edit(Bus::Track(t), Ctl::Pan, |app| app.set_trk_pan(t, pv));
         app.levels_dirty = true;
     }
     // v174 (TS-020): pan commit echo (same law as vol/gain above).
@@ -42555,8 +42644,7 @@ fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &st
                 ));
             let mut echo_now = false;
             if sresp.changed() {
-                app.sc_recv_gain[gi] = g;
-                app.backend.engine.set_sc_recv_gain(t, s, g);
+                app.mix_edit(Bus::Track(t), Ctl::KeyLevel(s), |app| app.set_sc_level(t, s, g));
                 app.fx_save_pending = true;
                 // A keyboard step echoes live; a mouse drag waits for
                 // release so the status line doesn't spam mid-drag.
@@ -42962,7 +43050,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             // here while the value-bind path recorded it correctly, so
             // mixer-click mutes wrote the wrong polarity curve).
             app.note_auto(t, crate::automation::TARGET_TRACK_MUTE, if on { 1.0 } else { 0.0 });
-            app.backend.cmd(Cmd::ToggleTrackOn { i: t });
+            app.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.set_mute(t, on));
             // v174 (TS-020): name + value of the flip (v72 echo contract).
             app.status = format!("{}: {}", app.trk_phrase(t), if on { "muted" } else { "unmuted" });
         }
@@ -42997,7 +43085,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
             // observe it, the NULL backend never drains the queue).
-            app.backend.engine.set_track_solo(t, !sol);
+            app.mix_edit(Bus::Track(t), Ctl::Solo, |app| app.backend.engine.set_track_solo(t, !sol));
             // v72 echo contract, mute-language.
             app.status = format!(
                 "{}: {}",
@@ -44779,9 +44867,9 @@ fn skip_button_pair(ui: &mut egui::Ui, app: &mut App) {
     // pre-v108 configs and after every user rebind/unbind.
     let key_hint = |slot: usize| -> String {
         match app.short_keys[slot] {
-            Some(k) => format!("key: {}", key_display(k)),
+            Some(k) => format!("key: {}", k.label()),
             None => match SHORTCUT_DEFAULTS[slot] {
-                Some(d) => format!("unbound \u{2014} default key: {}", key_display(d)),
+                Some(d) => format!("unbound \u{2014} default key: {}", d.label()),
                 None => "unbound".to_string(),
             },
         }
@@ -47490,6 +47578,7 @@ fn mix_strip_label(ui: &mut egui::Ui, size: [f32; 2], align: egui::Align, label:
 
 fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
     let label = ["vol ", "gain", "pan "][kind as usize];
+    let ctl = [Ctl::Vol, Ctl::Gain, Ctl::Pan][kind as usize];
     let midi = match kind {
         KIND_VOL => app.trk_vol[i],
         KIND_GAIN => app.trk_gain[i],
@@ -47576,11 +47665,11 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             // v35 R1: dragging THIS fader owns the control this frame —
             // the engine-mirror must not fight the pointer.
             app.fader_live = Some((i, kind));
-            match kind {
+            app.mix_edit(Bus::Track(i), ctl, |app| match kind {
                 KIND_VOL => app.set_trk_vol(i, v),
                 KIND_GAIN => app.set_trk_gain(i, v),
                 _ => app.set_trk_pan(i, v),
-            }
+            });
             app.levels_dirty = true;
             echo_lv = !r.dragged();
         }
@@ -47669,11 +47758,11 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             )
             .clicked()
         {
-            match kind {
+            app.mix_edit(Bus::Track(i), ctl, |app| match kind {
                 KIND_VOL => app.set_trk_vol(i, VOL_UNITY_MIDI),
                 KIND_GAIN => app.set_trk_gain(i, GAIN_UNITY_MIDI),
                 _ => app.set_trk_pan(i, 64),
-            }
+            });
             app.levels_dirty = true;
             // v174 (TS-020): the reset is a state change — echo it.
             app.status = if kind == KIND_PAN {
@@ -48065,7 +48154,7 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
             "press a key…".to_string()
         } else {
             match app.short_keys[idx] {
-                Some(k) => key_display(k),
+                Some(k) => k.label(),
                 None => "—".to_string(),
             }
         };
@@ -48080,8 +48169,8 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
         if ui
             .add(btn)
             .on_hover_text(
-                "keyboard binding for this action: click, then press a key. \
-                 Esc cancels; Delete clears the key binding.",
+                "keyboard binding for this action: click, then press a key, \
+                 alone or with Ctrl and/or Shift. Esc cancels; Delete clears the key binding.",
             )
             .clicked()
         {
@@ -50010,8 +50099,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      a MIDI cell listens, Delete clears its binding and no \
                      other key does anything). A bound action fires on every \
                      matching message (value/velocity ignored). The key column \
-                     works the same way: click, then press the new key (Esc \
-                     cancels); Delete clears that cell's binding and is never \
+                     works the same way: click, then press the new key, alone or \
+                     with Ctrl and/or Shift (Esc cancels); Delete clears that cell's binding and is never \
                      bindable itself. Keys are ignored while a text field has \
                      focus.",
                 ),
@@ -50707,7 +50796,7 @@ const SETTINGS_EDITING_ROWS: [MidiAction; 18] = [
     MidiAction::NudgeRight,
     MidiAction::NudgeUp,
     MidiAction::NudgeDown,
-    // v377 (card t_ab112cd0): the history pair (Ctrl/Cmd + the bound key).
+    // v377 (card t_ab112cd0): the history pair (always a Ctrl/Cmd combo).
     MidiAction::Undo,
     MidiAction::Redo,
 ];
@@ -51367,7 +51456,7 @@ mod tests {
         // Space is the default global transport toggle.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
-            Some(egui::Key::Space)
+            Some(KeyBind::bare(egui::Key::Space))
         );
         // In the tail, only the edge, split, nudge and history actions get
         // factory keys. Earlier tables use different indices (see migration).
@@ -51380,7 +51469,7 @@ mod tests {
             "only GotoStart/GotoEnd/SplitSelection + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
-        let mut seen: Vec<egui::Key> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
+        let mut seen: Vec<KeyBind> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
         seen.sort_by_key(|k| format!("{k:?}"));
         let n = seen.len();
         seen.dedup_by_key(|k| format!("{k:?}"));
@@ -52203,7 +52292,8 @@ mod tests {
             egui::Key::Space,
             egui::Key::M,
         ] {
-            assert_eq!(key_from_name(&key_debug(k)), Some(k), "roundtrip {k:?}");
+            let b = KeyBind::bare(k);
+            assert_eq!(KeyBind::parse(&b.saved()), Some(b), "roundtrip {k:?}");
         }
     }
 
@@ -64800,14 +64890,10 @@ mod tests {
             "the muted strip's plate must carry the state color"
         );
         // Click-through: the base button still toggles (the echo proves
-        // it). The toggle rides Cmd::ToggleTrackOn — the NULL backend
-        // never drains the queue (the ui::tests law), so the pin drives
-        // the engine state the RT would deliver; the plate must follow
-        // (state-driven, both ways).
+        // it) and the plate must follow (state-driven, both ways).
         app.status = String::new();
         click_pt(&mut app, &ctx, mute_pt);
         assert_eq!(app.status, "track 1: unmuted", "the mute click echoes");
-        app.backend.engine.set_track_on(0, true);
         let out = v338_frame(&mut app, &ctx, vec![]);
         assert!(
             !v338_rect_at(&out, mute_pt, mute_plate),
@@ -64872,7 +64958,6 @@ mod tests {
         );
         click_pt(&mut app, &ctx, col_mute_pt);
         assert_eq!(app.status, "track 1: unmuted", "the column mute echoes alike");
-        app.backend.engine.set_track_on(0, true); // the RT the Cmd would reach
         let out = v338_frame(&mut app, &ctx, vec![]);
         assert!(
             !v338_rect_at(&out, col_mute_pt, mute_plate),
@@ -72293,8 +72378,7 @@ mod tests {
         };
         let plus_a = row_plus_x(&mut app, &ctx).expect("track 1 strip paints '+'");
         let on_a = at(&mut app, &ctx, "on").expect("and 'on'");
-        // Null audio does not drain the command queue — drive the engine
-        // state exactly as ToggleTrackOn would.
+        // Mute the track the way the button does.
         app.backend.engine.set_track_on(0, false);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
@@ -78002,9 +78086,11 @@ mod tests {
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1800_roll_tool_modes_tests.rs");
     include!("ui/v2000_roll_note_length_tests.rs");
+    include!("ui/v2090_roll_group_resize_tests.rs");
     include!("ui/v1810_roll_advanced_commands_tests.rs");
     include!("ui/v1860_wheel_strip_tests.rs");
     include!("ui/v1820_roll_toolbar_docs_tests.rs");
+    include!("ui/v2240_roll_history_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
@@ -78088,7 +78174,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (c, gx0) = v386_rig(&mut app, &ctx);
         let y = v386_row_y(c, 60);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let a = egui::pos2(gx0 + 2.0 * 40.0 + 10.0, y); // step 2
         let m = egui::pos2(gx0 + 4.0 * 40.0 + 10.0, y + 30.0); // step 4, 3 rows off
         let b = egui::pos2(gx0 + 6.0 * 40.0 + 10.0, y - 25.0); // step 6, other side
@@ -78107,7 +78193,7 @@ mod tests {
         got.sort_unstable();
         let want: Vec<(u8, u32, u32)> = (2..=6).map(|k| (60u8, k * 120, 120u32)).collect();
         assert_eq!(got, want, "one 1-step note per snap step, row LOCKED to the pressed row");
-        assert_eq!(r.hist.undo_len(), undo0 + 1, "the whole stroke is ONE undo step");
+        assert_eq!(app.hist.undo_len(), undo0 + 1, "the whole stroke is ONE undo step");
         assert!(app.status.contains("painted 5 note(s)"), "result echo: {}", app.status);
         assert!(r.sel_notes.is_empty(), "painting does not select");
     }
@@ -78216,7 +78302,7 @@ mod tests {
             r.sel_notes = vec![0];
         }
         frame(&mut app, &ctx, vec![]);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let a = egui::pos2(gx0 + 10.0, y60);
         let b = egui::pos2(gx0 + 9.0 * 40.0, y60); // ONE jump over all 4 notes
         frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
@@ -78232,7 +78318,7 @@ mod tests {
         left.sort_unstable();
         assert_eq!(left, vec![(60, 12 * 120), (64, 3 * 120)], "exactly the 4 crossed notes went");
         assert!(app.status.contains("deleted 4 note(s)"), "result echo: {}", app.status);
-        assert_eq!(r.hist.undo_len(), undo0 + 1, "the whole sweep is ONE undo step");
+        assert_eq!(app.hist.undo_len(), undo0 + 1, "the whole sweep is ONE undo step");
         assert!(matches!(r.gesture, RollGesture::None), "gesture ended");
         assert!(r.sel_notes.is_empty(), "the selected note was swept: selection stays honest");
         assert!(
@@ -78267,7 +78353,7 @@ mod tests {
         let r = app.piano_roll.as_ref().unwrap();
         assert_eq!(r.sel_nb_pt, Some((1, 1)), "picked the original curve point");
         assert_eq!(r.sel_notes, vec![1, 2]);
-        let undo_before = r.hist.undo_len();
+        let undo_before = app.hist.undo_len();
         let c = r.canvas_rect.unwrap();
         let x = c.min.x + 58.0;
         let y = v386_row_y(c, if delete_owner { 64 } else { 60 });
@@ -78284,7 +78370,7 @@ mod tests {
         let r = app.piano_roll.as_ref().unwrap();
         let pitches: Vec<_> = r.pat.notes.iter().map(|n| n.note).collect();
         assert_eq!(pitches, if delete_owner { vec![60, 68] } else { vec![64, 68] });
-        assert_eq!(r.hist.undo_len(), undo_before + 1, "one undo step for the deletion");
+        assert_eq!(app.hist.undo_len(), undo_before + 1, "one undo step for the deletion");
         if delete_owner {
             assert_eq!(r.sel_notes, vec![1]);
             assert_eq!(r.sel_nb_pt, None, "a surviving note must not inherit the deleted note's point selection");
@@ -78447,7 +78533,7 @@ mod tests {
             roll.pat.notes.extend(left.map(|(row, start)| v386_note(row, start, 1)));
         }
         frame(&mut app, &ctx, vec![]);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let a = egui::pos2(gx0 + 10.0, y);
         let b = egui::pos2(gx0 + 110.0, y);
         let rmb = egui::PointerButton::Secondary;
@@ -78460,7 +78546,7 @@ mod tests {
         let roll = app.piano_roll.as_ref().unwrap();
         let surviving: Vec<_> = roll.pat.notes.iter().map(|n| (n.note, n.start)).collect();
         assert_eq!(surviving, left, "only notes outside the stroke survive");
-        assert_eq!(roll.hist.undo_len(), undo0 + 1, "a single undo step for the stroke");
+        assert_eq!(app.hist.undo_len(), undo0 + 1, "a single undo step for the stroke");
         app.piano_roll.as_mut().unwrap().focused = true;
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 42, "undo restores the stroke");
@@ -82206,7 +82292,7 @@ mod tests {
         let ms = app.sample_edits[&key].fade_out_ms;
         assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
         assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
-        assert!(app.status.contains(&format!("fade out {ms:.0} ms")), "fade echo: {}", app.status);
+        assert!(app.status.contains(&format!("fade out {ms:.1} ms")), "fade echo: {}", app.status);
         assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
     }
 
@@ -82926,13 +83012,13 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         let tools = include_str!("ui/sample_header_tools.rs");
         let shared = [
-            "fn pitch_control(", "fn bend_controls(", "fn fade(", "fn stretch_ratio(",
+            "fn pitch_control(", "fn bend_controls(", "fn fade_parts(", "fn stretch_ratio(",
             "fn loop_seam_curve(", "fn attack_skip(", "fn tail_cut(",
         ].map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
         // Leading captions use the shared cell; mid-row captions stay natural width.
         let stretch = shared[3];
-        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
-        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites across the editor and shared renderers");
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 4, "mid-row captions stay natural width");
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 9, "nine leading caption sites across the editor and shared renderers");
         assert_eq!(body.matches(concat!("sample_header_tools::", "audition_button(")).count(), 1);
         let audition = tools.split_once("fn audition_button(").unwrap().1.split_once("\n\x7d").unwrap().0;
         assert_eq!(audition.matches(concat!("kit::", "transport_label(")).count(), 1, "audition still uses the shared transport styling");
@@ -83131,6 +83217,7 @@ mod tests {
             ctx.global_style_mut(|s| s.animation_time = 0.0);
             let mut texts: Vec<(String, egui::Rect)> = Vec::new();
             let mut rects: Vec<egui::Rect> = Vec::new();
+            let mut rails: Vec<egui::Rect> = Vec::new();
             for _ in 0..6 {
                 let raw = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
@@ -83140,9 +83227,14 @@ mod tests {
                 let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
                 texts.clear();
                 rects.clear();
+                rails.clear();
+                let sp = &ctx.style_of(ctx.theme()).spacing;
+                let is_rail = |r: egui::Rect| (r.height() - sp.slider_rail_height).abs() < 0.1 && (r.width() - sp.slider_width).abs() < 0.1;
                 for cs in out.shapes.iter() {
                     match &cs.shape {
-                        egui::epaint::Shape::Rect(r) if r.rect.height() > 14.0 && r.rect.height() < 22.0 => rects.push(r.rect),
+                        // Narrow ones are slider knobs: they move with the value.
+                        egui::epaint::Shape::Rect(r) if r.rect.height() > 14.0 && r.rect.height() < 22.0 && r.rect.width() > 16.0 => rects.push(r.rect),
+                        egui::epaint::Shape::Rect(r) if is_rail(r.rect) => rails.push(r.rect),
                         egui::epaint::Shape::Text(t) => {
                             let g = t.galley.rect;
                             texts.push((
@@ -83166,7 +83258,7 @@ mod tests {
             // At the height floor, the lowest rows have scrolled out of view;
             // v596 covers their reachability in that viewport.
             let names: &[&str] = if scr.y == 480.0 {
-                &["pitch", "start", "fade in", "fade out"]
+                &["pitch", "start", "fade in"]
             } else {
                 &["pitch", "start", "fade in", "fade out", "attack skip", "save as"]
             };
@@ -83179,6 +83271,7 @@ mod tests {
                 // the row's controls, left to right, on this caption's centre line
                 let mut row: Vec<egui::Rect> = rects
                     .iter()
+                    .chain(&rails)
                     .copied()
                     .filter(|r| r.min.x > c.min.x + 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
                     .collect();
@@ -83208,17 +83301,19 @@ mod tests {
                 let tx = cap("tail cut").min.x;
                 assert!((tx - sx).abs() <= 1.0, "tail cut: second-column x {tx} vs {sx} at {scr:?}");
             }
-            let combos: Vec<egui::Rect> = [cap("fade in"), cap("fade out")]
-                .iter()
-                .map(|c| {
+            let combos: Vec<egui::Rect> = names.iter().filter(|n| n.starts_with("fade"))
+                .map(|n| {
+                    let c = cap(n);
                     *rects
                         .iter()
                         .find(|r| (r.width() - 100.0).abs() < 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
                         .unwrap_or_else(|| panic!("fade curve combo paints at {scr:?}"))
                 })
                 .collect();
-            assert!((combos[0].min.x - combos[1].min.x).abs() <= 1.0, "fade curve pickers share x: {combos:?} at {scr:?}");
-            assert!((combos[0].min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {} vs {sx} at {scr:?}", combos[0].min.x);
+            assert!(!combos.is_empty());
+            for c in &combos {
+                assert!((c.min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {combos:?} vs {sx} at {scr:?}");
+            }
         }
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
@@ -85782,7 +85877,7 @@ mod tests {
             );
             let k = key.unwrap();
             assert!(
-                app.short_keys.contains(&Some(k)),
+                app.short_keys.contains(&Some(KeyBind::bare(k))),
                 "`{tok}` is documented but no longer bound"
             );
         }
@@ -85802,7 +85897,7 @@ mod tests {
         let mut missing: Vec<String> = Vec::new();
         for (i, slot) in app.short_keys.iter().enumerate() {
             let Some(k) = slot else { continue };
-            let tok = key_display(*k);
+            let tok = k.label();
             let documented = match tok.as_str() {
                 "space" => table.contains("`Space`"),
                 "1" | "2" | "3" | "4" => table.contains("`1`–`4`"),
@@ -91072,8 +91167,8 @@ mod tests {
             "the listener's one-write mask seam must still exist (def + calls)"
         );
         assert!(
-            count(&ui, concat!("set_sc_recv_", "gain")) >= 2,
-            "the v97 per-pair receive seam (consumer side) must still exist in ui.rs"
+            count(&ui, concat!("app.set_sc_", "level(t, s, g)")) == 2,
+            "the v97 per-pair receive level is written by the slider and settings.set"
         );
         assert!(
             count(&au, concat!("fn set_sc_recv_", "gain(")) == 1,
@@ -92676,7 +92771,7 @@ mod tests {
 
     /// v115 helper: automation asset backed by a REAL `.slauto` file (the
     /// durable medium the remap must rewrite) + a clip on (track, lane).
-    fn v115_curve(app: &mut App, tag: &str, target: &str, track: usize, lane: usize) -> u32 {
+    pub(super) fn v115_curve(app: &mut App, tag: &str, target: &str, track: usize, lane: usize) -> u32 {
         use crate::automation::{Automation, Node};
         let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("auto");
         std::fs::create_dir_all(&dir).unwrap();
@@ -92699,7 +92794,7 @@ mod tests {
         id
     }
 
-    fn v115_bind(app: &mut App, target: &str, track: u32) {
+    pub(super) fn v115_bind(app: &mut App, target: &str, track: u32) {
         app.value_binds.push(crate::config::ValueBind {
             target: target.into(),
             track,
@@ -96702,7 +96797,7 @@ mod tests {
     /// (re)open the roll WITHOUT booting a fresh app (v336's unbind pin
     /// closes it for the Settings phase — a floating window over panel
     /// rows eats the clicks — and reopens it for the paint assertion).
-    fn v166_roll_rig() -> PianoRoll {
+    pub(super) fn v166_roll_rig() -> PianoRoll {
         PianoRoll {
             pat: Pattern::new(120),
             px_per_beat: 90.0,
@@ -98969,10 +99064,8 @@ mod tests {
     }
 
     /// v174 runtime: mute echoes name + state from BOTH entry points (dock
-    /// strip and mix-page column) — the v68 shared-body promise. The mute
-    /// FLAG itself is engine-side and the NULL backend never drains the cmd
-    /// queue (skill lore), so the pins assert the ECHO contract, which is
-    /// what the status bar shows the user.
+    /// strip and mix-page column) — the v68 shared-body promise. v2200: the
+    /// click writes the engine at once, so the flag is asserted too.
     #[test]
     fn v174_strip_mute_echo_parity() {
         let mut app = headless_app("v174mute");
@@ -98991,6 +99084,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert_eq!(app.status, "track 1: muted", "dock strip mute echoes");
+        assert!(!app.backend.engine.track_on(0), "and mutes");
         // v335: the column view lives INSIDE the mixer window — flip
         // through the toolbar and hover it (the window stays on the
         // right dock: the SEQUENCE separates the two entry points).
@@ -99000,17 +99094,19 @@ mod tests {
         v335_hover_mixer(&mut app, &ctx, 3);
         // v335: the window starts LEFT of x=1000 — keep only the cells
         // inside the published dock rect (the strip view is off now, so
-        // every "on" galley in the band is a column cell).
+        // every "mute" galley in the band is a column cell; only track 1
+        // is muted).
         let dr = app.dock_rects[3];
-        let mut cols = galley_centers(&mut app, &ctx, "on", true);
+        let mut cols = galley_centers(&mut app, &ctx, "mute", true);
         cols.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
-        assert!(!cols.is_empty(), "mix columns paint mute cells");
+        assert!(!cols.is_empty(), "the muted column says so");
         cols.sort_by(|p, q| p.x.total_cmp(&q.x));
         click_pt(&mut app, &ctx, cols[0]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(app.status, "track 1: muted", "mix column mutes + echoes alike");
+        assert_eq!(app.status, "track 1: unmuted", "mix column unmutes + echoes alike");
+        assert!(app.backend.engine.track_on(0), "and unmutes");
     }
 
     /// v174 runtime: '+' adds a child lane with an echo naming the NEW
@@ -101544,19 +101640,12 @@ mod tests {
         let tools = include_str!("ui/sample_header_tools.rs");
         let stretch = v86_fn_region(tools, "fn stretch_ratio(");
         assert!(stretch.contains(".on_hover_text(STRETCH_HELP)"), "shared stretch control explains its ratio");
-        for (site, src, needle) in [
-            ("shared pitch and bend cents", v86_fn_region(tools, "fn cents("), "DragValue::new(value)"),
-            ("shared fade ms pair", v86_fn_region(tools, "fn fade("), "DragValue::new(ms)"),
-        ] {
-            let i = src
-                .find(needle)
-                .unwrap_or_else(|| panic!("{site} lost its call-site shape"));
-            let seg = &src[i..(i + 500).min(src.len())];
-            let seg = &seg[..seg.find(';').unwrap_or(seg.len())];
-            assert!(
-                seg.contains("on_hover_text"),
-                "sample-editor {site} carries no hover explanation"
-            );
+        // v2010: every number draws through one slider-and-box renderer.
+        let number = tools.split_once("pub fn show(").unwrap().1.split_once("\n    \x7d\n").unwrap().0;
+        assert_eq!(number.matches(".on_hover_text(help)").count(), 2, "slider and box both explain the number");
+        for site in ["fn cents(ui", "fn fade_parts(", "fn loop_trim_ms("] {
+            let src = tools.split_once(site).unwrap().1.split_once("\n\x7d").unwrap().0;
+            assert!(src.contains(".show(ui, "), "{site} uses the shared number renderer");
         }
         assert!(body.contains("sample_header_tools::export_controls("));
         let export = v86_fn_region(include_str!("ui/sample_header_tools.rs"), "fn export_controls(");
@@ -101589,14 +101678,14 @@ mod tests {
             ("ping-pong checkbox (shared with the header)", "sample_header_tools::pingpong_toggle(", 1),
             ("play/stop button (shared with the header)", "sample_header_tools::audition_button(", 1),
             ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
-            ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
+            ("shared stretch slider", "sample_header_tools::stretch_cell(", 1),
             ("drag-values now use shared renderers", "egui::DragValue::new(", 0),
             ("sliders now use shared renderers", "egui::Slider::new(", 0),
             ("bend and seam combos now use shared renderers", "egui::ComboBox::from_id_salt(", 0),
             ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
             ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
-            ("envelope: attack, decay, sustain (shared with the header)", "sample_envelope_controls::ads(", 1),
-            ("envelope: release (shared with the header)", "sample_envelope_controls::release(", 1),
+            ("envelope: attack, decay (shared with the header)", "sample_envelope_controls::attack_decay(", 1),
+            ("envelope: sustain, release (shared with the header)", "sample_envelope_controls::sustain_release(", 1),
             ("envelope: curve (shared with the header)", "sample_envelope_controls::curve(", 1),
             ("envelope: auto (shared with the header)", "sample_envelope_controls::auto(", 1),
             ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
@@ -102040,7 +102129,7 @@ mod tests {
             "the commit names key and action: {:?}",
             app.status
         );
-        assert_eq!(app.short_keys[2], Some(egui::Key::F8));
+        assert_eq!(app.short_keys[2], Some(KeyBind::bare(egui::Key::F8)));
     }
 
     /// AC3 (v204-RETARGETED: the SC editor relocated from the effects
@@ -106676,7 +106765,7 @@ mod tests {
     /// v441: rig for the per-effect pins — track 0 = [Sidechain Compressor
     /// (capable), Overdrive (deaf)] on the MIXER (the chain-row SC button is
     /// retired; the strip SC popup's per-effect scope is the one surface).
-    fn v441_strip(tag: &str) -> (App, egui::Context) {
+    pub(super) fn v441_strip(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
         clear_canvas(&mut app);
@@ -107297,8 +107386,8 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         frame_keys(&mut app, &ctx, vec![]);
-        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
-        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoEnd)], Some(egui::Key::End));
+        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoStart)], Some(KeyBind::bare(egui::Key::Home)));
+        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoEnd)], Some(KeyBind::bare(egui::Key::End)));
         app.loop_tl = false;
         app.send_loop_region();
         for (key, want) in [(egui::Key::End, app.total_len()), (egui::Key::Home, 0)] {
@@ -107383,10 +107472,10 @@ mod tests {
         let ge = MidiAction::idx(MidiAction::GotoEnd);
         assert_eq!(
             app2.short_keys[gs],
-            Some(egui::Key::Home),
+            Some(KeyBind::bare(egui::Key::Home)),
             "null at a default-keyed slot is NO INTENT, not an unbind — it self-heals"
         );
-        assert_eq!(app2.short_keys[ge], Some(egui::Key::End));
+        assert_eq!(app2.short_keys[ge], Some(KeyBind::bare(egui::Key::End)));
         frame(&mut app2, &ctx, vec![]);
         app2.loop_tl = false;
         app2.send_loop_region();
@@ -107931,7 +108020,7 @@ mod tests {
             ],
         );
         let gs = MidiAction::idx(MidiAction::GotoStart);
-        assert_eq!(app.short_keys[gs], Some(egui::Key::F7), "learn commits on press");
+        assert_eq!(app.short_keys[gs], Some(KeyBind::bare(egui::Key::F7)), "learn commits on press");
         let cfg = crate::config::Config::load();
         assert_eq!(
             cfg.shortcuts.get(gs).and_then(|s| s.as_deref()),
@@ -107972,7 +108061,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame_keys(&mut app, &ctx, vec![]);
         let sp = MidiAction::idx(MidiAction::SplitSelection);
-        assert_eq!(app.short_keys[sp], Some(egui::Key::S), "S is the shipped default");
+        assert_eq!(app.short_keys[sp], Some(KeyBind::bare(egui::Key::S)), "S is the shipped default");
         app.status = "sentinel-A".into();
         frame_keys(
             &mut app,
@@ -107996,7 +108085,7 @@ mod tests {
         let app2 = App::new(Backend::start());
         assert_eq!(
             app2.short_keys[sp],
-            Some(egui::Key::S),
+            Some(KeyBind::bare(egui::Key::S)),
             "null at 140 is no intent — S self-heals"
         );
         // Explicit unbind: the ONE marker survives restart, and S is DEAD
@@ -108040,7 +108129,7 @@ mod tests {
                 key_up(egui::Key::F7, egui::Modifiers::NONE),
             ],
         );
-        assert_eq!(app.short_keys[gs], Some(egui::Key::F7));
+        assert_eq!(app.short_keys[gs], Some(KeyBind::bare(egui::Key::F7)));
         app.loop_tl = false;
         app.send_loop_region();
         app.goto_pos = None;
@@ -114674,9 +114763,9 @@ mod tests {
             (MidiAction::GotoEnd, egui::Key::End),
         ];
         for (a, k) in want {
-            assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(a)], Some(k), "default key for {a:?}");
+            assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(a)], Some(KeyBind::bare(k)), "default key for {a:?}");
         }
-        assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(egui::Key::S));
+        assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(KeyBind::bare(egui::Key::S)));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
         assert_eq!(n, 18, "exactly the 11 + S + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
@@ -114687,8 +114776,8 @@ mod tests {
         // load_short_keys law survives the shrink: an empty table fills
         // defaults.
         let keys = load_short_keys(&[]);
-        assert_eq!(keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
-        assert_eq!(keys[MidiAction::idx(MidiAction::PlayAll)], Some(egui::Key::Space));
+        assert_eq!(keys[MidiAction::idx(MidiAction::GotoStart)], Some(KeyBind::bare(egui::Key::Home)));
+        assert_eq!(keys[MidiAction::idx(MidiAction::PlayAll)], Some(KeyBind::bare(egui::Key::Space)));
         assert_eq!(MidiAction::idx(MidiAction::VolMaster), 89, "VolMaster relocated");
     }
 
@@ -120345,7 +120434,7 @@ mod tests {
             ],
         );
         let gs = MidiAction::idx(MidiAction::GotoStart);
-        assert_eq!(app.short_keys[gs], Some(egui::Key::F7), "learn commits on press");
+        assert_eq!(app.short_keys[gs], Some(KeyBind::bare(egui::Key::F7)), "learn commits on press");
         let cfg = crate::config::Config::load();
         assert_eq!(cfg.shortcuts.get(gs).and_then(|s| s.as_deref()), Some("F7"), "persists");
         v307_reset();
@@ -121968,11 +122057,11 @@ mod tests {
         for (scope, setter) in [
             (
                 concat!("fn sc_apply_toggle(&", "mut self"),
-                concat!("self.set_sc_send_", "mask(t, m);"),
+                concat!("self.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_", "mask(t, m));"),
             ),
             (
                 concat!("fn sc_slot_apply_toggle(&", "mut self"),
-                concat!("self.set_slot_sc_", "src(t, k, m);"),
+                concat!("self.edit_slot_", "keys(t, k, m);"),
             ),
         ] {
             let at = prod.find(scope).unwrap_or_else(|| panic!("scope {scope:?} vanished"));
@@ -123915,20 +124004,20 @@ mod tests {
     fn v363_arrow_nudge_slots_are_rebindable_and_appended() {
         assert_eq!(MidiAction::idx(MidiAction::NudgeLeft), 104);
         assert_eq!(MidiAction::idx(MidiAction::NudgeDown), 107);
-        assert_eq!(SHORTCUT_DEFAULTS[105], Some(egui::Key::ArrowRight));
+        assert_eq!(SHORTCUT_DEFAULTS[105], Some(KeyBind::bare(egui::Key::ArrowRight)));
         for a in [MidiAction::NudgeLeft, MidiAction::NudgeRight, MidiAction::NudgeUp, MidiAction::NudgeDown] {
             assert!(SETTINGS_EDITING_ROWS.contains(&a), "{a:?} has a Settings row");
         }
-        // The default keys survive a config round-trip (KEY_CANDIDATES).
+        // The default keys survive a config round-trip.
         for k in [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown] {
-            assert_eq!(key_from_name(&format!("{k:?}")), Some(k));
+            assert_eq!(KeyBind::parse(&format!("{k:?}")), Some(KeyBind::bare(k)));
         }
         let (mut app, ctx) = v363_grid_app("v363bind");
         let r = MidiAction::idx(MidiAction::NudgeRight);
         app.short_keys[r] = None;
         v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
         assert_eq!(v363_pos(&app), 96_000, "an explicit unbind kills the arrow");
-        app.short_keys[r] = Some(egui::Key::J);
+        app.short_keys[r] = Some(KeyBind::bare(egui::Key::J));
         v363_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::NONE);
         assert_eq!(v363_pos(&app), 120_000, "the rebound key nudges");
         v363_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::CTRL);
@@ -124519,20 +124608,20 @@ mod tests {
     }
 
     /// One Ctrl/Cmd(+Shift)+key press: key frame, release frame, idle frame.
-    fn v377_combo(app: &mut App, ctx: &egui::Context, key: egui::Key, shift: bool) {
+    pub(super) fn v377_combo(app: &mut App, ctx: &egui::Context, key: egui::Key, shift: bool) {
         frame_keys(app, ctx, vec![key_ev(key, v377_cmd(shift))]);
         frame_keys(app, ctx, vec![key_up(key, v377_cmd(shift))]);
         frame_keys(app, ctx, vec![]);
     }
 
-    fn v377_press(app: &mut App, ctx: &egui::Context, key: egui::Key) {
+    pub(super) fn v377_press(app: &mut App, ctx: &egui::Context, key: egui::Key) {
         frame_keys(app, ctx, vec![key_ev(key, Default::default())]);
         frame_keys(app, ctx, vec![key_up(key, Default::default())]);
         frame_keys(app, ctx, vec![]);
     }
 
     /// App with ONE kick clip at 48 000 on track 0, selected, history seeded.
-    fn v377_rig(tag: &str) -> (App, egui::Context, Clip) {
+    pub(super) fn v377_rig(tag: &str) -> (App, egui::Context, Clip) {
         let mut app = headless_app(tag);
         let ctx = egui::Context::default();
         let kick = app.rack[0].files[0].path.clone();
@@ -124553,8 +124642,8 @@ mod tests {
         assert_eq!(MidiAction::ALL[108], MidiAction::Undo);
         assert_eq!(MidiAction::ALL[109], MidiAction::Redo);
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap, "nothing moved");
-        assert_eq!(SHORTCUT_DEFAULTS[108], Some(egui::Key::Z));
-        assert_eq!(SHORTCUT_DEFAULTS[109], Some(egui::Key::Y));
+        assert_eq!(SHORTCUT_DEFAULTS[108], Some(KeyBind::ctrl(egui::Key::Z)));
+        assert_eq!(SHORTCUT_DEFAULTS[109], Some(KeyBind::ctrl(egui::Key::Y)));
         // Cover the 104- and 108-slot layouts with non-default rebinds.
         // Carried slots retain their keys; Undo and Redo take defaults.
         for width in [104usize, 108] {
@@ -124566,16 +124655,16 @@ mod tests {
                 old[104] = Some(egui::Key::H); // a rebound nudge-left survives
             }
             let k = load_short_keys(
-                &old.iter().map(|k: &Option<egui::Key>| k.map(key_debug)).collect::<Vec<_>>(),
+                &old.iter().map(|k: &Option<egui::Key>| k.map(|k| format!("{k:?}"))).collect::<Vec<_>>(),
             );
-            assert_eq!(k[0], Some(egui::Key::Q), "width {width}");
-            assert_eq!(k[92], Some(egui::Key::W), "width {width}");
-            assert_eq!(k[103], Some(egui::Key::G), "width {width}");
+            assert_eq!(k[0], Some(KeyBind::bare(egui::Key::Q)), "width {width}");
+            assert_eq!(k[92], Some(KeyBind::bare(egui::Key::W)), "width {width}");
+            assert_eq!(k[103], Some(KeyBind::bare(egui::Key::G)), "width {width}");
             if width == 108 {
-                assert_eq!(k[104], Some(egui::Key::H), "the v363 nudge rebind survives");
+                assert_eq!(k[104], Some(KeyBind::bare(egui::Key::H)), "the v363 nudge rebind survives");
             }
-            assert_eq!(k[108], Some(egui::Key::Z), "new slots default on an old table (w{width})");
-            assert_eq!(k[109], Some(egui::Key::Y), "w{width}");
+            assert_eq!(k[108], Some(KeyBind::ctrl(egui::Key::Z)), "new slots default on an old table (w{width})");
+            assert_eq!(k[109], Some(KeyBind::ctrl(egui::Key::Y)), "w{width}");
         }
         // both rows are in the Settings editing group (one binding home)
         assert!(SETTINGS_EDITING_ROWS.contains(&MidiAction::Undo));
@@ -124676,7 +124765,7 @@ mod tests {
         let (mut app, ctx, _c) = v377_rig("v377rebind");
         // a key rebind is itself an undoable edit (it lives in the snapshot);
         // land it first so the Delete below is the newest step
-        app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(egui::Key::U);
+        app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(KeyBind::ctrl(egui::Key::U));
         frame_keys(&mut app, &ctx, vec![]);
         frame_keys(&mut app, &ctx, vec![]);
         app.select_one((0, 0, 0));
@@ -124703,7 +124792,7 @@ mod tests {
     }
 
     #[test]
-    fn v377_roll_note_delete_undo_uses_the_roll_stack() {
+    fn v377_roll_note_delete_undoes_and_redoes() {
         let (mut app, ctx) = v166_open_roll("v377roll");
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -124721,10 +124810,10 @@ mod tests {
         app.piano_roll.as_mut().unwrap().focused = true;
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1, "Ctrl+Z in the roll restores the note: {}", app.status);
-        assert_eq!(app.hist.undo_len(), 0, "the PROJECT stack was not touched by the roll's undo");
+        assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (1, 1), "the note's own add is still there to undo");
         app.piano_roll.as_mut().unwrap().focused = true;
         v377_combo(&mut app, &ctx, egui::Key::Z, true);
-        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 0, "Ctrl+Shift+Z redoes the delete: {} redo_len={}", app.status, app.piano_roll.as_ref().unwrap().hist.redo_len());
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 0, "Ctrl+Shift+Z redoes the delete: {} redo_len={}", app.status, app.hist.redo_len());
     }
 
     /// Source pins (unique call sites, active lines only): the load seam and
@@ -124738,7 +124827,7 @@ mod tests {
         };
         assert_eq!(active(concat!("self.hist.", "reset(); // v377: a loaded project")), 1, "apply_load resets history");
         assert_eq!(active(concat!("self.hist.", "reset();")), 2, "load + asset removal");
-        assert_eq!(active(concat!("rb.hist.", "reset();")), 1, "roll retarget resets its stack");
+        assert_eq!(active(concat!("rb.hist.", "reset();")), 1, "roll retarget starts a new session");
         // history_apply must republish the project to the engine (the NULL
         // engine is unobservable headless, so this is a source pin): the
         // push is a unique active line inside the apply body.
@@ -125194,7 +125283,7 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![]);
         frame_keys(&mut app, &ctx, vec![]); // history base seeded
         let before = v382_vels(&app);
-        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo0 = app.hist.undo_len();
         let pts: Vec<egui::Pos2> = (0..8)
             .map(|i| egui::pos2(gx + 5.0 + 60.0 * i as f32, bot - 20.0 - 20.0 * i as f32))
             .collect();
@@ -125203,7 +125292,7 @@ mod tests {
         let after = v382_vels(&app);
         assert_ne!(after, before, "the stroke changed velocities");
         assert_eq!(
-            app.piano_roll.as_ref().unwrap().hist.undo_len(),
+            app.hist.undo_len(),
             undo0 + 1,
             "exactly ONE history entry for the whole stroke"
         );
@@ -130644,6 +130733,7 @@ mod tests {
     include!("ui/v670_select_keys_tests.rs");
     include!("ui/v1307_preview_selection_tests.rs");
     include!("ui/v1640_preview_velocity_tests.rs");
+    include!("ui/v1990_granular_window_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
     include!("ui/v1660_preview_follow_tests.rs");
     include!("ui/v1670_note_route_tests.rs");
@@ -130747,6 +130837,9 @@ mod tests {
     include!("ui/v1146_sample_stretch_tests.rs");
     include!("ui/v1148_sample_header_reset_tests.rs");
     include!("ui/v1217_sample_reset_availability_tests.rs");
+
+    // v2010: sliders next to the sample editor's number boxes (card t_9458ec46).
+    include!("ui/v2010_sample_slider_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");

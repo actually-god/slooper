@@ -295,6 +295,12 @@ src/            application source (Rust 2021 edition)
                   picker), group selection + clipboard, piano-roll window,
                   settings, project prompt/browser, export, MIDI monitor)
   ui/             child modules of the `ui` mod (ui.rs + ui/ dir):
+  ui/chain_edits.rs
+                  v2170: add / remove / move / mute of an effect slot and
+                  their undo; reads a removed plugin's settings and reopens
+                  it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
+  ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
+                  setter call in `App::mix_edit`, MIDI/automation do not
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
@@ -384,7 +390,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
-                UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                UNDO-DESIGN.md (undo/redo: one history of snapshots + edits,
+                how to make a control undoable, scope, bound),
                 PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
                 wheel: design, probe results and what is built so far),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md

@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 7
+// slooper-synth-version: 8
 // granular.rs — granular cloud engine for rack samples.
 //
 // Granular pads and textures in one engine. Like a granulator's
@@ -18,9 +18,10 @@
 // note-driven here (the `pitch` slider + scatter set it), so tuning moves
 // the playhead only.
 //
-// Buffer sync mirrors the bundled sampler: the rack asset (by id) is
-// re-copied at block boundaries when its identity moves, so editing the
-// sample live-refreshes the cloud.
+// The rack asset (by id) is read in place, looked up again for every span,
+// so editing the sample live-refreshes the cloud. No private copy (v2040):
+// each previewed key is a fresh instance, and copying a 3 min sample in its
+// first audio block took longer than the block.
 //
 // v134 (card t_5a1658c9) contract lanes — the cloud now honours every
 // expression input like its sibling synths:
@@ -43,9 +44,12 @@
 //   scatter — random pitch jitter, semitones (0..12)
 //   scan    — playhead speed: 0 = frozen, 1 = real-time forward (0..2)
 //   shape   — grain window: 0 = square, 1 = Hann (0..1)
+//   start   — offset from the key's start position, % of the sample, wrapping
+//             at both ends (-100..100). Added as each grain spawns, so held
+//             notes follow it too.
 //
-// 8 note-voices / 32 grains, allocation-free DSP (asset copy at span
-// boundary only; process() walks long blocks in 256-sample spans), NaN-guarded.
+// 8 note-voices / 32 grains, allocation-free DSP (process() walks long
+// blocks in 256-sample spans), NaN-guarded.
 // ---------------------------------------------------------------------------
 
 include!("synth_api.rs");
@@ -78,11 +82,6 @@ struct Voice {
 struct Granular {
     sr: f64,
     host: *const SynthHostV1,
-    asset: i32,
-    data_ptr: usize,
-    data_len: u32,
-    buf: Vec<f32>,
-    buf_sr: f64,
     voices: [Voice; VOICES],
     grains: Vec<Grain>,
     rng: u32,
@@ -100,11 +99,6 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
     let s = Box::new(Granular {
         sr: if sr > 1.0 { sr } else { 48000.0 },
         host,
-        asset: -1,
-        data_ptr: 0,
-        data_len: 0,
-        buf: Vec::new(),
-        buf_sr: 48000.0,
         voices: [Voice { held: false, note: 0, pos: 0.0, timer: 0.0, vel: 1.0, at: 0.0 }; VOICES],
         grains: (0..GRAINS)
             .map(|_| Grain { on: false, pre: 0.0, pos: 0.0, rate: 1.0, age: 0.0, len: 0.0, amp: 0.0, prev: 0.0, bright: 0.0 })
@@ -121,35 +115,20 @@ extern "C" fn destroy(s: *mut core::ffi::c_void) {
     }
 }
 
-/// (Re-)copy the selected rack asset when its identity changed. Block-
-/// boundary only (same contract as the bundled sampler).
-fn sync_asset(s: &mut Granular, want: i32) {
-    if s.host.is_null() {
-        return;
+/// The rack asset `want` and its sample rate; empty when it is missing.
+/// The host keeps the buffer alive until the next `load_asset` on this
+/// thread, so the slice must not outlive the span that asked for it.
+fn borrow_asset<'a>(host: *const SynthHostV1, want: i32, sr: f64) -> (&'a [f32], f64) {
+    if host.is_null() {
+        return (&[], sr);
     }
-    let host = unsafe { &*s.host };
     let mut info = SynthAssetV1::default();
-    let ok = (host.load_asset)(want.max(0) as u32, &mut info) == 1;
-    if !ok || info.len == 0 {
-        if s.asset != -2 {
-            s.asset = -2;
-            s.buf.clear();
-        }
-        return;
+    let ok = (unsafe { &*host }.load_asset)(want.max(0) as u32, &mut info) == 1;
+    if !ok || info.len == 0 || info.data.is_null() {
+        return (&[], sr);
     }
-    let ptr = info.data as usize;
-    if s.asset == want && s.data_ptr == ptr && s.data_len == info.len {
-        return; // same buffer, nothing to copy
-    }
-    let n = info.len as usize;
-    s.buf.resize(n, 0.0);
-    unsafe {
-        std::ptr::copy_nonoverlapping(info.data, s.buf.as_mut_ptr(), n);
-    }
-    s.asset = want;
-    s.data_ptr = ptr;
-    s.data_len = info.len;
-    s.buf_sr = if info.sample_rate > 1 { info.sample_rate as f64 } else { s.sr };
+    let rate = if info.sample_rate > 1 { info.sample_rate as f64 } else { sr };
+    (unsafe { core::slice::from_raw_parts(info.data, info.len as usize) }, rate)
 }
 
 extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
@@ -163,7 +142,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
         if !v.held {
             v.held = true;
             v.note = note;
-            v.pos = 0.0; // positioned from the note in process (needs buf)
+            v.pos = 0.0; // positioned from the note in process (needs the asset)
             v.timer = 0.0; // spawn first grain immediately
             // v134: the velocity lane drives grain gain — (vel/127)^1.3 like
             // the siblings, EXACTLY 1.0 at vel=127 so all-127 renders stay
@@ -265,9 +244,9 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
     if s.is_null() {
         return;
     }
-    // n == 0 (the host's priming call) still runs one empty span: it carries
-    // the asset sync. Blocks <= MAX_SPAN take exactly one span = the
-    // pre-v551 single pass, bit-identical.
+    // n == 0 (the host's priming call) still runs one empty span. Blocks
+    // <= MAX_SPAN take exactly one span = the pre-v551 single pass,
+    // bit-identical.
     let mut done = 0usize;
     loop {
         let span = (n - done).min(MAX_SPAN);
@@ -292,10 +271,14 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
     let scatter = unsafe { *params.add(6) }.clamp(0.0, 12.0) as f64;
     let scan = unsafe { *params.add(7) }.clamp(0.0, 2.0) as f64;
     let shape = unsafe { *params.add(8) }.clamp(0.0, 1.0) as f64;
+    let start = unsafe { *params.add(9) }.clamp(-100.0, 100.0) as f64 / 100.0;
 
-    sync_asset(p, asset);
-    let blen = p.buf.len() as f64;
-    let ratio = if p.buf_sr > 1.0 { p.buf_sr / sr } else { 1.0 };
+    let (buf, buf_sr) = borrow_asset(p.host, asset, sr);
+    let blen = buf.len() as f64;
+    // Kept out of `v.pos`: 0.0 there means "not placed yet". At 0 the sum below
+    // is unchanged to the bit.
+    let offset = start * blen;
+    let ratio = buf_sr / sr;
 
     let spawn_every = 1.0 / density;
     let base_rate = ratio * 2.0f64.powf(pitch / 12.0);
@@ -358,7 +341,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
                 // is exactly 0.0 -> bit-identical to pre-v490 renders.
                 let elapsed = (v.timer - every).max(0.0);
                 g.pre = elapsed * sr;
-                g.pos = (v.pos + scan * sr * elapsed + spr).rem_euclid(blen.max(1.0));
+                g.pos = (v.pos + offset + scan * sr * elapsed + spr).rem_euclid(blen.max(1.0));
                 g.rate = base_rate * 2.0f64.powf(sc / 12.0);
                 g.age = 0.0;
                 g.len = size * (0.7 + 0.6 * lcg(&mut p.rng));
@@ -379,10 +362,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
 
     for k in 0..n {
         let mut acc = 0.0f64;
-        // Field-split borrows: grains mutate while the buffer is read.
-        let grains = &mut p.grains;
-        let buf = &p.buf;
-        for g in grains.iter_mut() {
+        for g in p.grains.iter_mut() {
             if !g.on {
                 continue;
             }
@@ -426,7 +406,7 @@ fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *con
     }
 }
 
-static PARAMS: [SynthParamV1; 9] = [
+static PARAMS: [SynthParamV1; 10] = [
     SynthParamV1 { label: c"asset".as_ptr(), min: 0.0, max: 999.0, default: 0.0 },
     SynthParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 1.0, default: 0.8 },
     SynthParamV1 { label: c"grain ms".as_ptr(), min: 2.0, max: 200.0, default: 40.0 },
@@ -436,6 +416,7 @@ static PARAMS: [SynthParamV1; 9] = [
     SynthParamV1 { label: c"scatter st".as_ptr(), min: 0.0, max: 12.0, default: 1.0 },
     SynthParamV1 { label: c"scan speed".as_ptr(), min: 0.0, max: 2.0, default: 0.1 },
     SynthParamV1 { label: c"window shape".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
+    SynthParamV1 { label: c"start %".as_ptr(), min: -100.0, max: 100.0, default: 0.0 },
 ];
 
 pub static DESC: SynthInfoV1 = SynthInfoV1 {
@@ -444,7 +425,7 @@ pub static DESC: SynthInfoV1 = SynthInfoV1 {
     author: c"slooper".as_ptr(),
     description:
         c"Granular clouds over a rack sample: notes are playheads, chords are clusters; spray, scatter, scan, window shape.".as_ptr(),
-    n_params: 9,
+    n_params: 10,
     params: PARAMS.as_ptr(),
     create,
     destroy,

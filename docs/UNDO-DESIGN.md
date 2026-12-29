@@ -1,14 +1,23 @@
-# Undo / redo — design (v377)
+# Undo / redo — design (v377, v2060, v2240)
 
 Card t_ab112cd0 (REF-AUDIT-KEYS-R1). Ctrl+Z undoes, Ctrl+Shift+Z / Ctrl+Y
 redoes. Code: `src/history.rs` (the stack), `ProjSnap` + `App::history_*`
-in `src/ui.rs` (the detector), `roll_hist_observe` (the piano roll).
+in `src/ui.rs` (the detector), `src/ui/roll_history.rs` (the piano roll).
 
-## Model: snapshot-at-rest
+There is one app-wide history, `App::hist`, and it holds two kinds of entry in
+the order they happened: **snapshots** of the project and **edits** to anything
+outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
+first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
+`src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
+(v2180) are in it today; other controls follow. The automation editor still
+keeps its own stack.
+
+## Snapshots: taken at rest
 
 Every frame `handle_shortcuts` compares the live project state with the
 history **base** (last committed state). When they differ **and no pointer
-button is down**, the new state is committed as ONE undo entry. Consequences:
+button is down or was released this frame** (a slider still moves on its release
+frame, v2200), the new state is committed as ONE undo entry. Consequences:
 
 * a drag (clip move / trim / fade, note drag) is one step — the commit waits
   for the button-up;
@@ -21,29 +30,182 @@ button is down**, the new state is committed as ONE undo entry. Consequences:
 * Ctrl+Z pressed while a button is held first commits the pending change
   (so the half-finished drag is itself undone).
 
+## Edits: one object put back (v2060)
+
+A snapshot restores everything in it. That is wrong for a knob: undoing a clip
+move would also rewind every fader and plugin parameter that MIDI or automation
+has moved since. So anything outside `ProjSnap` is stored as an edit, which
+holds the old and new value of **one** object and the function that writes it.
+
+```rust
+self.hist.record(
+    Scope { place: Place::Mixer(Bus::Track(t)), item: 0 },
+    "track 1 volume",   // shown in the status line
+    old, new,           // any type with PartialEq
+    apply_volume,       // fn(&mut App, Scope, &V) -> Applied
+);
+```
+
+* **One gesture, one step.** Call `record` on every frame of a drag. Repeats of
+  a scope fold together (first old value, last new value). `history_observe`
+  ends the gesture with `seal` under the same rule as snapshots: no button down
+  and no paint stroke running. Two additions (v2180, `App::edit_gesture`): the
+  frame of the button's release still belongs to the drag, because a slider
+  follows the pointer in it; and typing in a value box or a run of the wheel is
+  one gesture if the control calls `hold_edit(ctx)` in the frame it changes. Every scope touched during the gesture shares the
+  entry. A gesture that ends where it began leaves nothing, and keeps redo.
+* A gesture that changes both the snapshot and an edit makes two entries, the
+  edit below the snapshot. If a control needs that to be one step, record the
+  whole change as an edit or put the value in `ProjSnap`.
+* **Record at the user's seam, not in the shared setter.** Mouse, keyboard and
+  MCP changes are recorded. MIDI binds, automation playback, tap tempo and
+  external sync call the same setters and must not be. (While an edit is being
+  applied `record` ignores calls, so an apply function may use recording code.)
+* **Apply looks its object up by scope, every time.** Never keep an `Arc` to a
+  plugin or slot in an edit: an undone removal brings back a new instance.
+  Slot and track numbers stay right because history is linear: by the time an
+  old entry is reached, every later recorded reorder has been undone. A reorder
+  that is *not* recorded must call `forget` for the places it moved.
+* **`Applied`** says what happened. `Done` moves the entry to the other stack.
+  `Busy(why)` leaves it where it is so the user can press again. `Gone(why)`
+  drops the change for good; the rest of its gesture still applies.
+* `forget(|place| ...)` removes edits that can never be put back, such as those
+  of an editor closed without saving. Snapshots are not affected.
+
+### Built-in effects and instruments (v2180)
+
+Code: `src/ui/param_history.rs`. Recorded: both editors, the "Set value" box,
+"defaults" and preset loads (all parameters of one load are one step), the
+host sidechain amount, the master chain, and the MCP parameter and preset
+tools. One MCP call is one step, even when several run in one frame
+(`own_step`). A script canvas that moves its own parameters while it animates is not
+an edit, so an effect editor records only in frames with user input.
+
+Choosing an instrument is not recorded yet, so binding another one drops the
+parameter steps of the old one. The card that records it must remove that call
+(`set_track_synth_stem_opt`), or those steps are lost.
+
+Not covered: the sampler's sample pick and key map, and the drum kit. They are
+not script parameters.
+
+### How each kind plugs in
+
+"Places" are the variants of `history::Place`.
+
+| Kind | Place | Value | Record when | Apply |
+|---|---|---|---|---|
+| Built-in effect / instrument parameter | `Slot(bus, slot)`, `Synth(track)`; item = parameter | `f32` | the slider or MCP call changes it | `set_param` |
+| Hosted plugin parameter | same | normalized `f32` | slooper's parameter window or the plugin's editor reports a user change | `set_param`; `Gone` if the plugin died, `Busy` while it loads |
+| Hosted plugin preset / internal state | same, with an item number no parameter uses | `Arc` of state bytes + program | see "Plugin state" | queue the state on the control thread |
+| Mixer control (built, v2200) | `Mixer(bus)`; item = which control (`Ctl`) | `Mix` | a user seam wraps its setter call in `App::mix_edit` | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
+| Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
+| Track instrument | `Instrument(track)` | saved instrument + settings | it is chosen, swapped or removed | the normal assign path |
+| Tempo boxes | `Tempo` | bpm + beats | a box edit or drag | the box setter |
+| Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
+| Automation editor | `Automation(session)` | `(target, nodes)` | `hist_observe` sees a finished edit | write the open editor |
+| Sample editor | `Sample(asset)` | the asset's edit settings | a setting changes | the normal settings path |
+
+Rolls and automation editors use a session number because a new roll has no
+asset until it is saved. Closing without saving calls `forget` for the session.
+Asset removal clears the whole history, so asset numbers inside edits never
+dangle. Moving an editor here retires its own stack, its reset sites, its
+focus/hover routing in `handle_shortcuts` and the pins that assert them.
+
+### Effect chains (v2170)
+
+`src/ui/chain_edits.rs`. The click and the undo run the same functions
+(`chain_take`, `chain_put`, `chain_shift`, `chain_mute`).
+
+* **The entry holds the operation, not the chain before and after.** A whole
+  chain would rewind the other slots' knobs when a mute is undone.
+* **A removed plugin is really unloaded.** A worker thread closes its window,
+  then reads its settings with `StageEntry::live_patch`. Undo puts the slot back
+  at once, showing "loading", and a second worker waits for those settings and
+  opens the new instance. The UI thread waits for neither, so chain edits never
+  answer `Busy`. A knob edit on a slot that is still loading must.
+* **Bindings, curves and windows move with their slot.** Bindings are part of
+  `ProjSnap`, so the entry carries them before and after and updates the
+  history base. Without that, removing a bound plugin would take two undos.
+* A track template, or a script that vanished from the folder, changes the
+  chain without an entry. Both call `chain_forget`.
+* The settings of removed plugins stay in memory while their entry does.
+
+### Piano roll
+
+Note edits are edits on `Place::Roll(session)`, holding the whole pattern before
+and after. `bpm` (project tempo mirror) and `len_ticks` (derived from the notes)
+are not compared. MCP note tools record the same way.
+
+* A **session** is the stretch between two saves of one roll. Its edits exist
+  only in the open roll, so undo writes the roll.
+* **Save** ties the session to the asset it wrote and starts the next one. From
+  then on undo and redo of those edits write the asset (file, memory and engine),
+  and the open roll too if it shows that same pattern. Switching the roll to
+  another clip saves first, so it keeps its steps.
+* **Closing** forgets the current session: its edits were never saved. `history_observe`
+  notices that the session is gone, so every way to close a roll is covered.
+* If the file cannot be written the answer is `Busy`, and nothing moves.
+
+### Plugin state
+
+Reading a plugin's state waits on its control thread, so it never happens on
+the UI or audio thread, and never per frame.
+
+The preset producer must keep edit order independent of reply order:
+
+* Cache a baseline after load. Preserve intervening parameter tweaks with it
+  so the old side of a preset change includes unsaved edits.
+* At a preset change, record the old and new state **handles** in gesture order,
+  not when their bytes arrive. Identify each handle by a unique revision. Queue
+  the copy on the plugin control thread and fill the handle asynchronously.
+  Discard stale replies after load, removal or replacement.
+* Return `Busy` before writing anything if the required state isn't ready.
+  A ready handle lets the apply function queue restoration on the control
+  thread without waiting. Serialize restores and gate further dependent writes
+  until the instance is ready.
+* The state that comes back after an apply is ours: update the last known state,
+  do not record it. The same goes for parameter echoes of an applied value.
+* State can be megabytes. Share the bytes with `Arc`; whether the history also
+  needs a byte limit is for the preset card to measure.
+
 ## What is undoable
 
-Project-level stack (`ProjSnap`): the **arrangement** (every clip: position,
+Project snapshot (`ProjSnap`): the **arrangement** (every clip: position,
 trim, fades, gain, color, lanes/child tracks) and the user-owned **binding
 tables** — MIDI value binds (per-project), action MIDI binds + calibrations,
-keyboard slot table. So: clip delete / cut / paste / split / merge / move,
+keyboard slot table. It also covers whole-chain enable flags, later tempo-map
+sections and the first section's beat denominator. So: clip delete / cut /
+paste / split / merge / move,
 `C` clear-track, lane add/remove, binding clears and rebinds.
 
-Piano roll: each open roll buffer has its **own** stack over its `Pattern`
-(note edits are buffer-local until SAVE). While the roll owns the keyboard,
-Ctrl+Z / Ctrl+Y step that stack and never the project's. `bpm` (project tempo
-mirror) and `len_ticks` (derived from the notes) are normalised, not edits.
-The stack dies with the roll and is reset when the roll retargets another
-asset.
+Piano roll notes: see "Piano roll" below.
+
+Automation: `AutoEdit` still owns `(target, nodes)` history; a freehand stroke
+is one step (v406). With the pointer over its canvas, undo and redo take the
+newer of its next entry and the global one (`History::next_stamp`, v2240).
+
+Effect chains: adding, removing, moving and muting a slot, on tracks and the
+master, also through the `chain.*` MCP tools.
+
+Mixer (v2200): volume, gain, pan, mute, solo, sidechain keys and their levels,
+route, plugin-note route and master volume, from the mouse, a key, Set value or
+MCP; also the sidechain sources picked for one effect. MIDI bindings and
+automation playback add nothing.
+
+Built-in effect and instrument parameters: see "Built-in effects and
+instruments" above.
+
+**Not undoable yet**, each has its own card: choosing an instrument, hosted plugin changes, the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
-leaves the disk), asset audio edits (sample editor, quantize-asset, takes
-being recorded), mixer/FX/synth parameters, transport/tempo, window layout.
+leaves the disk), quantize-asset, takes being recorded, transport position,
+window layout.
 
 ## Bound and clearing
 
-* Bound: `HISTORY_CAP` = 100 entries (oldest evicted first). Entries are
-  whole snapshots (a clip is ~80 bytes), so memory ≤ cap × project size.
+* Bound: `HISTORY_CAP` = 100 entries of all kinds together (oldest evicted
+  first). A snapshot entry is a whole snapshot (a clip is ~80 bytes), an edit
+  entry is the values it changed.
 * Cleared (history + redo, re-seeded on the next frame): **project load**
   (`apply_load`) and **asset removal** (`remove_asset_at` — asset ids are
   table indices, every stored snapshot's clip ids would dangle).
@@ -52,12 +214,12 @@ being recorded), mixer/FX/synth parameters, transport/tempo, window layout.
 ## Keys
 
 Two new rebindable slots, **appended** to the position-persistent table:
-`MidiAction::Undo` = slot 108 (default `Z`), `MidiAction::Redo` = slot 109
-(default `Y`). Both are **combo-only**: they fire only with Ctrl/Cmd held
-(the bare-key slot loop skips them — the v210 modifier guard), and sit behind
-the confirm-dialog swallow (v356), the text-focus guard, the focused-roll
-early return and the key-learn modes. `Ctrl+Shift+<undo key>` is the fixed
-redo alias (like F9 for the mixer flip). A MIDI binding on either slot steps
+`MidiAction::Undo` = slot 108 (default `Ctrl+Z`), `MidiAction::Redo` = slot 109
+(default `Ctrl+Y`). Both always hold a **Ctrl/Cmd combo**: a bare name in an
+older table loads as Ctrl + that key (`HISTORY_SLOTS`). They sit behind
+the confirm-dialog swallow (v356), the text-focus guard and the key-learn
+modes. `Ctrl+Shift+<undo key>` is the fixed
+redo alias (like F9 for the mixer flip), unless a slot is bound to it. A MIDI binding on either slot steps
 the project history directly. Persisted 108-wide shortcut tables (v363)
 migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Settings ▸ editing rows list both.
 
@@ -68,12 +230,21 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
 * Snapshot only at the five listed destructive seams: a later,
   non-snapshotted edit would be silently reverted by Ctrl+Z.
 
-Pins: `v377_*` in `ui::tests` and `history::tests`.
+* Every kind of change inside `ProjSnap`: undoing one edit would rewind every
+  live-controlled knob, and plugin state would have to be read every frame.
+* One `enum` with a variant per kind of edit: every new kind edits the same
+  enum and the same `match`. An apply function keeps each kind in its own file.
+
+Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*` and
+`v2240_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
+`ui::v2200_mixer_undo_pins` and `history::tests`.
 
 ## v650: focus follows paint
 
-A piano roll owns the keyboard only while it is both *focused* (last primary
+A piano roll owns its edit keys only while it is both *focused* (last primary
 click landed in it) and *painted this frame*. A focused roll that stops
 painting (docked panel collapsed, hidden behind a sibling tab) drops focus at
-the top of `ui_root` (`roll_painted`), so Ctrl+Z / Ctrl+Y reach the project
-history again instead of dying behind a roll nobody can see. Pins: `v650_*`.
+the top of `ui_root` (`roll_painted`). Since v2240 Ctrl+Z / Ctrl+Y are not among
+those keys: they take the same step whether or not the roll is focused. Pins:
+`v650_*`, `v2240_*`.

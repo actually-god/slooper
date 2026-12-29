@@ -135,6 +135,7 @@
 #[path = "v1284_fm_routing_tests.rs"] mod v1284_fm_routing_pins;
 #[path = "v1302_additive_partials_tests.rs"] mod v1302_additive_partials_pins;
 #[path = "v1303_grain_window_tests.rs"] mod v1303_grain_window_pins;
+#[path = "v2080_granular_start_tests.rs"] mod v2080_granular_start_pins;
 #[path = "v1304_tri_mix_tests.rs"] mod v1304_tri_mix_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
@@ -178,6 +179,9 @@
 // v1500: the master spectrum readout holds while the left button is down.
 #[path = "v1500_spectrum_hold_tests.rs"] mod v1500_spectrum_hold_pins;
 
+// v2030: key bindings with Ctrl/Cmd and Shift.
+#[path = "v2030_key_combo_tests.rs"] mod v2030_key_combo_pins;
+
 // v1700: poly mode removed; old projects still open.
 #[path = "v1700_no_poly_mode_tests.rs"] mod v1700_no_poly_mode_pins;
 
@@ -192,3 +196,14 @@
 
 // v2020: named effect settings are a dropdown in the script canvas.
 #[path = "v2020_fx_picker_tests.rs"] mod v2020_fx_picker_pins;
+#[path = "v2060_change_log_tests.rs"] mod v2060_change_log_pins;
+
+// v2110: the other effect settings with a few choices are dropdowns too.
+#[path = "v2110_fx_choice_pickers_tests.rs"] mod v2110_fx_choice_pickers_pins;
+// v2130: the convolver lists its impulse files by name.
+#[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;
+// v2170: adding, removing, moving and muting an effect slot undoes.
+#[path = "v2170_chain_undo_tests.rs"] mod v2170_chain_undo_pins;
+// v2180: parameter changes on built-in effects and instruments undo.
+#[path = "v2180_param_undo_tests.rs"] mod v2180_param_undo_pins;
+#[path = "v2200_mixer_undo_tests.rs"] mod v2200_mixer_undo_pins;
