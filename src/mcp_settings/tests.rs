@@ -235,6 +235,7 @@ fn v108_settings_set_rejects_domain() {
     for (name, value) in [
         ("loop_mode", json!(7)),      // > 2
         ("roll_vel_step", json!(0)),  // < 1
+        ("roll_note_ticks", json!(0)), // < 1
         ("metro_bpm", json!(400)),    // > 300
         ("n_tracks", json!(129)),     // > MAX_LOOPS (128)
         ("theme", json!("neon")),     // not dark/light

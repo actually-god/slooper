@@ -16,6 +16,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   because it copied the knob positions but not the rest of the patch.
 - **A CLAP plugin reopened from its saved state keeps that state's knob
   values.** slooper used to send it the default ones.
+- **Piano roll:** a click places a note as long as the last one you drew or
+  resized, also after a restart. With snap off it used to be almost too short
+  to see.
 
 ### Before you update
 
