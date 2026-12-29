@@ -34,6 +34,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   to see.
 - **Piano roll:** dragging the start or end of a selected note now changes every
   selected note by the same amount. It used to change only the note you dragged.
+- **Granular synth previews in the piano roll no longer stall or click.** Each
+  key you pressed or dragged across made a private copy of the whole sample,
+  which could drop out the audio with samples of a few minutes. Letting go of
+  a held key, or dragging to another row, now fades over 5 ms instead of
+  cutting mid-wave; this applies to every instrument that previews on its own
+  copy. Previews with short, sparse grains now sound like playback, and a held
+  key keeps sounding on a track whose play button is off.
 
 ### Before you update
 
