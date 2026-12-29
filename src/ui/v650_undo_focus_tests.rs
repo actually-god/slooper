@@ -54,10 +54,10 @@ fn v650_ctrl_z_reaches_project_history_with_a_collapsed_focused_roll() {
     assert_eq!(n_clips(&app), 0, "Ctrl+Shift+Z redid it: {}", app.status);
 }
 
-/// Control: a roll that IS painted and focused still owns the keys — its own
-/// stack steps, the project's does not (v377 contract unchanged).
+/// v2240: a painted, focused roll keeps its other keys, but Ctrl+Z is the one
+/// global undo: here the latest change is the deleted clip.
 #[test]
-fn v650_painted_focused_roll_keeps_the_keyboard() {
+fn v650_ctrl_z_in_a_focused_roll_undoes_the_latest_change() {
     let (mut app, ctx, _r) = v650_rig("v650painted", false);
     app.piano_roll.as_mut().unwrap().focused = true;
     for _ in 0..3 {
@@ -67,8 +67,9 @@ fn v650_painted_focused_roll_keeps_the_keyboard() {
     assert!(app.piano_roll.as_ref().unwrap().focused, "painted roll stays focused");
     let u = app.hist.undo_len();
     frame_keys(&mut app, &ctx, v650_cmd_z(false));
-    assert_eq!(n_clips(&app), 0, "roll owns Ctrl+Z; the project stack stayed: {}", app.status);
-    assert_eq!(app.hist.undo_len(), u, "project history untouched");
+    assert_eq!(n_clips(&app), 1, "the clip is back: {}", app.status);
+    assert_eq!(app.hist.undo_len(), u - 1);
+    assert!(app.piano_roll.as_ref().unwrap().focused, "the roll keeps the keyboard");
 }
 
 /// Typing in a text field: the combo belongs to the field, never the history.

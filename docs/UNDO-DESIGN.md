@@ -1,14 +1,14 @@
-# Undo / redo — design (v377, v2060)
+# Undo / redo — design (v377, v2060, v2240)
 
 Card t_ab112cd0 (REF-AUDIT-KEYS-R1). Ctrl+Z undoes, Ctrl+Shift+Z / Ctrl+Y
 redoes. Code: `src/history.rs` (the stack), `ProjSnap` + `App::history_*`
-in `src/ui.rs` (the detector), `roll_hist_observe` (the piano roll).
+in `src/ui.rs` (the detector), `src/ui/roll_history.rs` (the piano roll).
 
 There is one app-wide history, `App::hist`, and it holds two kinds of entry in
 the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
-first. Effect chains record edits; other controls follow. The piano roll
-and the automation editor still keep their own stacks.
+first. Project state, piano roll notes (v2240) and effect chains are in it today;
+other controls follow. The automation editor still keeps its own stack.
 
 ## Snapshots: taken at rest
 
@@ -79,7 +79,7 @@ self.hist.record(
 | Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
 | Track instrument | `Instrument(track)` | saved instrument + settings | it is chosen, swapped or removed | the normal assign path |
 | Tempo boxes | `Tempo` | bpm + beats | a box edit or drag | the box setter |
-| Piano roll | `Roll(session)` | `(asset, Pattern)` | `roll_hist_observe` sees a finished edit | write the open buffer, or the saved asset if that roll is closed |
+| Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation editor | `Automation(session)` | `(target, nodes)` | `hist_observe` sees a finished edit | write the open editor |
 | Sample editor | `Sample(asset)` | the asset's edit settings | a setting changes | the normal settings path |
 
@@ -107,6 +107,22 @@ focus/hover routing in `handle_shortcuts` and the pins that assert them.
 * A track template, or a script that vanished from the folder, changes the
   chain without an entry. Both call `chain_forget`.
 * The settings of removed plugins stay in memory while their entry does.
+
+### Piano roll
+
+Note edits are edits on `Place::Roll(session)`, holding the whole pattern before
+and after. `bpm` (project tempo mirror) and `len_ticks` (derived from the notes)
+are not compared. MCP note tools record the same way.
+
+* A **session** is the stretch between two saves of one roll. Its edits exist
+  only in the open roll, so undo writes the roll.
+* **Save** ties the session to the asset it wrote and starts the next one. From
+  then on undo and redo of those edits write the asset (file, memory and engine),
+  and the open roll too if it shows that same pattern. Switching the roll to
+  another clip saves first, so it keeps its steps.
+* **Closing** forgets the current session: its edits were never saved. `history_observe`
+  notices that the session is gone, so every way to close a roll is covered.
+* If the file cannot be written the answer is `Busy`, and nothing moves.
 
 ### Plugin state
 
@@ -140,12 +156,7 @@ sections and the first section's beat denominator. So: clip delete / cut /
 paste / split / merge / move,
 `C` clear-track, lane add/remove, binding clears and rebinds.
 
-Piano roll: each open roll buffer has its **own** stack over its `Pattern`
-(note edits are buffer-local until SAVE). While the roll owns the keyboard,
-Ctrl+Z / Ctrl+Y step that stack and never the project's. `bpm` (project tempo
-mirror) and `len_ticks` (derived from the notes) are normalised, not edits.
-The stack dies with the roll and is reset when the roll retargets another
-asset.
+Piano roll notes: see "Piano roll" below.
 
 Automation: `AutoEdit` still owns `(target, nodes)` history. The combo steps
 it over the canvas; a freehand stroke is one step (v406).
@@ -176,8 +187,8 @@ Two new rebindable slots, **appended** to the position-persistent table:
 `MidiAction::Undo` = slot 108 (default `Ctrl+Z`), `MidiAction::Redo` = slot 109
 (default `Ctrl+Y`). Both always hold a **Ctrl/Cmd combo**: a bare name in an
 older table loads as Ctrl + that key (`HISTORY_SLOTS`). They sit behind
-the confirm-dialog swallow (v356), the text-focus guard, the focused-roll
-early return and the key-learn modes. `Ctrl+Shift+<undo key>` is the fixed
+the confirm-dialog swallow (v356), the text-focus guard and the key-learn
+modes. `Ctrl+Shift+<undo key>` is the fixed
 redo alias (like F9 for the mixer flip), unless a slot is bound to it. A MIDI binding on either slot steps
 the project history directly. Persisted 108-wide shortcut tables (v363)
 migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Settings ▸ editing rows list both.
@@ -194,13 +205,14 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
 * One `enum` with a variant per kind of edit: every new kind edits the same
   enum and the same `match`. An apply function keeps each kind in its own file.
 
-Pins: `v377_*`, `v406_*`, `v2060_*` and `v2170_*` in `ui::tests`,
+Pins: `v377_*`, `v406_*`, `v2060_*` and `v2240_*` in `ui::tests`,
 `ui::v2060_change_log_pins`, `ui::v2170_chain_undo_pins` and `history::tests`.
 
 ## v650: focus follows paint
 
-A piano roll owns the keyboard only while it is both *focused* (last primary
+A piano roll owns its edit keys only while it is both *focused* (last primary
 click landed in it) and *painted this frame*. A focused roll that stops
 painting (docked panel collapsed, hidden behind a sibling tab) drops focus at
-the top of `ui_root` (`roll_painted`), so Ctrl+Z / Ctrl+Y reach the project
-history again instead of dying behind a roll nobody can see. Pins: `v650_*`.
+the top of `ui_root` (`roll_painted`). Since v2240 Ctrl+Z / Ctrl+Y are not among
+those keys: they take the same step whether or not the roll is focused. Pins:
+`v650_*`, `v2240_*`.

@@ -1,6 +1,6 @@
 //! v1810 (card t_4a9e8844): the piano roll toolbar's Split, Join, Legato and
 //! Zoom to fit. Each one works on the selected notes; all but Join take every
-//! note when none is selected. An edit is one step in the roll's own undo.
+//! note when none is selected. An edit is one undo step.
 
 use super::*;
 use crate::midipat::{Note, NoteBend};
