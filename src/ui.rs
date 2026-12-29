@@ -5493,7 +5493,7 @@ impl App {
                 && self.value_learning.is_none()
             {
                 if let Some(redo) = undo_combo(ctx, &self.short_keys) {
-                    self.history_step(redo);
+                    self.undo_key(redo, ctx.pointer_hover_pos());
                     return;
                 }
             }
@@ -5725,18 +5725,7 @@ impl App {
         // which return before here), so a dialog, a typing field or a
         // key-learn cell always wins. A focused roll took the same step above.
         if let Some(redo) = undo_combo(ctx, &self.short_keys) {
-            // v406 (card t_cc79bf38): over the automation manager's canvas the
-            // combo steps THAT editor's own stack (its curve is buffer-local
-            // until SAVE) — the v363 nudge routing law.
-            let hover = ctx.input(|i| i.pointer.hover_pos());
-            if self.auto_undo_step(redo, hover) {
-                return;
-            }
-            if redo {
-                self.redo_project();
-            } else {
-                self.undo_project();
-            }
+            self.undo_key(redo, ctx.pointer_hover_pos());
             return; // swallow the key
         }
 
@@ -16802,9 +16791,16 @@ impl App {
         }
     }
 
-    /// v406 (card t_cc79bf38): Ctrl+Z / Ctrl+Y with the pointer over the
-    /// automation manager's canvas steps the editor's own history. `false`
-    /// = not ours (pointer elsewhere / no manager) — the project stack runs.
+    /// v2240: the undo and redo keys, whichever window has the keyboard.
+    fn undo_key(&mut self, redo: bool, hover: Option<egui::Pos2>) {
+        if !self.auto_undo_step(redo, hover) {
+            self.history_step(redo);
+        }
+    }
+
+    /// v406 (card t_cc79bf38): the automation manager still has a history of
+    /// its own, reached with the pointer over its canvas. v2240: only while
+    /// its entry is the newest; `false` = the global history steps.
     fn auto_undo_step(&mut self, redo: bool, hover: Option<egui::Pos2>) -> bool {
         let over = self.auto_edit.is_some()
             && hover
@@ -16817,6 +16813,14 @@ impl App {
             return false;
         };
         ed.hist_observe(true, true);
+        let own = ed.hist.next_stamp(redo);
+        self.history_observe(false, true);
+        if self.hist.next_stamp(redo) > own {
+            return false;
+        }
+        let Some(ed) = self.auto_edit.as_mut() else {
+            return false;
+        };
         let step = if redo { ed.hist.redo() } else { ed.hist.undo() }.cloned();
         self.status = match step {
             Some((target, nodes)) => {
