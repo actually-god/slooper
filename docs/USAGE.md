@@ -658,6 +658,9 @@ its key to the tracks it started on, even if you change the selection first:
   out, or a custom curve you save as a named preset; a live shape preview
   sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
   trim controls for one sample live in [Editing samples](#editing-samples).
+- **granular** — plays clouds of short grains from one rack sample, chosen or
+  dropped like the sampler's. It has no key map: the key you play picks where in
+  the sample the grains start. Loading a preset keeps the sample you picked.
 - **Other script synths** — use **Rescan scripts** in **SYNTHS** after
   adding a Rust script to the configured synth folder. They compile on
   first load and share the preset and parameter controls of effect scripts.
