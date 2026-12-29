@@ -1144,6 +1144,12 @@ click its volume fader in the picker.
   follows. The red line + position readout
   (`bar.beat`, following the project's time sections) always show where you
   are, running or not.
+- **Back to the start:** drag along the ruler past its left edge. The
+  playhead stops at that edge, which is the start of the project unless the
+  timeline is scrolled. With **snap** on, less than a 32nd note from the start
+  (at the tempo there) also counts as the start. Anywhere else the playhead
+  stays exactly where you drop it. `Home` also jumps to the start when no clip
+  is selected and looping is off.
 - **FOLLOW** (top bar) scrolls the timeline to keep the playhead in view
   during playback. Turn it off to pan freely.
 - **Looping** (grid toolbar): the **loop** toggle plus a mode dropdown,

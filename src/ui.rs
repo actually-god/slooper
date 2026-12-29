@@ -3921,7 +3921,8 @@ pub struct App {
     bpm_rect: Option<egui::Rect>,
     /// v35 R2: last ruler rect (test hook: endpoint deadzone hit-testing).
     ruler_rect: Option<egui::Rect>,
-    /// v35 R3 test hook: the target + scope label of the last goto_edge().
+    /// v35 R3 test hook: the target of the last goto_edge() or scrub_to(),
+    /// and the scope label of the last goto_edge().
     goto_pos: Option<u64>,
     goto_what: &'static str,
     /// v35 R1: the engine atomics are the REAL controls — master volume
@@ -11070,6 +11071,24 @@ impl App {
             (true, Some(m)) => m.snap(pos, self.snap_denom()),
             _ => snap_start(pos, self.snap_unit()),
         }
+    }
+
+    /// v1990: every pointer seek on the timeline (ruler and empty grid).
+    /// `strip` is the pressed strip, `x` the pointer. Left of the strip means
+    /// its left edge, so a drag that overshoots still arrives. With snap on,
+    /// less than a 32nd note from the start (at the start's tempo) means 0.
+    fn scrub_to(&mut self, strip: egui::Rect, x: f32, px: f64, sr: f64) {
+        if x > strip.max.x {
+            return;
+        }
+        let mut pos = s_at(strip.min.x - self.hscroll, x.max(strip.min.x), sr, px);
+        // `bpm()` is section 0's tempo, also when there are later sections.
+        let zone = quantize::unit_samples_denom(self.sample_rate, self.bpm(), 32);
+        if self.snap_on && (pos as f64) < zone {
+            pos = 0;
+        }
+        self.goto_pos = Some(pos);
+        self.backend.cmd(Cmd::Seek { pos });
     }
 
     /// v424: the section under the playhead (0 with a one-section map).
@@ -45118,7 +45137,6 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
         }
     };
     if let Some(pt) = resp.interact_pointer_pos() {
-        let in_rect = rect.contains(pt);
         // ARM ON PRESS (v29 gesture rule): a press inside the endpoint
         // deadzone belongs to the endpoint, whether or not it turns into a
         // drag. A press outside it never arms a handle — mid-drag crossing
@@ -45126,7 +45144,7 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
         let press_now = resp.ctx.input(|i| {
             i.pointer.any_pressed() && i.pointer.button_down(egui::PointerButton::Primary)
         });
-        if app.drag_loop_handle.is_none() && press_now && in_rect {
+        if app.drag_loop_handle.is_none() && press_now {
             app.drag_loop_handle = handle_zone(pt.x);
         }
         if let Some(h) = app.drag_loop_handle {
@@ -45153,9 +45171,14 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
                 app.drag_loop_handle = None;
                 app.save_config();
             }
-        } else if (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) && in_rect {
-            let pos = s_at(x0, pt.x, sr, px);
-            app.backend.cmd(Cmd::Seek { pos });
+        } else if resp.dragged_by(egui::PointerButton::Primary)
+            || resp.drag_stopped_by(egui::PointerButton::Primary)
+            || resp.clicked()
+        {
+            // v1990: the ruler owns the drag, so it keeps scrubbing when the
+            // pointer drifts off this 20 px strip. The release frame counts
+            // too: a quick flick can move and let go within one frame.
+            app.scrub_to(rect, pt.x, px, sr);
         }
     }
     // v35 R2: a MEANINGFUL cursor — the two-sided horizontal arrow only
@@ -46172,7 +46195,7 @@ fn lane_row(
                             app.scrub_drag = true;
                             app.marquee_pending =
                                 Some((t, k, pt.x, pt.y, add, app.sel_clips.clone()));
-                            app.backend.cmd(Cmd::Seek { pos });
+                            app.scrub_to(rect, pt.x, px, sr);
                         }
                     }
                 }
@@ -46198,10 +46221,7 @@ fn lane_row(
         }
         if let Some(pt) = resp.interact_pointer_pos() {
             if app.scrub_drag {
-                if rect.contains(pt) {
-                    let pos = s_at(x0, pt.x, sr, px);
-                    app.backend.cmd(Cmd::Seek { pos });
-                }
+                app.scrub_to(rect, pt.x, px, sr);
             } else if let Some(r) = app.clip_resize {
                 // v18: the clip under the gesture can be removed mid-drag
                 // (Ctrl+X / right-click Delete while the button is still
