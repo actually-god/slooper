@@ -33,6 +33,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   more synthetic. Held notes stay louder for the first few seconds, then keep
   fading instead of settling into a quiet loop. Check any mix that uses it.
 
+### Added
+
+- **Granular: a *start %* slider** moves where grains read the sample, from
+  -100% to +100% of its length, counted from the spot each key picks. Held
+  notes follow it. Existing projects and presets keep their sound.
+
 ### Changed
 
 - **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail

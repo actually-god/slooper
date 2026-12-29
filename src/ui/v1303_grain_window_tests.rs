@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 const TITLE: &str = "Grain window";
 const OUTPUT: &str = "Output waveform / spectrum";
-const SR: u32 = 48_000;
-const LEN: usize = SR as usize * 2;
+pub(super) const SR: u32 = 48_000;
+pub(super) const LEN: usize = SR as usize * 2;
 
-fn texts(shapes: &[ClippedShape]) -> Vec<(String, egui::Rect)> {
+pub(super) fn texts(shapes: &[ClippedShape]) -> Vec<(String, egui::Rect)> {
     shapes.iter().filter_map(|s| match &s.shape {
         Shape::Text(t) if s.clip_rect.contains(t.pos) => {
             Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())))
@@ -21,7 +21,7 @@ fn texts(shapes: &[ClippedShape]) -> Vec<(String, egui::Rect)> {
     }).collect()
 }
 
-fn find(shapes: &[ClippedShape], want: &str) -> egui::Rect {
+pub(super) fn find(shapes: &[ClippedShape], want: &str) -> egui::Rect {
     let all = texts(shapes);
     all.iter().find(|(s, _)| s.starts_with(want))
         .unwrap_or_else(|| panic!("{want:?} must be visible; got {:?}", all.iter().map(|t| &t.0).collect::<Vec<_>>()))
@@ -29,15 +29,17 @@ fn find(shapes: &[ClippedShape], want: &str) -> egui::Rect {
 }
 
 /// The painted view, with its marks converted to frames of the sample.
-struct Drawn {
+pub(super) struct Drawn {
     /// Envelope outline: (frame, height 0..1) of every segment end.
     outline: Vec<(f64, f64)>,
     spray: Option<(f64, f64)>,
     scan_frames: f64,
     wave_columns: usize,
+    /// The upright line at the start position.
+    pub(super) line: Option<f64>,
 }
 
-fn drawn(shapes: &[ClippedShape]) -> Drawn {
+pub(super) fn drawn(shapes: &[ClippedShape]) -> Drawn {
     let top = find(shapes, TITLE).bottom();
     let bottom = find(shapes, OUTPUT).top();
     let pal = crate::kit::active_palette();
@@ -47,7 +49,7 @@ fn drawn(shapes: &[ClippedShape]) -> Drawn {
     }).expect("grain view bed sits above the output plots");
     assert!((bed.height() - crate::kit::GRAIN_VIEW_H).abs() < 0.5);
     let frame = |x: f32| f64::from((x - bed.left()) / bed.width()) * LEN as f64;
-    let mut out = Drawn { outline: vec![], spray: None, scan_frames: 0.0, wave_columns: 0 };
+    let mut out = Drawn { outline: vec![], spray: None, scan_frames: 0.0, wave_columns: 0, line: None };
     for s in shapes {
         match &s.shape {
             Shape::Rect(r) if r.fill == pal.accent.gamma_multiply(0.25) && bed.contains_rect(r.rect) => {
@@ -59,6 +61,8 @@ fn drawn(shapes: &[ClippedShape]) -> Drawn {
                         let height = (bed.bottom() - 3.0 - p.y) / (bed.height() - 6.0);
                         out.outline.push((frame(p.x), f64::from(height)));
                     }
+                } else if stroke.color == pal.accent && stroke.width == 1.0 {
+                    out.line = Some(frame(a.x));
                 } else if stroke.color == pal.warn {
                     out.scan_frames += frame(b.x) - frame(a.x);
                 } else if stroke.color == pal.spec_txt {
@@ -86,7 +90,7 @@ impl Drawn {
 }
 
 /// A window on the bundled `stem` with a 2 s ramp (value = position) as asset 0.
-fn open(tag: &str, stem: &str) -> (App, egui::Context) {
+pub(super) fn open(tag: &str, stem: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     app.show_rack = false;
@@ -106,7 +110,7 @@ fn open(tag: &str, stem: &str) -> (App, egui::Context) {
     (app, ctx)
 }
 
-fn inst(app: &App) -> Arc<crate::synth::Instance> {
+pub(super) fn inst(app: &App) -> Arc<crate::synth::Instance> {
     match app.track_synth_inst[0].as_ref().map(|h| h.as_ref()) {
         Some(SynthHandle::Script(i)) => i.clone(),
         _ => panic!("granular is a script synth"),
@@ -114,7 +118,7 @@ fn inst(app: &App) -> Arc<crate::synth::Instance> {
 }
 
 /// Set the sliders, then draw.
-fn set(app: &mut App, ctx: &egui::Context, patch: &[(usize, f32)]) -> Drawn {
+pub(super) fn set(app: &mut App, ctx: &egui::Context, patch: &[(usize, f32)]) -> Drawn {
     for &(k, v) in patch {
         inst(app).set_param(k, v);
     }
@@ -124,7 +128,7 @@ fn set(app: &mut App, ctx: &egui::Context, patch: &[(usize, f32)]) -> Drawn {
 
 /// Grains of a held C4 rendered by a fresh instance with the window's
 /// sliders (square window, no scatter): (first frame read, frames read).
-fn rendered(app: &App, pitch: f32) -> Vec<(f64, f64)> {
+pub(super) fn rendered(app: &App, pitch: f32) -> Vec<(f64, f64)> {
     let mut values = inst(app).values();
     values[3] = 2.0; // density: grains 500 ms apart never overlap
     values[6] = 0.0; // scatter

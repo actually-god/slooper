@@ -25574,8 +25574,9 @@ impl App {
             let sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
+            let note = grain_view::slider_note(&stem, &pd.label).map(|n| format!("{n}\n")).unwrap_or_default();
             let mut resp = ui.add(sl).on_hover_text(format!(
-                "{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
+                "{note}{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
                 pd.label, pd.min, pd.max
             ));
             // v20 R3: right-click = automation asset for this
