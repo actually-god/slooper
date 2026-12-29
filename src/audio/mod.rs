@@ -1662,6 +1662,64 @@ pub struct AudVoiceReq {
 /// one audio block, so ending it on the UI's clock can end it unheard.
 const AUD_MIN_MS: u64 = 100;
 
+/// v2040: key-up, Stop and a drag to another row end a private preview copy
+/// mid-wave. The copy stops at once; the last sample it played ramps to zero
+/// over 5 ms, so the cut is not a step in the waveform (a click).
+#[derive(Clone, Copy, Default)]
+struct AudDeclick {
+    /// The copy that rendered `last` (its address; 0 = none).
+    src: usize,
+    last: f32,
+    from: f32,
+    left: u32,
+    len: u32,
+}
+
+impl AudDeclick {
+    /// Something is fading, or will once its copy stops rendering.
+    fn pending(&self) -> bool {
+        self.left > 0 || self.last != 0.0
+    }
+    /// The copy was silenced, though the next key may play on the same one
+    /// (the no-track route reuses its piano).
+    fn cut(&mut self) {
+        self.src = usize::MAX;
+    }
+    fn level(&self) -> f32 {
+        self.from * self.left as f32 / self.len.max(1) as f32
+    }
+    /// `now` is the copy this block renders. If the last one is gone, start
+    /// its fade. True = the caller must mix a fade this block.
+    fn begin(&mut self, now: usize, sr: u32) -> bool {
+        if now != self.src {
+            self.src = now;
+            let last = std::mem::take(&mut self.last);
+            if last != 0.0 {
+                self.from = self.level() + last;
+                self.len = (sr / 200).max(1);
+                self.left = self.len;
+            }
+        }
+        self.left > 0
+    }
+    fn mix(&mut self, out: &mut [f32]) {
+        for o in out.iter_mut().take(self.left as usize) {
+            self.left -= 1;
+            *o += self.level();
+        }
+    }
+    /// Remember where the copy's block ended.
+    fn end(&mut self, out: &[f32]) {
+        let last = out.last().copied().unwrap_or(0.0);
+        self.last = if last.is_finite() && last.abs() >= MIDI_SILENCE_FLOOR { last } else { 0.0 };
+    }
+}
+
+/// Identity of a preview copy for [`AudDeclick`]; 0 = none.
+fn aud_copy_addr(h: &Option<Arc<SynthHandle>>) -> usize {
+    h.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize)
+}
+
 /// v1630: a held key, i.e. note-ons at sample 0 and nothing after them.
 fn aud_held_key(req: &AudVoiceReq) -> bool {
     req.ev.iter().all(|e| e.0 == 0 && e.1 == 3)
@@ -6182,6 +6240,8 @@ impl Proc {
             || self.aud_pv_held > 0
             || self.aud_pv_sus
             || !self.aud_pblock.is_empty()
+            || self.aud_idc.iter().any(AudDeclick::pending)
+            || self.aud_pv_dc.pending()
             // v250: a voice retiring THIS block staged its final events
             // (typically the note-off) into the rows, then drained the
             // pool — every other signal above already reads FALSE. A
@@ -6194,6 +6254,7 @@ impl Proc {
         // The PV row only means "audio this block" for blocks that
         // actually reach a render pass.
         self.aud_pv_any = false;
+        self.aud_imask = 0;
         // v33: with a plugin synth bound to any live track the render path
         // stays OPEN even fully idle: plugins run every block ("constantly
         // listening for all inputs") — their meters, mod/LFO displays and
@@ -6252,11 +6313,14 @@ impl Proc {
             aud_iheld,
             aud_isus,
             aud_iquiet,
+            aud_idc,
+            aud_imask,
             aud_pblock,
             aud_pv_inst,
             aud_pv_held,
             aud_pv_sus,
             aud_pv_quiet,
+            aud_pv_dc,
             aud_pv_row,
             aud_pv_any,
             note_routes,
@@ -6544,19 +6608,29 @@ impl Proc {
             let held = aud_iheld[t];
             if !has_ev && held <= 0 && !aud_isus[t] {
                 aud_iinst[t] = None; // row finished: release the copy
+            }
+            let handle = aud_iinst[t].clone();
+            let fading = aud_idc[t].begin(aud_copy_addr(&handle), sr);
+            if handle.is_none() && !fading {
                 continue;
             }
-            let Some(handle) = aud_iinst[t].clone() else {
-                aud_iinst[t] = None;
-                continue;
-            };
-            let mut ev = std::mem::take(&mut aud_iblock[t]);
-            ev.sort_unstable();
+            // v2040: the row is live for as long as the copy runs, like a
+            // clip's synth. Closing it on a quiet block made the strip fade
+            // back in on the sound that followed (the next grain).
+            midi_live[t] = true;
+            *aud_imask |= 1u128 << t;
+            any = true;
             let row = &mut midi_scratch[t];
             if row.len() < block_n {
                 row.clear();
                 row.resize(block_n, 0.0);
             }
+            if fading {
+                aud_idc[t].mix(&mut row[..block_n]);
+            }
+            let Some(handle) = handle else { continue };
+            let mut ev = std::mem::take(&mut aud_iblock[t]);
+            ev.sort_unstable();
             mono.clear();
             mono.resize(block_n, 0.0);
             match handle.as_ref() {
@@ -6584,10 +6658,7 @@ impl Proc {
                     peak = a;
                 }
             }
-            if peak >= MIDI_SILENCE_FLOOR {
-                midi_live[t] = true;
-                any = true;
-            }
+            aud_idc[t].end(&mono[..block_n]);
             // Copy-row sustain: keep advancing while its own notes are
             // held, and decay out with the same quiet-tail rule the live
             // pass uses (piano damper time, no infinite spin-up).
@@ -6615,13 +6686,15 @@ impl Proc {
         {
             let has_ev = !aud_pblock.is_empty();
             let live_pv = has_ev || *aud_pv_held > 0 || *aud_pv_sus;
-            *aud_pv_any = false;
-            if live_pv {
-                if let Some(handle) = aud_pv_inst.clone() {
+            let handle = aud_pv_inst.clone().filter(|_| live_pv);
+            let fading = aud_pv_dc.begin(aud_copy_addr(&handle), sr);
+            *aud_pv_any = handle.is_some() || fading;
+            if *aud_pv_any {
+                aud_pv_row.clear();
+                aud_pv_row.resize(block_n, 0.0);
+                if let Some(handle) = handle {
                     let mut ev = std::mem::take(aud_pblock);
                     ev.sort_unstable();
-                    aud_pv_row.clear();
-                    aud_pv_row.resize(block_n, 0.0);
                     match handle.as_ref() {
                         SynthHandle::Script(inst) => {
                             inst.read_params(synth_p);
@@ -6650,7 +6723,7 @@ impl Proc {
                     let peak = aud_pv_row[..block_n]
                         .iter()
                         .fold(0.0f32, |m, x| m.max(x.abs()));
-                    *aud_pv_any = true;
+                    aud_pv_dc.end(&aud_pv_row[..block_n]);
                     if has_ev {
                         *aud_pv_sus = true;
                         *aud_pv_quiet = 0;
@@ -6666,6 +6739,9 @@ impl Proc {
                             }
                         }
                     }
+                }
+                if fading {
+                    aud_pv_dc.mix(&mut aud_pv_row[..block_n]);
                 }
             }
         }
@@ -7049,6 +7125,10 @@ struct Proc {
     aud_iheld: [i32; MAX_LOOPS],
     aud_isus: [bool; MAX_LOOPS],
     aud_iquiet: [u32; MAX_LOOPS],
+    /// v2040: fade of a cut copy per track, and the tracks whose copy or
+    /// fade rendered this block (heard even with their play flag off).
+    aud_idc: [AudDeclick; MAX_LOOPS],
+    aud_imask: u128,
     /// v46: the DEFAULT (no-track) audition pseudo-slot (`AUD_PV`):
     /// renders through `aud_pv_inst`, mixes dead-centre into the master
     /// like an asset preview. `aud_pv_any` mirrors "the row has audio this
@@ -7058,6 +7138,7 @@ struct Proc {
     aud_pv_held: i32,
     aud_pv_sus: bool,
     aud_pv_quiet: u32,
+    aud_pv_dc: AudDeclick,
     aud_pv_row: Vec<f32>,
     aud_pv_any: bool,
     /// v32: last bound-set snapshot + its generation (try_lock refresh).
@@ -7262,11 +7343,14 @@ fn new_proc(
         aud_iheld: [0i32; MAX_LOOPS],
         aud_isus: [false; MAX_LOOPS],
         aud_iquiet: [0u32; MAX_LOOPS],
+        aud_idc: [AudDeclick::default(); MAX_LOOPS],
+        aud_imask: 0,
         aud_pblock: Vec::new(),
         aud_pv_inst: None,
         aud_pv_held: 0,
         aud_pv_sus: false,
         aud_pv_quiet: 0,
+        aud_pv_dc: AudDeclick::default(),
         aud_pv_row: Vec::new(),
         aud_pv_any: false,
         bound_cache: engine.midi_bound(),
@@ -8731,12 +8815,14 @@ impl Proc {
                     // synth — all_off kills the held notes on the copy.
                     (Some(h), true) => {
                         h.all_off();
+                        self.aud_idc[req.track].cut();
                         self.aud_i_res[req.track].clear_voices();
                         let t = req.track;
                         self.aud_iheld[t] -= pend.min(self.aud_iheld[t].max(0));
                     }
                     (Some(h), false) => {
                         h.all_off();
+                        self.aud_pv_dc.cut();
                         self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
@@ -8749,6 +8835,7 @@ impl Proc {
                         if let Some(h) = &self.aud_pv_inst {
                             h.all_off();
                         }
+                        self.aud_pv_dc.cut();
                         self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
@@ -8990,7 +9077,7 @@ impl Proc {
             for (t, a) in audible.iter_mut().enumerate() {
                 *a |= self.midi_live[t]
                     && (self.engine.track_on(t)
-                        || (((self.aud_mask | self.aud_tail) >> t) & 1) != 0
+                        || (((self.aud_mask | self.aud_tail | self.aud_imask) >> t) & 1) != 0
                         || self.aud_held[t] > 0);
             }
         }
@@ -15444,6 +15531,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
+    include!("v2040_granular_preview_tests.rs");
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
