@@ -144,10 +144,11 @@ pub(crate) fn parse_http(raw: &[u8]) -> (u16, Option<String>) {
 }
 
 /// The endpoint-read handshake: ephemeral port, lazy start from the
-/// frame loop, optional shrunk worker wait (so the -32002 path is
-/// provable without a 5 s wall-clock burn), then discovery via
-/// `mcp-endpoint.json`. The caller owns `headless_app` + any per-family
-/// app setup (fixture sample rates, chain builds) around the call.
+/// frame loop, optional shrunk worker wait (only to prove the -32002
+/// path without a 5 s wall-clock burn: a call that saves to disk can
+/// outlast it), then discovery via `mcp-endpoint.json`. The caller owns
+/// `headless_app` + any per-family app setup (fixture sample rates, chain
+/// builds) around the call.
 pub(crate) fn start_mcp_socket(
     app: &mut App,
     ctx: &egui::Context,
@@ -250,7 +251,7 @@ fn v1200_mcp_pump_dispatches_late_window_open() {
     let _dir = isolated_data_dir("v1200mcp");
     let mut app = crate::ui::headless_app("v1200mcp");
     let ctx = egui::Context::default();
-    let (port, token) = start_mcp_socket(&mut app, &ctx, Some(Duration::from_millis(800)));
+    let (port, token) = start_mcp_socket(&mut app, &ctx, None);
     let body = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
         "params":{"name":"windows.open","arguments":{"id":"drums"}}}).to_string();
     let request = post_request(port, &token, &body);
