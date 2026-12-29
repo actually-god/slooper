@@ -128,7 +128,7 @@ fn v1950_voiced_follows_the_curve_and_keeps_the_vowel() {
     }
 }
 
-/// Three ways to sound bad at the right pitch and level. The limits lie between
+/// Two ways to sound bad at the right pitch and level. The limits lie between
 /// what was measured with and without the code that prevents each one.
 #[test]
 fn v1950_voiced_is_smooth() {
@@ -145,10 +145,23 @@ fn v1950_voiced_is_smooth() {
     eprintln!("v1950 peak {peak:.2} of a spike");
     assert!(peak < 0.92, "{peak:.2}");
 
+    // A jump from a dull low note to a bright high one.
+    let y = render(v1950_wave, 48, &[(0.0, -2400.0), (0.5, -2400.0), (0.5001, 2400.0), (1.0, 2400.0)]);
+    let step = |r: std::ops::Range<usize>| r.map(|i| (y[i] - y[i - 1]).abs()).fold(0.0, f32::max);
+    let click = step(47_800..48_400) / step(40_000..47_500).max(step(48_700..56_000));
+    eprintln!("v1950 jump {click:.2} times the usual step");
+    assert!(click < 1.5, "{click:.2}");
+}
+
+/// The fast level changes of an echo must not sound like a second pitch.
+#[test]
+fn v2051_deep_bend_keeps_adjacent_periods_even() {
     // Two octaves down, a period is longer than a quick change in level: it
     // must not make neighbouring periods unequal. -27.6 dB; -12.7 when levels are
     // averaged over one period only, -7.1 without averaging.
-    let y = render(|hz, t| v1950_voice(hz, t) * (1.0 + 0.8 * (std::f64::consts::TAU * 17.0 * t).sin()), 48, &low);
+    let p = v1930_pattern(48, 480 * 4, &[(0.0, -2400.0), (1.0, -2400.0)]);
+    let tremolo = |hz, t| v1950_voice(hz, t) * (1.0 + 0.8 * (std::f64::consts::TAU * 17.0 * t).sin());
+    let y = v1950_render(&p, &v1950_synth(tremolo, 0, 0), Shifter::Voiced);
     let cycles: Vec<f64> = (0..=y.len()).map(|i| v1950_cycles(v1950_hz(48), i as f64 / 48_000.0) / 4.0).collect();
     let (mut on, mut between) = (0.0, 0.0);
     for at in (20_000..76_000).step_by(1_500) {
@@ -158,15 +171,8 @@ fn v1950_voiced_is_smooth() {
         }
     }
     let rough = 10.0 * (between / on).log10();
-    eprintln!("v1950 between the harmonics {rough:.1} dB");
+    eprintln!("v2051 between the harmonics {rough:.1} dB");
     assert!(rough < -20.0, "{rough:.1} dB");
-
-    // A jump from a dull low note to a bright high one.
-    let y = render(v1950_wave, 48, &[(0.0, -2400.0), (0.5, -2400.0), (0.5001, 2400.0), (1.0, 2400.0)]);
-    let step = |r: std::ops::Range<usize>| r.map(|i| (y[i] - y[i - 1]).abs()).fold(0.0, f32::max);
-    let click = step(47_800..48_400) / step(40_000..47_500).max(step(48_700..56_000));
-    eprintln!("v1950 jump {click:.2} times the usual step");
-    assert!(click < 1.5, "{click:.2}");
 }
 
 /// Unlike tape: the release keeps its length and expression comes unmoved.
