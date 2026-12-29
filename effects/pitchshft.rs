@@ -52,6 +52,11 @@ const P_REF: usize = 8;
 const P_GATE: usize = 9;
 const P_SPREAD: usize = 10;
 
+/// The mode a slider value plays: the fraction is dropped, not rounded.
+fn mode_of(v: f32) -> i32 {
+    (v as i32).clamp(0, 2)
+}
+
 // --- shift core ---
 const MOD_BITS: usize = 14; // 16384-sample mod delay (0.34 s at 48k)
 const MOD_SZ: usize = 1 << MOD_BITS;
@@ -290,7 +295,7 @@ extern "C" fn process_st(
     let s = unsafe { &mut *(state as *mut St) };
     let sr = s.sr;
 
-    let mode = (unsafe { *params.add(P_MODE) } as i32).clamp(0, 2);
+    let mode = mode_of(unsafe { *params.add(P_MODE) });
     let semi = unsafe { *params.add(P_SEMI) }.clamp(-24.0, 24.0) as f64;
     let fine = unsafe { *params.add(P_FINE) }.clamp(-100.0, 100.0) as f64;
     let strength = unsafe { *params.add(P_STR) }.clamp(0.0, 1.0) as f64;
@@ -459,14 +464,15 @@ extern "C" fn gui_draw(
     if frame.is_null() || api.is_null() {
         return;
     }
-    let f = unsafe { &*frame };
-    let api = unsafe { &*api };
-    let c = api.ctx;
-    let w = f.width;
-    let h = f.height;
+    // Read only the original prefix on hosts with a shorter GUI table.
+    let (w, h) = unsafe { ((*frame).width, (*frame).height) };
+    let (c, rect_filled, line, text, get_param, set_param, slider) = unsafe {
+        ((*api).ctx, (*api).rect_filled, (*api).line, (*api).text,
+         (*api).get_param, (*api).set_param, (*api).slider)
+    };
 
     // Meter background.
-    (api.rect_filled)(c, 0.0, 0.0, w, h, 0.09, 0.10, 0.13, 1.0);
+    rect_filled(c, 0.0, 0.0, w, h, 0.09, 0.10, 0.13, 1.0);
     let mh = 84.0;
     let cx = w * 0.5;
     let y0 = mh + 36.0;
@@ -486,7 +492,7 @@ extern "C" fn gui_draw(
     while t <= 50 {
         let x = cx + t as f32 * scale;
         let big = t % 10 == 0;
-        (api.line)(
+        line(
             c,
             x,
             mh - if big { 18.0 } else { 12.0 },
@@ -501,16 +507,16 @@ extern "C" fn gui_draw(
         t += 5;
     }
     // Centre line.
-    (api.line)(c, cx, 10.0, cx, mh - 4.0, 1.5, 0.45, 0.5, 0.6, 1.0);
+    line(c, cx, 10.0, cx, mh - 4.0, 1.5, 0.45, 0.5, 0.6, 1.0);
     // Needle.
     if conf > 0.05 {
         let cl = cents.clamp(-55.0, 55.0);
         let nx = cx + cl * scale;
         let near = cents.abs() < 5.0;
         let (r, g2, b) = if near { (0.35, 0.95, 0.55) } else { (1.0, 0.62, 0.25) };
-        (api.line)(c, nx, 8.0, nx, mh - 2.0, 2.5, r, g2, b, 1.0);
+        line(c, nx, 8.0, nx, mh - 2.0, 2.5, r, g2, b, 1.0);
         // Note name + readout.
-        let refa = (api.get_param)(c, P_REF as u32) as f64;
+        let refa = get_param(c, P_REF as u32) as f64;
         if hz > 25.0 {
             let st = 12.0 * (hz as f64 / refa).log2();
             let midi = st.round() as i32 + 69;
@@ -523,28 +529,32 @@ extern "C" fn gui_draw(
                 (st - st.round()) * 100.0
             ))
             .unwrap_or_default();
-            (api.text)(c, cx, mh + 16.0, 17.0, 1, 0.9, 0.93, 0.97, 1.0, s.as_ptr());
+            text(c, cx, mh + 16.0, 17.0, 1, 0.9, 0.93, 0.97, 1.0, s.as_ptr());
         }
     } else {
         let s = c"no pitch";
-        (api.text)(c, cx, mh + 16.0, 15.0, 1, 0.5, 0.55, 0.62, 1.0, s.as_ptr());
+        text(c, cx, mh + 16.0, 15.0, 1, 0.5, 0.55, 0.62, 1.0, s.as_ptr());
     }
 
-    // Slider block: 2 columns x 5 rows under the meter.
+    // Two columns of controls under the meter.
     let colw = (w - 48.0) * 0.5;
     let rh = 34.0;
     macro_rules! sl {
         ($k:expr, $col:expr, $row:expr, $min:expr, $max:expr, $lab:expr, $curve:expr) => {{
             let x = 16.0 + $col as f32 * (colw + 16.0);
             let y = y0 + $row as f32 * rh;
-            let v = (api.get_param)(c, $k);
+            let v = get_param(c, $k);
             let mut nv = v;
-            if (api.slider)(c, x, y, colw, rh - 8.0, $lab, &mut nv, $min, $max, $curve) != 0 {
-                (api.set_param)(c, $k, nv);
+            if slider(c, x, y, colw, rh - 8.0, $lab, &mut nv, $min, $max, $curve) != 0 {
+                set_param(c, $k, nv);
             }
         }};
     }
-    sl!(0, 0, 0, 0.0, 2.0, c"mode 0shift 1corr 2tune".as_ptr(), 1.0);
+    let mode = mode_of(get_param(c, P_MODE as u32)) as u32;
+    let slot = [16.0, y0, colw, rh - 8.0];
+    if let Some(m) = unsafe { gui_picker(api, slot, c"mode", &MODE_LABELS.0, mode) } {
+        set_param(c, P_MODE as u32, m as f32);
+    }
     sl!(3, 1, 0, 0.0, 1.0, c"strength".as_ptr(), 1.0);
     sl!(1, 0, 1, -24.0, 24.0, c"semitones".as_ptr(), 1.0);
     sl!(4, 1, 1, 1.0, 300.0, c"slew ms".as_ptr(), 0.5);

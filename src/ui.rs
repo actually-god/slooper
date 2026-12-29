@@ -9099,6 +9099,9 @@ impl App {
             // v1430: a script that used the wheel shares the drum step's tail
             // drain, or egui's smoothed remainder scrolls the window.
             self.drum_wheel_claimed |= std::mem::take(&mut ed.wheel_claimed);
+            if let Some(choice) = ed.picker_echo.take() {
+                self.status = format!("{}: {choice}", ed.name);
+            }
             // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
             // master slots stay slider-only — an honest v272 limit. The

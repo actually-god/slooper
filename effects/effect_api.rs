@@ -452,6 +452,10 @@ pub struct EffectInfoV4 {
 // pointer is over your canvas. When you act on a notch, call
 // `gui_use_wheel(api)` in the same draw, so the window does not scroll too.
 //
+// Named choices: `gui_picker(api, [x, y, w, h], label, names, index)` draws a
+// dropdown and returns the new index when the user picks another entry. Use it
+// for a param with a few fixed settings; sliders are for continuous values.
+//
 // GUI-thread rules (relaxed vs. process, but real):
 //   * Allocation, format!, Vec are OK here (60 fps UI code).
 //   * NEVER block, and NEVER free instance state from here.
@@ -470,6 +474,10 @@ pub const SLOOPER_EFFECT_GUI_ABI: u32 = 1;
 /// end before the wheel fields: use [`gui_wheel`] and [`gui_use_wheel`],
 /// which check this, instead of touching those fields directly.
 pub const SLOOPER_GUI_HOST_WHEEL: u32 = 2;
+
+/// Host revision from which [`GuiApiV1::picker`] exists. Call it through
+/// [`gui_picker`], which checks this.
+pub const SLOOPER_GUI_HOST_PICKER: u32 = 3;
 
 /// Everything one `draw` call knows about the current frame. Plain data.
 #[repr(C)]
@@ -525,6 +533,41 @@ pub unsafe fn gui_use_wheel(api: *const GuiApiV1) {
     }
 }
 
+/// Dropdown for a param with a few named settings, in the slot `[x, y, w, h]`
+/// (the one a slider would take). `names` are C strings that stay valid for
+/// this call; `index` is the entry to show. Returns the new index the frame
+/// the user picks another entry.
+///
+/// Work out `index` with the same rounding `process` uses, so that a value
+/// between two settings shows the one that is playing. Pass the param's own
+/// label: right-click automation finds the param by it.
+///
+/// An older host has no dropdown and shows a slider over the indices.
+///
+/// # Safety
+/// `api` must be the pointer this `draw` call received, and every entry of
+/// `names` null or a valid C string.
+pub unsafe fn gui_picker(
+    api: *const GuiApiV1,
+    [x, y, w, h]: [f32; 4],
+    label: &core::ffi::CStr,
+    names: &[*const core::ffi::c_char],
+    index: u32,
+) -> Option<u32> {
+    // Older tables are shorter: never form a reference to the entire table.
+    let last = u32::try_from(names.len()).ok()?.checked_sub(1)?;
+    let index = index.min(last);
+    let mut picked = index;
+    if (*api).abi >= SLOOPER_GUI_HOST_PICKER {
+        ((*api).picker)((*api).ctx, x, y, w, h, label.as_ptr(), names.as_ptr(), last + 1, &mut picked);
+    } else if last > 0 {
+        let mut v = index as f32;
+        ((*api).slider)((*api).ctx, x, y, w, h, label.as_ptr(), &mut v, 0.0, last as f32, 1.0);
+        picked = v.round() as u32;
+    }
+    (picked != index).then_some(picked.min(last))
+}
+
 /// Immediate-mode canvas + param access. Every function takes the `ctx`
 /// from [`GuiApiV1::ctx`] as its first argument — pass it through
 /// untouched. Coordinates are canvas points (origin top-left, y down).
@@ -533,7 +576,8 @@ pub unsafe fn gui_use_wheel(api: *const GuiApiV1) {
 #[repr(C)]
 pub struct GuiApiV1 {
     /// Host GUI revision: [`SLOOPER_EFFECT_GUI_ABI`] or later (only ever
-    /// grows by appending; see [`SLOOPER_GUI_HOST_WHEEL`]).
+    /// grows by appending; see [`SLOOPER_GUI_HOST_WHEEL`] and
+    /// [`SLOOPER_GUI_HOST_PICKER`]).
     pub abi: u32,
     /// Per-frame context token. Pass it as the first argument of EVERY
     /// call below: `(api.line)(api.ctx, …)`. Valid only during `draw`.
@@ -620,6 +664,14 @@ pub struct GuiApiV1 {
     // ---- appended: host revision >= SLOOPER_GUI_HOST_WHEEL only ----
     /// Claim this frame's wheel movement; call through [`gui_use_wheel`].
     pub use_wheel: extern "C" fn(ctx: *mut core::ffi::c_void),
+    // ---- appended: host revision >= SLOOPER_GUI_HOST_PICKER only ----
+    /// Dropdown over `n` names; writes the choice through `index` when it
+    /// returns 1. Call through [`gui_picker`].
+    pub picker: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        x: f32, y: f32, w: f32, h: f32, label: *const core::ffi::c_char,
+        names: *const *const core::ffi::c_char, n: u32, index: *mut u32,
+    ) -> u32,
 }
 
 /// The optional editor window, as a C-ABI vtable. Like `EffectInfoV1`:
@@ -669,6 +721,8 @@ const _: () = assert!(core::mem::offset_of!(GuiFrameV1, wheel)
     == core::mem::offset_of!(GuiFrameV1, sample_rate) + 8);
 const _: () = assert!(core::mem::offset_of!(GuiApiV1, use_wheel)
     > core::mem::offset_of!(GuiApiV1, n_params));
+const _: () = assert!(core::mem::offset_of!(GuiApiV1, picker)
+    == core::mem::offset_of!(GuiApiV1, use_wheel) + core::mem::size_of::<usize>());
 
 // The description blocks live in read-only statics and are only ever shared
 // one way (effect -> loader); nothing in Rust mutates them after the library
