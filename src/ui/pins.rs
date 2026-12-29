@@ -135,6 +135,7 @@
 #[path = "v1284_fm_routing_tests.rs"] mod v1284_fm_routing_pins;
 #[path = "v1302_additive_partials_tests.rs"] mod v1302_additive_partials_pins;
 #[path = "v1303_grain_window_tests.rs"] mod v1303_grain_window_pins;
+#[path = "v2080_granular_start_tests.rs"] mod v2080_granular_start_pins;
 #[path = "v1304_tri_mix_tests.rs"] mod v1304_tri_mix_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
@@ -176,6 +177,9 @@
 
 // v1500: the master spectrum readout holds while the left button is down.
 #[path = "v1500_spectrum_hold_tests.rs"] mod v1500_spectrum_hold_pins;
+
+// v2030: key bindings with Ctrl/Cmd and Shift.
+#[path = "v2030_key_combo_tests.rs"] mod v2030_key_combo_pins;
 
 // v1700: poly mode removed; old projects still open.
 #[path = "v1700_no_poly_mode_tests.rs"] mod v1700_no_poly_mode_pins;

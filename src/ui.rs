@@ -92,6 +92,8 @@ mod roll_commands;
 use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
 mod paint_erase;
 mod instrument_output;
+mod key_bind;
+use key_bind::{key_display, KeyBind, MIXER_LAYOUT_KEY};
 mod note_routing;
 mod save_patches;
 mod track_rename;
@@ -100,82 +102,6 @@ mod additive_view;
 mod grain_view;
 mod tri_view;
 
-/// Fixed mixer-layout alias. Decode old saved assignments to this key so
-/// they can be discarded after slot migration; never learn it as a shortcut.
-const MIXER_LAYOUT_KEY: egui::Key = egui::Key::F9;
-
-/// Key names recognized in a saved shortcut table.
-/// v108: Home/End joined this list — SHORTCUT_DEFAULTS has bound them since
-/// v35 (the go-to pair, documented as rebindable), but their absence here
-/// meant `key_from_name` dropped them on EVERY load: a config carried
-/// Home/End bindings silently lost them at the next restart (exposed by the
-/// v108 settings round-trip pin). Delete stays out deliberately (see below).
-const KEY_CANDIDATES: [egui::Key; 57] = [
-    egui::Key::Num0,
-    egui::Key::Num1,
-    egui::Key::Num2,
-    egui::Key::Num3,
-    egui::Key::Num4,
-    egui::Key::Num5,
-    egui::Key::Num6,
-    egui::Key::Num7,
-    egui::Key::Num8,
-    egui::Key::Num9,
-    egui::Key::Space,
-    egui::Key::Enter,
-    egui::Key::Tab,
-    // Delete is deliberately NOT a candidate: it is reserved for clearing
-    // bindings (it unbinds the cell being edited in both columns) and can
-    // never be bound to an action. Configs persisted by builds where it was
-    // assignable drop the binding to unbound on load.
-    egui::Key::A,
-    egui::Key::B,
-    egui::Key::C,
-    egui::Key::D,
-    egui::Key::E,
-    egui::Key::F,
-    egui::Key::G,
-    egui::Key::H,
-    egui::Key::I,
-    egui::Key::J,
-    egui::Key::K,
-    egui::Key::L,
-    egui::Key::M,
-    egui::Key::N,
-    egui::Key::O,
-    egui::Key::P,
-    egui::Key::Q,
-    egui::Key::R,
-    egui::Key::S,
-    egui::Key::T,
-    egui::Key::U,
-    egui::Key::V,
-    egui::Key::W,
-    egui::Key::X,
-    egui::Key::Y,
-    egui::Key::Z,
-    egui::Key::F1,
-    egui::Key::F2,
-    egui::Key::F3,
-    egui::Key::F4,
-    egui::Key::F5,
-    egui::Key::F6,
-    egui::Key::F7,
-    egui::Key::F8,
-    MIXER_LAYOUT_KEY, // legacy input only; see load_short_keys
-    egui::Key::F10,
-    egui::Key::F11,
-    egui::Key::F12,
-    egui::Key::Home,
-    egui::Key::End,
-    // v363 (card t_07fb45bd): the arrow-key nudge defaults must survive a
-    // config round-trip (key_from_name resolves ONLY candidates).
-    egui::Key::ArrowLeft,
-    egui::Key::ArrowRight,
-    egui::Key::ArrowUp,
-    egui::Key::ArrowDown,
-];
-
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
 struct MidiLine {
@@ -183,36 +109,6 @@ struct MidiLine {
     type_name: &'static str,
     describe: String,
     raw_hex: String,
-}
-
-fn key_debug(k: egui::Key) -> String {
-    format!("{k:?}")
-}
-
-/// Short display form of a key for the shortcut rows.
-fn key_display(k: egui::Key) -> String {
-    match k {
-        egui::Key::Num0 => "0".into(),
-        egui::Key::Num1 => "1".into(),
-        egui::Key::Num2 => "2".into(),
-        egui::Key::Num3 => "3".into(),
-        egui::Key::Num4 => "4".into(),
-        egui::Key::Num5 => "5".into(),
-        egui::Key::Num6 => "6".into(),
-        egui::Key::Num7 => "7".into(),
-        egui::Key::Num8 => "8".into(),
-        egui::Key::Num9 => "9".into(),
-        egui::Key::Space => "space".into(),
-        other => format!("{other:?}"),
-    }
-}
-
-/// Parse a persisted key name back into an `egui::Key` (None if unknown).
-fn key_from_name(s: &str) -> Option<egui::Key> {
-    KEY_CANDIDATES
-        .iter()
-        .find(|k| format!("{k:?}") == s)
-        .copied()
 }
 
 // --- per-loop level controls ---------------------------------------------
@@ -1079,7 +975,7 @@ struct ProjSnap {
     value_binds: Vec<crate::config::ValueBind>,
     midi_binds: [Option<MidiBind>; N_ACTIONS],
     knob_cal: Vec<Option<MidiAxisCal>>,
-    short_keys: [Option<egui::Key>; N_ACTIONS],
+    short_keys: [Option<KeyBind>; N_ACTIONS],
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
     /// v424: the tempo-map sections AFTER section 0 (section 0 is the
@@ -1089,32 +985,40 @@ struct ProjSnap {
     tempo_den: u32,
 }
 
-/// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
-/// the rebindable Undo/Redo slots: `Some(false)` = undo, `Some(true)` =
-/// redo (the redo slot's key, OR Shift + the undo key — the fixed alias).
-/// Requires the command modifier (a bare key is never history); key
-/// auto-repeat is accepted so a held Ctrl+Z keeps stepping back.
-fn undo_combo(ctx: &egui::Context, keys: &[Option<egui::Key>; N_ACTIONS]) -> Option<bool> {
-    let uk = keys[MidiAction::idx(MidiAction::Undo)];
-    let rk = keys[MidiAction::idx(MidiAction::Redo)];
+/// The two history slots. They hold Ctrl combos only: a saved table from
+/// before combos has a bare name here that already meant Ctrl+key.
+const HISTORY_SLOTS: [usize; 2] = [108, 109];
+
+/// v377: the history combo in this frame's events, read from the rebindable
+/// Undo/Redo slots: `Some(false)` = undo, `Some(true)` = redo (the redo
+/// slot's combo, OR Shift + the undo combo unless a slot is bound to that).
+/// Key auto-repeat is accepted so a held Ctrl+Z keeps stepping back.
+fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Option<bool> {
+    let [undo, redo] = HISTORY_SLOTS.map(|s| keys[s]);
     ctx.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } if modifiers.command => {
-                if Some(*key) == uk {
-                    Some(modifiers.shift)
-                } else if Some(*key) == rk && !modifiers.shift {
-                    Some(true)
-                } else {
-                    None
-                }
+        i.events.iter().find_map(|e| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return None };
+            let press = KeyBind::from_press(*key, modifiers)?;
+            if undo == Some(press) {
+                Some(false)
+            } else if redo == Some(press)
+                || (press.shift && undo == Some(press.unshifted()) && !keys.contains(&Some(press)))
+            {
+                Some(true)
+            } else {
+                None
             }
-            _ => None,
         })
+    })
+}
+
+/// This frame's key-down edges as combos (no auto-repeat, no Alt).
+fn key_presses(i: &egui::InputState) -> impl Iterator<Item = KeyBind> + '_ {
+    i.events.iter().filter_map(|e| match e {
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+            KeyBind::from_press(*key, modifiers)
+        }
+        _ => None,
     })
 }
 
@@ -1244,35 +1148,34 @@ pub const N_ACTIONS: usize = MidiAction::ALL.len();
 /// actions (0–3), select 1–16 (4–19), per-track rec/clear/play × 16
 /// (20–67, MIDI-bound), metronome + selection + transport (68–72), then the
 /// value-driven knob ranges (never key-bound).
-const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
+const SHORTCUT_DEFAULTS: [Option<KeyBind>; N_ACTIONS] = {
     let mut a = [None; N_ACTIONS];
-    a[0] = Some(egui::Key::R); // record (selected)
-    a[1] = Some(egui::Key::C); // clear (selected)
-    a[3] = Some(egui::Key::E); // export prompt
-    a[4] = Some(egui::Key::Num1);
-    a[5] = Some(egui::Key::Num2);
-    a[6] = Some(egui::Key::Num3);
-    a[7] = Some(egui::Key::Num4);
-    a[68] = Some(egui::Key::M); // metronome on / off
-    a[71] = Some(egui::Key::Space); // play / stop all (transport toggle)
+    a[0] = Some(KeyBind::bare(egui::Key::R)); // record (selected)
+    a[1] = Some(KeyBind::bare(egui::Key::C)); // clear (selected)
+    a[3] = Some(KeyBind::bare(egui::Key::E)); // export prompt
+    a[4] = Some(KeyBind::bare(egui::Key::Num1));
+    a[5] = Some(KeyBind::bare(egui::Key::Num2));
+    a[6] = Some(KeyBind::bare(egui::Key::Num3));
+    a[7] = Some(KeyBind::bare(egui::Key::Num4));
+    a[68] = Some(KeyBind::bare(egui::Key::M)); // metronome on / off
+    a[71] = Some(KeyBind::bare(egui::Key::Space)); // play / stop all (transport toggle)
                                     // v35 R3: the go-to pair — Home / End (rebindable in Settings).
                                     // v255: relocated 138/139 -> 90/91 by the knob-region drop.
-    a[90] = Some(egui::Key::Home);
-    a[91] = Some(egui::Key::End);
+    a[90] = Some(KeyBind::bare(egui::Key::Home));
+    a[91] = Some(KeyBind::bare(egui::Key::End));
     // v210 (card t_7f56fc97): the edit family (old 140..152, v255-relocated
     // to 92..104) ships unbound EXCEPT the bare `S` that has always split —
     // it moves from a hardcoded branch into this table so the key is
     // honestly rebindable.
-    a[92] = Some(egui::Key::S); // split clips at playhead
+    a[92] = Some(KeyBind::bare(egui::Key::S)); // split clips at playhead
     // v363 (card t_07fb45bd): the nudge quartet — the arrow keys.
-    a[104] = Some(egui::Key::ArrowLeft);
-    a[105] = Some(egui::Key::ArrowRight);
-    a[106] = Some(egui::Key::ArrowUp);
-    a[107] = Some(egui::Key::ArrowDown);
-    // v377 (card t_ab112cd0): the history pair — fires with Ctrl/Cmd held
-    // (never as a bare key), see `undo_combo`.
-    a[108] = Some(egui::Key::Z); // undo
-    a[109] = Some(egui::Key::Y); // redo
+    a[104] = Some(KeyBind::bare(egui::Key::ArrowLeft));
+    a[105] = Some(KeyBind::bare(egui::Key::ArrowRight));
+    a[106] = Some(KeyBind::bare(egui::Key::ArrowUp));
+    a[107] = Some(KeyBind::bare(egui::Key::ArrowDown));
+    // v377 (card t_ab112cd0): the history pair, see `undo_combo`.
+    a[108] = Some(KeyBind::ctrl(egui::Key::Z)); // undo
+    a[109] = Some(KeyBind::ctrl(egui::Key::Y)); // redo
     a
 };
 
@@ -1280,7 +1183,7 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
 /// persisted table. `null` now means "no recorded intent" (see
 /// [`load_short_keys`]); a deliberate Delete-unbind persists as this
 /// marker so the default cannot silently resurrect it. Not a key name
-/// (`key_from_name` never resolves it), so an OLD app reading a new
+/// (`KeyBind::parse` never resolves it), so an OLD app reading a new
 /// file treats it as unparseable → unbound: identical behavior.
 pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 
@@ -1288,7 +1191,7 @@ pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 /// used to fork this exact three-arm logic; now they share ONE seam.
 ///
 /// This fixes the dead advertised defaults: a pre-v108 loader dropped
-/// Home/End on every load (they were missing from KEY_CANDIDATES) and
+/// Home/End on every load (its key-name list lacked them) and
 /// the next save_config baked those holes into the file as explicit
 /// nulls; a full-width ("trusted") table then treated nulls as
 /// DELIBERATE unbinds forever — every config written between v35 and
@@ -1300,24 +1203,24 @@ pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 /// * the [`SHORTCUT_UNBOUND`] marker means "user cleared this cell";
 /// * a saved F9 is also unbound, after remapping its legacy slot. The
 ///   fixed mixer shortcut owns that key, so do not fill the slot with a default.
-fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<egui::Key>; N_ACTIONS] {
-    let migrated = crate::midi::migrate_shortcuts(
-        &cfg_shortcuts
-            .iter()
-            .map(|s| {
-                s.as_deref()
-                    .filter(|s| *s != SHORTCUT_UNBOUND)
-                    .and_then(key_from_name)
-            })
-            .collect::<Vec<_>>(),
-    );
+///   A combo with a hardcoded command is unbound the same way.
+/// * a bare name in an Undo/Redo slot means Ctrl+key ([`HISTORY_SLOTS`]).
+fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<KeyBind>; N_ACTIONS] {
+    // Migrate the saved names, not the parsed keys: the unbound marker has to
+    // move to its action's new slot too.
+    let saved = crate::midi::migrate_shortcuts(cfg_shortcuts);
     core::array::from_fn(|i| {
-        if matches!(cfg_shortcuts.get(i), Some(Some(s)) if s == SHORTCUT_UNBOUND) {
+        let name = saved[i].as_deref();
+        if name == Some(SHORTCUT_UNBOUND) {
             return None;
         }
-        match migrated[i] {
-            Some(MIXER_LAYOUT_KEY) => None,
-            key => key.or(SHORTCUT_DEFAULTS[i]),
+        match name.and_then(KeyBind::parse) {
+            // A user's rebound history key is kept, whatever the combo.
+            Some(b) if HISTORY_SLOTS.contains(&i) && b.key != MIXER_LAYOUT_KEY => {
+                Some(KeyBind { ctrl: true, ..b })
+            }
+            Some(b) if b.reserved() => None,
+            b => b.or(SHORTCUT_DEFAULTS[i]),
         }
     })
 }
@@ -4182,7 +4085,7 @@ pub struct App {
 
     // --- MIDI bindings: one slot per entry of MidiAction::ALL ---
     midi_binds: [Option<MidiBind>; N_ACTIONS],
-    short_keys: [Option<egui::Key>; N_ACTIONS],
+    short_keys: [Option<KeyBind>; N_ACTIONS],
     learning_slot: Option<usize>,
     midi_learning_slot: Option<usize>,
     knob_learn: Option<KnobLearn>,
@@ -5415,6 +5318,15 @@ impl App {
             return;
         }
 
+        // A listening key cell owns the keyboard, so it runs before every
+        // fixed command: Ctrl+S offered to a cell must not also save.
+        if let Some(slot) = self.learning_slot {
+            if self.knob_learn.is_none() && !ctx.text_edit_focused() && !self.key_modal_open() {
+                self.learn_key(ctx, slot);
+                return; // swallow all keys while learning
+            }
+        }
+
         // Save and command-palette shortcuts run before the TextEdit focus
         // guard. Clipboard events and ordinary bindings yield to that guard.
         // Ctrl/Cmd+Shift+S always asks for a filename.
@@ -5581,19 +5493,15 @@ impl App {
                     self.short_keys[MidiAction::idx(MidiAction::GotoEnd)],
                 );
                 let hit = ctx.input(|i| {
-                    i.events.iter().find_map(|e| match e {
-                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                            if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
-                        {
-                            if Some(*key) == gs {
-                                Some(true)
-                            } else if Some(*key) == ge {
-                                Some(false)
-                            } else {
-                                None
-                            }
+                    key_presses(i).find_map(|p| {
+                        let b = Some(key_bind::effective(&self.short_keys, p));
+                        if b == gs {
+                            Some(true)
+                        } else if b == ge {
+                            Some(false)
+                        } else {
+                            None
                         }
-                        _ => None,
                     })
                 });
                 if let Some(to_start) = hit {
@@ -5606,12 +5514,12 @@ impl App {
                 // Space remains the roll's preview key even if rebound.
                 let mix = self.short_keys[MidiAction::idx(MidiAction::ToggleMixPage)];
                 let widget_focus = ctx.memory(|m| m.focused().is_some());
-                let flip = ctx.input(|i| i.events.iter().any(|e| matches!(e,
-                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt
-                            && (*key == MIXER_LAYOUT_KEY
-                                || (Some(*key) == mix && *key != egui::Key::Space
-                                    && !(*key == egui::Key::Enter && widget_focus))))));
+                let flip = ctx.input(|i| key_presses(i).any(|p| {
+                    (p.key == MIXER_LAYOUT_KEY && !p.ctrl)
+                        || (Some(key_bind::effective(&self.short_keys, p)) == mix
+                            && p.key != egui::Key::Space
+                            && !(p.key == egui::Key::Enter && widget_focus))
+                }));
                 if flip {
                     self.fire_midi_action(MidiAction::ToggleMixPage);
                 }
@@ -5750,58 +5658,6 @@ impl App {
             return; // swallow all keys while the knob wizard is open
         }
 
-        // Learn mode: the next key press becomes the slot's new binding.
-        if let Some(slot) = self.learning_slot {
-            let key = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } => Some(*key),
-                    _ => None,
-                })
-            });
-            if let Some(k) = key {
-                if k == egui::Key::Escape {
-                    self.learning_slot = None; // cancel
-                    self.midi_learning_slot = None;
-                    // v179: the cell blanking is easy to miss — echo it.
-                    self.status =
-                        format!("key learn cancelled: {}", MidiAction::ALL[slot].status_label(&self.arr));
-                } else if k == egui::Key::Delete {
-                    // Delete is reserved: it can never be bound. Pressing it
-                    // while a key cell listens unbinds that slot (blank),
-                    // mirroring the MIDI column's Delete-to-clear.
-                    self.short_keys[slot] = None;
-                    self.learning_slot = None;
-                    self.save_config();
-                    self.status = format!("cleared binding: {}", MidiAction::ALL[slot].status_label(&self.arr));
-                } else if k == MIXER_LAYOUT_KEY {
-                    self.status = format!("{} is reserved for mixer layout — try another key", key_display(k));
-                } else {
-                    match self.short_keys.iter().position(|s| *s == Some(k)) {
-                        Some(s) if s != slot => {
-                            self.status =
-                                format!("{} is already bound — try another key", key_display(k));
-                        }
-                        _ => {
-                            self.short_keys[slot] = Some(k);
-                            self.learning_slot = None;
-                            self.save_config();
-                            self.status = format!(
-                                "bound key {} > {}",
-                                key_display(k),
-                                MidiAction::ALL[slot].status_label(&self.arr)
-                            );
-                        }
-                    }
-                }
-            }
-            return; // swallow all keys while learning
-        }
-
         // v29 R7: a switch-binding listener swallows keys too (Escape
         // cancels; the next MIDI message commits).
         if self.value_learning.is_some() {
@@ -5869,35 +5725,25 @@ impl App {
         // frame). Press edges come from the event list so auto-repeat never
         // re-fires an action.
         //
-        // v210 (card t_7f56fc97): MODIFIER GUARD — a press with Ctrl/Cmd/Alt
-        // held is CONTROL TRAFFIC, never a bare-binding fire. Before this,
-        // Ctrl+Num1 ghost-fired "select track 2" and every new bare-key
-        // default (S for split!) would have leaked through its Ctrl combo
-        // (Ctrl+S would have split AND saved). Shift does not block this scan.
-        let pressed_keys: Vec<egui::Key> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => Some(*key),
-                    _ => None,
-                })
-                .collect()
-        });
+        // v210 (card t_7f56fc97): MODIFIER GUARD — a Ctrl/Cmd press fires
+        // only a slot bound to that combo, never the bare key's slot (Ctrl+S
+        // would split AND save), and an Alt press fires nothing. Shift on a
+        // plain key is ignored unless a slot is bound to it.
+        //
         // v680 (card t_a8643b2c): a Tab-focused widget (button, checkbox,
         // slider) activates on Space / Enter inside egui itself — the same
         // press must not ALSO fire a bound transport / edit slot (one key,
         // two actions: the button's click AND play/stop).
         let widget_focus = ctx.memory(|m| m.focused().is_some());
-        let pressed_keys: Vec<egui::Key> = pressed_keys
-            .into_iter()
-            .filter(|k| !(widget_focus && matches!(k, egui::Key::Space | egui::Key::Enter)))
-            .collect();
+        let presses: Vec<KeyBind> = ctx.input(|i| {
+            key_presses(i)
+                .filter(|p| !(widget_focus && matches!(p.key, egui::Key::Space | egui::Key::Enter)))
+                .collect()
+        });
+        // The fixed keys below (F9, Escape, Delete) ignore Shift.
+        let pressed_keys: Vec<egui::Key> = presses.iter().filter(|p| !p.ctrl).map(|p| p.key).collect();
+        let fired: Vec<KeyBind> =
+            presses.iter().map(|p| key_bind::effective(&self.short_keys, *p)).collect();
 
         // v25: GUI zoom on the keyboard — Ctrl/Cmd +/− steps 10 %,
         // Ctrl/Cmd+0 snaps back to 100 %. The Settings ▸ GUI slider's keys;
@@ -5983,22 +5829,19 @@ impl App {
         }
 
         // Slot order matters: selection slots fire first so transport actions
-        // in the same frame see the updated selection. Keys are unique across
-        // slots (learn mode rejects duplicates), so at most one slot matches a
-        // physical key.
+        // in the same frame see the updated selection. Combos are unique
+        // across slots (learn mode rejects duplicates), so at most one slot
+        // matches a press.
         for i in 0..N_ACTIONS {
             // v363: the nudge quartet fires from its own scan below (it
             // needs Shift = coarse and auto-repeat, which this
             // press-edge list drops by design).
-            // v377: the history pair is a COMBO-only action (Ctrl/Cmd held,
-            // handled above) — a bare Z/Y press must never step history.
-            if NUDGE_SLOTS.contains(&i)
-                || matches!(MidiAction::ALL[i], MidiAction::Undo | MidiAction::Redo)
-            {
+            // v377: the history pair is handled above.
+            if NUDGE_SLOTS.contains(&i) || HISTORY_SLOTS.contains(&i) {
                 continue;
             }
             if let Some(k) = self.short_keys[i] {
-                if pressed_keys.contains(&k) {
+                if fired.contains(&k) {
                     self.fire_midi_action(MidiAction::ALL[i]);
                 }
             }
@@ -6009,6 +5852,62 @@ impl App {
         for (dx, dy, coarse) in self.nudge_presses(ctx) {
             self.nudge_selection(dx, dy, coarse, hover);
         }
+    }
+
+    /// Learn mode: the next key press, with Ctrl/Cmd and Shift if held,
+    /// becomes the slot's new binding.
+    fn learn_key(&mut self, ctx: &egui::Context, slot: usize) {
+        // egui delivers Ctrl+C/X/V as clipboard events without a key.
+        let press = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if !key_bind::is_modifier(*key) => Some((*key, *modifiers)),
+                egui::Event::Copy => Some((egui::Key::C, egui::Modifiers::COMMAND)),
+                egui::Event::Cut => Some((egui::Key::X, egui::Modifiers::COMMAND)),
+                egui::Event::Paste(_) => Some((egui::Key::V, egui::Modifiers::COMMAND)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = press else { return };
+        // Nothing later in the frame (a focused roll) may act on it as well.
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+            egui::Event::Key { pressed: true, .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
+        let action = MidiAction::ALL[slot].status_label(&self.arr);
+        if key == egui::Key::Escape {
+            self.learning_slot = None; // cancel
+            self.midi_learning_slot = None;
+            // v179: the cell blanking is easy to miss — echo it.
+            self.status = format!("key learn cancelled: {action}");
+            return;
+        }
+        if key == egui::Key::Delete {
+            // Delete is reserved: it can never be bound. Pressing it
+            // while a key cell listens unbinds that slot (blank),
+            // mirroring the MIDI column's Delete-to-clear.
+            self.short_keys[slot] = None;
+            self.learning_slot = None;
+            self.save_config();
+            self.status = format!("cleared binding: {action}");
+            return;
+        }
+        let Some(mut bind) = KeyBind::from_press(key, &modifiers) else {
+            self.status = "Alt can't be part of a shortcut — try Ctrl or Shift".into();
+            return;
+        };
+        bind.ctrl |= HISTORY_SLOTS.contains(&slot) && key != MIXER_LAYOUT_KEY;
+        let name = bind.label();
+        self.status = if !bind.ctrl && key == MIXER_LAYOUT_KEY {
+            format!("{name} is reserved for mixer layout — try another key")
+        } else if bind.reserved() || !key_bind::bindable(key) {
+            format!("{name} is a fixed shortcut — try another key")
+        } else if self.short_keys.iter().enumerate().any(|(s, b)| s != slot && *b == Some(bind)) {
+            format!("{name} is already bound — try another key")
+        } else {
+            self.short_keys[slot] = Some(bind);
+            self.learning_slot = None;
+            self.save_config();
+            format!("bound key {name} > {action}")
+        };
     }
 
     /// Close one v760 surface, giving context menus priority over dialogs.
@@ -6120,9 +6019,9 @@ impl App {
 
     /// v363 (card t_07fb45bd): this frame's nudge key presses as
     /// `(dx, dy, coarse)` — slot order Left/Right/Up/Down, Shift = coarse.
-    /// Unlike the bare-binding list this KEEPS auto-repeat (hold an arrow
-    /// to keep nudging) and Shift, but shares the v210 modifier guard
-    /// (Ctrl/Cmd/Alt = control traffic) and every modal swallow: a
+    /// Unlike the binding list this KEEPS auto-repeat (hold an arrow to keep
+    /// nudging) and reads Shift as coarse unless a slot is bound to that Shift
+    /// combo, but shares the v210 modifier guard and every modal swallow: a
     /// TextEdit, the command palette (it owns ArrowUp/Down), a confirm
     /// dialog and all learn modes. Callers: `handle_shortcuts` (grid /
     /// automation) and the piano-roll key block.
@@ -6148,11 +6047,12 @@ impl App {
                         pressed: true,
                         modifiers,
                         ..
-                    } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
-                        let d = NUDGE_SLOTS
-                            .iter()
-                            .position(|s| self.short_keys[*s] == Some(*key))?;
-                        Some((DIRS[d].0, DIRS[d].1, modifiers.shift))
+                    } => {
+                        let p = KeyBind::from_press(*key, modifiers)?;
+                        let coarse = p.shift && !self.short_keys.contains(&Some(p));
+                        let bind = if coarse { p.unshifted() } else { p };
+                        let d = NUDGE_SLOTS.iter().position(|s| self.short_keys[*s] == Some(bind))?;
+                        Some((DIRS[d].0, DIRS[d].1, coarse))
                     }
                     _ => None,
                 })
@@ -11442,7 +11342,7 @@ impl App {
             mcp_read_only: self.mcp_read_only,
             shortcuts: (0..N_ACTIONS)
                 .map(|i| match self.short_keys[i] {
-                    Some(k) => Some(key_debug(k)),
+                    Some(k) => Some(k.saved()),
                     // Preserve an empty default-keyed slot (e.g. cleared
                     // by Delete or a legacy F9 migration) on the next load.
                     // Slots without a default can stay null.
@@ -11676,7 +11576,17 @@ impl App {
             "shortcuts" => {
                 // v206: identical loader as App::new — ONE seam, no fork
                 // (migrate → marker → nulls-self-heal-to-defaults).
-                self.short_keys = load_short_keys(&cfg.shortcuts);
+                let keys = load_short_keys(&cfg.shortcuts);
+                // Refuse a taken combo as a listening cell does. A duplicate
+                // that an old config already holds does not block other edits.
+                for (i, b) in keys.iter().enumerate() {
+                    let Some(bind) = b.filter(|_| *b != self.short_keys[i]) else { continue };
+                    if let Some(other) = keys.iter().enumerate().position(|(j, k)| j != i && *k == *b) {
+                        let [a, o] = [i, other].map(|s| MidiAction::ALL[s].status_label(&self.arr));
+                        return Err(format!("shortcuts: {} is bound to both {a} and {o}", bind.saved()));
+                    }
+                }
+                self.short_keys = keys;
             }
             "midi" => {
                 // v255: identical loader as App::new — ONE seam, and the
@@ -25664,8 +25574,9 @@ impl App {
             let sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
+            let note = grain_view::slider_note(&stem, &pd.label).map(|n| format!("{n}\n")).unwrap_or_default();
             let mut resp = ui.add(sl).on_hover_text(format!(
-                "{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
+                "{note}{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
                 pd.label, pd.min, pd.max
             ));
             // v20 R3: right-click = automation asset for this
@@ -44773,9 +44684,9 @@ fn skip_button_pair(ui: &mut egui::Ui, app: &mut App) {
     // pre-v108 configs and after every user rebind/unbind.
     let key_hint = |slot: usize| -> String {
         match app.short_keys[slot] {
-            Some(k) => format!("key: {}", key_display(k)),
+            Some(k) => format!("key: {}", k.label()),
             None => match SHORTCUT_DEFAULTS[slot] {
-                Some(d) => format!("unbound \u{2014} default key: {}", key_display(d)),
+                Some(d) => format!("unbound \u{2014} default key: {}", d.label()),
                 None => "unbound".to_string(),
             },
         }
@@ -48058,7 +47969,7 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
             "press a key…".to_string()
         } else {
             match app.short_keys[idx] {
-                Some(k) => key_display(k),
+                Some(k) => k.label(),
                 None => "—".to_string(),
             }
         };
@@ -48073,8 +47984,8 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
         if ui
             .add(btn)
             .on_hover_text(
-                "keyboard binding for this action: click, then press a key. \
-                 Esc cancels; Delete clears the key binding.",
+                "keyboard binding for this action: click, then press a key, \
+                 alone or with Ctrl and/or Shift. Esc cancels; Delete clears the key binding.",
             )
             .clicked()
         {
@@ -50003,8 +49914,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      a MIDI cell listens, Delete clears its binding and no \
                      other key does anything). A bound action fires on every \
                      matching message (value/velocity ignored). The key column \
-                     works the same way: click, then press the new key (Esc \
-                     cancels); Delete clears that cell's binding and is never \
+                     works the same way: click, then press the new key, alone or \
+                     with Ctrl and/or Shift (Esc cancels); Delete clears that cell's binding and is never \
                      bindable itself. Keys are ignored while a text field has \
                      focus.",
                 ),
@@ -50700,7 +50611,7 @@ const SETTINGS_EDITING_ROWS: [MidiAction; 18] = [
     MidiAction::NudgeRight,
     MidiAction::NudgeUp,
     MidiAction::NudgeDown,
-    // v377 (card t_ab112cd0): the history pair (Ctrl/Cmd + the bound key).
+    // v377 (card t_ab112cd0): the history pair (always a Ctrl/Cmd combo).
     MidiAction::Undo,
     MidiAction::Redo,
 ];
@@ -51360,7 +51271,7 @@ mod tests {
         // Space is the default global transport toggle.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
-            Some(egui::Key::Space)
+            Some(KeyBind::bare(egui::Key::Space))
         );
         // In the tail, only the edge, split, nudge and history actions get
         // factory keys. Earlier tables use different indices (see migration).
@@ -51373,7 +51284,7 @@ mod tests {
             "only GotoStart/GotoEnd/SplitSelection + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
-        let mut seen: Vec<egui::Key> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
+        let mut seen: Vec<KeyBind> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
         seen.sort_by_key(|k| format!("{k:?}"));
         let n = seen.len();
         seen.dedup_by_key(|k| format!("{k:?}"));
@@ -52196,7 +52107,8 @@ mod tests {
             egui::Key::Space,
             egui::Key::M,
         ] {
-            assert_eq!(key_from_name(&key_debug(k)), Some(k), "roundtrip {k:?}");
+            let b = KeyBind::bare(k);
+            assert_eq!(KeyBind::parse(&b.saved()), Some(b), "roundtrip {k:?}");
         }
     }
 
@@ -85784,7 +85696,7 @@ mod tests {
             );
             let k = key.unwrap();
             assert!(
-                app.short_keys.contains(&Some(k)),
+                app.short_keys.contains(&Some(KeyBind::bare(k))),
                 "`{tok}` is documented but no longer bound"
             );
         }
@@ -85804,7 +85716,7 @@ mod tests {
         let mut missing: Vec<String> = Vec::new();
         for (i, slot) in app.short_keys.iter().enumerate() {
             let Some(k) = slot else { continue };
-            let tok = key_display(*k);
+            let tok = k.label();
             let documented = match tok.as_str() {
                 "space" => table.contains("`Space`"),
                 "1" | "2" | "3" | "4" => table.contains("`1`–`4`"),
@@ -96704,7 +96616,7 @@ mod tests {
     /// (re)open the roll WITHOUT booting a fresh app (v336's unbind pin
     /// closes it for the Settings phase — a floating window over panel
     /// rows eats the clicks — and reopens it for the paint assertion).
-    fn v166_roll_rig() -> PianoRoll {
+    pub(super) fn v166_roll_rig() -> PianoRoll {
         PianoRoll {
             pat: Pattern::new(120),
             px_per_beat: 90.0,
@@ -102035,7 +101947,7 @@ mod tests {
             "the commit names key and action: {:?}",
             app.status
         );
-        assert_eq!(app.short_keys[2], Some(egui::Key::F8));
+        assert_eq!(app.short_keys[2], Some(KeyBind::bare(egui::Key::F8)));
     }
 
     /// AC3 (v204-RETARGETED: the SC editor relocated from the effects
@@ -107292,8 +107204,8 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         frame_keys(&mut app, &ctx, vec![]);
-        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
-        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoEnd)], Some(egui::Key::End));
+        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoStart)], Some(KeyBind::bare(egui::Key::Home)));
+        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoEnd)], Some(KeyBind::bare(egui::Key::End)));
         app.loop_tl = false;
         app.send_loop_region();
         for (key, want) in [(egui::Key::End, app.total_len()), (egui::Key::Home, 0)] {
@@ -107378,10 +107290,10 @@ mod tests {
         let ge = MidiAction::idx(MidiAction::GotoEnd);
         assert_eq!(
             app2.short_keys[gs],
-            Some(egui::Key::Home),
+            Some(KeyBind::bare(egui::Key::Home)),
             "null at a default-keyed slot is NO INTENT, not an unbind — it self-heals"
         );
-        assert_eq!(app2.short_keys[ge], Some(egui::Key::End));
+        assert_eq!(app2.short_keys[ge], Some(KeyBind::bare(egui::Key::End)));
         frame(&mut app2, &ctx, vec![]);
         app2.loop_tl = false;
         app2.send_loop_region();
@@ -107926,7 +107838,7 @@ mod tests {
             ],
         );
         let gs = MidiAction::idx(MidiAction::GotoStart);
-        assert_eq!(app.short_keys[gs], Some(egui::Key::F7), "learn commits on press");
+        assert_eq!(app.short_keys[gs], Some(KeyBind::bare(egui::Key::F7)), "learn commits on press");
         let cfg = crate::config::Config::load();
         assert_eq!(
             cfg.shortcuts.get(gs).and_then(|s| s.as_deref()),
@@ -107967,7 +107879,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame_keys(&mut app, &ctx, vec![]);
         let sp = MidiAction::idx(MidiAction::SplitSelection);
-        assert_eq!(app.short_keys[sp], Some(egui::Key::S), "S is the shipped default");
+        assert_eq!(app.short_keys[sp], Some(KeyBind::bare(egui::Key::S)), "S is the shipped default");
         app.status = "sentinel-A".into();
         frame_keys(
             &mut app,
@@ -107991,7 +107903,7 @@ mod tests {
         let app2 = App::new(Backend::start());
         assert_eq!(
             app2.short_keys[sp],
-            Some(egui::Key::S),
+            Some(KeyBind::bare(egui::Key::S)),
             "null at 140 is no intent — S self-heals"
         );
         // Explicit unbind: the ONE marker survives restart, and S is DEAD
@@ -108035,7 +107947,7 @@ mod tests {
                 key_up(egui::Key::F7, egui::Modifiers::NONE),
             ],
         );
-        assert_eq!(app.short_keys[gs], Some(egui::Key::F7));
+        assert_eq!(app.short_keys[gs], Some(KeyBind::bare(egui::Key::F7)));
         app.loop_tl = false;
         app.send_loop_region();
         app.goto_pos = None;
@@ -114669,9 +114581,9 @@ mod tests {
             (MidiAction::GotoEnd, egui::Key::End),
         ];
         for (a, k) in want {
-            assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(a)], Some(k), "default key for {a:?}");
+            assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(a)], Some(KeyBind::bare(k)), "default key for {a:?}");
         }
-        assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(egui::Key::S));
+        assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(KeyBind::bare(egui::Key::S)));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
         assert_eq!(n, 18, "exactly the 11 + S + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
@@ -114682,8 +114594,8 @@ mod tests {
         // load_short_keys law survives the shrink: an empty table fills
         // defaults.
         let keys = load_short_keys(&[]);
-        assert_eq!(keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
-        assert_eq!(keys[MidiAction::idx(MidiAction::PlayAll)], Some(egui::Key::Space));
+        assert_eq!(keys[MidiAction::idx(MidiAction::GotoStart)], Some(KeyBind::bare(egui::Key::Home)));
+        assert_eq!(keys[MidiAction::idx(MidiAction::PlayAll)], Some(KeyBind::bare(egui::Key::Space)));
         assert_eq!(MidiAction::idx(MidiAction::VolMaster), 89, "VolMaster relocated");
     }
 
@@ -120340,7 +120252,7 @@ mod tests {
             ],
         );
         let gs = MidiAction::idx(MidiAction::GotoStart);
-        assert_eq!(app.short_keys[gs], Some(egui::Key::F7), "learn commits on press");
+        assert_eq!(app.short_keys[gs], Some(KeyBind::bare(egui::Key::F7)), "learn commits on press");
         let cfg = crate::config::Config::load();
         assert_eq!(cfg.shortcuts.get(gs).and_then(|s| s.as_deref()), Some("F7"), "persists");
         v307_reset();
@@ -123910,20 +123822,20 @@ mod tests {
     fn v363_arrow_nudge_slots_are_rebindable_and_appended() {
         assert_eq!(MidiAction::idx(MidiAction::NudgeLeft), 104);
         assert_eq!(MidiAction::idx(MidiAction::NudgeDown), 107);
-        assert_eq!(SHORTCUT_DEFAULTS[105], Some(egui::Key::ArrowRight));
+        assert_eq!(SHORTCUT_DEFAULTS[105], Some(KeyBind::bare(egui::Key::ArrowRight)));
         for a in [MidiAction::NudgeLeft, MidiAction::NudgeRight, MidiAction::NudgeUp, MidiAction::NudgeDown] {
             assert!(SETTINGS_EDITING_ROWS.contains(&a), "{a:?} has a Settings row");
         }
-        // The default keys survive a config round-trip (KEY_CANDIDATES).
+        // The default keys survive a config round-trip.
         for k in [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown] {
-            assert_eq!(key_from_name(&format!("{k:?}")), Some(k));
+            assert_eq!(KeyBind::parse(&format!("{k:?}")), Some(KeyBind::bare(k)));
         }
         let (mut app, ctx) = v363_grid_app("v363bind");
         let r = MidiAction::idx(MidiAction::NudgeRight);
         app.short_keys[r] = None;
         v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
         assert_eq!(v363_pos(&app), 96_000, "an explicit unbind kills the arrow");
-        app.short_keys[r] = Some(egui::Key::J);
+        app.short_keys[r] = Some(KeyBind::bare(egui::Key::J));
         v363_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::NONE);
         assert_eq!(v363_pos(&app), 120_000, "the rebound key nudges");
         v363_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::CTRL);
@@ -124548,8 +124460,8 @@ mod tests {
         assert_eq!(MidiAction::ALL[108], MidiAction::Undo);
         assert_eq!(MidiAction::ALL[109], MidiAction::Redo);
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap, "nothing moved");
-        assert_eq!(SHORTCUT_DEFAULTS[108], Some(egui::Key::Z));
-        assert_eq!(SHORTCUT_DEFAULTS[109], Some(egui::Key::Y));
+        assert_eq!(SHORTCUT_DEFAULTS[108], Some(KeyBind::ctrl(egui::Key::Z)));
+        assert_eq!(SHORTCUT_DEFAULTS[109], Some(KeyBind::ctrl(egui::Key::Y)));
         // Cover the 104- and 108-slot layouts with non-default rebinds.
         // Carried slots retain their keys; Undo and Redo take defaults.
         for width in [104usize, 108] {
@@ -124561,16 +124473,16 @@ mod tests {
                 old[104] = Some(egui::Key::H); // a rebound nudge-left survives
             }
             let k = load_short_keys(
-                &old.iter().map(|k: &Option<egui::Key>| k.map(key_debug)).collect::<Vec<_>>(),
+                &old.iter().map(|k: &Option<egui::Key>| k.map(|k| format!("{k:?}"))).collect::<Vec<_>>(),
             );
-            assert_eq!(k[0], Some(egui::Key::Q), "width {width}");
-            assert_eq!(k[92], Some(egui::Key::W), "width {width}");
-            assert_eq!(k[103], Some(egui::Key::G), "width {width}");
+            assert_eq!(k[0], Some(KeyBind::bare(egui::Key::Q)), "width {width}");
+            assert_eq!(k[92], Some(KeyBind::bare(egui::Key::W)), "width {width}");
+            assert_eq!(k[103], Some(KeyBind::bare(egui::Key::G)), "width {width}");
             if width == 108 {
-                assert_eq!(k[104], Some(egui::Key::H), "the v363 nudge rebind survives");
+                assert_eq!(k[104], Some(KeyBind::bare(egui::Key::H)), "the v363 nudge rebind survives");
             }
-            assert_eq!(k[108], Some(egui::Key::Z), "new slots default on an old table (w{width})");
-            assert_eq!(k[109], Some(egui::Key::Y), "w{width}");
+            assert_eq!(k[108], Some(KeyBind::ctrl(egui::Key::Z)), "new slots default on an old table (w{width})");
+            assert_eq!(k[109], Some(KeyBind::ctrl(egui::Key::Y)), "w{width}");
         }
         // both rows are in the Settings editing group (one binding home)
         assert!(SETTINGS_EDITING_ROWS.contains(&MidiAction::Undo));
@@ -124671,7 +124583,7 @@ mod tests {
         let (mut app, ctx, _c) = v377_rig("v377rebind");
         // a key rebind is itself an undoable edit (it lives in the snapshot);
         // land it first so the Delete below is the newest step
-        app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(egui::Key::U);
+        app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(KeyBind::ctrl(egui::Key::U));
         frame_keys(&mut app, &ctx, vec![]);
         frame_keys(&mut app, &ctx, vec![]);
         app.select_one((0, 0, 0));
