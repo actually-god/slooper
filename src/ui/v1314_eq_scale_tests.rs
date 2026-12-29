@@ -1,5 +1,5 @@
 // v1314 (card t_23620c05): the Parametric EQ gain axis is linear and
-// symmetric (+30..-30 dB, 0 dB mid-height), every gridline is labelled, the
+// symmetric in the +30..-30 dB view, every gridline is labelled, the
 // analyser scale reads dBFS, and every node can be dragged to any gridline.
 // Pins drive the real editor window through `ui_root`.
 
@@ -144,8 +144,7 @@ fn v1314_eq_off_graph_nodes_clamp_and_stay_grabbable() {
     for (b, g) in stored.iter().enumerate() {
         inst.set_param(b * 4 + 2, *g);
     }
-    v1314_probe(&mut app, &ctx, vec![]);
-    let f = v1314_probe(&mut app, &ctx, vec![]);
+    let f = v1420_go(&mut app, &ctx, 2); // +30..-30 dB: some gains are off it
     assert_eq!(f.nodes.len(), 6, "every node painted");
     for (b, n) in f.nodes.clone().into_iter().enumerate() {
         assert!(f.graph.expand(0.5).contains(n), "B{} inside the graph: {n:?}", b + 1);
