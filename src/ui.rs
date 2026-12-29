@@ -88,6 +88,7 @@ mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
+mod param_history;
 mod roll_commands;
 mod roll_history;
 use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
@@ -4069,6 +4070,9 @@ pub struct App {
     fx_dir_edit: String,
     fx_note: String,
     fx_save_pending: bool,
+    /// v2180: gesture state of `App::edit_gesture` (undo grouping).
+    edit_hold: Option<Option<egui::Id>>,
+    edit_released: bool,
 
     // --- MIDI bindings: one slot per entry of MidiAction::ALL ---
     midi_binds: [Option<MidiBind>; N_ACTIONS],
@@ -4957,6 +4961,8 @@ impl App {
             fx_dir_edit: fx_dir.display().to_string(),
             fx_note: String::new(),
             fx_save_pending: false,
+            edit_hold: None,
+            edit_released: false,
             midi_binds,
             short_keys,
             learning_slot: None,
@@ -5315,9 +5321,7 @@ impl App {
         // v377 (card t_ab112cd0): the history detector runs FIRST every
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
-        // v2200: a slider still moves on the release frame, so the gesture
-        // ends with the frame after it.
-        let down = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let down = self.edit_gesture(ctx);
         // v1252: a paint stroke is one undo step, so it commits only once ended
         // (v1275: so is a sweep delete).
         let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some();
@@ -9024,10 +9028,13 @@ impl App {
             Some((list(LabelForm::Compact), list(LabelForm::Tag), *sc_last_amount))
         });
         let mut sc_edit = None;
+        let mut moved: Vec<(usize, f32, f32)> = Vec::new(); // v2180: undo
         if let Some(ed) = self.fx_editor.as_mut() {
             if ed.loop_i != t || ed.slot != r {
                 return;
             }
+            let mut before = [0.0; fx::MAX_PARAMS];
+            ed.inst.read_params(&mut before);
             sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, full, last_amount)| {
                 crate::fxgui::SidechainRow { source, full, last_amount: *last_amount }
             }));
@@ -9074,15 +9081,27 @@ impl App {
                     for (k, v) in pend {
                         if let Some(p) = params.get_mut(k) {
                             *p = v;
+                            moved.push((k, before[k], v));
                         }
                     }
                     self.fx_save_pending = true;
                 }
             }
         }
+        if !moved.is_empty() && param_history::user_acted(ui.ctx()) {
+            self.hold_edit(ui.ctx());
+            for (k, old, new) in moved {
+                self.record_param(param_history::slot_place(t, r), k, old, new);
+            }
+        }
+        let duck_was = self.fx_live[t].get(r).and_then(|f| f.as_ref()?.sc_duck_amount());
         if let Some(edit) = sc_edit.filter(|edit| !edit.duck || self.set_slot_sc_duck_amount(t, r, edit.active)) {
             if let ChainRow::Script { sc_last_amount, .. } = &mut self.fx_rows[t][r] {
                 *sc_last_amount = edit.remember;
+            }
+            if let Some(old) = duck_was.filter(|_| edit.duck) {
+                self.hold_edit(ui.ctx());
+                self.record_duck(t, r, old, edit.active);
             }
             self.fx_save_pending = true;
             let state = if edit.active == 0.0 {
@@ -14052,6 +14071,8 @@ impl App {
         } else {
             Some(stem.to_string())
         };
+        // v2180: this swap is not recorded, so the old settings' steps go.
+        self.hist.forget(|p| p == crate::history::Place::Synth(t));
         self.track_synth_params[t].clear();
         self.track_synth_sample[t] = None;
         self.track_synth_state[t] = None;
@@ -14380,8 +14401,11 @@ impl App {
             self.status = format!("set value: \u{201c}{txt}\u{201d} is not a number");
             return false;
         };
-        // v2200: typed by the user, so undoable (MIDI bindings are not).
-        self.mix_edit_target(track, target, |app| app.apply_target_value(track, target, v))
+        // Typed by the user, so undoable (MIDI bindings are not). Each recorder
+        // ignores the other's targets: v2180 parameters, v2200 mixer.
+        self.record_target(track, target, |app| {
+            app.mix_edit_target(track, target, |app| app.apply_target_value(track, target, v))
+        })
     }
 
     /// v29 R7: drive every value binding this message matches. Knob
@@ -14991,7 +15015,8 @@ impl App {
     /// automation-domain apply (after `ParamDesc::denorm`) and the MCP
     /// native-unit setter. False = not a script row / no such param.
     fn apply_fx_script_native(&mut self, track: usize, r: usize, i: usize, v: f32) -> bool {
-        let Some(ChainRow::Script { params, .. }) = self.fx_rows[track].get_mut(r) else {
+        let rows = if track == FX_MASTER { &mut self.master_fx_rows } else { &mut self.fx_rows[track] };
+        let Some(ChainRow::Script { params, .. }) = rows.get_mut(r) else {
             return false;
         };
         let Some(p) = params.get_mut(i) else {
@@ -23744,11 +23769,13 @@ impl App {
             Ok(rec) => {
                 let mut vals = synth::seed_values(&rec.values, &desc);
                 self.keep_picked_sample(t, &mut vals);
-                if let Some(h) = self.track_synth_inst[t].as_ref() {
+                if let Some(h) = self.track_synth_inst[t].clone() {
                     if let SynthHandle::Script(i) = h.as_ref() {
+                        let old = i.values();
                         for (k, v) in vals.iter().enumerate() {
                             i.set_param(k, *v);
                         }
+                        self.record_params(crate::history::Place::Synth(t), &old, &i.values());
                         // Canonical table refresh (same shape as the
                         // slider-commit path) so save/project carry it.
                         self.track_synth_params[t] = i.values();
@@ -23797,11 +23824,13 @@ impl App {
         };
         let mut vals = synth::seed_values(&[], &desc);
         self.keep_picked_sample(t, &mut vals);
-        if let Some(h) = self.track_synth_inst[t].as_ref() {
+        if let Some(h) = self.track_synth_inst[t].clone() {
             if let SynthHandle::Script(i) = h.as_ref() {
+                let old = i.values();
                 for (k, v) in vals.iter().enumerate() {
                     i.set_param(k, *v);
                 }
+                self.record_params(crate::history::Place::Synth(t), &old, &i.values());
                 self.track_synth_params[t] = i.values();
             }
         }
@@ -23963,24 +23992,27 @@ impl App {
     /// (normalized) target seam.
     pub(crate) fn mcp05_fx_set_param(&mut self, t: usize, r: usize, k: usize, v: f32) -> bool {
         let t = t.min(self.n_tracks - 1);
-        if self.apply_fx_script_native(t, r, k, v) {
-            return true;
-        }
-        self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
+        let target = format!("fx:{r}:{k}");
+        self.own_step(|app| {
+            app.record_target(t, &target, |app| {
+                app.apply_fx_script_native(t, r, k, v) || app.apply_target_value(t, &target, v)
+            })
+        })
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
         // v507: MCP speaks NATIVE units for script synths (own seam);
         // hosted synths keep the (normalized) target seam.
         let t = t.min(self.n_tracks - 1);
         if let Some(Some(h)) = self.track_synth_inst.get(t).cloned() {
-            if let SynthHandle::Script(i) = h.as_ref() {
-                if k >= i.values().len() {
-                    return false;
+            if let SynthHandle::Script(_) = h.as_ref() {
+                let target = format!("synth:{k}");
+                let ok = self.own_step(|app| {
+                    app.record_target(t, &target, |app| app.apply_synth_script_native(t, k, v))
+                });
+                if ok {
+                    self.save_config();
                 }
-                i.set_param(k, v);
-                self.track_synth_params[t] = i.values();
-                self.save_config();
-                return true;
+                return ok;
             }
         }
         self.apply_target_value(t, &format!("synth:{k}"), v)
@@ -24006,7 +24038,11 @@ impl App {
             None => return Err("chain slot does not exist".into()),
         }
         .ok_or_else(|| "effect script is not installed".to_string())?;
+        let all = || (0..desc.params.len()).map(|k| inst.param(k)).collect::<Vec<f32>>();
+        let old = all();
         let applied = fx::apply_preset_pairs(&inst, &desc, pairs).len();
+        let new = all();
+        self.own_step(|app| app.record_params(param_history::slot_place(t, r), &old, &new));
         if let Some(ChainRow::Script { params, .. }) = self.fx_rows.get_mut(t).and_then(|v| v.get_mut(r)) {
             *params = (0..desc.params.len()).map(|k| inst.param(k)).collect();
         }
@@ -24090,7 +24126,7 @@ impl App {
         self.synth_preset_save(t);
     }
     pub(crate) fn mcp05_synth_preset_load(&mut self, t: usize, name: &str) {
-        self.synth_preset_apply(t, name);
+        self.own_step(|app| app.synth_preset_apply(t, name));
     }
     pub(crate) fn mcp05_synth_preset_dir(&self, stem: &str) -> PathBuf {
         Self::synth_preset_dir(stem)
@@ -24255,6 +24291,7 @@ impl App {
                 // Synth: fields first, then the SAME rebuild path a project
                 // load uses (async VST land, script seed+create, per-track
                 // default piano for unbound MIDI tracks all live there).
+                self.hist.forget(|p| p == crate::history::Place::Synth(t));
                 self.track_synth[t] = tpl.synth.clone();
                 self.track_synth_params[t] = tpl.synth_params.clone();
                 self.track_synth_sample[t] = None;
@@ -25677,6 +25714,8 @@ impl App {
             bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), pd.norm(nv));
             if p_changed(&resp, before, &mut nv) {
                 inst.set_param(k, nv);
+                self.hold_edit(ui.ctx());
+                self.record_param(crate::history::Place::Synth(t), k, before, nv);
                 self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
                 dirty = true;
             }
