@@ -11,6 +11,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
   Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
   actions. Existing shortcuts are kept.
+- **Undo covers effect chains.** `Ctrl+Z` reverts adding, removing, moving or
+  muting an effect or plugin. A removed plugin comes back in its slot with its
+  settings.
 
 ### Fixed
 
