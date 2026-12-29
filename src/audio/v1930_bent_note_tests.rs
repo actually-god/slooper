@@ -10,6 +10,8 @@ use crate::midipat::{Cc, Poly, Press};
 struct V1930Synth {
     lat: usize,
     release: usize,
+    /// The sound of a note at some Hz, after some seconds.
+    tone: fn(f64, f64) -> f64,
     state: std::sync::Mutex<V1930State>,
 }
 struct V1930State {
@@ -24,7 +26,8 @@ struct V1930State {
 impl V1930Synth {
     fn new(lat: usize, release: usize) -> Self {
         let state = V1930State { now: 0, msgs: Vec::new(), level: 1.0, note: None, line: vec![0.0; lat].into() };
-        V1930Synth { lat, release, state: state.into() }
+        let tone = |hz: f64, t: f64| (std::f64::consts::TAU * hz * t).sin();
+        V1930Synth { lat, release, tone, state: state.into() }
     }
     /// Messages since the last call, timed from the note-on.
     fn heard(&self) -> Vec<(i64, [u8; 3])> {
@@ -87,7 +90,7 @@ impl crate::vsthost::StageEntry for V1930Synth {
                     Some(off) => (1.0 - (s.now - off) as f64 / self.release as f64).max(0.0),
                     None => 1.0,
                 };
-                (std::f64::consts::TAU * hz * (s.now - from) as f64 / 48_000.0).sin() * env
+                (self.tone)(hz, (s.now - from) as f64 / 48_000.0) * env
             });
             s.line.push_back(sound as f32 * s.level);
             *o = s.line.pop_front().unwrap();
@@ -121,7 +124,7 @@ fn v1930_note(p: &Pattern) -> BentNote {
 }
 
 fn v1930_render(p: &Pattern, copy: &dyn crate::vsthost::StageEntry) -> Vec<f32> {
-    v1930_note(p).render(copy, &crate::vsthost::HostTransport::idle()).expect("the plugin is alive")
+    v1930_note(p).render(copy, &crate::vsthost::HostTransport::idle(), Shifter::Tape).expect("the plugin is alive")
 }
 
 /// Rising zero crossings of a sine, between samples.
@@ -343,7 +346,7 @@ fn v1930_unbent_note_equals_the_export() {
     let n = BentNote::new(&p, &cl, 0, 48_000, tc).unwrap();
     let tp = crate::vsthost::HostTransport::idle();
     let (a, b) = (V1930Synth::new(700, 4_800), V1930Synth::new(700, 4_800));
-    let bent = n.render(&a, &tp).unwrap();
+    let bent = n.render(&a, &tp, Shifter::Tape).unwrap();
     let mut ev = Vec::new();
     stage_midi_events(&p, &cl, 48_000, tc, &mut ev);
     let mut export = vec![0.0; 300_000];
