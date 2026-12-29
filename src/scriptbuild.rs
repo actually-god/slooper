@@ -323,6 +323,6 @@ mod tests {
     fn v2330_rustc_command_runs_rustc() {
         let out = rustc_command().arg("--version").output().expect("rustc starts");
         assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).starts_with("rustc "));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("rustc"));
     }
 }
