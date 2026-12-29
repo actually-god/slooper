@@ -199,3 +199,7 @@
 
 // v2110: the other effect settings with a few choices are dropdowns too.
 #[path = "v2110_fx_choice_pickers_tests.rs"] mod v2110_fx_choice_pickers_pins;
+// v2130: the convolver lists its impulse files by name.
+#[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;
+// v2170: adding, removing, moving and muting an effect slot undoes.
+#[path = "v2170_chain_undo_tests.rs"] mod v2170_chain_undo_pins;

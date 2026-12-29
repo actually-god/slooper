@@ -11,6 +11,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
   Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
   actions. Existing shortcuts are kept.
+- **Undo covers effect chains.** `Ctrl+Z` reverts adding, removing, moving or
+  muting an effect or plugin. A removed plugin comes back in its slot with its
+  settings.
 
 ### Fixed
 
@@ -75,6 +78,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   shape*, *vol shape* and *host*, Stereo Spread *flip R*, and *voices* in the
   Chorus and the Flanger. Dropdowns in the standard effect and plugin parameter
   windows now show the name of their setting.
+- **Convolver impulses are picked by file name** from a dropdown, instead of a
+  slider from 0 to 7. Only impulses that loaded are listed, and the plot title
+  shows the same name.
 
 ## [0.25.0] — 2026-12-28
 
