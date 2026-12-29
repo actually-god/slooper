@@ -47,6 +47,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Merging MIDI clips keeps each note's pitch curve.**
 - **Parametric EQ opens zoomed all the way out**, showing +30 to -120 dB
   instead of ±30 dB. Zoom in with **+** or `Ctrl`/`Cmd` + wheel.
+- **Pitch shifter mode is a dropdown** with *shift*, *correct* and *tune*,
+  instead of a slider from 0 to 2. Effect scripts can draw the same dropdown
+  with `gui_picker`.
 
 ## [0.25.0] — 2026-12-28
 
