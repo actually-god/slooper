@@ -4783,11 +4783,10 @@ fn spawn_entry_private(
 /// [`spawn_entry_private`] for an export that plays `ev`.
 ///
 /// v2380: drawing or playing a deep curve raises the track's bend range to
-/// `curve_range`, its depth. The copy would announce that (RPN 0) and scale a
-/// recorded wheel by it, so it goes back to the default. The range from before
-/// the curve is not kept anywhere, and one picked by hand at exactly that depth
-/// looks the same. A copy that gets no wheel message, recorded or for tuning,
-/// needs no other range either.
+/// `curve_range`, its depth, and the range from before is not kept anywhere. A
+/// copy must not announce the curve's (RPN 0), so it takes the range that the
+/// wheel messages in `ev` need, recorded ones and tuning, or the default if that
+/// is enough. They keep their pitch.
 fn spawn_entry_export(
     e: &dyn crate::vsthost::StageEntry,
     sr: u32,
@@ -4796,8 +4795,14 @@ fn spawn_entry_export(
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
     let copy = spawn_entry_private(e, sr)?;
     let tuned = crate::tune::get().0 != 12 || crate::tune::ref_offset_st() != 0.0;
-    if copy.bend_range() == curve_range || (!tuned && ev.iter().all(|e| e.1 != 5)) {
-        copy.set_bend_range(copy.bend_range().min(crate::vsthost::DEFAULT_BEND_RANGE));
+    let wheel = ev.iter().filter(|e| e.1 == 5);
+    let deepest = wheel.map(|e| crate::midipat::bend_to_st((e.4 as u16) << 7 | e.3 as u16).abs()).reduce(f32::max);
+    if copy.bend_range() == curve_range || (!tuned && deepest.is_none()) {
+        // Tuning moves a key by up to half a semitone, plus the A4 reference.
+        let tuning = if tuned { 0.5 + crate::tune::ref_offset_st().abs() as f32 } else { 0.0 };
+        // A whole semitone reads a hair above itself in wheel steps.
+        let need = (deepest.unwrap_or(0.0) + tuning - 0.002).ceil() as u8;
+        copy.set_bend_range(need.max(crate::vsthost::DEFAULT_BEND_RANGE).min(copy.bend_range()));
     }
     Some(copy)
 }

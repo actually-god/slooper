@@ -131,13 +131,13 @@ fn v2380_export_keeps_recorded_expression() {
     assert_eq!(sent(9016 + 6), 1, "pedal up");
 }
 
-/// The wheel message and the range (RPN 0) it is scaled by are what they are
-/// without the curve, however the curve has raised the live plugin's range.
+/// A recorded wheel moves the pitch as far as it does without the curve, however
+/// the curve has raised the live plugin's range (RPN 0).
 #[test]
 fn v2380_a_deep_curve_leaves_the_recorded_wheel_alone() {
-    let song = |curve: &[(f32, f32)]| {
+    let song = |curve: &[(f32, f32)], st: f32| {
         let mut p = v2380_pattern(&[(60, 480, 960, curve), (55, 0, 1920, &[])]);
-        p.bends = vec![Bend { ch: 0, val: st_to_bend(1.0), at: 700 }];
+        p.bends = vec![Bend { ch: 0, val: st_to_bend(st), at: 700 }];
         p
     };
     let export = |name: &str, p: Pattern, raise: &dyn Fn(&dyn crate::vsthost::StageEntry)| {
@@ -149,18 +149,27 @@ fn v2380_a_deep_curve_leaves_the_recorded_wheel_alone() {
         eprintln!("v2380 {name}: wheel {wheel}, range {range}: {st:.3} st");
         (wheel, range, st)
     };
-    let plain = export("wheel-plain", song(&[]), &|_| {});
-    assert!(plain.1 == 2 && (plain.2 - 1.0).abs() < 0.001);
     let deep: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 2400.0)];
-    let drawn = export("wheel-drawn", song(deep), &|e| e.set_bend_range(24));
-    assert_eq!(drawn, plain, "after drawing the curve");
-    let played = export("wheel-played", song(deep), &|e| {
-        e.process_with_midi(&[0.0; 512], &mut [0.0; 512], &[(0, curve_wire(0, 24.0))]);
-        assert_eq!(e.bend_range(), 24, "live playback widens the range");
-    });
-    assert_eq!(played, plain, "after playing it");
+    for (range, st) in [(2, 1.0), (12, 1.0), (12, 5.0), (12, -11.5)] {
+        let name = |what: &str| format!("wheel-{what}-{range}-{st}");
+        let plain = export(&name("plain"), song(&[], st), &|e| e.set_bend_range(range));
+        assert!(plain.1 == range as isize && (plain.2 - st as f64).abs() < 0.003, "{plain:?}");
+        let drawn = export(&name("drawn"), song(deep, st), &|e| {
+            e.set_bend_range(range);
+            e.set_bend_range(24);
+        });
+        let played = export(&name("played"), song(deep, st), &|e| {
+            e.set_bend_range(range);
+            e.process_with_midi(&[0.0; 512], &mut [0.0; 512], &[(0, curve_wire(0, 24.0))]);
+            assert_eq!(e.bend_range(), 24, "live playback widens the range");
+        });
+        for (what, got) in [("drawing", drawn), ("playing", played)] {
+            assert!((got.2 - plain.2).abs() < 0.003, "after {what} the curve: {got:?}, not {plain:?}");
+            assert!(got.1 <= range as isize, "after {what} the curve: its range is not announced: {got:?}");
+        }
+    }
     // A range the curve did not set is the user's.
-    let picked = export("wheel-picked", song(deep), &|e| e.set_bend_range(5));
+    let picked = export("wheel-picked", song(deep, 1.0), &|e| e.set_bend_range(5));
     assert!(picked.1 == 5 && (picked.2 - 1.0).abs() < 0.001);
 }
 
@@ -269,6 +278,7 @@ fn v2380_pedal_and_glide_carry_over_from_an_earlier_clip() {
     let level = v1890_peak(&y[on..]);
     assert!((level - 64.0 / 127.0).abs() < 0.01, "level {level}");
     let heard: Vec<_> = copies[0].heard().into_iter().filter(|m| m.0 < 0).map(|m| m.1).collect();
+    eprintln!("v2380 carried over: {:.3} st held, before the note {heard:?}", v1930_st(&y, on + 24_000, 72));
     assert_eq!(heard, [[0xB0, 64, 127], [0xB0, 7, 64]], "before the note, and no wheel");
 }
 
@@ -278,9 +288,14 @@ fn v2380_a_later_controller_never_reaches_an_earlier_note() {
     // The first note hears the level drop at tick 1000. The second starts
     // before that. The third starts after everything.
     let mut p = v2380_pattern(&[(60, 0, 1440, up), (67, 480, 960, up), (72, 2400, 480, up)]);
-    p.ccs = vec![v2380_cc(1000, 7, 32)];
+    p.ccs = vec![v2380_cc(1000, 7, 32), v2380_cc(1000, 64, 127)];
     let (y, copies) = v2380_render(&[(&p, Clip::new(0, 0))], 0, 240_000);
     assert_eq!(copies.len(), 2, "one more copy for the overlap, none for the third note");
+    // The second note, alone on its copy: no level and no pedal before it starts.
+    let heard = copies[1].heard();
+    eprintln!("v2380 second note's copy: {heard:?}");
+    assert_eq!(heard[0], (0, [0x90, 67, 100]), "nothing from later in the song comes first");
+    assert_eq!(heard.iter().filter(|m| m.1 == [0xB0, 64, 127]).count(), 1, "the pedal comes at its time");
     let both = v1890_peak(&y[26_000..49_000]);
     assert!(both > 1.9, "both at full level until the drop: {both}");
     let after = v1890_peak(&y[51_000..71_000]);
