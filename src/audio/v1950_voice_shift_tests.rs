@@ -272,4 +272,6 @@ fn v1950_the_rule_matches_the_table() {
         assert_eq!(Shifter::choose(&far.map(Some)), want, "{name}");
     }
     assert_eq!(Shifter::choose(&[Some((1.0, 9.0)), None, None]), Shifter::Tape, "one clear key is not most");
+    let (sings, synth) = (Some((1.0, 9.0)), Some((9.0, 1.0)));
+    assert_eq!(Shifter::choose(&[sings, synth, sings]), Shifter::Voiced, "two keys of three are most");
 }
