@@ -93,8 +93,9 @@ and a Linux tarball.
 - **Projects** — the whole session (tracks, clips, FX chains, synths,
   bindings) saves to a single `.slooper` JSON file; audio is never embedded.
 - **Undo / redo** — `Ctrl+Z` undoes and `Ctrl+Shift+Z` redoes clip and
-  piano-roll note edits, effect-chain, lane and tempo changes, track names
-  and binding clears, newest first. The history keeps 100 steps (a drag counts as one).
+  piano-roll note edits, effect-chain, lane and tempo changes, track names,
+  binding clears and the settings of built-in effects and instruments, newest
+  first. The history keeps 100 steps (a drag counts as one).
 - **MIDI binding & shortcuts** — every action binds to a live-captured MIDI
   note/CC/PC or key; everything rebindable and persistent.
 - **Agent control over MCP (optional)** — a built-in, loopback-only MCP

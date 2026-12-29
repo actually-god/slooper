@@ -203,4 +203,6 @@
 #[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;
 // v2170: adding, removing, moving and muting an effect slot undoes.
 #[path = "v2170_chain_undo_tests.rs"] mod v2170_chain_undo_pins;
+// v2180: parameter changes on built-in effects and instruments undo.
+#[path = "v2180_param_undo_tests.rs"] mod v2180_param_undo_pins;
 #[path = "v2200_mixer_undo_tests.rs"] mod v2200_mixer_undo_pins;

@@ -64,6 +64,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Ctrl+Z covers the mixer.** Volume, gain, pan, mute, solo, sidechain keys and
   their levels, routing and the master volume can be undone and redone. One
   fader drag is one step. Moves from a MIDI controller are not recorded.
+- **Undo covers built-in effects and instruments.** `Ctrl+Z` takes back a slider
+  you moved, a value you typed or a preset you loaded, in order with your other
+  edits. Knobs you turn on a MIDI controller are not added to the history.
 - **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
   cut and the envelope now have a slider next to the box you type in. The fade,
   skip and cut sliders end at the length of the sample.
