@@ -213,6 +213,10 @@ fn v110_mcp_read_only_latch() {
 #[test]
 fn v110_mcp_chain_script_roundtrip() {
     let mut app = headless_app("v110chain");
+    // The test delivers the scan result itself: a real scan walks the system
+    // plugin folders and takes as long as the host does.
+    let (scan_tx, scan_rx) = std::sync::mpsc::channel();
+    app.vst_scan_rx = Some(scan_rx);
     let cat = structured(&mut app, "chain.catalog", json!({}));
     let stems: Vec<&str> = cat["scripts"]
         .as_array()
@@ -236,10 +240,14 @@ fn v110_mcp_chain_script_roundtrip() {
     assert_eq!(l["count"], json!(1));
 
     // Bad args first (still zero change).
-    // v289: an unknown name is `busy` while the (self-started) plugin scan
-    // is in flight, `not_found` only once it has landed — settle first.
-    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"no-such-thing"}), 30);
-    assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
+    // v289: an unknown name is `busy` while the plugin scan is in flight,
+    // `not_found` only once it has landed.
+    let unknown = json!({"track":0,"plugin":"no-such-thing"});
+    let e = is_error(&mut app, "chain.pick", unknown.clone());
+    assert_eq!(e["error"], "busy", "{e}");
+    scan_tx.send(Vec::new()).unwrap();
+    let e = is_error(&mut app, "chain.pick", unknown);
+    assert_eq!(e["error"], "not_found", "{e}");
     let e = is_error(&mut app, "chain.remove", json!({"track":0,"slot":7}));
     assert_eq!(e["error"], "out_of_range");
     assert_eq!(app.fx_rows[0].len(), 1);
@@ -651,18 +659,12 @@ fn v289_scan_folder(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Retry a chain.pick through the `busy` answer (the documented retry
-/// contract) for up to `secs`; returns the final dispatcher envelope.
-fn v289_pick_until_settled(app: &mut App, args: serde_json::Value, secs: u64) -> serde_json::Value {
-    let t0 = std::time::Instant::now();
-    loop {
-        let r = call(app, "chain.pick", args.clone());
-        let busy = r["result"]["structuredContent"]["error"] == "busy";
-        if !busy || t0.elapsed() >= std::time::Duration::from_secs(secs) {
-            return r;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+/// Block until every job already queued on the plugin thread has run, the
+/// scan the previous tool call started included (the queue is FIFO). No
+/// wall-clock budget: a slow host makes the test slower, never red. The next
+/// tool call drains the scan result.
+fn v289_wait_scan() {
+    crate::vsthost::on_gui_thread(|| ()).expect("plugin thread alive");
 }
 
 /// v310 (card t_5a939624): chain.pick by NAME with several DISTINCT copies
@@ -674,16 +676,10 @@ fn v310_chain_pick_ambiguous_name_first_wins_echoed() {
     let a = v289_scan_folder("v310a");
     let b = v289_scan_folder("v310b");
     app.vst_dirs = vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()];
-    let t0 = std::time::Instant::now();
-    loop {
-        let c = structured(&mut app, "chain.catalog", json!({}));
-        if c["scanning"] == json!(false) && c["scanned"] == json!(true) {
-            break;
-        }
-        assert!(t0.elapsed().as_secs() < 60, "scan never landed");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    structured(&mut app, "chain.catalog", json!({})); // starts the scan
+    v289_wait_scan();
     let cat = structured(&mut app, "chain.catalog", json!({}));
+    assert_eq!(cat["scanned"], json!(true), "{cat}");
     let rows: Vec<&serde_json::Value> = cat["plugins"]
         .as_array()
         .unwrap()
@@ -726,13 +722,9 @@ fn v289_catalog_starts_scan_without_a_window() {
         let note = first["scan_note"].as_str().unwrap_or("");
         assert!(note.contains("scanning"), "scan_note reports scan state, not a status echo: {note}");
     }
-    // Poll the catalog like an agent would (each call drains the scan).
-    let t0 = std::time::Instant::now();
-    let mut cat = first;
-    while cat["scanned"] != json!(true) && t0.elapsed() < std::time::Duration::from_secs(30) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        cat = structured(&mut app, "chain.catalog", json!({}));
-    }
+    // The next catalog call drains the finished scan, as an agent's poll would.
+    v289_wait_scan();
+    let cat = structured(&mut app, "chain.catalog", json!({}));
     assert_eq!(cat["scanned"], json!(true), "scan must land with no window: {cat}");
     assert_eq!(cat["scanning"], json!(false));
     assert!(cat["count"].as_u64().unwrap_or(0) >= 1, "count reports ready plugins: {cat}");
@@ -754,7 +746,13 @@ fn v289_pick_first_call_resolves_installed_plugin() {
     app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
     assert!(app.fx_window.is_none());
     let path = dir.join("v289fx.clap").to_string_lossy().into_owned();
-    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":path}), 30);
+    let args = json!({"track":0,"plugin":path});
+    let mut r = call(&mut app, "chain.pick", args.clone());
+    if r["result"]["structuredContent"]["error"] == "busy" {
+        // The documented retry, once the scan has finished.
+        v289_wait_scan();
+        r = call(&mut app, "chain.pick", args);
+    }
     let sc = &r["result"]["structuredContent"];
     assert_ne!(
         sc["error"], "not_found",
