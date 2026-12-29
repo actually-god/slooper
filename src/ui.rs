@@ -83106,7 +83106,7 @@ mod tests {
             // At the height floor, the lowest rows have scrolled out of view;
             // v596 covers their reachability in that viewport.
             let names: &[&str] = if scr.y == 480.0 {
-                &["pitch", "start", "fade in", "fade out"]
+                &["pitch", "start", "fade in"]
             } else {
                 &["pitch", "start", "fade in", "fade out", "attack skip", "save as"]
             };
@@ -83149,17 +83149,19 @@ mod tests {
                 let tx = cap("tail cut").min.x;
                 assert!((tx - sx).abs() <= 1.0, "tail cut: second-column x {tx} vs {sx} at {scr:?}");
             }
-            let combos: Vec<egui::Rect> = [cap("fade in"), cap("fade out")]
-                .iter()
-                .map(|c| {
+            let combos: Vec<egui::Rect> = names.iter().filter(|n| n.starts_with("fade"))
+                .map(|n| {
+                    let c = cap(n);
                     *rects
                         .iter()
                         .find(|r| (r.width() - 100.0).abs() < 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
                         .unwrap_or_else(|| panic!("fade curve combo paints at {scr:?}"))
                 })
                 .collect();
-            assert!((combos[0].min.x - combos[1].min.x).abs() <= 1.0, "fade curve pickers share x: {combos:?} at {scr:?}");
-            assert!((combos[0].min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {} vs {sx} at {scr:?}", combos[0].min.x);
+            assert!(!combos.is_empty());
+            for c in &combos {
+                assert!((c.min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {combos:?} vs {sx} at {scr:?}");
+            }
         }
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
@@ -101488,7 +101490,7 @@ mod tests {
         // v2010: every number draws through one slider-and-box renderer.
         let number = tools.split_once("pub fn show(").unwrap().1.split_once("\n    \x7d\n").unwrap().0;
         assert_eq!(number.matches(".on_hover_text(help)").count(), 2, "slider and box both explain the number");
-        for site in ["fn cents(", "fn fade_parts(", "fn loop_trim_ms("] {
+        for site in ["fn cents(ui", "fn fade_parts(", "fn loop_trim_ms("] {
             let src = tools.split_once(site).unwrap().1.split_once("\n\x7d").unwrap().0;
             assert!(src.contains(".show(ui, "), "{site} uses the shared number renderer");
         }
