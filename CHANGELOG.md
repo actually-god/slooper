@@ -19,6 +19,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Piano roll:** a click places a note as long as the last one you drew or
   resized, also after a restart. With snap off it used to be almost too short
   to see.
+- **Piano roll:** dragging the start or end of a selected note now changes every
+  selected note by the same amount. It used to change only the note you dragged.
 
 ### Before you update
 
