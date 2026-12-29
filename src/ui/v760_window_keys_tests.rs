@@ -144,7 +144,7 @@ fn v760_mixer_layout_shortcuts_pass_through_a_focused_roll() {
     let (mut app, ctx) = v760_rig("v760mixer");
     app.show_mixer = true;
     app.piano_roll = Some(Box::new(v166_roll_rig()));
-    app.short_keys[MidiAction::idx(MidiAction::ToggleMixPage)] = Some(egui::Key::F8);
+    app.short_keys[MidiAction::idx(MidiAction::ToggleMixPage)] = Some(KeyBind::bare(egui::Key::F8));
     frame_keys(&mut app, &ctx, vec![]);
     let before = effective_view(mixer_edge_class(&app), &app.mixer_view);
     app.piano_roll.as_mut().unwrap().focused = true;

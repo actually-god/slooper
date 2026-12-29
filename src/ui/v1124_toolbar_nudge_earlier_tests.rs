@@ -75,7 +75,7 @@ fn v1124_nudge_earlier_icon_moves_clip_not_focused_roll_notes_and_undoes() {
     frame_keys(&mut app, &ctx, vec![]); // seed the pre-nudge undo base
     let before = app.piano_roll.as_ref().unwrap().pat.notes.clone();
 
-    app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)] = Some(egui::Key::F8);
+    app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)] = Some(KeyBind::bare(egui::Key::F8));
     let (icon, disabled, vector, key) = v1124_icon(&mut app, &ctx).expect("icon visible");
     assert!(!disabled && vector && (icon.width() - icon.height()).abs() < 0.1, "enabled square vector icon: {icon:?}");
     assert_eq!(key.as_deref(), Some("F8"), "live key from short_keys");

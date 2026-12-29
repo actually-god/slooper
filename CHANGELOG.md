@@ -6,6 +6,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Added
+
+- **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
+  Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
+  actions. Existing shortcuts are kept.
+
 ### Fixed
 
 - **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual

@@ -920,8 +920,9 @@ impl Default for MixerViewMemory {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)] // partial / hand-edited files keep the rest at defaults
 pub struct Config {
-    /// Keyboard shortcuts as key names (e.g. `"R"`, `"Space"`), one per entry
-    /// of `MidiAction::ALL` (same order); null = unbound. Tables from older
+    /// Keyboard shortcuts as key names (e.g. `"R"`, `"Space"`, `"Ctrl+Shift+J"`),
+    /// one per entry of `MidiAction::ALL` (same order); null = the default,
+    /// `"!"` = unbound. Tables from older
     /// layouts are remapped on load (`midi::migrate_shortcuts`).
     #[serde(default)]
     pub shortcuts: Vec<Option<String>>,

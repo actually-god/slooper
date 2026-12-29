@@ -60,11 +60,11 @@ fn v1125_toolbar_nudge_later_moves_clips_not_focused_roll_notes() {
     let (icon, disabled, vector, key) = v1125_icon(&mut app, &ctx).expect("shown");
     assert!(!disabled && vector && (icon.width() - icon.height()).abs() < 0.1, "enabled square vector icon: {icon:?}");
     assert_eq!(key.as_deref(), Some(key_display(egui::Key::ArrowRight).as_str()));
-    app.short_keys[MidiAction::idx(MidiAction::NudgeRight)] = Some(egui::Key::F7);
+    app.short_keys[MidiAction::idx(MidiAction::NudgeRight)] = Some(KeyBind::bare(egui::Key::F7));
     assert_eq!(v1125_icon(&mut app, &ctx).unwrap().3.as_deref(), Some("F7"), "hint follows the binding");
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["one snap step later"]);
     assert!(tips.iter().any(|s| s.contains("key: F7")), "live key in hover: {tips:?}");
-    app.short_keys[MidiAction::idx(MidiAction::NudgeRight)] = Some(egui::Key::ArrowRight);
+    app.short_keys[MidiAction::idx(MidiAction::NudgeRight)] = Some(KeyBind::bare(egui::Key::ArrowRight));
 
     // Focused piano roll: the icon is the ARRANGER seam, notes stay put.
     let canvas = open_roll_headless(&mut app, &ctx);
