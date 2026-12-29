@@ -1,0 +1,115 @@
+//! One keyboard binding: a key plus optional Ctrl/Cmd and Shift. Learning,
+//! matching, saving and every label that names a bound key go through here.
+
+use egui::{Key, Modifiers};
+
+/// Fixed mixer-layout alias. Decode old saved assignments to this key so
+/// they can be discarded after slot migration; never learn it as a shortcut.
+pub(super) const MIXER_LAYOUT_KEY: Key = Key::F9;
+
+/// Keys whose Ctrl combo (with or without Shift) still has a hardcoded
+/// command: save, palette, rack search, clipboard, select all, duplicate,
+/// merge, GUI zoom. A slot bound to one would act twice, so none can be.
+/// Remove an entry when its command moves into the binding table.
+const FIXED_CTRL_KEYS: [Key; 13] = [
+    Key::S, Key::K, Key::F, Key::C, Key::X, Key::V, Key::A, Key::D, Key::M,
+    Key::Equals, Key::Plus, Key::Minus, Key::Num0,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KeyBind {
+    pub(super) key: Key,
+    /// Ctrl or Cmd held.
+    pub(super) ctrl: bool,
+    pub(super) shift: bool,
+}
+
+impl KeyBind {
+    pub(super) const fn bare(key: Key) -> Self {
+        Self { key, ctrl: false, shift: false }
+    }
+
+    pub(super) const fn ctrl(key: Key) -> Self {
+        Self { key, ctrl: true, shift: false }
+    }
+
+    /// The combo of one key press. `None` with Alt held: that press never
+    /// matches a binding.
+    pub(super) fn from_press(key: Key, m: &Modifiers) -> Option<Self> {
+        (!m.alt).then_some(Self { key, ctrl: m.command || m.ctrl, shift: m.shift })
+    }
+
+    pub(super) fn unshifted(self) -> Self {
+        Self { shift: false, ..self }
+    }
+
+    /// Owned by a hardcoded command, so no slot may hold it.
+    pub(super) fn reserved(self) -> bool {
+        if self.ctrl { FIXED_CTRL_KEYS.contains(&self.key) } else { self.key == MIXER_LAYOUT_KEY }
+    }
+
+    /// What the user reads: `J`, `Ctrl+J`, `Ctrl+Shift+J`.
+    pub(super) fn label(self) -> String {
+        self.prefixed(&key_display(self.key))
+    }
+
+    /// What the config file and MCP carry. A bare key is saved exactly as
+    /// before combos existed.
+    pub(super) fn saved(self) -> String {
+        self.prefixed(&format!("{:?}", self.key))
+    }
+
+    fn prefixed(self, key: &str) -> String {
+        let ctrl = if self.ctrl { "Ctrl+" } else { "" };
+        let shift = if self.shift { "Shift+" } else { "" };
+        format!("{ctrl}{shift}{key}")
+    }
+
+    /// Read a saved name back; modifiers in any order, `Cmd+` = `Ctrl+`.
+    pub(super) fn parse(s: &str) -> Option<Self> {
+        let (mut rest, mut ctrl, mut shift) = (s, false, false);
+        loop {
+            if let Some(r) = rest.strip_prefix("Ctrl+").or_else(|| rest.strip_prefix("Cmd+")) {
+                (rest, ctrl) = (r, true);
+            } else if let Some(r) = rest.strip_prefix("Shift+") {
+                (rest, shift) = (r, true);
+            } else {
+                break;
+            }
+        }
+        let key = Key::ALL.iter().copied().find(|k| bindable(*k) && format!("{k:?}") == rest)?;
+        Some(Self { key, ctrl, shift })
+    }
+}
+
+/// The binding a press stands for: Shift is ignored on a plain key unless
+/// some slot is bound to exactly that Shift combo.
+pub(super) fn effective(keys: &[Option<KeyBind>], press: KeyBind) -> KeyBind {
+    if press.shift && !press.ctrl && !keys.contains(&Some(press)) { press.unshifted() } else { press }
+}
+
+pub(super) fn is_modifier(k: Key) -> bool {
+    matches!(
+        k,
+        Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight
+            | Key::AltLeft | Key::AltRight | Key::SuperLeft | Key::SuperRight
+    )
+}
+
+/// Delete clears a binding, Escape cancels, Backspace deletes like Delete,
+/// and egui turns the clipboard keys into clipboard events.
+pub(super) fn bindable(k: Key) -> bool {
+    !is_modifier(k)
+        && !matches!(k, Key::Delete | Key::Backspace | Key::Escape | Key::Copy | Key::Cut | Key::Paste)
+}
+
+/// Short display form of a key.
+pub(super) fn key_display(k: Key) -> String {
+    match k {
+        Key::Space => "space".into(),
+        other => {
+            let name = format!("{other:?}");
+            name.strip_prefix("Num").map(str::to_owned).unwrap_or(name)
+        }
+    }
+}

@@ -6,6 +6,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Added
+
+- **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
+  Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
+  actions. Existing shortcuts are kept.
+
 ### Fixed
 
 - **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
@@ -28,6 +34,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   use it. It is now synthesized instead of played from recordings, so it sounds
   more synthetic. Held notes stay louder for the first few seconds, then keep
   fading instead of settling into a quiet loop. Check any mix that uses it.
+
+### Added
+
+- **Granular: a *start %* slider** moves where grains read the sample, from
+  -100% to +100% of its length, counted from the spot each key picks. Held
+  notes follow it. Existing projects and presets keep their sound.
 
 ### Changed
 

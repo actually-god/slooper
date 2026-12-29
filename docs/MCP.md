@@ -161,6 +161,8 @@ No arguments.
 
 `ui_theme` (v302, LIVE): the active custom-theme id. `settings.list` shows its `choices` — `builtin` plus every theme discovered in the themes folder; an unknown id is refused (`out_of_range`). `theme` (`dark`/`light`) keeps meaning "built-in variant" and is unchanged.
 
+`shortcuts`: the whole keyboard table, one entry per action (read it, change entries, write it back). An entry is a key name (`"J"`), a combo (`"Ctrl+J"`, `"Shift+J"`, `"Ctrl+Shift+J"`), `"!"` for unbound or null for the default. A write that gives two actions the same combo is refused. A combo owned by a fixed shortcut, such as `"Ctrl+S"`, is stored as unbound.
+
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `name` | string | yes | setting name from settings.list |

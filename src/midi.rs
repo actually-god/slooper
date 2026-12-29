@@ -693,7 +693,7 @@ pub fn migrate_axis_slot(slot: usize, shortcuts_len: usize) -> Option<usize> {
 /// instead.
 ///
 /// Returns exactly `N_ACTIONS` entries.
-pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
+pub fn migrate_shortcuts<T: Clone>(old: &[Option<T>]) -> Vec<Option<T>> {
     let mut out = vec![None; N_ACTIONS];
     match old.len() {
         n if n == N_ACTIONS => return old.to_vec(),
@@ -714,18 +714,18 @@ pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
             // demands the tail keep byte-identity on its NEW slot.
             for (i, k) in old.iter().enumerate() {
                 if let Some(ni) = drop_shift_slot(i) {
-                    out[ni] = *k;
+                    out[ni] = k.clone();
                 }
             }
         }
         25 => {
             for (o, n) in [(0, 4), (1, 5), (2, 6), (3, 7), (4, 0), (6, 1), (7, 2)] {
-                out[n] = old[o];
+                out[n] = old[o].clone();
             }
             for i in 0..4 {
-                out[20 + i * 3] = old[8 + i * 4]; // record
-                out[21 + i * 3] = old[10 + i * 4]; // clear
-                out[22 + i * 3] = old[11 + i * 4]; // play
+                out[20 + i * 3] = old[8 + i * 4].clone(); // record
+                out[21 + i * 3] = old[10 + i * 4].clone(); // clear
+                out[22 + i * 3] = old[11 + i * 4].clone(); // play
             }
         }
         _ => return vec![None; N_ACTIONS], // unknown layout: caller applies defaults

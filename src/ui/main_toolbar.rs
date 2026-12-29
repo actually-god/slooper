@@ -4,7 +4,7 @@
 //! never runs a command; hiding an armed editing mode also clears that mode.
 
 use super::roll_commands::{join_blocker, split_blocker};
-use super::{key_display, App, MidiAction, PianoRoll, RollTool};
+use super::{key_display, App, KeyBind, MidiAction, PianoRoll, RollTool};
 use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, Response, SetOpenCommand, Stroke, Ui};
 use std::collections::BTreeMap;
 
@@ -57,7 +57,7 @@ const ACTIONS: &[Action] = &[
         help: "Split the selected clip(s) at the playhead. The two halves keep playing seamlessly.",
         default_visible: true,
         paint: paint_split,
-        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(KeyBind::label),
         disabled_reason: |_| None,
         run: App::split_selection,
     },
@@ -81,7 +81,7 @@ const ACTIONS: &[Action] = &[
         // Ctrl+C is the always-live route; an extra bound key is appended.
         shortcut: |app| {
             Some(match app.short_keys[MidiAction::idx(MidiAction::CopyClips)] {
-                Some(k) => format!("Ctrl+C / {}", key_display(k)),
+                Some(k) => format!("Ctrl+C / {}", k.label()),
                 None => "Ctrl+C".to_owned(),
             })
         },
@@ -115,7 +115,7 @@ const ACTIONS: &[Action] = &[
         default_visible: false,
         paint: paint_paste,
         shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::PasteClips)]
-            .map_or_else(|| "Ctrl+V".into(), |key| format!("Ctrl+V / {}", key_display(key)))),
+            .map_or_else(|| "Ctrl+V".into(), |key| format!("Ctrl+V / {}", key.label()))),
         disabled_reason: |app| app.clipboard.as_ref().is_none_or(|cb| cb.items.is_empty())
             .then_some("Paste: clipboard is empty. Select and copy clips first."),
         run: App::clipboard_paste,
@@ -126,9 +126,8 @@ const ACTIONS: &[Action] = &[
         help: "Redo the latest undone project edit (clips, tempo, bindings). The piano roll and curve editors keep their own redo.",
         default_visible: false,
         paint: paint_redo,
-        // The history pair is a Ctrl/Cmd combo on the rebindable Redo key.
         shortcut: |app| {
-            app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k)))
+            app.short_keys[MidiAction::idx(MidiAction::Redo)].map(KeyBind::label)
         },
         disabled_reason: |app| app.redo_unavailable().then_some("Nothing to redo."),
         run: App::redo_project,
@@ -140,7 +139,7 @@ const ACTIONS: &[Action] = &[
         default_visible: false,
         paint: paint_select_all,
         shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)]
-            .map_or_else(|| "Ctrl+A".into(), |key| format!("Ctrl+A / {}", key_display(key)))),
+            .map_or_else(|| "Ctrl+A".into(), |key| format!("Ctrl+A / {}", key.label()))),
         disabled_reason: |app| app.arr.tracks.iter().take(app.n_tracks)
             .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
             .then_some("No clips to select on the arranger."),
@@ -184,9 +183,8 @@ const ACTIONS: &[Action] = &[
         help: "Undo the latest project edit (clips, tempo, bindings). The piano roll and curve editors keep their own undo.",
         default_visible: false,
         paint: paint_undo,
-        // The history pair is a Ctrl/Cmd combo on the rebindable Undo key.
         shortcut: |app| {
-            app.short_keys[MidiAction::idx(MidiAction::Undo)].map(|k| format!("Ctrl+{}", key_display(k)))
+            app.short_keys[MidiAction::idx(MidiAction::Undo)].map(KeyBind::label)
         },
         disabled_reason: |app| app.undo_unavailable().then_some("Nothing to undo."),
         run: App::undo_project,
@@ -198,7 +196,7 @@ const ACTIONS: &[Action] = &[
         default_visible: false,
         paint: paint_palette,
         shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::CommandPalette)]
-            .map_or_else(|| "Ctrl+K".into(), |key| format!("Ctrl+K / {}", key_display(key)))),
+            .map_or_else(|| "Ctrl+K".into(), |key| format!("Ctrl+K / {}", key.label()))),
         disabled_reason: |_| None,
         run: App::toggle_palette,
     },
@@ -258,7 +256,7 @@ const ACTIONS: &[Action] = &[
         help: "Move the selected clips one snap step earlier (1 sample with snap off). Shift+key moves one bar.",
         default_visible: false,
         paint: |p, r, stroke| paint_nudge(p, r, stroke, -1.0),
-        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(key_display),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(KeyBind::label),
         disabled_reason: |app| {
             if app.sel_clips.is_empty() {
                 Some("Select clips first.")
@@ -277,7 +275,7 @@ const ACTIONS: &[Action] = &[
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
         default_visible: false,
         paint: |p, r, stroke| paint_nudge(p, r, stroke, 1.0),
-        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(KeyBind::label),
         disabled_reason: |app| if app.sel_clips.is_empty() {
             Some("Select clips first.")
         } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
@@ -480,7 +478,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Undo the latest edit in this piano roll. The project keeps its own undo.",
     default_visible: true,
     paint: paint_undo,
-    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Undo)].map(|k| format!("Ctrl+{}", key_display(k))),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Undo)].map(KeyBind::label),
     disabled_reason: |cx| super::roll_undo_unavailable(cx.roll).then_some("nothing to undo in this piano roll"),
     run: |cx| cx.app.roll_history_step(cx.roll, false),
 }, Action {
@@ -489,7 +487,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Redo the latest undone edit in this piano roll. The project keeps its own redo.",
     default_visible: true,
     paint: paint_redo,
-    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k))),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Redo)].map(KeyBind::label),
     disabled_reason: |cx| super::roll_redo_unavailable(cx.roll).then_some("nothing to redo in this piano roll"),
     run: |cx| cx.app.roll_history_step(cx.roll, true),
 }, Action {
@@ -533,7 +531,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     // Opt-in, like the other five note-movement tools below.
     default_visible: false,
     paint: |p, r, stroke| paint_nudge(p, r, stroke, -1.0),
-    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(key_display),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_nudge(cx.roll, -1, 0, false),
 }, Action {
@@ -542,7 +540,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Move the selected notes one snap step later (1 tick with snap off). Shift+key moves one beat.",
     default_visible: false,
     paint: |p, r, stroke| paint_nudge(p, r, stroke, 1.0),
-    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_nudge(cx.roll, 1, 0, false),
 }, Action {
@@ -551,7 +549,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Move the selected notes one row (a semitone) down.",
     default_visible: false,
     paint: |p, r, stroke| paint_pitch_step(p, r, stroke, 1.0, false),
-    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeDown)].map(key_display),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeDown)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_nudge(cx.roll, 0, -1, false),
 }, Action {
@@ -560,7 +558,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     help: "Move the selected notes one row (a semitone) up.",
     default_visible: false,
     paint: |p, r, stroke| paint_pitch_step(p, r, stroke, -1.0, false),
-    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeUp)].map(key_display),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeUp)].map(KeyBind::label),
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_nudge(cx.roll, 0, 1, false),
 }, Action {
@@ -1112,7 +1110,7 @@ pub(super) fn roll_probe_strip(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll)
         help: "Paste the note clipboard at the playhead",
         default_visible: true,
         paint: paint_paste,
-        shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::PasteClips)].map(key_display),
+        shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::PasteClips)].map(KeyBind::label),
         disabled_reason: |cx| cx.app.roll_clip.is_none().then_some("Copy notes first."),
         run: |cx| cx.app.roll_paste_notes(cx.roll, cx.roll.playhead_tick),
     };

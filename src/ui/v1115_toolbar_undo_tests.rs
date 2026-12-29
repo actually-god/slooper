@@ -96,7 +96,7 @@ fn v1115_undo_icon_reverses_the_latest_project_edit() {
 fn v1115_undo_icon_hover_names_the_live_binding() {
     let (mut app, ctx) = v1115_app("v1115-hover");
     v1115_add_clip(&mut app, &ctx);
-    app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(egui::Key::U);
+    app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(KeyBind::ctrl(egui::Key::U));
     let (r, _, _) = v1115_undo_icon(&mut app, &ctx).expect("Undo icon");
     let tips = hover_until_tip(&mut app, &ctx, r.center(), &["latest project edit"]);
     assert!(tips.iter().any(|s| s.contains("key: Ctrl+U")), "live binding in hover: {tips:?}");

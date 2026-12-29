@@ -99,7 +99,7 @@ fn v1116_redo_icon_replays_the_latest_undone_edit() {
 fn v1116_redo_icon_hover_names_the_live_binding() {
     let (mut app, ctx) = v1116_app("v1116-hover");
     // Rebind FIRST: a binding edit is a project edit and would fork the redo stack.
-    app.short_keys[MidiAction::idx(MidiAction::Redo)] = Some(egui::Key::U);
+    app.short_keys[MidiAction::idx(MidiAction::Redo)] = Some(KeyBind::ctrl(egui::Key::U));
     frame_keys(&mut app, &ctx, vec![]);
     v1116_add_clip_then_undo(&mut app, &ctx);
     let (r, _, _) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon");
