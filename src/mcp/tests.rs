@@ -535,9 +535,10 @@ fn v107_mcp_lifecycle_port_busy_keeps_boot() {
     // Backoff: another frame does not spam retries nor echo again.
     app.mcp_frame(&ctx);
     assert!(app.mcp.as_ref().unwrap().status_line().contains("stopped"), "status line keeps the why");
-    // Release the port; a config change bypasses backoff immediately.
+    // Release the port; a config change bypasses backoff immediately. The new
+    // value is 0: no second port number has to be free, only any one port.
     drop(blocker);
-    app.mcp_port = busy_port + 1;
+    app.mcp_port = 0;
     app.mcp_frame(&ctx);
     assert!(app.mcp.as_ref().unwrap().is_running(), "changing the port retries at once");
     assert!(app.status.contains("MCP server on"));
