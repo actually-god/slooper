@@ -7,7 +7,7 @@ in `src/ui.rs` (the detector), `roll_hist_observe` (the piano roll).
 There is one app-wide history, `App::hist`, and it holds two kinds of entry in
 the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
-first. Today only snapshots are produced by shipped controls. The piano roll
+first. Effect chains record edits; other controls follow. The piano roll
 and the automation editor still keep their own stacks.
 
 ## Snapshots: taken at rest
@@ -76,7 +76,7 @@ self.hist.record(
 | Hosted plugin parameter | same | normalized `f32` | slooper's parameter window or the plugin's editor reports a user change | `set_param`; `Gone` if the plugin died, `Busy` while it loads |
 | Hosted plugin preset / internal state | same, with an item number no parameter uses | `Arc` of state bytes + program | see "Plugin state" | queue the state on the control thread |
 | Mixer control | `Mixer(bus)`; item = which control | the control's own type | the strip, column or MCP call changes it | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
-| Effect chain | `Chain(bus)` | the chain's saved rows (`ChainSave`) | a slot is added, removed, moved or bypassed | rebuild the chain; hosted slots load off the UI thread, `Busy` until they are in |
+| Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
 | Track instrument | `Instrument(track)` | saved instrument + settings | it is chosen, swapped or removed | the normal assign path |
 | Tempo boxes | `Tempo` | bpm + beats | a box edit or drag | the box setter |
 | Piano roll | `Roll(session)` | `(asset, Pattern)` | `roll_hist_observe` sees a finished edit | write the open buffer, or the saved asset if that roll is closed |
@@ -88,6 +88,25 @@ asset until it is saved. Closing without saving calls `forget` for the session.
 Asset removal clears the whole history, so asset numbers inside edits never
 dangle. Moving an editor here retires its own stack, its reset sites, its
 focus/hover routing in `handle_shortcuts` and the pins that assert them.
+
+### Effect chains (v2170)
+
+`src/ui/chain_edits.rs`. The click and the undo run the same functions
+(`chain_take`, `chain_put`, `chain_shift`, `chain_mute`).
+
+* **The entry holds the operation, not the chain before and after.** A whole
+  chain would rewind the other slots' knobs when a mute is undone.
+* **A removed plugin is really unloaded.** A worker thread closes its window,
+  then reads its settings with `StageEntry::live_patch`. Undo puts the slot back
+  at once, showing "loading", and a second worker waits for those settings and
+  opens the new instance. The UI thread waits for neither, so chain edits never
+  answer `Busy`. A knob edit on a slot that is still loading must.
+* **Bindings, curves and windows move with their slot.** Bindings are part of
+  `ProjSnap`, so the entry carries them before and after and updates the
+  history base. Without that, removing a bound plugin would take two undos.
+* A track template, or a script that vanished from the folder, changes the
+  chain without an entry. Both call `chain_forget`.
+* The settings of removed plugins stay in memory while their entry does.
 
 ### Plugin state
 
@@ -131,8 +150,11 @@ asset.
 Automation: `AutoEdit` still owns `(target, nodes)` history. The combo steps
 it over the canvas; a freehand stroke is one step (v406).
 
-**Not undoable yet**, each has its own card: mixer, effect, instrument and
-plugin changes, the tempo boxes, sample-editor settings.
+Effect chains: adding, removing, moving and muting a slot, on tracks and the
+master, also through the `chain.*` MCP tools.
+
+**Not undoable yet**, each has its own card: mixer, effect-parameter,
+instrument and plugin changes, the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
@@ -172,8 +194,8 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
 * One `enum` with a variant per kind of edit: every new kind edits the same
   enum and the same `match`. An apply function keeps each kind in its own file.
 
-Pins: `v377_*`, `v406_*` and `v2060_*` in `ui::tests`,
-`ui::v2060_change_log_pins` and `history::tests`.
+Pins: `v377_*`, `v406_*`, `v2060_*` and `v2170_*` in `ui::tests`,
+`ui::v2060_change_log_pins`, `ui::v2170_chain_undo_pins` and `history::tests`.
 
 ## v650: focus follows paint
 

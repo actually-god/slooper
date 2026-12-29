@@ -96,6 +96,8 @@ mod key_bind;
 use key_bind::{key_display, KeyBind, MIXER_LAYOUT_KEY};
 mod note_routing;
 mod save_patches;
+mod chain_edits;
+use chain_edits::ChainOp;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -7241,6 +7243,7 @@ impl App {
         // v272 (card t_caf1b643): FX_MASTER rides the same seam — the
         // master chain is script-only (v272 law), so this is its ONLY
         // append path.
+        let undoing = self.chain_begin();
         if i == FX_MASTER {
             self.master_fx_rows.push(ChainRow::Script {
                 stem: stem.to_string(),
@@ -7258,6 +7261,7 @@ impl App {
                 .desc(stem)
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| stem.to_string());
+            self.chain_log(i, ChainOp::Add(self.master_fx_rows.len() - 1), &name, undoing);
             self.status = format!("added \u{201c}{name}\u{201d} to the MASTER chain");
             return;
         }
@@ -7278,6 +7282,7 @@ impl App {
             .desc(stem)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| stem.to_string());
+        self.chain_log(i, ChainOp::Add(self.fx_rows[i].len() - 1), &name, undoing);
         self.status = format!("added \u{201c}{name}\u{201d} to {} chain", self.trk_phrase(i));
     }
 
@@ -8561,6 +8566,7 @@ impl App {
             e.name,
             self.trk_phrase(i)
         );
+        let undoing = self.chain_begin();
         self.fx_rows[i].push(ChainRow::Vst {
             state: None,
             path: e.path.to_string_lossy().into_owned(),
@@ -8577,6 +8583,7 @@ impl App {
         let row = self.fx_rows[i].len() - 1;
         self.vst_pending_gui.push((i, row));
         self.rebuild_fx(i);
+        self.chain_log(i, ChainOp::Add(row), &e.name, undoing);
         self.save_config();
     }
 
@@ -8604,6 +8611,8 @@ impl App {
             for row in self.fx_rows[i].iter_mut() {
                 if let ChainRow::Vst {
                     name,
+                    params,
+                    state,
                     entry,
                     open_rx,
                     ..
@@ -8626,6 +8635,7 @@ impl App {
                                         .and_then(|p| e.programs().get(p).cloned())
                                 });
                                 let restored = restored.flatten();
+                                Self::refresh_landed_row(&*e, params, state);
                                 *entry = Some(e);
                                 self.vst_note = if let Some(r) = restored {
                                     format!(
@@ -8760,8 +8770,9 @@ impl App {
         if i == FX_MASTER {
             if k < self.master_fx_rows.len() {
                 let label = chain_row_label(&self.master_fx_rows[k]);
-                self.master_fx_rows.remove(k);
-                self.rebuild_master_fx();
+                let undoing = self.chain_begin();
+                let (out, _) = self.chain_take(i, k);
+                self.chain_log(i, ChainOp::Remove(k), &label, undoing.removed(out));
                 self.save_config();
                 self.status = format!(
                     "removed \u{201c}{label}\u{201d} from the MASTER chain"
@@ -8773,22 +8784,11 @@ impl App {
             // v80: echo what left the chain (the held/reaped plugin teardown
             // is invisible by design — the status line is its announcement).
             let label = chain_row_label(&self.fx_rows[i][k]);
-            self.fx_rows[i].remove(k);
-            self.rebuild_fx(i);
-            // v115: rows below k slid UP — curves, bindings, live views and
-            // pending loads ride the same map (positional targets are the
-            // only identity they ever had).
-            let echo = self
-                .remap_fx_rows(i, &|r| {
-                    if r < k {
-                        Some(r)
-                    } else if r == k {
-                        None
-                    } else {
-                        Some(r - 1)
-                    }
-                })
-                .note();
+            // v115: rows below k slide UP; curves, bindings, live views and
+            // pending loads ride the same map (inside `chain_take`).
+            let undoing = self.chain_begin();
+            let (out, echo) = self.chain_take(i, k);
+            self.chain_log(i, ChainOp::Remove(k), &label, undoing.removed(out));
             self.save_config();
             self.status = format!("removed \u{201c}{label}\u{201d} from {} chain{echo}", self.trk_phrase(i));
         }
@@ -8812,8 +8812,9 @@ impl App {
                 return;
             }
             let label = chain_row_label(&self.master_fx_rows[k]);
-            self.master_fx_rows.swap(k, j);
-            self.rebuild_master_fx();
+            let undoing = self.chain_begin();
+            self.chain_shift(i, k, j);
+            self.chain_log(i, ChainOp::Move { from: k, to: j }, &label, undoing);
             self.save_config();
             self.status = format!(
                 "moved \u{201c}{label}\u{201d} {} the MASTER chain",
@@ -8837,21 +8838,11 @@ impl App {
             return;
         }
         let label = chain_row_label(&self.fx_rows[i][k]);
-        self.fx_rows[i].swap(k, j);
-        self.rebuild_fx(i);
-        // v115: the swap moves two rows — anything targeting either must
+        // v115: the swap moves two rows; anything targeting either must
         // follow or the curve silently drives the other plugin.
-        let echo = self
-            .remap_fx_rows(i, &|r| {
-                if r == k {
-                    Some(j)
-                } else if r == j {
-                    Some(k)
-                } else {
-                    Some(r)
-                }
-            })
-            .note();
+        let undoing = self.chain_begin();
+        let echo = self.chain_shift(i, k, j);
+        self.chain_log(i, ChainOp::Move { from: k, to: j }, &label, undoing);
         self.save_config();
         self.status = format!(
             "moved \u{201c}{label}\u{201d} {} the {} chain{echo}",
@@ -8865,48 +8856,30 @@ impl App {
     /// its state persist, the editor still opens); the RT and offline
     /// passes simply skip it. Echoes both directions (v72/v76 doctrine).
     fn toggle_fx_bypass(&mut self, i: usize, k: usize) {
-        // v272: the master row table mutes under its own seam.
-        if i == FX_MASTER {
-            let Some(row) = self.master_fx_rows.get_mut(k) else {
-                return;
-            };
-            let now = match row {
-                ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => {
-                    *bypass = !*bypass;
-                    *bypass
-                }
-            };
-            let label = chain_row_label(row);
-            self.rebuild_master_fx();
-            self.save_config();
-            self.status = if now {
-                format!(
-                    "muted \u{201c}{label}\u{201d} on the MASTER chain \u{b7} audio passes through"
-                )
-            } else {
-                format!("unmuted \u{201c}{label}\u{201d} on the MASTER chain")
-            };
-            return;
-        }
-        let Some(row) = self.fx_rows[i].get_mut(k) else {
+        // v272: FX_MASTER mutes on the master row table.
+        let rows = if i == FX_MASTER { &self.master_fx_rows } else { &self.fx_rows[i] };
+        let now = match rows.get(k) {
+            Some(ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. }) => !*bypass,
+            None => return,
+        };
+        let undoing = self.chain_begin();
+        let Some(label) = self.chain_mute(i, k, now) else {
             return;
         };
-        let now = match row {
-            ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => {
-                *bypass = !*bypass;
-                *bypass
-            }
-        };
-        let label = chain_row_label(row);
-        self.rebuild_fx(i);
+        self.chain_log(i, ChainOp::Mute { slot: k, on: now }, &label, undoing);
         self.save_config();
-        self.status = if now {
-            format!(
+        self.status = match (i == FX_MASTER, now) {
+            (true, true) => {
+                format!("muted \u{201c}{label}\u{201d} on the MASTER chain \u{b7} audio passes through")
+            }
+            (true, false) => format!("unmuted \u{201c}{label}\u{201d} on the MASTER chain"),
+            (false, true) => format!(
                 "muted \u{201c}{label}\u{201d} on {} \u{b7} audio passes through",
                 self.trk_phrase(i)
-            )
-        } else {
-            format!("unmuted \u{201c}{label}\u{201d} on {}", self.trk_phrase(i))
+            ),
+            (false, false) => {
+                format!("unmuted \u{201c}{label}\u{201d} on {}", self.trk_phrase(i))
+            }
         };
     }
 
@@ -9141,6 +9114,9 @@ impl App {
                     })
                     .collect()
             };
+            if map.iter().any(|m| m.is_none()) {
+                self.chain_forget(i);
+            }
             self.fx_rows[i].retain(|r| match r {
                 ChainRow::Script { stem, .. } => self.fx_registry.desc(stem).is_some(),
                 ChainRow::Vst { .. } => true,
@@ -9157,6 +9133,7 @@ impl App {
             ChainRow::Vst { .. } => true,
         });
         if self.master_fx_rows.len() != before {
+            self.chain_forget(FX_MASTER);
             self.rebuild_master_fx();
         }
     }
@@ -24204,6 +24181,7 @@ impl App {
                     .and_then(crate::config::b64_decode);
                 self.rebuild_track_synth(t);
                 self.fx_rows[t] = tpl.chain.iter().filter_map(chain_row_from_save).collect();
+                self.chain_forget(t);
                 self.rebuild_fx(t);
                 // Mixer writes go through the setters (they push to the
                 // engine + automation note — a direct array poke would be
@@ -28243,6 +28221,25 @@ impl App {
         }
     }
 
+    /// Point one automation curve at `target`. `None` = nothing to change,
+    /// `Some(false)` = its file could not be written. The caller publishes
+    /// with [`App::publish_auto_assets`].
+    fn retarget_curve(&mut self, id: usize, target: String) -> Option<bool> {
+        let asset = self.assets.get_mut(id)?;
+        let curve = asset.automation.clone().filter(|c| c.target != target)?;
+        let nu = std::sync::Arc::new(crate::automation::Automation { target, ..(*curve).clone() });
+        asset.automation = Some(nu.clone());
+        // Persistence: `.slauto` IS the durable medium (project saves
+        // re-read the file) — an in-memory-only rewrite would resurrect
+        // the stale target on restart.
+        Some(matches!(nu.to_json().map(|s| std::fs::write(&asset.path, s)), Ok(Ok(()))))
+    }
+
+    fn publish_auto_assets(&mut self) {
+        let auto: Vec<_> = self.assets.iter().map(|a| a.automation.clone()).collect();
+        self.backend.cmd(Cmd::SetAutoAssets(std::sync::Arc::new(auto)));
+    }
+
     /// v115: per-chain-edit tally from `remap_fx_rows` — feeds the status
     /// echo so a layout shift that moved routing is never silent.
     fn remap_fx_rows(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) -> FxRemap {
@@ -28318,25 +28315,10 @@ impl App {
                 Some(n) => format!("fx:{n}:{j}"),
                 None => format!("fx:gone:{j}"),
             };
-            let Some(curve) = self.assets.get(*id as usize).and_then(|a| a.automation.clone())
-            else {
-                continue;
-            };
-            if curve.target == nu_target {
-                continue;
-            }
-            let nu = std::sync::Arc::new(crate::automation::Automation {
-                target: nu_target,
-                ..(*curve).clone()
-            });
-            let path = self.assets[*id as usize].path.clone();
-            self.assets[*id as usize].automation = Some(nu.clone());
-            // Persistence: `.slauto` IS the durable medium (project saves
-            // re-read the file) — an in-memory-only rewrite would resurrect
-            // the stale target on restart.
-            match nu.to_json().map(|s| std::fs::write(&path, s)) {
-                Ok(Ok(())) => {}
-                _ => out.file_fails += 1,
+            match self.retarget_curve(*id as usize, nu_target) {
+                None => continue,
+                Some(true) => {}
+                Some(false) => out.file_fails += 1,
             }
             if mapped.is_none() {
                 out.orphaned += 1;
@@ -28346,13 +28328,7 @@ impl App {
             touched = true;
         }
         if touched {
-            let auto = std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.automation.clone())
-                    .collect::<Vec<_>>(),
-            );
-            self.backend.cmd(Cmd::SetAutoAssets(auto));
+            self.publish_auto_assets();
         }
         // (3) live views + pending loads that hold a ROW INDEX (same trap
         // class v110 fixed for MCP relocation; now every mutator shares it).
@@ -28376,6 +28352,27 @@ impl App {
         if let Some(GuiTarget::Chain(t2, r)) = self.params_win {
             if t2 == t {
                 self.params_win = map(r).map(|n| GuiTarget::Chain(t2, n));
+            }
+        }
+        // An open plugin window and a running window check stay with their
+        // slot too: with two copies of one plugin in the chain they would
+        // otherwise end up on the other copy.
+        let moved: Vec<(usize, usize)> =
+            self.fx_vst_editors.keys().copied().filter(|&(t2, r)| t2 == t && map(r) != Some(r)).collect();
+        let windows: Vec<_> =
+            moved.into_iter().filter_map(|k| Some((map(k.1), self.fx_vst_editors.remove(&k)?))).collect();
+        for (to, w) in windows {
+            if let Some(n) = to {
+                self.fx_vst_editors.insert((t, n), w);
+            }
+        }
+        // The check of a removed slot still finishes (its verdict is cached for
+        // the plugin file) but points at no slot, so it opens nothing.
+        for (target, ..) in self.editor_probes.iter_mut() {
+            if let GuiTarget::Chain(t2, r) = target {
+                if *t2 == t && *r != usize::MAX {
+                    *r = map(*r).unwrap_or(usize::MAX);
+                }
             }
         }
         self.vst_pending_gui.retain_mut(|(t2, r)| {
@@ -92617,7 +92614,7 @@ mod tests {
 
     /// v115 helper: automation asset backed by a REAL `.slauto` file (the
     /// durable medium the remap must rewrite) + a clip on (track, lane).
-    fn v115_curve(app: &mut App, tag: &str, target: &str, track: usize, lane: usize) -> u32 {
+    pub(super) fn v115_curve(app: &mut App, tag: &str, target: &str, track: usize, lane: usize) -> u32 {
         use crate::automation::{Automation, Node};
         let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("auto");
         std::fs::create_dir_all(&dir).unwrap();
@@ -92640,7 +92637,7 @@ mod tests {
         id
     }
 
-    fn v115_bind(app: &mut App, target: &str, track: u32) {
+    pub(super) fn v115_bind(app: &mut App, target: &str, track: u32) {
         app.value_binds.push(crate::config::ValueBind {
             target: target.into(),
             track,
