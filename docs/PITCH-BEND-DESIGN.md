@@ -158,10 +158,10 @@ the harmonics get the phases of a resonant filter (all in phase they made one
 spike per period, up to full scale at -24 st), levels are averaged over one
 period of a low note, and a jump crossfades from the old pitch to the new.
 
-**The readers above cannot judge key 48.** At -24 st they need up to a quarter of
+**The readers above are unreliable at key 48.** At -24 st they need up to a quarter of
 a second, and Delay Lama's vibrato is faster than that. As a check the probe
 builds `truth`: a synthetic voice at exactly the right pitch, with Delay Lama's
-own levels and vibrato. Those readers fail it as well. So the probe now also
+own levels and vibrato. Those readers miss points of it as well. So the probe now also
 prints `steady` figures, with the instrument's vibrato straightened as well as
 the curve. These find `truth` right within 0.3 cents, and still object to a voice
 60 cents sharp (81 of 81 points), an octave low (79) or with uneven periods (69).
@@ -174,9 +174,25 @@ Delay Lama, points of 81 missed by both readers, echo on / off:
 | 60 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 | 72 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 
-Moving the 81 points by up to 25 ms at key 48 (14 runs each) gives 2 to 6 misses
-for voiced and 2 to 5 for `truth`, and none for either in the steady figures. The
-worst steady pitch error at any key is 12 cents.
+Moving the 81 points by up to 25 ms at key 48 (seven runs each) gives, echo on /
+off, 3 to 6 / 2 to 4 misses for voiced and 2 to 3 / 2 to 5 for `truth`. None of
+the 14 `truth` runs has zero. In the steady figures both have none. The worst
+steady pitch error at any key is 12 cents.
+
+**That does not prove zero is out of reach.** The first version of `truth` had the
+same pitch and vibrato but three textbook formants instead of Delay Lama's levels
+(a different vowel, 11 to 13 dB away). It has zero misses in all 14 runs. So
+whether these readers miss points depends on the harmonic levels, not only on the
+vibrato. No version of the shifter that kept the vibrato has reached zero in both
+echo settings.
+
+**The prototypes pass that check at key 48 with echo on because they lose the
+vibrato.** Pitch movement kept from the unbent take, on the holds at 0 and +12 st
+(1 = all of it): echo on, voiced 0.96 and 0.95, `harmonic` 0.05 and 0.02, `grain`
+0.02 and -0.02. With echo off all three keep 0.87 or more; there `harmonic` misses
+0 to 3 points over the seven runs and `grain` 0 to 2. Why `grain` does better than
+`truth` there is not known. Do not tune the shifter to that check: with echo on, a
+flattened voice scores best on it.
 
 Level halfway between harmonics at -24 st, median in dB, echo on / off (lower =
 smoother):
@@ -188,12 +204,15 @@ smoother):
 | 72 | -26.2 / -23.4 | -25.0 / -28.4 | -32.2 / -40.5 | -34.3 / -43.7 |
 
 Without straightening, vibrato fills the gaps between harmonics and hides the
-difference: `truth` itself reads 0.3 / 1.0 dB at key 48.
+difference: `truth` itself reads 0.3 / 1.0 dB at key 48, higher than `grain`.
 
 Colour: 5.9 dB or less in every place of the curve, measured as in the first
-vowel table. Single points still read up to 10.3 dB, and `truth` up to 9.6. With
-vibrato straightened no point is above 2.7 dB. Cost: 31 to 187 ms per second of
-note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
+vowel table. Single points read up to 10.3 dB, and `truth` up to 9.6. With the 81
+points moved (4 or 7 sets per setup) single points reach 12.3 dB, `truth` 11.3
+and the plugin's own repeats of the same note 13.6, so a limit of 6 dB can only
+apply to the places. With vibrato straightened no point is above 2.7 dB.
+
+Cost: 31 to 187 ms per second of note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
 `harmonic` prototype). Nobody has listened to it yet.
 
 ### Other instruments, default patches, key 60 (Nekobi: 48)
@@ -218,21 +237,29 @@ could be read. The choice was the same at keys 48, 60 and 72, except for Nekobi,
 which picks tape at 72.
 
 **What v1950 picks** (`Shifter::pick`, D2: compared a quarter second into the
-note, majority of three keys): the same for seven of the eight, and **tape for
-Nekobi**. There the two are nearly equally far off, 0.1, 1.4 and 2.8 dB apart at
-keys 48, 60 and 72 in favour of tape, and neither is close to the plugin's own
-octaves (6 to 11 dB). Its filter moves, so the answer depends on the moment: at
-0.5 s it can go the other way. A margin that turns Nekobi would also turn Odin2,
-so there is none. Delay Lama is decided by 23 dB or more, the other six by 2 dB
-or more. KR-106 varies from note to note by about as much as its two shifters
-differ, so the choice has to be made once per patch and kept.
+note, majority of three keys): the same as the table for all eight. Tape has to
+be 1.4 times closer to win, not just closer, because it also changes the note's
+timing, which these distances do not show.
+
+That factor was set knowing the table, to settle Nekobi, where neither shifter is
+close (6 to 11 dB) and voiced / tape is 1.0, 1.2 and 1.3 at keys 48, 60 and 72.
+So Nekobi's match is a fit, not a test of the rule. A plain waveform two octaves
+below its key has 1.5 and has to stay tape; 1.5 was tried first and turned it.
+Delay Lama has 0.2 or less, the other six 2.2 or more on every key.
+
+Nine instruments outside the table, three runs each: Odin2 (1.7 to 2.1), Virtual
+FM-1, js80p, CardinalSynth and OPNplug pick tape. JC303 (1.1 to 1.3) and KR-106
+(1.0 to 1.5) pick voiced; with "just closer" both picked tape. In both, neither
+shifter is close (4 to 13 dB). Geonkick picks voiced either way. OneTrick CHONK
+picks voiced although neither fits it (15 to 51 dB). KR-106 varies from note to
+note, so the choice has to be made once per patch and kept.
 
 ## 3. Decisions
 
 | # | Decision |
 |---|---|
 | D1 | **Every** hosted instrument uses this path, including those whose wheel works. One law, no per-plugin list. |
-| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, voiced and tape are compared with those octaves, and the majority wins. No clear pitch means tape. |
+| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, voiced and tape are compared with those octaves, tape wins a key when it is 1.4 times closer, and the majority wins. No clear pitch means tape. |
 | D3 | A note's **effective curve** = its drawn curve, or else the legacy glide in force while it sounds (a glide's last value holds until the next glide, as today), plus its tuning offset (section 7). After note-off the last value holds through the release. |
 | D4 | The copy also replays the pattern's CC, pressure, per-note aftertouch and recorded wheel messages, so the bent note gets the same expression. |
 | D5 | If the audio is not ready, or a copy cannot be opened, the note plays **unbent** on the live plugin and the status line says so. It never falls back to the wheel and is never silent. |
@@ -389,10 +416,12 @@ In order. Each is one card.
    choices match section 2.
    Compare early in the note: at 1 s Dexed's patch has faded and the figures are
    poor.*
-   **Built in v1950**: `src/audio/voice_shift.rs`, `Shifter::pick`. Two checks
-   are not met as written, see "The built shifter" in section 2: at key 48 the
-   old readers miss 3 points (they miss a perfect voice there too), and Nekobi
-   picks tape. The caller has to keep the choice per patch.
+   **Built in v1950**: `src/audio/voice_shift.rs`, `Shifter::pick`. Not met as
+   written: at key 48 the old readers miss 3 points, and in 3 of 6 setups the old
+   roughness reading is higher than for `grain`. A voice at
+   exactly the right pitch with Delay Lama's levels fails both too, but one with
+   other levels passes the first, see "The built shifter" in section 2. The caller
+   has to keep the choice per patch.
 5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message
    from a curve in an export; a bent note over a held note leaves the held note's
    pitch alone.*

@@ -239,3 +239,39 @@ fn v1950_the_choice_fits_the_instrument() {
     assert_eq!(pick(|hz, t| v1950_wave(hz / 4.0, t), 0), Some(Shifter::Tape), "a sub bass");
     assert_eq!(pick(|hz, t| v1950_wave(hz * 4.0, t), 0), Some(Shifter::Tape), "a whistle");
 }
+
+/// Nearly a tie, as on Nekobi: levels a fifth of the way from a waveform to a
+/// voice.
+/// Tape is a little closer, but it would also change the note's timing.
+#[test]
+fn v1950_a_near_tie_keeps_the_timing() {
+    let between = |hz: f64, t: f64| v1950_tone(hz, t, |k| v1950_vowel(k * hz).powf(0.18) * (0.2 / k).powf(0.82));
+    let tp = crate::vsthost::HostTransport::idle();
+    let far = Shifter::distances(&v1950_synth(between, 0, 4_800), 48_000, &tp).expect("alive");
+    eprintln!("v1950 near tie {far:.1?}");
+    assert!(far.iter().flatten().all(|(voice, tape)| *voice > 1.05 * tape), "tape is closer: {far:?}");
+    assert_eq!(Shifter::pick(&v1950_synth(between, 0, 4_800), 48_000, &tp), Some(Shifter::Voiced));
+}
+
+/// The rule on the distances measured with the real plugins, which CI does not
+/// have: the eight of the design's table, and Odin2 as the closest one to turn.
+#[test]
+fn v1950_the_rule_matches_the_table() {
+    let cases = [
+        ("Delay Lama", [(3.5, 27.1), (2.4, 26.1), (3.4, 26.1)], Shifter::Voiced),
+        ("Nekobi", [(6.5, 6.4), (7.8, 6.4), (11.3, 8.5)], Shifter::Voiced),
+        ("Dexed", [(28.7, 6.3), (31.8, 6.2), (33.2, 6.2)], Shifter::Tape),
+        ("OB-Xf", [(2.7, 0.8), (3.0, 1.0), (3.6, 0.6)], Shifter::Tape),
+        ("Surge XT", [(3.0, 0.1), (3.0, 0.0), (3.0, 0.0)], Shifter::Tape),
+        ("ADLplug", [(17.6, 5.8), (15.8, 2.8), (8.5, 3.7)], Shifter::Tape),
+        ("Vitalium", [(3.0, 0.0), (3.0, 0.0), (3.1, 0.0)], Shifter::Tape),
+        ("YANES", [(11.5, 0.2), (11.4, 0.2), (5.6, 0.2)], Shifter::Tape),
+        ("Odin2", [(2.9, 1.5), (2.7, 1.4), (2.4, 1.4)], Shifter::Tape),
+    ];
+    for (name, far, want) in cases {
+        assert_eq!(Shifter::choose(&far.map(Some)), want, "{name}");
+    }
+    assert_eq!(Shifter::choose(&[Some((1.0, 9.0)), None, None]), Shifter::Tape, "one clear key is not most");
+    let (sings, synth) = (Some((1.0, 9.0)), Some((9.0, 1.0)));
+    assert_eq!(Shifter::choose(&[sings, synth, sings]), Shifter::Voiced, "two keys of three are most");
+}
