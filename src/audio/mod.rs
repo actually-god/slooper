@@ -4536,6 +4536,7 @@ fn manager_loop(
                 // arrangement while the takes roll (after claims, so a
                 // loop-pass commit replaces before the next pass grows).
                 pump_live_takes(engine, evt_tx, &mut live_sent);
+                crate::synth::free_retired();
                 // No command pending: re-derive the MIDI source set. This is
                 // what makes bindings work when a device (re)appears on a new
                 // port name — e.g. hardware that gets a fresh ALSA/JACK port
@@ -15532,6 +15533,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
     include!("v2040_granular_preview_tests.rs");
+    include!("v2310_sampler_preview_tests.rs");
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");

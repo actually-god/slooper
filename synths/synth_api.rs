@@ -58,8 +58,10 @@
 // `SynthHostV1::load_asset(host, id, out)` copies the current description
 // of audio asset `id` from the rack into `out` (data pointer, length,
 // sample rate) and returns 1, or 0 when the id is unknown. The pointer is
-// ONLY valid until the next load_asset call on the same thread — copy what
-// you need into your own state (that is what the bundled sampler does).
+// ONLY valid until the next load_asset call on the same thread. To keep the
+// sample longer, take a hold on it with `hold_asset` (that is what the
+// bundled sampler does). Do not copy it: copying a long sample takes longer
+// than an audio block lasts.
 //
 // REQUIRED pieces (mirrors the effect ABI):
 //   1. `pub static DESC: SynthInfoV1`
@@ -98,7 +100,8 @@ pub struct SynthAssetV1 {
 pub struct SynthHostV1 {
     pub abi: u32,
     /// Fill `out` with asset `id`; 1 = filled, 0 = unknown id. The pointer
-    /// stays valid only until the next load_asset on this thread.
+    /// stays valid only until the next load_asset on this thread, unless
+    /// you take a hold on it (`hold_asset`).
     pub load_asset: extern "C" fn(id: u32, out: *mut SynthAssetV1) -> u8,
     /// v51: the multi-sample key map of the track whose synth is calling
     /// (valid synchronously while the host is inside your `process()` or
@@ -228,6 +231,15 @@ pub struct SynthHostV1 {
     /// stays 1 — the `SynthInfoV1` descriptor is untouched. Valid
     /// synchronously inside any callback, like `load_asset`.
     pub a4_hz: extern "C" fn() -> f64,
+    /// v2310: keep the sample `*asset` describes readable until you call
+    /// `release_asset` with the same description, even after the user edits
+    /// or deletes it. `*asset` must be what `load_asset` last filled in on
+    /// this thread, or a sample you already hold; holds stack, one release
+    /// each. No copy, lock or allocation, so both are safe on the audio
+    /// thread. Release every hold in `destroy` at the latest. APPEND-ONLY:
+    /// these two were added after `a4_hz`; the ABI number stays 1.
+    pub hold_asset: extern "C" fn(asset: *const SynthAssetV1),
+    pub release_asset: extern "C" fn(asset: *const SynthAssetV1),
 }
 
 /// v442: per-asset envelope record served by [`SynthHostV1::load_env`].

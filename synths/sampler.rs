@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 12
+// slooper-synth-version: 13
 // sampler.rs — pitch-following audio-clip synthesizer (multi-sample).
 //
 // Plays ANY audio asset from the rack as an instrument. A note plays the
@@ -44,10 +44,12 @@
 //   gain      — output trim.
 //
 // The map rides the host table (SynthHostV1::load_map): `process` polls
-// it (cheap array compare) and copies any changed asset buffer out of the
-// host at a block boundary (the host pointer is valid only briefly), so
-// edits are live — no rebind, no restart. Buffers are cached per asset id
-// and shared by every slot that references them. 24-voice poly.
+// it (cheap array compare) and picks up any changed asset buffer at a block
+// boundary, so edits are live — no rebind, no restart. Samples are never
+// copied (v2310): the cache and every sounding voice HOLD the rack's own
+// buffer (SynthHostV1::hold_asset), so a voice finishes on the audio it
+// started with. Each previewed key is a fresh instance, and copying a 3 min
+// sample in its first audio block took longer than the block. 24-voice poly.
 // Slots pack `(asset << 16) | (velocity << 8) | root`.
 // ---------------------------------------------------------------------------
 
@@ -129,6 +131,7 @@ include!("synth_api.rs");
 
 const VOICES: usize = 24;
 const MAX_SLOTS: usize = 64;
+const MAX_XF_NODES: usize = 64;
 
 /// v183: release-envelope time constant (seconds) and the gain floor at
 /// which a releasing voice is switched off (~345 ms after the key-up).
@@ -238,7 +241,56 @@ fn env_held(e: &EnvR, xf: &[XfNodeV1], age: f64) -> f64 {
     1.0
 }
 
-/// One cached rack asset copy (identity = host pointer + length, so a
+/// Longest playable stretch of a sample, in frames.
+const MAX_FRAMES: usize = 12 * 1024 * 1024;
+
+/// v2310: a hold on one rack buffer. Clone and drop only count references.
+struct Held {
+    host: *const SynthHostV1,
+    asset: SynthAssetV1,
+}
+
+impl Held {
+    const NONE: Held = Held {
+        host: core::ptr::null(),
+        asset: SynthAssetV1 { data: core::ptr::null(), len: 0, sample_rate: 0 },
+    };
+
+    /// `asset` must come from this thread's latest `load_asset`, or be held.
+    unsafe fn new(host: *const SynthHostV1, asset: SynthAssetV1) -> Held {
+        ((*host).hold_asset)(&asset);
+        Held { host, asset }
+    }
+}
+
+impl Clone for Held {
+    fn clone(&self) -> Held {
+        if self.host.is_null() {
+            return Held::NONE;
+        }
+        unsafe { Held::new(self.host, self.asset) }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            unsafe { ((*self.host).release_asset)(&self.asset) }
+        }
+    }
+}
+
+impl core::ops::Deref for Held {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        if self.host.is_null() {
+            return &[];
+        }
+        unsafe { core::slice::from_raw_parts(self.asset.data, (self.asset.len as usize).min(MAX_FRAMES)) }
+    }
+}
+
+/// One cached rack asset (identity = host pointer + length, so a
 /// re-recorded/trimmed sample under the SAME id is picked up, v0.10 rule).
 /// `lst`/`lend` are the v187 loop region in buffer frames (end EXCLUSIVE;
 /// lend == 0.0 means OFF) — re-queried EVERY sync, because toggling the
@@ -248,8 +300,7 @@ fn env_held(e: &EnvR, xf: &[XfNodeV1], age: f64) -> f64 {
 /// trim window (start inclusive, end EXCLUSIVE; te == 0.0 means no trim),
 /// polled on the same every-sync rule via SynthHostV1::load_trim.
 struct Buf {
-    ptr: usize,
-    len: u32,
+    id: u32,
     rate: f64,
     lst: f64,
     lend: f64,
@@ -260,7 +311,7 @@ struct Buf {
     /// every sync like the region/trim; v444 snapshots it into each voice
     /// at note_on (`resolve_env`).
     env: SynthEnvV1,
-    data: std::rc::Rc<std::vec::Vec<f32>>,
+    data: Held,
 }
 
 /// A mapped slot: rack asset, the note the sample IS, and the velocity
@@ -305,7 +356,7 @@ struct Voice {
     age: f64,
     lvl: f64,
     rel_age: f64,
-    buf: std::rc::Rc<std::vec::Vec<f32>>,
+    buf: Held,
 }
 
 struct Sampler {
@@ -332,7 +383,9 @@ struct Sampler {
     // host (normalized at publish: sorted, endpoint-exact — see the
     // load_xf ABI doc). Empty = no custom table (degrade to linear).
     xf: std::vec::Vec<XfNodeV1>,
-    cache: std::collections::BTreeMap<u32, Buf>,
+    // One entry per mapped asset, ascending by id. Like `slots` and `xf`,
+    // sized once in `create`, so the audio thread never grows it.
+    cache: std::vec::Vec<Buf>,
     bend_st: f64, // v100: pitch bend (roll GLIDE lane), semitones
     // v183: monotonic press id — one increment per note_on CALL; every
     // voice that call starts shares it, which is what a key-up matches.
@@ -355,11 +408,11 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
         raw_n: 0,
         raw_bits: 0,
         has_map: false,
-        slots: std::vec::Vec::new(),
+        slots: std::vec::Vec::with_capacity(MAX_SLOTS),
         mode: 0,
         curve: 0,
-        xf: std::vec::Vec::new(),
-        cache: std::collections::BTreeMap::new(),
+        xf: std::vec::Vec::with_capacity(MAX_XF_NODES),
+        cache: std::vec::Vec::with_capacity(MAX_SLOTS),
         voices: core::array::from_fn(|_| Voice {
             on: false,
             pos: 0.0,
@@ -381,7 +434,7 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             age: 0.0,
             lvl: 1.0,
             rel_age: 0.0,
-            buf: std::rc::Rc::new(std::vec::Vec::new()),
+            buf: Held::NONE,
         }),
         next: 0,
         bend_st: 0.0,
@@ -421,8 +474,8 @@ fn sync_map(s: &mut Sampler) {
     // table needs its own change-detect (§ 5; the host published it
     // normalized, capped by XF_MAX_NODES < the buffer below).
     {
-        let mut xn = [XfNodeV1::default(); 64];
-        let nx = ((host.load_xf)(xn.as_mut_ptr(), 64u32) as usize).min(64);
+        let mut xn = [XfNodeV1::default(); MAX_XF_NODES];
+        let nx = ((host.load_xf)(xn.as_mut_ptr(), MAX_XF_NODES as u32) as usize).min(MAX_XF_NODES);
         if nx != s.xf.len() || s.xf.iter().zip(xn.iter()).any(|(a, b)| a != b) {
             s.xf.clear();
             s.xf.extend_from_slice(&xn[..nx]);
@@ -448,25 +501,20 @@ fn sync_map(s: &mut Sampler) {
         sync_bufs(s);
         return;
     }
-    // Rebuild sorted slot list (insertion sort; stable, so two slots on
-    // the same root keep their map order and the LOWER-indexed one wins
-    // the cutoff scan). Sorted by (root, vel) so each root's velocity
-    // layers sit in a contiguous ascending run.
-    let mut slots: std::vec::Vec<Slot> = std::vec::Vec::with_capacity(en);
-    for i in 0..en {
-        slots.push(Slot {
-            asset: (eff[i] >> 16) as u32,
-            root: (eff[i] & 0xFF) as f64,
-            vel: ((eff[i] >> 8) & 0xFF) as u8,
-        });
+    // Rebuild the slot list sorted by (root, vel), so each root's velocity
+    // layers sit in a contiguous ascending run. Insert after equals: two
+    // slots on the same root keep their map order and the LOWER-indexed one
+    // wins the cutoff scan. (`sort_by` allocates past 20 slots.)
+    s.slots.clear();
+    for e in &eff[..en] {
+        let sl = Slot {
+            asset: (e >> 16) as u32,
+            root: (e & 0xFF) as f64,
+            vel: ((e >> 8) & 0xFF) as u8,
+        };
+        let at = s.slots.partition_point(|o| (o.root, o.vel) <= (sl.root, sl.vel));
+        s.slots.insert(at, sl);
     }
-    slots.sort_by(|a, b| {
-        a.root
-            .partial_cmp(&b.root)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then(a.vel.cmp(&b.vel))
-    });
-    s.slots = slots;
     s.mode = mode;
     s.curve = curve;
     s.raw[..en].copy_from_slice(&eff[..en]);
@@ -474,27 +522,28 @@ fn sync_map(s: &mut Sampler) {
     s.raw_bits = bits;
     s.has_map = has_map;
     // Drop cache entries no slot references anymore, then refresh all.
-    let want: std::collections::BTreeMap<u32, ()> =
-        s.slots.iter().map(|sl| (sl.asset, ())).collect();
-    s.cache.retain(|k, _| want.contains_key(k));
+    let slots = &s.slots;
+    s.cache.retain(|b| slots.iter().any(|sl| sl.asset == b.id));
     sync_bufs(s);
 }
 
-/// Copy any changed asset out of the host into the cache.
+/// Where asset `id` is in the cache, or where it belongs.
+fn cached(s: &Sampler, id: u32) -> Result<usize, usize> {
+    s.cache.binary_search_by_key(&id, |b| b.id)
+}
+
+/// Hold every changed asset in the cache.
 fn sync_bufs(s: &mut Sampler) {
     let host = unsafe { &*s.host };
     for i in 0..s.slots.len() {
         let id = s.slots[i].asset;
         let mut info = SynthAssetV1::default();
         let ok = (host.load_asset)(id, &mut info) == 1 && info.len > 0 && !info.data.is_null();
-        let ptr = if ok { info.data as usize } else { 0 };
-        let known = s
-            .cache
-            .get(&id)
-            .map(|b| (b.ptr, b.len))
-            .unwrap_or((0, 0));
+        let at = cached(s, id);
         if !ok {
-            s.cache.remove(&id);
+            if let Ok(k) = at {
+                s.cache.remove(k);
+            }
             continue;
         }
         // v187: the loop region is polled on EVERY sync, not only when
@@ -523,42 +572,38 @@ fn sync_bufs(s: &mut Sampler) {
         if (host.load_env)(id, &mut env) != 1 {
             env = SynthEnvV1::default();
         }
-        if ptr == known.0 && info.len == known.1 {
-            if let Some(b) = s.cache.get_mut(&id) {
+        if let Ok(k) = at {
+            let b = &mut s.cache[k];
+            if b.data.asset.data == info.data && b.data.asset.len == info.len {
                 b.env = env;
                 b.lst = ls;
                 b.lend = le;
                 b.lxf = lxf;
                 b.ts = tstart;
                 b.te = tend;
+                continue; // buffer contents unchanged
             }
-            continue; // buffer contents unchanged
-        }
-        let n = (info.len as usize).min(12 * 1024 * 1024);
-        let mut data = std::vec::Vec::with_capacity(n);
-        unsafe {
-            data.extend_from_slice(std::slice::from_raw_parts(info.data, n));
         }
         let rate = if info.sample_rate > 1 {
             info.sample_rate as f64
         } else {
             s.sr
         };
-        s.cache.insert(
+        let buf = Buf {
             id,
-            Buf {
-                ptr,
-                len: info.len,
-                rate,
-                lst: ls,
-                lend: le,
-                lxf,
-                ts: tstart,
-                te: tend,
-                env,
-                data: std::rc::Rc::new(data),
-            },
-        );
+            rate,
+            lst: ls,
+            lend: le,
+            lxf,
+            ts: tstart,
+            te: tend,
+            env,
+            data: unsafe { Held::new(s.host, info) },
+        };
+        match at {
+            Ok(k) => s.cache[k] = buf,
+            Err(k) => s.cache.insert(k, buf),
+        }
     }
 }
 
@@ -664,9 +709,12 @@ fn xf_custom(xf: &[XfNodeV1], t: f64) -> Option<f64> {
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let (buf, lst, lend, ts, te, lxf, brate, env) = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te, b.lxf, b.rate, b.env),
-        _ => return,
+    let (buf, lst, lend, ts, te, lxf, brate, env) = match cached(s, slot.asset) {
+        Ok(k) => {
+            let b = &s.cache[k];
+            (b.data.clone(), b.lst, b.lend, b.ts, b.te, b.lxf, b.rate, b.env)
+        }
+        Err(_) => return,
     };
     let mut vi = None;
     for k in 0..VOICES {
@@ -687,14 +735,7 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     // the sample natively and the ladder fans EDO steps around it. At the
     // default 12-EDO this is bit-identical to `note - root`.
     let semis = slooper_vnote(note) - slooper_vnote(slot.root as u8);
-    let native = {
-        let rate = s
-            .cache
-            .get(&slot.asset)
-            .map(|b| b.rate)
-            .unwrap_or(s.sr);
-        (rate / s.sr).clamp(0.25, 4.0)
-    };
+    let native = (brate / s.sr).clamp(0.25, 4.0);
     let v = &mut s.voices[vi];
     v.on = true;
     // v190: start at the attack frame (ts == 0.0 without a trim — the
@@ -780,8 +821,9 @@ fn cutoff_layer(s: &Sampler, i: usize, vel: u8) -> usize {
 
 /// Crossfade layer mix inside a root: the two layers whose velocities
 /// bracket the note velocity, blended by inverse distance. One layer (or
-/// note under/over every layer) -> that single layer at full weight.
-fn crossfade_layers(s: &Sampler, i: usize, vel: u8) -> std::vec::Vec<(usize, f64)> {
+/// note under/over every layer) -> that single layer at full weight, plus
+/// an entry of weight 0, which starts no voice.
+fn crossfade_layers(s: &Sampler, i: usize, vel: u8) -> [(usize, f64); 2] {
     let (g0, g1) = root_run(s, i);
     let v = vel as i32;
     let mut lo: Option<(i32, usize)> = None; // highest vel <= v
@@ -802,10 +844,10 @@ fn crossfade_layers(s: &Sampler, i: usize, vel: u8) -> std::vec::Vec<(usize, f64
             // (§ 3: each axis evaluates its own t through the same
             // table). The linear arm returns the exact old (1 − t, t).
             let (w_lo, w_hi) = xf_weights(s.curve, &s.xf, t);
-            std::vec![(jl, w_lo), (jh, w_hi)]
+            [(jl, w_lo), (jh, w_hi)]
         }
-        (Some((_, j)), None) | (None, Some((_, j))) => std::vec![(j, 1.0)],
-        (None, None) => std::vec![(i, 1.0)],
+        (Some((_, j)), None) | (None, Some((_, j))) => [(j, 1.0), (j, 0.0)],
+        (None, None) => [(i, 1.0), (i, 0.0)],
     }
 }
 
@@ -987,7 +1029,7 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
                 v.on = false;
                 continue;
             }
-            let buf = &v.buf;
+            let buf: &[f32] = &v.buf;
             let i = v.pos as usize;
             if i + 1 >= buf.len() {
                 v.on = false;
@@ -1106,7 +1148,9 @@ pub static DESC: SynthInfoV1 = SynthInfoV1 {
     process,
 };
 
-#[no_mangle]
+// Exported by name, except in slooper's own tests: they compile more than one
+// script into one program. A plain `#[no_mangle]` does in your own script.
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 {
     &DESC
 }
@@ -1115,7 +1159,7 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 {
 // The host decodes 14-bit MIDI bend to SEMITONES (full deflection = ±12) and
 // calls this before the next process() block; every sounding voice's pitch is
 // multiplied by 2^(st/12) there, so baked glide bends HELD notes live.
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn bend(s: *mut core::ffi::c_void, _ch: u8, st: f32) {
     if s.is_null() {
         return;
@@ -1125,7 +1169,7 @@ pub extern "C" fn bend(s: *mut core::ffi::c_void, _ch: u8, st: f32) {
 
 // v106 (card t_a4df161f): MPE note pressure (raw MIDI byte) lifts the
 // matching live voice's level by up to +3.5 dB (x1.5 at 127; 0 = normal).
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn poly_at(s: *mut core::ffi::c_void, _ch: u8, note: u8, val: u8) {
     if s.is_null() {
         return;
@@ -1140,7 +1184,7 @@ pub extern "C" fn poly_at(s: *mut core::ffi::c_void, _ch: u8, note: u8, val: u8)
 
 static DESC_V3: SynthInfoV3 = SynthInfoV3 { abi: SLOOPER_SYNTH_ABI_V3, bend, poly_at };
 
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn slooper_synth_info_v3() -> *const SynthInfoV3 {
     &DESC_V3
 }
