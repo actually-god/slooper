@@ -25713,6 +25713,35 @@ impl App {
             if sampler && matches!(pd.label.as_str(), "root note" | "gain") {
                 continue;
             }
+            // A param with named settings is a dropdown, in the width of the
+            // slider and its value box so the captions stay in line.
+            if let Some(c) = &pd.choices {
+                let shown = c.index(nv);
+                let mut idx = shown;
+                let r = ui
+                    .horizontal(|ui| {
+                        let sp = ui.spacing();
+                        let w = sp.slider_width + sp.item_spacing.x + sp.interact_size.x;
+                        let id = egui::Id::new(("synth_choice", t, k));
+                        let r = crate::fxgui::picker(ui, id, w, &c.names, &mut idx);
+                        // The caption answers a right-click too, as a slider's does.
+                        r | ui.add(egui::Label::new(&pd.label).selectable(false).sense(egui::Sense::click()))
+                    })
+                    .inner;
+                if r.secondary_clicked() {
+                    let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| r.rect.center());
+                    self.value_menu = Some((t, format!("synth:{k}"), pd.norm(nv), pos));
+                }
+                r.on_hover_text(format!("{}: {}\n{}", pd.label, c.names[shown], crate::fxgui::PICKER_TIP));
+                if idx != shown {
+                    nv = c.values[idx];
+                    inst.set_param(k, nv);
+                    self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
+                    self.status = format!("{}: {}: {}", desc.name, pd.label, c.names[idx]);
+                    dirty = true;
+                }
+                continue;
+            }
             let before = nv;
             let from_view = view_edit.filter(|e| e.0 == k);
             nv = from_view.map_or(nv, |e| e.1);

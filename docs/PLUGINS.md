@@ -108,7 +108,9 @@ load — custom synths, like custom effects, need rustc installed.
 To write one: copy a bundled script in that folder, rename it, edit.
 Your script `include!`s `synth_api.rs` and implements the entry points;
 the bundled `piano.rs` / `sampler.rs` are the reference
-implementations. The realtime rule is the effect rule — the render
+implementations. A param with a few fixed settings can be a dropdown of
+names instead of a slider: export `slooper_synth_meta`, as `tri_osc.rs`
+does. The realtime rule is the effect rule — the render
 callback must stay allocation-free. Step-by-step: the wiki's
 [Writing Plugins](https://github.com/actually-god/slooper/wiki/Writing-Plugins)
 page; the effect-script twin of this guide is

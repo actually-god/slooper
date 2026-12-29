@@ -237,3 +237,6 @@
 #[path = "v2540_export_plugin_curves_tests.rs"] mod v2540_export_plugin_curves_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+
+// v2100: named synth settings are a dropdown in the instrument window.
+#[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
