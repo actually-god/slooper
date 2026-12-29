@@ -51,20 +51,20 @@ fn v1075_env_y(app: &mut App, ctx: &egui::Context) -> f32 {
         .y
 }
 
-/// Centre of the left-most galley containing `needle` on the two envelope
+/// Centre of the left-most galley containing `needle` on the three envelope
 /// rows - anchored to the caption's y so status echoes ("env attack ...") and
 /// the attack-skip row never hijack the probe.
 fn v1075_at(app: &mut App, ctx: &egui::Context, needle: &str) -> egui::Pos2 {
     let env_y = v1075_env_y(app, ctx);
     galley_centers(app, ctx, needle, false)
         .into_iter()
-        .filter(|p| p.y > env_y - 4.0 && p.y < env_y + 44.0)
+        .filter(|p| p.y > env_y - 4.0 && p.y < env_y + 66.0)
         .min_by(|a, b| a.x.total_cmp(&b.x))
         .unwrap_or_else(|| panic!("{needle:?} galley on the envelope rows"))
 }
 
 fn v1075_type(app: &mut App, ctx: &egui::Context, needle: &str, val: &str) {
-    let p = v1075_at(app, ctx, needle);
+    let (_, p) = v1142_box(app, ctx, needle);
     click_pt(app, ctx, p);
     type_into_focused(app, ctx, val);
 }
@@ -73,7 +73,7 @@ fn v1075_n_auto(app: &mut App, ctx: &egui::Context) -> usize {
     let env_y = v1075_env_y(app, ctx);
     galley_centers(app, ctx, "(auto)", false)
         .into_iter()
-        .filter(|p| p.y > env_y - 4.0 && p.y < env_y + 44.0)
+        .filter(|p| p.y > env_y - 4.0 && p.y < env_y + 66.0)
         .count()
 }
 
@@ -84,16 +84,16 @@ fn v1075_host_clear() {
 #[test]
 fn v1075_env_controls_commit_echo_publish_and_stay_isolated() {
     let (mut app, ctx, ka, kb) = v1075_open("v1075wire");
-    v1075_type(&mut app, &ctx, "attack ", "3");
+    v1075_type(&mut app, &ctx, "attack", "3");
     assert_eq!(app.sample_edits[&ka].env_attack_ms, Some(3.0), "attack commits");
     assert!(app.status.contains("env attack 3.0 ms"), "attack echoes: {:?}", app.status);
-    v1075_type(&mut app, &ctx, "decay ", "40");
+    v1075_type(&mut app, &ctx, "decay", "40");
     assert_eq!(app.sample_edits[&ka].env_decay_ms, Some(40.0), "decay commits");
     assert!(app.status.contains("env decay 40.0 ms"), "decay echoes: {:?}", app.status);
-    v1075_type(&mut app, &ctx, "sustain ", "0.5");
+    v1075_type(&mut app, &ctx, "sustain", "0.5");
     assert_eq!(app.sample_edits[&ka].env_sustain, Some(0.5), "sustain commits");
     assert!(app.status.contains("env sustain 0.50"), "sustain echoes: {:?}", app.status);
-    v1075_type(&mut app, &ctx, "release ", "12");
+    v1075_type(&mut app, &ctx, "release", "12");
     assert_eq!(app.sample_edits[&ka].env_release_ms, Some(12.0), "release commits");
     assert!(app.status.contains("env release 12.0 ms"), "release echoes: {:?}", app.status);
     // Curve through the REAL combo (the closed button says the automatic shape is inherited).
@@ -136,20 +136,20 @@ fn v1075_env_auto_values_painted_and_reset_to_auto() {
         let env_y = v1075_env_y(app, ctx);
         galley_centers(app, ctx, "auto", true)
             .into_iter()
-            .filter(|p| p.y > env_y + 4.0 && p.y < env_y + 44.0)
+            .filter(|p| p.y > env_y + 4.0 && p.y < env_y + 66.0)
             .max_by(|a, b| a.x.total_cmp(&b.x))
-            .expect("auto button on the second envelope row")
+            .expect("auto button on the last envelope row")
     };
     let ab = auto_btn(&mut app, &ctx);
     click_pt(&mut app, &ctx, ab);
     assert!(!app.sample_edits.contains_key(&ka), "disabled auto does not create a record");
     // Touching fields drops THEIR (auto); the others keep theirs.
-    v1075_type(&mut app, &ctx, "attack ", "2");
+    v1075_type(&mut app, &ctx, "attack", "2");
     assert_eq!(v1075_n_auto(&mut app, &ctx), 4, "attack now explicit; four still auto");
-    v1075_type(&mut app, &ctx, "sustain ", "0.8");
+    v1075_type(&mut app, &ctx, "sustain", "0.8");
     assert_eq!(v1075_n_auto(&mut app, &ctx), 3);
-    v1075_type(&mut app, &ctx, "decay ", "5");
-    v1075_type(&mut app, &ctx, "release ", "9");
+    v1075_type(&mut app, &ctx, "decay", "5");
+    v1075_type(&mut app, &ctx, "release", "9");
     let cb = v1075_at(&mut app, &ctx, "curve: linear (auto)");
     click_pt(&mut app, &ctx, cb);
     let item = galley_at_last(&mut app, &ctx, "exp in").expect("curve popup row").center();
@@ -188,8 +188,8 @@ fn v1075_env_auto_values_painted_and_reset_to_auto() {
 #[test]
 fn v1075_env_persists_close_reopen_and_json_round_trip() {
     let (mut app, ctx, ka, _kb) = v1075_open("v1075pers");
-    v1075_type(&mut app, &ctx, "release ", "7");
-    v1075_type(&mut app, &ctx, "decay ", "25");
+    v1075_type(&mut app, &ctx, "release", "7");
+    v1075_type(&mut app, &ctx, "decay", "25");
     app.sample_edit_win = None;
     frame(&mut app, &ctx, vec![]);
     app.sample_edit_win = Some(ka.clone());
@@ -233,10 +233,10 @@ fn v1075_env_section_rides_kit_chrome() {
     assert_eq!(active.matches(concat!("Color", "32")).count(), 0, "no colour literals: kit tokens only");
     assert_eq!(
         active.matches(concat!("kit::caption_", "cell(")).count(),
-        2,
-        "leading caption + its blank alignment cell"
+        3,
+        "leading caption + its two blank alignment cells"
     );
-    for call in ["ads", "release", "curve", "auto"] {
+    for call in ["attack_decay", "sustain_release", "curve", "auto"] {
         assert_eq!(active.matches(&format!("sample_envelope_controls::{call}(")).count(), 1,
             "editor delegates each envelope control to the shared renderer: {call}");
     }

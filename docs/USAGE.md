@@ -746,6 +746,10 @@ sample-properties window for that asset: **reverse**, **ping-pong**,
 The audition button is next to the sample information at the top. In a
 short window, scroll the body to reach the loop and save-as controls.
 
+Every number has a slider and a box. Drag the slider for a quick change, or
+click the box and type. The fade, skip and cut sliders end at the length of
+the sample; the box accepts up to 60000 ms.
+
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 
 Sample edits are saved with the project. If two clips use the same asset,
