@@ -8,8 +8,12 @@ const V2370_ROWS: [(MidiAction, &str, &str); 3] = [
     (MidiAction::PasteClips, "paste at playhead", "Ctrl+V"),
 ];
 
-/// What each Settings row's key cell reads.
 fn v2370_cells(app: &mut App) -> [String; 3] {
+    v2370_row_cells(app, V2370_ROWS.map(|r| r.1))
+}
+
+/// What the key cell of each Settings row (named by its label) reads.
+fn v2370_row_cells<const N: usize>(app: &mut App, labels: [&str; N]) -> [String; N] {
     let ctx = egui::Context::default();
     (app.show_rack, app.show_mixer, app.show_settings) = (false, false, true);
     let mut texts: Vec<(String, egui::Rect)> = Vec::new();
@@ -27,7 +31,7 @@ fn v2370_cells(app: &mut App) -> [String; 3] {
         out.textures_delta.clear();
     }
     app.show_settings = false;
-    V2370_ROWS.map(|(_, label, _)| {
+    labels.map(|label| {
         let row = texts.iter().find(|(s, _)| s == label).unwrap_or_else(|| panic!("no {label:?} row")).1;
         // Right of the label: the MIDI cell, then the key cell, then whatever
         // the main window shows at that height.
