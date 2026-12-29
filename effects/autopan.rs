@@ -159,6 +159,16 @@ fn fract01(x: f64) -> f64 {
     }
 }
 
+/// The shape a saved value plays: the fraction is dropped, not rounded.
+fn shape_of(v: f32, last: i32) -> i32 {
+    (v as i32).clamp(0, last)
+}
+
+/// `host`: song above the midpoint.
+fn host_on(v: f32) -> bool {
+    v > 0.5
+}
+
 /// Shape evaluator: -1..1 (shape 4 = "hold" handled by the caller).
 fn shape(k: i32, t: f64) -> f64 {
     match k {
@@ -220,17 +230,17 @@ extern "C" fn process_st(
     let s = unsafe { &mut (*state.cast::<St>()).dsp };
     let sr = s.sr;
 
-    let psh = (unsafe { *params.add(0) } as i32).clamp(0, 3);
+    let psh = shape_of(unsafe { *params.add(0) }, 3);
     let prate = unsafe { *params.add(1) }.clamp(0.005, 24.0) as f64;
     let pdep = unsafe { *params.add(2) }.clamp(0.0, 1.0) as f64;
     let cent = unsafe { *params.add(3) }.clamp(-1.0, 1.0) as f64;
     let phoff = unsafe { *params.add(4) }.clamp(0.0, 1.0);
-    let vsh = (unsafe { *params.add(5) } as i32).clamp(0, 4);
+    let vsh = shape_of(unsafe { *params.add(5) }, 4);
     let vrate = unsafe { *params.add(6) }.clamp(0.005, 24.0) as f64;
     let vdep = unsafe { *params.add(7) }.clamp(0.0, 1.0) as f64;
     let slew = (unsafe { *params.add(8) }.clamp(1.0, 200.0) / 1000.0) as f64;
     let gain = unsafe { *params.add(9) }.clamp(0.0, 2.0) as f32;
-    let host = unsafe { *params.add(10) } > 0.5;
+    let host = host_on(unsafe { *params.add(10) });
 
     // Wheel phases (sample-exact): free-running clocks, or the host
     // transport between pushes (tier 6; rates = cycles per beat there).
@@ -446,8 +456,16 @@ extern "C" fn gui_draw(
             }
         }};
     }
-    sl!(0, 0, 0, 0.0, 3.0, c"pan 0sin 1tri 2sq 3saw".as_ptr(), 1.0);
-    sl!(5, 1, 0, 0.0, 4.0, c"vol 0sin 1tri 2sq 3saw 4hold".as_ptr(), 1.0);
+    // Named settings: a dropdown in the slot a slider would take.
+    let pick = |k: u32, col: f32, row: f32, label: &CStr, names: &[_], index: u32| {
+        let slot = [16.0 + col * (colw + 16.0), y0 + row * rh, colw, rh - 8.0];
+        if let Some(i) = unsafe { gui_picker(api, slot, label, names, index) } {
+            (api.set_param)(c, k, i as f32);
+        }
+    };
+    let now = |k: u32| (api.get_param)(c, k);
+    pick(0, 0.0, 0.0, c"pan shape", &PAN_SHAPES.0, shape_of(now(0), 3) as u32);
+    pick(5, 1.0, 0.0, c"vol shape", &VOL_SHAPES.0, shape_of(now(5), 4) as u32);
     sl!(1, 0, 1, 0.005, 24.0, c"pan rate hz".as_ptr(), 0.0);
     sl!(6, 1, 1, 0.005, 24.0, c"vol rate hz".as_ptr(), 0.0);
     sl!(2, 0, 2, 0.0, 1.0, c"pan depth".as_ptr(), 1.0);
@@ -456,7 +474,7 @@ extern "C" fn gui_draw(
     sl!(4, 1, 3, 0.0, 1.0, c"phase off".as_ptr(), 1.0);
     sl!(8, 0, 4, 1.0, 200.0, c"slew ms".as_ptr(), 0.5);
     sl!(9, 1, 4, 0.0, 2.0, c"gain".as_ptr(), 1.0);
-    sl!(10, 0, 5, 0.0, 1.0, c"host 0 free / 1 song".as_ptr(), 1.0);
+    pick(10, 0.0, 5.0, c"host", &HOST_LABELS.0, host_on(now(10)) as u32);
 
     let history = unsafe { &(*state.cast::<St>()).history };
     unsafe { *gs.cast::<*const History>() = history };
@@ -466,7 +484,7 @@ extern "C" fn gui_draw(
 
 pub static GUI: EffectGuiV1 = EffectGuiV1 {
     abi: SLOOPER_EFFECT_GUI_ABI,
-    want_width: 560.0, // Room for the unchanged long shape labels in both columns.
+    want_width: 560.0,
     want_height: 400.0,
     create: gui_create,
     draw: gui_draw,
@@ -505,12 +523,12 @@ static VOL_SHAPES: Labels<5> = Labels([
 static HOST_LABELS: Labels<2> = Labels([c"free".as_ptr(), c"song".as_ptr()]);
 
 static META: [ParamMetaV1; NPARAMS] = [
-    ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: PAN_SHAPES.0.as_ptr(), n_labels: 4 },
+    ParamMetaV1 { unit: 0, flags: SLOOPER_PARAM_FLOOR, step: 0.0, labels: PAN_SHAPES.0.as_ptr(), n_labels: 4 },
     ParamMetaV1 { unit: SLOOPER_UNIT_HZ, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
-    ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: VOL_SHAPES.0.as_ptr(), n_labels: 5 },
+    ParamMetaV1 { unit: 0, flags: SLOOPER_PARAM_FLOOR, step: 0.0, labels: VOL_SHAPES.0.as_ptr(), n_labels: 5 },
     ParamMetaV1 { unit: SLOOPER_UNIT_HZ, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_MS, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },

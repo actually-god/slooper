@@ -615,7 +615,7 @@ static MODE_LABELS: Labels<3> =
     Labels([c"shift".as_ptr(), c"correct".as_ptr(), c"tune".as_ptr()]);
 
 static META: [ParamMetaV1; NPARAMS] = [
-    ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: MODE_LABELS.0.as_ptr(), n_labels: 3 },
+    ParamMetaV1 { unit: 0, flags: SLOOPER_PARAM_FLOOR, step: 0.0, labels: MODE_LABELS.0.as_ptr(), n_labels: 3 },
     ParamMetaV1 { unit: SLOOPER_UNIT_SEMITONES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },

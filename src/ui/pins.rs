@@ -196,3 +196,6 @@
 // v2020: named effect settings are a dropdown in the script canvas.
 #[path = "v2020_fx_picker_tests.rs"] mod v2020_fx_picker_pins;
 #[path = "v2060_change_log_tests.rs"] mod v2060_change_log_pins;
+
+// v2110: the other effect settings with a few choices are dropdowns too.
+#[path = "v2110_fx_choice_pickers_tests.rs"] mod v2110_fx_choice_pickers_pins;

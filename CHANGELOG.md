@@ -71,6 +71,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Pitch shifter mode is a dropdown** with *shift*, *correct* and *tune*,
   instead of a slider from 0 to 2. Effect scripts can draw the same dropdown
   with `gui_picker`.
+- **More effect settings are dropdowns** instead of sliders: Auto Pan *pan
+  shape*, *vol shape* and *host*, Stereo Spread *flip R*, and *voices* in the
+  Chorus and the Flanger. Dropdowns in the standard effect and plugin parameter
+  windows now show the name of their setting.
 
 ## [0.25.0] — 2026-12-28
 
