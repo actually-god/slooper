@@ -3316,6 +3316,8 @@ pub struct App {
     loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
+    /// v2480: original BPM while the box mirrors playback. Cleared on edits.
+    bpm_curve: Option<u32>,
     metro_num: String,
     /// v2450: the edit being typed into one of the two (`tempo_undo`).
     tempo_typing: Option<tempo_undo::Typed>,
@@ -4683,6 +4685,7 @@ impl App {
             metro_on: false,
             follow_default: crate::tempo::Follow::default(),
             metro_bpm: cfg.metro_bpm.to_string(),
+            bpm_curve: None,
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
             tempo_typing: None,
             metro_sub: SUBDIVISIONS
@@ -9295,7 +9298,11 @@ impl App {
     /// One measure of the metronome grid, in engine samples: the timeline's
     /// bar length and the project's quantization unit.
     fn bar_samples(&self) -> u64 {
-        (quantize::beat_samples(self.sample_rate, self.bpm()) * self.beat_q() * self.beats() as f64)
+        self.bar_samples_at(self.bpm())
+    }
+
+    fn bar_samples_at(&self, bpm: u32) -> u64 {
+        (quantize::beat_samples(self.sample_rate, bpm) * self.beat_q() * self.beats() as f64)
             .round()
             .max(1.0) as u64
     }
@@ -11071,11 +11078,15 @@ impl App {
     /// the boxes remain the single editor of section 0 and a one-section map
     /// is exactly what the boxes say.
     fn tempo_now(&self) -> crate::tempo::TempoMap {
+        self.tempo_with_bpm(self.metro_bpm_parsed())
+    }
+
+    fn tempo_with_bpm(&self, bpm: u32) -> crate::tempo::TempoMap {
         let mut m = self.tempo.clone();
         let den = m.sections()[0].den;
         let _ = m.set(
             0,
-            self.metro_bpm_parsed(),
+            bpm,
             self.metro_num_parsed(),
             den,
             sub_row(self.metro_sub).0,
@@ -11087,10 +11098,14 @@ impl App {
     /// the map is plain (one quarter-beat section; callers then run their
     /// legacy code path untouched) or the audio rate is not known yet.
     fn tempo_compiled(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
+        self.compiled_with_bpm(self.metro_bpm_parsed())
+    }
+
+    fn compiled_with_bpm(&self, bpm: u32) -> Option<Arc<crate::tempo::CompiledMap>> {
         if self.tempo.is_plain() || self.sample_rate == 0 {
             return None;
         }
-        let now = self.tempo_now();
+        let now = self.tempo_with_bpm(bpm);
         let mut c = self.tempo_cache.borrow_mut();
         if let Some((m, sr, cm)) = c.as_ref() {
             if *sr == self.sample_rate && *m == now {
@@ -11108,7 +11123,7 @@ impl App {
     // First production caller: the add-section button card (t_8009db5f, v424).
     fn set_tempo_map(&mut self, map: crate::tempo::TempoMap) {
         let s0 = map.sections()[0];
-        self.metro_bpm = s0.bpm.to_string();
+        self.set_bpm_box(s0.bpm.to_string());
         self.metro_num = s0.num.to_string();
         if let Some(i) = SUBDIVISIONS.iter().position(|(c, _)| *c == s0.sub) {
             self.metro_sub = i;
@@ -11768,7 +11783,7 @@ impl App {
                 self.trk_height =
                     (0..MAX_LOOPS).map(|i| cfg.trk_h.get(i).copied().unwrap_or(0.0)).collect();
             }
-            "metro_bpm" => self.metro_bpm = cfg.metro_bpm.to_string(),
+            "metro_bpm" => self.set_bpm_box(cfg.metro_bpm.to_string()),
             "metro_num" => self.metro_num = cfg.metro_num.clamp(1, 16).to_string(),
             "metro_sub" => self.metro_sub = sub_idx(cfg.metro_sub),
             // v920: a `*_sub` write must DROP the matching custom pick —
@@ -15175,7 +15190,7 @@ impl App {
                 self.levels_dirty = true;
             }
             TARGET_MASTER_TEMPO => {
-                self.metro_bpm = format!("{:.0}", v.clamp(20.0, 300.0));
+                self.set_bpm_box(format!("{:.0}", v.clamp(20.0, 300.0)));
                 self.send_metro();
                 self.save_config();
             }
@@ -15193,7 +15208,10 @@ impl App {
                 // (MCP, native units) calls `apply_synth_script_native`.
                 match h.as_ref() {
                     SynthHandle::Script(i) => {
-                        let _ = if full.is_some() { i.set_param_full(k, v) } else { i.set_param_norm(k, v) };
+                        let native = if full.is_some() { i.set_param_full(k, v) } else { i.set_param_norm(k, v) };
+                        if let Some(native) = native {
+                            i.set_param(k, native); // v2480: the user's write, not a curve's
+                        }
                     }
                     SynthHandle::Vst(e) => e.set_param(k, v),
                 }
@@ -28287,7 +28305,7 @@ impl App {
             return;
         }
         self.follow_default = pr.follow_default();
-        self.metro_bpm = pr.metro.bpm.to_string();
+        self.set_bpm_box(pr.metro.bpm.to_string());
         self.metro_num = pr.metro.num.to_string();
         self.metro_sub = SUBDIVISIONS
             .iter()
@@ -28708,18 +28726,39 @@ impl App {
     /// copies render from it, and a sequencer's pattern is in no parameter.
     fn capture_export_snapshot(&mut self) -> crate::audio::OfflineRender {
         self.refresh_open_editor_patches();
+        // v2480: a tempo curve moves the bpm box. The export takes the tempo set
+        // by hand, for the bars and the file length too.
+        let bpm = self.bpm_by_hand();
+        let bar = self.bar_samples_at(bpm);
         let project = crate::audio::OfflineProject {
             assets: Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
             arr: Arc::new(self.arr.clone()),
-            len: self.total_len().max(1),
+            len: self.arr.total_len(&|id| self.asset_len(id), bar).max(1),
             midi: Arc::new(self.assets.iter().map(|a| a.pattern.clone()).collect()),
-            tempo: self.tempo_compiled(),
+            auto: Arc::new(self.assets.iter().map(|a| a.automation.clone()).collect()),
+            tempo: self.compiled_with_bpm(bpm),
             rate: self.sample_rate,
-            bpm: self.metro_bpm_parsed(),
+            bpm,
             beats: self.metro_num_parsed(),
             sampler_edits: Some(self.sampler_asset_edits()),
         };
         self.backend.engine.offline_render(project)
+    }
+
+    /// v2480: the bpm box without what a tempo curve in the project wrote there.
+    fn bpm_by_hand(&self) -> u32 {
+        let curve = |c: &Clip| {
+            let a = self.assets.get(c.asset as usize).and_then(|a| a.automation.as_ref());
+            a.is_some_and(|a| a.target == crate::automation::TARGET_MASTER_TEMPO)
+        };
+        let mut clips = self.arr.tracks.iter().flat_map(|t| &t.lanes).flat_map(|l| &l.clips);
+        self.bpm_curve.filter(|_| clips.any(curve)).unwrap_or_else(|| self.metro_bpm_parsed())
+    }
+
+    /// The user's tempo into the bpm box (typing goes there directly).
+    fn set_bpm_box(&mut self, bpm: String) {
+        self.metro_bpm = bpm;
+        self.bpm_curve = None;
     }
 
     fn do_export(&mut self) {
@@ -30808,6 +30847,7 @@ impl App {
             let b = self.backend.engine.metro_bpm_now();
             let cur: f32 = self.metro_bpm.trim().parse().unwrap_or(f32::NAN);
             if cur != b as f32 {
+                self.bpm_curve.get_or_insert(self.metro_bpm_parsed());
                 self.metro_bpm = b.to_string();
             }
         }
@@ -32391,6 +32431,7 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
         .on_hover_text(bpm_hover);
     app.bpm_rect = Some(bpm_rt.rect);
     if sec == 0 && bpm_rt.changed() {
+        app.bpm_curve = None;
         app.tempo_typed(tempo_undo::Part::Bpm, was.0);
     }
     tempo_undo::leave_on_press(&bpm_rt);

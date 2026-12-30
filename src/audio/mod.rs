@@ -1419,6 +1419,9 @@ pub struct Engine {
     vol: [AtomicU32; MAX_LOOPS],
     /// Per-track gain trim (linear amplitude as f32 bits; 1.0 = 0 dB).
     trk_gain: [AtomicU32; MAX_LOOPS],
+    /// v2480: volume, gain and pan as the user set them. A playing curve
+    /// writes only the live values above; exports read these.
+    set_mix: [[AtomicU32; 3]; MAX_LOOPS],
     /// v32 R5: sidechain SEND mask (bit k = source track, u128 across
     /// `MAX_LOOPS` split into an atomic lo/hi pair — there is no AtomicU128).
     /// The self-bit is always cleared: a track never keys itself.
@@ -1581,6 +1584,7 @@ pub struct Engine {
     count_in_left: AtomicU64,
     metro_on: AtomicU8,
     metro_bpm: AtomicU32,
+    metro_bpm_set: AtomicU32, // v2480: SetMetro without live automation
     metro_sub: AtomicU32,
     metro_num: AtomicU32,
 
@@ -1870,6 +1874,7 @@ impl Engine {
             solo_n: AtomicU64::new(0),
             vol: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             trk_gain: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
+            set_mix: core::array::from_fn(|_| [1.0f32, 1.0, 0.5].map(|v| AtomicU32::new(v.to_bits()))),
             sc_send_lo: core::array::from_fn(|_| AtomicU64::new(0)),
             sc_send_hi: core::array::from_fn(|_| AtomicU64::new(0)),
             sc_recv: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
@@ -1924,6 +1929,7 @@ impl Engine {
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
             metro_bpm: AtomicU32::new(120),
+            metro_bpm_set: AtomicU32::new(120),
             metro_sub: AtomicU32::new(1),
             metro_num: AtomicU32::new(4),
             preview_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
@@ -2414,7 +2420,7 @@ impl Engine {
     // ---- mixer --------------------------------------------------------------
     /// v35 R1: automation drives REAL controls. While a curve owns its
     /// target, the value also lands on the manual control itself (the
-    /// engine atomic every fallback / mirror / export reads): pausing
+    /// engine atomic every live fallback / mirror reads): pausing
     /// holds it, seeking outside the clip keeps it, and the user grabs
     /// the control FROM the automated value. (Master out is stored by the
     /// caller — the atomic lives on the Backend.) Called once per RT block
@@ -2511,6 +2517,7 @@ impl Engine {
     /// Set track `i`'s playback volume (linear amplitude; 0 = silence).
     pub fn set_loop_vol(&self, i: usize, amp: f32) {
         self.vol[i].store(amp.max(0.0).to_bits(), Ordering::Relaxed);
+        self.set_mix[i][0].store(amp.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
     /// Per-track gain trim (linear amplitude; 1.0 = 0 dB).
@@ -2521,6 +2528,7 @@ impl Engine {
     /// Set track `i`'s gain trim (linear amplitude; 0 = silence).
     pub fn set_loop_gain(&self, i: usize, amp: f32) {
         self.trk_gain[i].store(amp.max(0.0).to_bits(), Ordering::Relaxed);
+        self.set_mix[i][1].store(amp.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
     /// v32 R5: which tracks key track `i`'s chain (bit k = source track).
@@ -2726,6 +2734,59 @@ impl Engine {
     /// Set track `i`'s pan position, clamped to [0, 1].
     pub fn set_loop_pan(&self, i: usize, p: f32) {
         self.pan[i].store(p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.set_mix[i][2].store(p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// v2480: track `i`'s volume, gain and pan as the user set them, whatever
+    /// a curve has made of them since.
+    fn mix_as_set(&self, i: usize) -> [f32; 3] {
+        self.set_mix[i].each_ref().map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
+    }
+
+    /// v2480: a control whose curve is gone stays where the curve left it, on
+    /// screen and in playback, so that value is the user's now. Controls that
+    /// still have a curve in `project` keep the value set by hand.
+    fn keep_undriven(
+        &self, project: &OfflineProject, chains: &[TrackFx], synths: &[Option<Arc<SynthHandle>>],
+    ) {
+        use crate::automation::{TARGET_TRACK_GAIN, TARGET_TRACK_PAN, TARGET_TRACK_VOL};
+        let curves = project.curves();
+        for t in 0..MAX_LOOPS {
+            let live = [(TARGET_TRACK_VOL, &self.vol), (TARGET_TRACK_GAIN, &self.trk_gain), (TARGET_TRACK_PAN, &self.pan)];
+            for ((target, live), set) in live.into_iter().zip(&self.set_mix[t]) {
+                if !curves.contains(&(t, target)) {
+                    set.store(live[t].load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+        }
+        let params: std::collections::HashSet<(usize, PluginTarget)> =
+            curves.iter().filter_map(|&(t, s)| Some((t, parse_plugin_target(s)?))).collect();
+        for (t, chain) in chains.iter().enumerate() {
+            for (row, slot) in chain.slots().iter().enumerate() {
+                let driven = |k| params.contains(&(t, PluginTarget::Fx(row, k)));
+                match &slot.kind {
+                    FxKind::Scripted { inst, .. } => inst.keep_params(driven),
+                    FxKind::Vst(e) => e.params().keep_params(driven),
+                }
+            }
+        }
+        // Visit a shared instrument just once. A curve on any binding drives it.
+        let mut visited = std::collections::HashSet::new();
+        for h in synths.iter().flatten() {
+            if !visited.insert(Arc::as_ptr(h)) {
+                continue;
+            }
+            let on: Vec<usize> = synths.iter().enumerate()
+                .filter_map(|(t, s)| Arc::ptr_eq(s.as_ref()?, h).then_some(t)).collect();
+            let driven = |k| {
+                let ids = [PluginTarget::Synth(k), PluginTarget::SynthFull(k)];
+                on.iter().any(|&t| ids.iter().any(|id| params.contains(&(t, *id))))
+            };
+            match &**h {
+                SynthHandle::Script(i) => i.keep_params(driven),
+                SynthHandle::Vst(e) => e.params().keep_params(driven),
+            }
+        }
     }
 
     /// Replace track `i`'s live effect chain (manager thread). Any VST slot
@@ -3296,8 +3357,9 @@ impl Engine {
             midi: self.midi(),
             tempo: self.tempo_map(),
             rate: self.sample_rate(),
-            bpm: self.metro_bpm.load(Ordering::Relaxed),
+            bpm: self.metro_bpm_set.load(Ordering::Relaxed),
             beats: self.metro_num.load(Ordering::Relaxed),
+            auto: self.auto_assets(),
             sampler_edits: None,
         }
     }
@@ -3306,25 +3368,32 @@ impl Engine {
     /// For UI export the latter comes directly from the UI, not the live
     /// manager's queue. DSP instances are still spawned privately on render.
     pub(crate) fn offline_render(&self, project: OfflineProject) -> OfflineRender {
+        let chains = self.fx.lock().unwrap().clone();
+        let synths = self.synths();
+        self.keep_undriven(&project, &chains[..], &synths[..]);
         OfflineRender {
             project,
-            chains: self.fx.lock().unwrap().clone(),
+            chains,
             master_fx: self.master_fx_table(),
             clip_xf: self.clip_xf_cfg(),
-            tracks: std::array::from_fn(|t| OfflineTrack {
-                on: self.track_on(t),
-                solo: self.track_solo(t),
-                chain_on: self.chain_enabled(t),
-                vol: self.loop_vol(t),
-                gain: self.loop_gain(t),
-                pan: self.loop_pan(t),
-                route: self.track_route(t),
-                master: self.track_route_master(t),
-                sc_send: self.sc_send(t),
-                note_dest: self.note_dest(t),
+            tracks: std::array::from_fn(|t| {
+                // v2480: not the live values, which follow the playhead.
+                let [vol, gain, pan] = self.mix_as_set(t);
+                OfflineTrack {
+                    on: self.track_on(t),
+                    solo: self.track_solo(t),
+                    chain_on: self.chain_enabled(t),
+                    vol,
+                    gain,
+                    pan,
+                    route: self.track_route(t),
+                    master: self.track_route_master(t),
+                    sc_send: self.sc_send(t),
+                    note_dest: self.note_dest(t),
+                }
             }),
             sc_recv: self.sc_recv.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).collect(),
-            synths: self.synths(),
+            synths,
             default_synth: self.default_synth(),
             shifters: Default::default(),
         }
@@ -3338,11 +3407,22 @@ pub(crate) struct OfflineProject {
     pub arr: Arc<Arrangement>,
     pub len: u64,
     pub midi: Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>,
+    pub auto: Arc<Vec<Option<Arc<crate::automation::Automation>>>>,
     pub tempo: Option<Arc<crate::tempo::CompiledMap>>,
     pub rate: u32,
     pub bpm: u32,
     pub beats: u32,
     pub sampler_edits: Option<crate::synth::SamplerAssetEdits>,
+}
+
+impl OfflineProject {
+    /// v2480: every control with a curve in the arrangement: (track, target).
+    fn curves(&self) -> std::collections::HashSet<(usize, &str)> {
+        let clips = self.arr.tracks.iter().enumerate().flat_map(|(t, tr)| {
+            tr.lanes.iter().flat_map(|l| &l.clips).map(move |c| (t, c.asset as usize))
+        });
+        clips.filter_map(|(t, a)| Some((t, self.auto.get(a)?.as_ref()?.target.as_str()))).collect()
+    }
 }
 
 struct OfflineTrack {
@@ -4564,9 +4644,9 @@ fn manager_loop(
             }
             Ok(Cmd::SetMetro { on, bpm, sub, num }) => {
                 engine.metro_on.store(on as u8, Ordering::Relaxed);
-                engine
-                    .metro_bpm
-                    .store(bpm.clamp(20, 300), Ordering::Relaxed);
+                let bpm = bpm.clamp(20, 300);
+                engine.metro_bpm.store(bpm, Ordering::Relaxed);
+                engine.metro_bpm_set.store(bpm, Ordering::Relaxed);
                 engine.metro_sub.store(sub.clamp(1, 16), Ordering::Relaxed);
                 engine.metro_num.store(num.clamp(1, 16), Ordering::Relaxed);
             }
@@ -4767,8 +4847,26 @@ fn spawn_entry_private(
     e: &dyn crate::vsthost::StageEntry,
     sr: u32,
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
+    open_private(e, sr, e.live_patch())
+}
+
+/// [`spawn_entry_private`] for an export (v2480): a parameter a curve drives
+/// starts from the user's value, not from where playback left it.
+fn spawn_entry_as_set(
+    e: &dyn crate::vsthost::StageEntry,
+    sr: u32,
+) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
+    let (mut params, patch) = e.live_patch();
+    e.params().restore_set(&mut params);
+    open_private(e, sr, (params, patch))
+}
+
+fn open_private(
+    e: &dyn crate::vsthost::StageEntry,
+    sr: u32,
+    (params, patch): (Vec<f32>, Option<crate::vsthost::VstPatch>),
+) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
     let (path, kind) = e.spec().clone();
-    let (params, patch) = e.live_patch();
     crate::vsthost::open_pid(&path, kind, e.plugin_id(), sr.max(1), Some(&params), patch.as_ref())
         .ok()
         .map(|l| {
@@ -4780,7 +4878,7 @@ fn spawn_entry_private(
         })
 }
 
-/// [`spawn_entry_private`] for an export that plays `ev`.
+/// [`spawn_entry_as_set`] for an export that plays `ev`.
 ///
 /// v2380: drawing or playing a deep curve raises the track's bend range to
 /// `curve_range`, its depth, and the range from before is not kept anywhere. A
@@ -4797,7 +4895,7 @@ fn spawn_entry_export(
     if let Some(copy) = tests::V2380_COPY.with_borrow(|open| open.as_ref().map(|f| f())) {
         return Some(copy);
     }
-    let copy = spawn_entry_private(e, sr)?;
+    let copy = spawn_entry_as_set(e, sr)?;
     let tuned = crate::tune::get().0 != 12 || crate::tune::ref_offset_st() != 0.0;
     let wheel = ev.iter().filter(|e| e.1 == 5);
     let deepest = wheel.map(|e| crate::midipat::bend_to_st((e.4 as u16) << 7 | e.3 as u16).abs()).reduce(f32::max);
@@ -4944,7 +5042,7 @@ fn run_chain_over(
                 }
             }
             FxKind::Vst(e) => {
-                if let Some(pv) = spawn_entry_private(&**e, sr) {
+                if let Some(pv) = spawn_entry_as_set(&**e, sr) {
                     // v261: exports mirror the live SC law — the private
                     // copy receives this slot's row on its SC bus.
                     let scol: &[f32] = if slot.sc_srcs != 0 {
@@ -4978,7 +5076,7 @@ fn render_midi_any(
 ) {
     match h {
         SynthHandle::Script(inst) => {
-            if let Some(fresh) = inst.spawn_fresh() {
+            if let Some(fresh) = inst.spawn_as_set() {
                 render_midi_events(&fresh, ev, from, len, out);
             }
         }
@@ -7570,7 +7668,7 @@ fn run_chain_refs(
 /// shared by the RT router and the GUI dead-target scan (ui.rs) so both
 /// sides agree on what "well-formed" means. `fx:<row>:<idx>` / `synth:<idx>` /
 /// `synth:<idx>:full` (v2250, see [`crate::synth::Widened`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PluginTarget {
     Synth(usize),
     SynthFull(usize),
@@ -15715,6 +15813,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
+    include!("v2480_export_values_tests.rs");
     include!("v1930_bent_note_tests.rs");
     include!("v1950_voice_shift_tests.rs");
     include!("v1700_one_instrument_tests.rs");
