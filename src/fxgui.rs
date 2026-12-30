@@ -434,7 +434,7 @@ pub(crate) const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automatio
 
 /// The dropdown for named choices: the auto grid, the hosted PARAMETERS
 /// window, the script canvas and the synth window all draw this one.
-pub(crate) fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) -> egui::Response {
+fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) -> egui::Response {
     ComboBox::from_id_salt(id)
         .width(width)
         .show_index(ui, idx, names.len(), |i| names[i].clone())
@@ -442,7 +442,7 @@ pub(crate) fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mu
 
 /// [`picker`] with the param's name after it, as on a slider. `ui` lays out
 /// left to right. The response covers both, so the name answers a right-click.
-fn captioned_picker(
+pub(crate) fn captioned_picker(
     ui: &mut Ui,
     id: Id,
     width: f32,

@@ -1,8 +1,8 @@
 //! v2100 (card t_80b062f0): tri_osc's waveform and octave are dropdowns of
 //! names. Pins drive the real synth window through `ui_root` and listen to the
 //! real script.
-use super::tests::{headless_app, moved};
-use super::v1093_native_synth_scroll_pins::{extent, run, Kind};
+use super::tests::{headless_app, moved, test_time, v377_combo};
+use super::v1093_native_synth_scroll_pins::{extent, Kind, SCREEN};
 use super::*;
 
 /// Param index and choices.
@@ -12,6 +12,25 @@ const SR: f64 = 48_000.0;
 
 fn btn(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+}
+
+/// One frame with the app's key handling, where undo steps are taken.
+fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+        time: Some(test_time()),
+        events,
+        ..Default::default()
+    };
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.ui_root(ui);
+    });
+    let shapes = std::mem::take(&mut out.shapes);
+    let _ = ctx.tessellate(shapes.clone(), out.pixels_per_point);
+    out.textures_delta.clear();
+    shapes
 }
 
 fn settle(app: &mut App, ctx: &egui::Context) {
@@ -210,9 +229,9 @@ fn v2100_saved_values_sound_the_same_and_show_what_plays() {
     // Every 0.01 % of the range, as automation or an old slider can hold it.
     // 0.1 % is the new value for two octaves down.
     for i in (0..=10_000).filter(|i| *i != 10) {
-        let v = oct.denorm(i as f32 / 10_000.0);
+        let v = inst(&app).set_param_norm(OCT.0, i as f32 / 10_000.0).unwrap();
         assert_eq!(oct.choices.as_ref().unwrap().index(v) as i32 - 2, old_octave(v), "octave {v}");
-        let w = wave.denorm(i as f32 / 10_000.0);
+        let w = inst(&app).set_param_norm(WAVE.0, i as f32 / 10_000.0).unwrap();
         assert_eq!(wave.choices.as_ref().unwrap().index(w), (w + 0.5) as usize, "waveform {w}");
     }
     // The names agree with the ear, and looking changes nothing.
@@ -230,6 +249,17 @@ fn v2100_saved_values_sound_the_same_and_show_what_plays() {
         assert_eq!(shown(&mut app, &ctx, "waveform").0, name, "waveform {v}");
         assert_eq!(inst(&app).values()[WAVE.0], v);
     }
+
+    // Undo brings back the saved value itself, not the choice nearest to it.
+    inst(&app).set_param(OCT.0, -1.6);
+    settle(&mut app, &ctx);
+    let steps = app.hist.undo_len();
+    pick(&mut app, &ctx, "octave", &OCT.1, "+1");
+    assert_eq!(app.hist.undo_len(), steps + 1, "one pick, one step");
+    v377_combo(&mut app, &ctx, egui::Key::Z, false);
+    settle(&mut app, &ctx);
+    assert_eq!(inst(&app).values()[OCT.0], -1.6);
+    assert_eq!(shown(&mut app, &ctx, "octave").0, "-1");
 }
 
 #[test]

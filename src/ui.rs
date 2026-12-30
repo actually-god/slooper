@@ -25718,25 +25718,23 @@ impl App {
             if let Some(c) = &pd.choices {
                 let shown = c.index(nv);
                 let mut idx = shown;
+                let sp = ui.spacing();
+                let w = sp.slider_width + sp.item_spacing.x + sp.interact_size.x;
+                let id = egui::Id::new(("synth_choice", t, k));
                 let r = ui
-                    .horizontal(|ui| {
-                        let sp = ui.spacing();
-                        let w = sp.slider_width + sp.item_spacing.x + sp.interact_size.x;
-                        let id = egui::Id::new(("synth_choice", t, k));
-                        let r = crate::fxgui::picker(ui, id, w, &c.names, &mut idx);
-                        // The caption answers a right-click too, as a slider's does.
-                        r | ui.add(egui::Label::new(&pd.label).selectable(false).sense(egui::Sense::click()))
-                    })
+                    .horizontal(|ui| crate::fxgui::captioned_picker(ui, id, w, pd.label.as_str().into(), &c.names, &mut idx))
                     .inner;
                 if r.secondary_clicked() {
                     let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| r.rect.center());
-                    self.value_menu = Some((t, format!("synth:{k}"), pd.norm(nv), pos));
+                    self.value_menu = Some((t, pd.target(k), pd.norm(nv), pos));
                 }
                 r.on_hover_text(format!("{}: {}\n{}", pd.label, c.names[shown], crate::fxgui::PICKER_TIP));
                 if idx != shown {
-                    nv = c.values[idx];
+                    let before = std::mem::replace(&mut nv, c.values[idx]);
                     inst.set_param(k, nv);
-                    self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
+                    self.hold_edit(ui.ctx());
+                    self.record_param(crate::history::Place::Synth(t), k, before, nv);
+                    self.note_auto(t, &pd.target(k), pd.norm(nv));
                     self.status = format!("{}: {}: {}", desc.name, pd.label, c.names[idx]);
                     dirty = true;
                 }
