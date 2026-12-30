@@ -13,9 +13,6 @@ use crate::history::{Applied, Bus, Place, Scope};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// `Scope::item` of a replaced chain; the single-slot edits use 0 and 1.
-const WHOLE: u32 = 2;
-
 /// Slots with the settings their plugins are loaded with.
 type Slots = Vec<(ChainRow, Option<Settings>)>;
 
@@ -125,7 +122,8 @@ impl App {
         chains.away.set(Some(self.chain_swap(t, rows, &chains.opened)));
         let label = format!("{} effect chain", self.trk_phrase(t));
         let side = |after| Side { chains: chains.clone(), after };
-        let scope = Scope { place: Place::Chain(Bus::Track(t)), item: WHOLE };
+        // The single-slot edits of `chain_edits.rs` are items 0 and 1.
+        let scope = Scope { place: Place::Chain(Bus::Track(t)), item: 2 };
         self.hist.record(scope, label, side(false), side(true), apply);
 
         let bus = Bus::Track(t);
