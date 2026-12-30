@@ -436,7 +436,7 @@ pub(crate) fn route_param_edits3(
 ) {
     for (id, value) in changes {
         if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
+            params.follow(cell, value as f32);
         }
     }
 }
@@ -533,7 +533,7 @@ impl LiveSync {
         for (k, v) in asked {
             if v.is_finite() && v != self.seen_model[k] && self.writable.get(k).copied().unwrap_or(false) {
                 self.seen_model[k] = v;
-                self.params.set(k, v as f32);
+                self.params.follow(k, v as f32);
                 self.seen_cell[k] = self.params.get(k);
                 self.watch.wrote(k);
                 self.edited.insert(self.ids[k]);
@@ -610,7 +610,7 @@ impl LiveSync {
             if self.writable.get(k).copied().unwrap_or(false) {
                 self.edited.insert(id);
                 let old = self.seen_cell[k];
-                self.params.set(k, m as f32);
+                self.params.follow(k, m as f32);
                 self.seen_cell[k] = self.params.get(k);
                 self.watch.wrote(k);
                 self.watch.moved(Instant::now(), k, old);

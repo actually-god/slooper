@@ -1166,6 +1166,9 @@ pub struct Instance {
     sample_rate: f64,
     n_params: usize,
     params: Box<[AtomicU32; MAX_PARAMS]>,
+    /// v2480: the values the user set. A playing curve writes only `params`;
+    /// exports read these.
+    set: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     _lib: Arc<LibHandle>,
 }
@@ -1236,6 +1239,7 @@ impl Instance {
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
+            set: Box::new(params.each_ref().map(|p: &AtomicU32| AtomicU32::new(p.load(Ordering::Relaxed)))),
             params: Box::new(params),
             // Start at 1 so an RT snapshot that last saw 0 always picks the
             // seeded values up on its first block.
@@ -1305,19 +1309,31 @@ impl Instance {
             if !v.is_finite() {
                 return;
             }
+            self.set[k].store(v.to_bits(), Ordering::Relaxed);
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
     }
 
+    /// v2480: a parameter no curve is on (`driven` says no) keeps what the
+    /// last one left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        for k in (0..self.n_params).filter(|&k| !driven(k)) {
+            self.set[k].store(self.params[k].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
     /// v500: write one param from the NORMALIZED 0..=1 automation domain
-    /// (curve nodes, value-binds): maps onto the declared native range of
-    /// `desc.params[k]` first. THE one seam the RT route and any
-    /// automation-domain writer share; returns the native value written
-    /// (None = param not declared in `desc`, nothing written).
+    /// (curve nodes): maps onto the declared native range of
+    /// `desc.params[k]` first. THE one seam of the RT route; returns the
+    /// native value written (None = param not declared in `desc`, nothing
+    /// written). v2480: the user's own value stays beside it for exports.
     pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
         let v = desc.params.get(k)?.denorm(n);
-        self.set_param(k, v);
+        if let Some(p) = self.params.get(k) {
+            p.store(v.to_bits(), Ordering::Relaxed);
+            self.param_gen.fetch_add(1, Ordering::Relaxed);
+        }
         Some(v)
     }
 
@@ -1469,7 +1485,8 @@ impl Instance {
     }
 
     /// A brand-new instance of the same effect at the same rate, seeded with
-    /// this instance's current slider values. For offline renders, which
+    /// the slider values the user set (v2480: not with what a playing curve
+    /// made of them). For offline renders, which
     /// must never share mutable state with the live audio thread.
     pub fn spawn_fresh(&self, desc: &EffectDesc) -> Option<Arc<Self>> {
         let fresh = Self::new(
@@ -1566,7 +1583,7 @@ impl Instance {
     }
 
     fn snapshot_params(&self) -> Vec<f32> {
-        (0..MAX_PARAMS).map(|k| self.param(k)).collect()
+        self.set.iter().map(|p| f32::from_bits(p.load(Ordering::Relaxed))).collect()
     }
 }
 
