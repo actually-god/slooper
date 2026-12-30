@@ -127,6 +127,7 @@ fn v1311_shift_right_click_on_an_automation_node_keeps_the_curve() {
         pattern: None,
         automation: Some(std::sync::Arc::new(auto)),
         project: false,
+        missing: None,
     };
     app.assets.push(asset);
     app.arr.insert(1, 0, Clip::new(a as u32, 4 * sr));

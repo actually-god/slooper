@@ -223,6 +223,8 @@
 #[path = "v2520_many_fx_editors_tests.rs"] mod v2520_many_fx_editors_pins;
 // v2500: windows of hosted plugins stay open side by side.
 #[path = "v2500_hosted_editors_tests.rs"] mod v2500_hosted_editors_pins;
+// v2120: a project with missing asset files still saves.
+#[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
 // v2450: tempo and time signature edits undo.
