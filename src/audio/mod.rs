@@ -49,6 +49,8 @@ pub mod note_route;
 pub mod bent_note;
 /// v2380: which notes of a hosted track are bent, and what the plugin still plays.
 mod bent_track;
+/// v2510: automation clips read at timeline positions, for exports.
+mod export_curves;
 /// v1950: change a note's pitch and keep its formants.
 pub mod voice_shift;
 #[cfg(windows)]
@@ -61,6 +63,7 @@ mod rt_recovery;
 mod synth_output;
 
 use crate::arrange::Arrangement;
+use export_curves::{ExportCurves, Level};
 
 /// Fixed pool of mix slots; `Apply` maps the selected ports onto slots 0..n-1.
 pub const MAX_SLOTS: usize = 16;
@@ -76,6 +79,12 @@ const F1S2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub fn pan_gains(p: f32) -> (f32, f32) {
     let th = p.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
     (th.cos(), th.sin())
+}
+
+/// `gain` through a pan position, folded to mono.
+fn fold_gain(gain: f32, pan: f32) -> f32 {
+    let (l, r) = pan_gains(pan);
+    gain * (l + r) * F1S2
 }
 
 /// Audition voice list: (voice id, asset id, samples). Starts are additive,
@@ -3359,6 +3368,7 @@ impl Engine {
             rate: self.sample_rate(),
             bpm: self.metro_bpm_set.load(Ordering::Relaxed),
             beats: self.metro_num.load(Ordering::Relaxed),
+            master: 1.0,
             auto: self.auto_assets(),
             sampler_edits: None,
         }
@@ -3412,6 +3422,9 @@ pub(crate) struct OfflineProject {
     pub rate: u32,
     pub bpm: u32,
     pub beats: u32,
+    /// v2510: the master fader as set by hand. Heard before the first clip of a
+    /// master volume curve; without such a curve an export leaves the fader out.
+    pub master: f32,
     pub sampler_edits: Option<crate::synth::SamplerAssetEdits>,
 }
 
@@ -3494,6 +3507,62 @@ impl OfflineRender {
         std::array::from_fn(|t| {
             if self.tracks[t].chain_on { self.chains[t].clone() } else { TrackFx::default() }
         })
+    }
+
+    /// v2510: the curves a project or single-track export plays: those of every
+    /// track that is switched on, and of the exported track in any case.
+    fn curves(&self, only: Option<usize>) -> ExportCurves<'_> {
+        let p = &self.project;
+        let tracks = p.arr.tracks.iter().enumerate().take(MAX_LOOPS);
+        let heard = tracks.filter(|&(t, _)| self.tracks[t].on || only == Some(t));
+        ExportCurves::new(&p.auto, heard.flat_map(|(t, tr)| tr.lanes.iter().flat_map(|l| &l.clips).map(move |c| (t, *c))))
+    }
+
+    /// Track `t`'s volume x gain, silent while a mute curve says so.
+    fn amp_level<'a>(&self, curves: &ExportCurves<'a>, t: usize) -> Level<'a> {
+        use crate::automation::{TARGET_TRACK_GAIN, TARGET_TRACK_MUTE, TARGET_TRACK_VOL};
+        let (vol, gain) = (self.tracks[t].vol, self.tracks[t].gain);
+        let (cv, cg, cm) =
+            (curves.track(t, TARGET_TRACK_VOL), curves.track(t, TARGET_TRACK_GAIN), curves.track(t, TARGET_TRACK_MUTE));
+        if cv.is_empty() && cg.is_empty() && cm.is_empty() {
+            return Level::Fixed(vol * gain);
+        }
+        Level::Curve(Box::new(move |p| {
+            if cm.at(p).is_some_and(|v| v >= 0.5) {
+                return 0.0;
+            }
+            cv.at(p).unwrap_or(vol).max(0.0) * cg.at(p).unwrap_or(gain).max(0.0)
+        }))
+    }
+
+    /// Track `t`'s pan, folded to mono.
+    fn pan_level<'a>(&self, curves: &ExportCurves<'a>, t: usize) -> Level<'a> {
+        let pan = self.tracks[t].pan;
+        let curve = curves.track(t, crate::automation::TARGET_TRACK_PAN);
+        if curve.is_empty() {
+            return Level::Fixed(fold_gain(1.0, pan));
+        }
+        Level::Curve(Box::new(move |p| fold_gain(1.0, curve.at(p).unwrap_or(pan))))
+    }
+
+    /// What track `t` feeds a sidechain: gain x pan, never volume or mute.
+    fn tap_level<'a>(&self, curves: &ExportCurves<'a>, t: usize) -> Level<'a> {
+        use crate::automation::{TARGET_TRACK_GAIN, TARGET_TRACK_PAN};
+        let (gain, pan) = (self.tracks[t].gain, self.tracks[t].pan);
+        let (cg, cp) = (curves.track(t, TARGET_TRACK_GAIN), curves.track(t, TARGET_TRACK_PAN));
+        if cg.is_empty() && cp.is_empty() {
+            return Level::Fixed(fold_gain(gain, pan));
+        }
+        Level::Curve(Box::new(move |p| fold_gain(cg.at(p).unwrap_or(gain).max(0.0), cp.at(p).unwrap_or(pan))))
+    }
+
+    /// The master fader, only when a curve moves it (see [`OfflineProject::master`]).
+    fn master_level<'a>(&self, curves: &ExportCurves<'a>) -> Level<'a> {
+        let (hand, curve) = (self.project.master, curves.global(crate::automation::TARGET_MASTER_VOL));
+        if curve.is_empty() {
+            return Level::Fixed(1.0);
+        }
+        Level::Curve(Box::new(move |p| curve.at(p).unwrap_or(hand).max(0.0)))
     }
 
     fn sync(&self, pos: i64) -> crate::fx::SyncInfoV1 {
@@ -3626,6 +3695,7 @@ impl OfflineRender {
         let tmap = &self.project.tempo;
         let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let chains = &self.chains;
+        let curves = self.curves(only);
         let mut out = vec![0.0f32; len.max(1)];
         let mut any = false;
 
@@ -3697,7 +3767,7 @@ impl OfflineRender {
 
         // The track's DRY bus: all lanes' clips summed — exactly the
         // signal the live chain is fed before its trim (`None` = nothing
-        // placed). `scale` is folded in per call site: volume x gain for
+        // placed). `level` is folded in per call site: volume x gain for
         // the mix bus, gain x pan-fold for the sidechain tap.
         let midi_clips = |t: usize| -> Vec<(&crate::midipat::Pattern, crate::arrange::Clip)> {
             let clips = arr.tracks[t].lanes.iter().flat_map(|l| &l.clips);
@@ -3706,7 +3776,8 @@ impl OfflineRender {
         // What a plugin that sends notes to other tracks is played.
         let clip_events = |t: usize| bent_track::BentTrack::new(&midi_clips(t), sr, tc).plain(&[]);
         let memo = NoteMemo::default();
-        let track_dry_s = |t: usize, scale: f32| -> Option<Vec<f32>> {
+        let track_dry_s = |t: usize, level: Level| -> Option<Vec<f32>> {
+            let scale = level.fixed();
             let has_audio = arr.tracks[t].lanes.iter().any(|l| {
                 l.clips
                     .iter()
@@ -3777,10 +3848,11 @@ impl OfflineRender {
                     }
                 }
             }
+            level.ride(&mut trk, 0);
             Some(trk)
         };
         let track_dry = |t: usize| -> Option<Vec<f32>> {
-            track_dry_s(t, self.tracks[t].vol * self.tracks[t].gain)
+            track_dry_s(t, self.amp_level(&curves, t))
         };
 
         // Target tracks: the export scope (an explicit track export
@@ -3814,12 +3886,10 @@ impl OfflineRender {
             let src_mask = send.iter().fold(sc_slot_union, |m, s| m | *s);
             for (src, slot) in tap_hold.iter_mut().enumerate() {
                 if (src_mask >> src) & 1 != 0 {
-                    let (pgl, pgr) = pan_gains(self.tracks[src].pan);
                     // v260 (SC-LISTEN): the v99 sender send gain/pan fold is
                     // retired — the tap is the pure v95 law, mirrored exactly
                     // by the live sc_fold below.
-                    let scale = self.tracks[src].gain * (pgl + pgr) * F1S2;
-                    *slot = track_dry_s(src, scale);
+                    *slot = track_dry_s(src, self.tap_level(&curves, src));
                 }
             }
             // Mix-bus reuse cache for target tracks (unchanged post-trim).
@@ -3896,8 +3966,6 @@ impl OfflineRender {
         #[allow(clippy::collapsible_else_if)]
         if r_fast {
         for t in targets {
-            let (pgl, pgr) = pan_gains(self.tracks[t].pan);
-            let pdown = (pgl + pgr) * F1S2;
             let trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
                 Some(b) => b,
                 None => match track_dry(t) {
@@ -3921,7 +3989,7 @@ impl OfflineRender {
                 &self.sync(0),
                 &sc_vec,
                 &slot_sc_rows(t),
-                pdown,
+                (&self.pan_level(&curves, t), 0),
                 &mut out,
             );
         }
@@ -3952,10 +4020,6 @@ impl OfflineRender {
                 if !aud(t) {
                     continue; // § 4.3 cascade: a dead node propagates nothing
                 }
-                let pdown = {
-                    let (pgl, pgr) = pan_gains(self.tracks[t].pan);
-                    (pgl + pgr) * F1S2
-                };
                 let mut c: Vec<f32> = dry_hold
                     .get_mut(t)
                     .and_then(|o| o.take())
@@ -4011,7 +4075,7 @@ impl OfflineRender {
                         &self.sync(0),
                         &sc_vec,
                         &slot_sc_rows(t),
-                        pdown,
+                        (&self.pan_level(&curves, t), 0),
                         &mut out,
                     );
                 }
@@ -4030,8 +4094,6 @@ impl OfflineRender {
                 if is_rt_node[t] || !rt_master[t] {
                     continue;
                 }
-                let (pgl, pgr) = pan_gains(self.tracks[t].pan);
-                let pdown = (pgl + pgr) * F1S2;
                 let trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
                     Some(b) => b,
                     None => match track_dry(t) {
@@ -4051,7 +4113,7 @@ impl OfflineRender {
                     &self.sync(0),
                     &sc_vec,
                     &slot_sc_rows(t),
-                    pdown,
+                    (&self.pan_level(&curves, t), 0),
                     &mut out,
                 );
             }
@@ -4070,6 +4132,8 @@ impl OfflineRender {
                 run_chain_over(mch, sr, &mut out, &self.sync(0), &[], &[]);
             }
         }
+        // v2510: after the master chain, like the live fader.
+        self.master_level(&curves).ride(&mut out, 0);
         if any {
             Some(out)
         } else {
@@ -4081,6 +4145,7 @@ impl OfflineRender {
     /// current snapshot), time-aligned so the earliest clip starts at
     /// sample 0 — the export counterpart of multi-clip selection. Track
     /// play/stop flags are ignored (an explicit selection always sounds).
+    /// v2510: only the selected automation clips drive anything.
     /// Returns the timeline position the selection started at plus the
     /// rendered mono mix, or `None` when no listed clip resolves to content.
     pub(crate) fn render_selection(&self, items: &[(usize, usize, usize)]) -> Option<(u64, Vec<f32>)> {
@@ -4111,10 +4176,10 @@ impl OfflineRender {
         let alen = |c: &crate::arrange::Clip| -> u64 {
             match midi.get(c.asset as usize) {
                 Some(Some(pat)) => tc.alen(pat, c, sr),
-                _ => assets
-                    .get(c.asset as usize)
-                    .map(|d| d.len() as u64)
-                    .unwrap_or(0),
+                _ => match self.project.auto.get(c.asset as usize) {
+                    Some(Some(a)) => a.len_samples.max(1) as u64,
+                    _ => assets.get(c.asset as usize).map_or(0, |d| d.len() as u64),
+                },
             }
         };
         let from = clips.iter().map(|(_, _, c)| c.pos).min()?;
@@ -4124,6 +4189,7 @@ impl OfflineRender {
         }
         let len = (to - from) as usize;
         let mut out = vec![0.0f32; len];
+        let curves = ExportCurves::new(&self.project.auto, clips.iter().map(|&(t, _, c)| (t, c)));
         let chains = self.chains_effective();
         // v48 EXPORT IDENTITY applies inside the window too: per track all
         // selected clips sum dry (gain x fade x trim) and ONE fresh
@@ -4153,9 +4219,8 @@ impl OfflineRender {
             }
         }
         for (t, tclips) in bytrk {
-            let tamp = self.tracks[t].vol * self.tracks[t].gain;
-            let (pgl, pgr) = pan_gains(self.tracks[t].pan);
-            let pdown = (pgl + pgr) * F1S2;
+            let level = self.amp_level(&curves, t);
+            let tamp = level.fixed();
             let mut trk = vec![0.0f32; len];
             // MIDI clips through one fresh synth copy (window-aligned).
             let (own, routed) = (midi_clips(t), routed(t));
@@ -4207,6 +4272,7 @@ impl OfflineRender {
                     trk[o] += v;
                 }
             }
+            level.ride(&mut trk, from);
             chain_fold_into(
                 &chains[t],
                 sr,
@@ -4214,10 +4280,11 @@ impl OfflineRender {
                 &self.sync(from as i64),
                 &[],
                 &[],
-                pdown,
+                (&self.pan_level(&curves, t), from),
                 &mut out,
             );
         }
+        self.master_level(&curves).ride(&mut out, from);
         Some((from, out))
     }
 }
@@ -4961,6 +5028,7 @@ fn render_host_transport(
 /// offline bounce shares — one fresh full-chain pass over the span, then
 /// the pan-fold `out[k] += s * pdown` (v186/v253 routing laws: the chain
 /// runs on the folding path only, pan applies once on the master path).
+/// v2510: `pan` is that fold with the timeline position of the first sample.
 /// Returns whether the track contributed (`trk` non-empty) so callers
 /// keep their `any` accounting.
 #[allow(clippy::too_many_arguments)]
@@ -4971,10 +5039,12 @@ fn chain_fold_into(
     sync: &crate::fx::SyncInfoV1,
     sc: &[f32],
     slot_sc: &[Vec<f32>],
-    pdown: f32,
+    (pan, from): (&Level, u64),
     out: &mut [f32],
 ) -> bool {
     run_chain_over(chain, sr, &mut trk, sync, sc, slot_sc);
+    pan.ride(&mut trk, from);
+    let pdown = pan.fixed();
     for (o, s) in out.iter_mut().zip(trk.iter()) {
         *o += *s * pdown;
     }
@@ -7866,15 +7936,9 @@ impl Proc {
                     //    the target stays where the automation left it
                     //    instead of snapping back to the pre-clip knob
                     //    value the moment the clip scrolls past.
-                    let Some(rel) = crate::automation::clip_source_pos(
-                        a.len_samples,
-                        cl.cut,
-                        cl.play_len,
-                        pos - cl.pos as i64,
-                    ) else {
+                    let Some(v) = a.in_clip(cl, pos) else {
                         continue;
                     };
-                    let v = a.eval(rel);
                     match a.target.as_str() {
                         crate::automation::TARGET_TRACK_VOL => out.vol[t] = Some(v),
                         crate::automation::TARGET_TRACK_GAIN => out.gain[t] = Some(v),
@@ -15730,14 +15794,14 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         };
         let trk: Vec<f32> = (0..8).map(|i| i as f32 * 0.25 - 1.0).collect();
         let mut out = vec![0.5f32; 10];
-        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_sync(&e, sr, 0), &[], &[], 0.5, &mut out);
+        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_sync(&e, sr, 0), &[], &[], (&Level::Fixed(0.5), 0), &mut out);
         assert!(any, "a non-empty row must report contribution");
         for k in 0..8 {
             assert_eq!(out[k], 0.5 + trk[k] * 0.5, "fold math at {k}");
         }
         assert_eq!(&out[8..], &[0.5, 0.5], "samples past the row stay untouched");
         let mut out2 = vec![0.25f32; 4];
-        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_sync(&e, sr, 0), &[], &[], 1.0, &mut out2);
+        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_sync(&e, sr, 0), &[], &[], (&Level::Fixed(1.0), 0), &mut out2);
         assert!(!any2, "an empty row contributes nothing");
         assert_eq!(out2, vec![0.25f32; 4]);
     }
@@ -15814,6 +15878,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
     include!("v2480_export_values_tests.rs");
+    include!("v2510_export_curves_tests.rs");
     include!("v1930_bent_note_tests.rs");
     include!("v1950_voice_shift_tests.rs");
     include!("v1700_one_instrument_tests.rs");

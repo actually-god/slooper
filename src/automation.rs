@@ -182,6 +182,13 @@ impl Automation {
         a.v + (b.v - a.v) * k
     }
 
+    /// The value this curve gives its target at timeline position `pos` when it
+    /// plays in `clip`; `None` before the clip. The one rule for playback and
+    /// export ([`clip_source_pos`]: window, repeat, hold after the end).
+    pub fn in_clip(&self, clip: &crate::arrange::Clip, pos: i64) -> Option<f32> {
+        clip_source_pos(self.len_samples, clip.cut, clip.play_len, pos - clip.pos as i64).map(|t| self.eval(t))
+    }
+
     /// Value the target would hold at timeline position `pos` for a clip at
     /// `clip_pos` covering `play_len` source samples from `cut`, looping
     /// the curve with period `len_samples` (R4 semantics: the clip window
