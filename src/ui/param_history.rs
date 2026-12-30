@@ -4,6 +4,28 @@
 //! through the same setters and are never recorded. See docs/UNDO-DESIGN.md.
 use super::*;
 use crate::history::{Applied, Bus, Place, Scope};
+use crate::vsthost::{presets::{Pick, Revision}, StageEntry};
+
+impl GuiTarget {
+    pub(super) fn place(self) -> Place {
+        match self {
+            Self::Chain(t, s) => slot_place(t, s),
+            Self::Synth(t) => Place::Synth(t),
+        }
+    }
+}
+
+fn apply_preset(app: &mut App, scope: Scope, revision: &Revision) -> Applied {
+    let Some(e) = app.hosted_entry(scope.place) else {
+        return app.loading_plugin(scope.place).unwrap_or_else(|| Applied::Gone("plugin is gone".into()));
+    };
+    let journal = &e.params().presets;
+    if e.is_dead() { return Applied::Gone("the plugin has crashed".into()); }
+    if journal.busy() { return Applied::Busy("plugin is changing preset".into()); }
+    if !revision.matches(&*e) { return Applied::Gone("preset no longer belongs to this plugin".into()); }
+    if !journal.restore(revision) { return Applied::Busy("plugin is busy".into()); }
+    Applied::Done
+}
 
 /// Item number of a slot's host sidechain amount, which is not one of the
 /// script's own parameters.
@@ -79,18 +101,23 @@ impl App {
         })
     }
 
+    fn loading_plugin(&self, place: Place) -> Option<Applied> {
+        let loading = match place {
+            Place::Slot(Bus::Track(t), slot) => {
+                matches!(self.fx_rows.get(t)?.get(slot)?, ChainRow::Vst { open_rx: Some(_), .. })
+            }
+            Place::Synth(t) => self.vst_synth_open.get(t)?.is_some(),
+            _ => false,
+        };
+        loading.then(|| Applied::Busy("the plugin is still loading".into()))
+    }
+
     /// Undo or redo on a hosted plugin; `None` if `place` holds none.
     fn apply_hosted_param(&mut self, place: Place, k: usize, v: f32) -> Option<Applied> {
-        let Some(e) = self.hosted_entry(place) else {
-            let loading = match place {
-                Place::Slot(Bus::Track(t), slot) => {
-                    matches!(self.fx_rows.get(t)?.get(slot)?, ChainRow::Vst { open_rx: Some(_), .. })
-                }
-                Place::Synth(t) => self.vst_synth_open.get(t)?.is_some(),
-                _ => false,
-            };
-            return loading.then(|| Applied::Busy("the plugin is still loading".into()));
-        };
+        let Some(e) = self.hosted_entry(place) else { return self.loading_plugin(place) };
+        if e.params().presets.busy() {
+            return Some(Applied::Busy("plugin is changing preset".into()));
+        }
         if e.is_dead() {
             return Some(Applied::Gone("the plugin has crashed".into()));
         }
@@ -109,6 +136,53 @@ impl App {
         }
         self.fx_save_pending = true;
         Some(Applied::Done)
+    }
+
+    pub(super) fn pick_preset(&mut self, target: GuiTarget, e: &Arc<dyn StageEntry>, pick: Pick, label: String) {
+        let Some(pair) = e.params().presets.pick(pick) else {
+            self.status = "plugin is busy changing preset".into();
+            return;
+        };
+        self.status = format!("{label} (loading…)");
+        self.record_preset(target.place(), pair, label);
+        self.preset_reply(target.place(), &**e);
+    }
+
+    fn record_preset(&mut self, place: Place, (old, new): (Revision, Revision), label: String) {
+        self.hist.seal();
+        self.hist.record(Scope { place, item: u32::MAX - 1 }, label, old, new, apply_preset);
+        self.hist.seal();
+    }
+
+    fn preset_reply(&mut self, place: Place, e: &dyn StageEntry) {
+        let Some(reply) = e.params().presets.take_reply() else { return };
+        if let Err(err) = reply.result {
+            if let Some(old) = reply.pick { self.hist.cancel_edit(&old); }
+            self.status = format!("preset load FAILED: {err}");
+            return;
+        }
+        if let Some(label) = self.status.strip_suffix(" (loading…)") {
+            self.status = format!("{label} (live)");
+        }
+        self.sync_preset(place, e);
+    }
+
+    fn sync_preset(&mut self, place: Place, e: &dyn StageEntry) {
+        let picked = e.current_program().map(|i| i as i32);
+        match place {
+            Place::Slot(Bus::Track(t), s) => {
+                if let ChainRow::Vst { params, program, .. } = &mut self.fx_rows[t][s] {
+                    *params = e.params().values();
+                    *program = picked;
+                }
+            }
+            Place::Synth(t) => {
+                self.track_synth_params[t] = e.params().values();
+                self.track_synth_program[t] = picked.unwrap_or(-1);
+            }
+            _ => return,
+        }
+        self.fx_save_pending = true;
     }
 
     /// Every hosted plugin in the project with its place.
@@ -135,15 +209,38 @@ impl App {
     /// of the wheel stays open until it rests, or until the user does
     /// something here (`all`).
     pub(super) fn file_hosted_edits(&mut self, all: bool) {
-        if !self.hosted_edits_waiting() {
-            return;
+        // Replies belong to the instance, not the position it had when
+        // requested. A move follows it, a removal cannot retarget it.
+        let mut presets = Vec::new();
+        for (place, e) in self.hosted_places() {
+            let j = &e.params().presets;
+            let reported = !j.busy() && e.as_any().downcast_ref::<crate::claphost::ClapStageEntry>()
+                .is_some_and(|c| c.preset_reported());
+            if reported || j.ready() { presets.push((place, reported)); }
         }
+        for (place, reported) in presets {
+            let Some(e) = self.hosted_entry(place) else { continue };
+            if reported {
+                if let Some(pair) = e.params().presets.pick(Pick::Report) {
+                    self.record_preset(place, pair, format!("{} preset", e.name()));
+                }
+            }
+            self.preset_reply(place, &*e);
+        }
+        if !self.hosted_edits_waiting() { return; }
         let mut found: Vec<_> = self
             .hosted_places()
             .flat_map(|(place, e)| e.params().take_gestures(all).into_iter().map(move |g| (place, g)))
             .collect();
         found.sort_by_key(|(_, g)| g.at);
         for (place, g) in found {
+            if let Some(pair) = g.preset {
+                if let Some(e) = self.hosted_entry(place) {
+                    self.record_preset(place, pair, format!("{} preset", e.name()));
+                    self.sync_preset(place, &*e);
+                }
+                continue;
+            }
             self.hist.seal();
             for (k, old, new) in g.changes {
                 self.record_param(place, k, old, new);

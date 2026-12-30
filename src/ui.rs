@@ -7923,10 +7923,8 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        match entry.load_preset_file(path) {
-            Ok(()) => self.status = format!("preset > \u{201c}{shown}\u{201d} (live)"),
-            Err(e) => self.status = format!("preset load FAILED: {e}"),
-        }
+        let Some(target) = self.params_win else { return };
+        self.pick_preset(target, entry, crate::vsthost::presets::Pick::File(path.to_owned()), format!("preset > “{shown}”"));
     }
 
     /// v34 R2: snapshot the plugin's current parameter values to a named
@@ -7979,6 +7977,8 @@ impl App {
         let vals: Vec<(i64, f64)> = Self::param_preset_store(entry.name())
             .load_json(name)
             .map_err(|e| format!("load preset: {e}"))?;
+        if entry.params().presets.busy() { return Err("plugin is loading a preset".into()); }
+        let before = entry.params().values();
         let n_des = entry.descs().len();
         let mut n = 0;
         for (k, v) in vals {
@@ -7988,6 +7988,8 @@ impl App {
                 n += 1;
             }
         }
+        self.record_params(target.place(), &before, &entry.params().values());
+        self.fx_save_pending = true;
         // v179 (TS-024, coverage gap row): the apply happens inside the
         // plugin's own sliders or a stand-in window — the status strip is
         // the ONE surface both share, so the echo lives here and names
@@ -8215,14 +8217,14 @@ impl App {
                 self.params_factory_for = Some(Arc::downgrade(entry));
             }
             if !self.params_programs.is_empty() {
-                // v62: the plugin may change its program INSIDE its own
-                // editor — re-read the live value (throttled ~1 s, one
-                // GUI-thread hop) while this window shows the entry, so the
-                // combo and the persistence tables follow the plugin's truth.
+                // VST3 reads the program cell. VST2 readback belongs to
+                // the editor pump, never wait for its dispatcher here.
                 let now = ui.ctx().input(|i| i.time);
                 if now >= self.params_prog_sync_at {
                     self.params_prog_sync_at = now + 1.0;
-                    entry.refresh_program();
+                    if entry.kind() != crate::vsthost::VstKind::V2 {
+                        entry.refresh_program();
+                    }
                     if let GuiTarget::Synth(t) = target {
                         if t < MAX_LOOPS {
                             if let Some(p) = entry.current_program() {
@@ -8401,16 +8403,9 @@ impl App {
                     }
                 });
                 if let Some(i) = pick_loc {
-                    let l = &self.params_preset_locs[i];
-                    let nm = l.name.clone();
-                    match entry.load_preset_location(
-                        l.kind,
-                        l.location.as_deref(),
-                        l.load_key.as_deref(),
-                    ) {
-                        Ok(()) => self.status = format!("preset > \u{201c}{nm}\u{201d} (live)"),
-                        Err(e) => self.status = format!("preset load FAILED: {e}"),
-                    }
+                    let loc = self.params_preset_locs[i].clone();
+                    let label = format!("preset > “{}”", loc.name);
+                    self.pick_preset(target, entry, crate::vsthost::presets::Pick::Location(loc), label);
                 }
                 if let Some(p) = file_pick {
                     self.clap_preset_file_action(entry, &p);
@@ -8473,12 +8468,9 @@ impl App {
                         out.norm,
                         out.r.rect,
                     ));
-                    if p_changed(&out.r, before, &mut v) {
+                    if !entry.params().presets.busy() && p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
-                        let place = match target {
-                            GuiTarget::Chain(t, s) => param_history::slot_place(t, s),
-                            GuiTarget::Synth(t) => crate::history::Place::Synth(t),
-                        };
+                        let place = target.place();
                         self.hold_edit(ui.ctx());
                         self.record_param(place, k, before, v);
                     }
@@ -8548,29 +8540,10 @@ impl App {
         // closed before we touch self.status).
         if let Some(i) = pick_prog {
             let nm = self.params_programs.get(i).cloned().unwrap_or_default();
-            if entry.select_program(i) {
-                self.status = format!("program > \u{201c}{nm}\u{201d} (live)");
-                // v62: persist where the plugin ACTUALLY landed — save
-                // also reads the live entry, but the row/table is the
-                // fallback for never-opened rows and the template path.
-                match target {
-                    GuiTarget::Chain(ti, slot) => {
-                        if let Some(ChainRow::Vst { program, .. }) =
-                            self.fx_rows.get_mut(ti).and_then(|rows| rows.get_mut(slot))
-                        {
-                            *program = entry.current_program().map(|p| p as i32);
-                        }
-                    }
-                    GuiTarget::Synth(t) => {
-                        if t < MAX_LOOPS {
-                            if let Some(p) = entry.current_program() {
-                                self.track_synth_program[t] = p as i32;
-                            }
-                        }
-                    }
-                }
+            if i >= self.params_programs.len() || entry.is_dead() {
+                self.status = format!("program “{nm}” refused by the plugin");
             } else {
-                self.status = format!("program \u{201c}{nm}\u{201d} refused by the plugin");
+                self.pick_preset(target, entry, crate::vsthost::presets::Pick::Program(i), format!("program > “{nm}”"));
             }
         }
         // v103: apply a bend-range pick — table + live entry + persist.
@@ -62368,6 +62341,8 @@ mod tests {
             .expect("popup row")
             .center();
         click(&mut app, &ctx, row);
+        crate::vsthost::on_gui_thread(|| ()).unwrap();
+        for _ in 0..2 { frame_keys(&mut app, &ctx, vec![]); }
         assert_eq!(entry.current_program(), Some(1), "the plugin switched");
         // v62: the row stores the pick too; save_config captures it there.
         assert!(
@@ -62459,6 +62434,8 @@ mod tests {
             .expect("popup row")
             .center();
         click(&mut app, &ctx, row);
+        crate::vsthost::on_gui_thread(|| ()).unwrap();
+        for _ in 0..2 { frame_keys(&mut app, &ctx, vec![]); }
         // The UI row -> select_program -> mirror -> refresh_program
         // chain: the combo's own read-back adopts the value.
         assert_eq!(entry.current_program(), Some(1), "the plugin switched");
@@ -62545,6 +62522,8 @@ mod tests {
             .expect("popup row")
             .center();
         click(&mut app, &ctx, row);
+        crate::vsthost::on_gui_thread(|| ()).unwrap();
+        for _ in 0..2 { frame_keys(&mut app, &ctx, vec![]); }
         assert_eq!(entry.current_program(), Some(1), "the live plugin switched");
         assert!(
             app.status.contains("kit-b") && app.status.contains("program"),
@@ -62652,6 +62631,8 @@ mod tests {
         let entry: std::sync::Arc<dyn crate::vsthost::StageEntry> =
             crate::claphost::open(&p, Some("com.slooper.fixture-gain"), 48_000, None, None)
                 .expect("fixture opens");
+        app.track_synth_inst[0] = Some(Arc::new(SynthHandle::Vst(entry.clone())));
+        app.params_win = Some(GuiTarget::Synth(0));
         app.status = String::new();
         app.clap_preset_file_action(&entry, &dir.join("single.fxp"));
         assert!(

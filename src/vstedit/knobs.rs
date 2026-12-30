@@ -87,6 +87,7 @@ impl Reports {
 #[derive(Clone, Debug)]
 pub(crate) struct Gesture {
     pub(crate) changes: Vec<(usize, f32, f32)>,
+    pub(crate) preset: Option<(crate::vsthost::presets::Revision, crate::vsthost::presets::Revision)>,
     /// Made without a mouse button (wheel, key): the next one may join it.
     notch: bool,
     pub(crate) at: Instant,
@@ -94,7 +95,7 @@ pub(crate) struct Gesture {
 
 impl Gesture {
     pub(crate) fn new(changes: Vec<(usize, f32, f32)>, notch: bool, at: Instant) -> Self {
-        Self { changes, notch, at }
+        Self { changes, notch, at, preset: None }
     }
 
     /// Can no later notch join it any more?
@@ -161,6 +162,8 @@ pub(crate) struct KnobWatch {
     here: bool,
     /// Cells still to be read after that button came up.
     sweep: usize,
+    // Cell values before the plugin gets a chance to overwrite them.
+    press_values: Option<Vec<f32>>,
     moved_at: Instant,
     looked_at: Option<Instant>,
     pulled_at: Instant,
@@ -171,6 +174,7 @@ impl KnobWatch {
         let r = cells.reports();
         while r.pop().is_some() {}
         r.listening.store(true, Ordering::Relaxed);
+        cells.presets.editor_open();
         let n = cells.len();
         let now = Instant::now();
         Self {
@@ -187,6 +191,7 @@ impl KnobWatch {
             mouse: Mouse::default(),
             here: false,
             sweep: 0,
+            press_values: None,
             moved_at: now,
             looked_at: None,
             pulled_at: now,
@@ -216,10 +221,11 @@ impl KnobWatch {
         while let Some(r) = next() {
             self.report(now, r, &mouse);
         }
-        if (!self.announces() || !self.knobs.is_empty()) && !Self::since(self.looked_at, now, LOOK) {
+        if !Self::since(self.looked_at, now, LOOK) {
             self.look(now, &mouse);
         }
-        if self.knobs.is_empty() || self.mouse.down && (self.pressed || self.here) || self.sweep > 0 {
+        if self.knobs.is_empty() && self.press_values.is_none()
+            || self.mouse.down && (self.pressed || self.here) || self.sweep > 0 {
             return;
         }
         if self.knobs.iter().any(|k| k.open) && Self::since(Some(self.moved_at), now, FORGOTTEN) {
@@ -254,6 +260,7 @@ impl KnobWatch {
         self.looked_at = Some(now);
         if self.mouse.down && !was.down {
             self.here = self.mouse.over;
+            if self.here { self.press_values = Some(self.seen.clone()); }
         } else if !self.mouse.down && was.down && std::mem::take(&mut self.here) && !self.announces() {
             self.sweep = self.seen.len();
         }
@@ -418,6 +425,16 @@ impl KnobWatch {
 
     fn finish(&mut self, now: Instant) {
         let knobs = std::mem::take(&mut self.knobs);
+        if let Some(before) = self.press_values.take() {
+            let announced = matches!(knobs.as_slice(), [one] if !one.loose);
+            if let Some(pair) = self.cells.presets.editor_change(&before, knobs.len(), announced) {
+                let mut g = Gesture::new(Vec::new(), false, now);
+                g.preset = Some(pair);
+                self.cells.file_gesture(g);
+                crate::wake::ping();
+                return;
+            }
+        }
         if knobs.iter().filter(|k| k.loose).count() > MAX_LOOSE {
             return;
         }
