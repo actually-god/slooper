@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use super::voice_shift::{period, shift, UNCLEAR};
 use super::bent_track::BentTrack;
+use super::export_curves::{drive_plugin, last_start, ParamCurve};
 use crate::arrange::Clip;
 use crate::midipat::Pattern;
 use crate::tempo::TickCtx;
@@ -67,7 +68,7 @@ impl Shifter {
         let takes = KEYS.map(|key| {
             copy.all_notes_off();
             rest(copy, rate, tp);
-            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, tp).0
+            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, tp, &mut |_| ()).0
         });
         copy.all_notes_off();
         if copy.is_dead() {
@@ -157,26 +158,28 @@ impl BentNote {
     /// A copy can be used again, but it keeps controller values this note set
     /// (pedals and the wheel are reset).
     pub fn render(&self, copy: &dyn StageEntry, tp: &HostTransport, shifter: Shifter) -> Option<Vec<f32>> {
-        self.render_until(copy, tp, shifter).map(|r| r.0)
+        self.render_until(copy, tp, shifter, &[]).map(|r| r.0)
     }
 
-    /// [`BentNote::render`], and the timeline sample of the last message that
-    /// `copy` was sent.
+    /// [`BentNote::render`] with the instrument's automation `curves`. Also returns
+    /// the timeline sample up to which `copy` has heard messages and curves: it
+    /// cannot play a note from before that.
     pub(super) fn render_until(
         &self,
         copy: &dyn StageEntry,
         tp: &HostTransport,
         shifter: Shifter,
+        curves: &[ParamCurve],
     ) -> Option<(Vec<f32>, u64)> {
         let sr = self.sr as usize;
         let len = self.bend.len() - 1;
         let end = len + TAIL_S * sr;
         let ratio = |i: usize| (self.bend[i.min(len)] as f64 / 12.0).exp2();
 
-        let mut sent = 0;
+        let mut heard = self.on;
         let mut record = |place: &dyn Fn(usize) -> usize| {
-            let (audio, n) = self.record(copy, tp, place);
-            sent = n.max(sent);
+            let (audio, until) = self.record(copy, tp, place, curves);
+            heard = until.max(heard);
             audio
         };
         let voiced = match shifter {
@@ -210,37 +213,54 @@ impl BentNote {
                 *x *= i as f32 / fade as f32;
             }
         }
-        let last = sent.checked_sub(1).map_or(0, |i| self.events[i].0);
-        Some((out, self.on + last as u64))
+        Some((out, heard))
     }
 
     /// Play the note unbent, with sample `i` of the note at sample `place(i)`.
-    /// Returns the audio and how many of its events were played.
-    fn record(&self, copy: &dyn StageEntry, tp: &HostTransport, place: &dyn Fn(usize) -> usize) -> (Vec<f32>, usize) {
+    /// Returns the audio and how far `copy` has heard, see [`BentNote::render_until`].
+    fn record(
+        &self,
+        copy: &dyn StageEntry,
+        tp: &HostTransport,
+        place: &dyn Fn(usize) -> usize,
+        curves: &[ParamCurve],
+    ) -> (Vec<f32>, u64) {
         let sr = self.sr as usize;
         let len = self.bend.len() - 1;
         let end = len + TAIL_S * sr;
         // Release what still rings from the note before, set the controllers,
         // then wait for silence. That also gives them a second to settle.
         copy.all_notes_off();
+        drive_plugin(curves, self.on, copy);
         for msgs in self.before.chunks(BEFORE_PER_BLOCK) {
             let msgs: Vec<_> = msgs.iter().map(|m| (0, *m)).collect();
             copy.process_with_midi(&[0.0; VST_BLOCK], &mut [0.0; VST_BLOCK], &msgs);
         }
         rest(copy, sr, tp);
         let events: Vec<_> = self.events.iter().filter(|e| e.0 < end).map(|&(i, msg)| (place(i), msg)).collect();
-        play(copy, &events, place(len) + 1, place(end) + 1, sr, tp)
+        // Sample of the note that is being played. Curves move like messages.
+        let mut now = 0;
+        let mut follow = |at: usize| {
+            while now < end && place(now + 1) <= at {
+                now += 1;
+            }
+            drive_plugin(curves, self.on + now as u64, copy);
+        };
+        let (audio, n) = play(copy, &events, place(len) + 1, place(end) + 1, sr, tp, &mut follow);
+        let last = n.checked_sub(1).map_or(0, |i| self.events[i].0);
+        (audio, (self.on + last as u64).max(last_start(curves, self.on + now as u64)))
     }
 }
 
 /// Wait until `copy` has been silent for a second.
 fn rest(copy: &dyn StageEntry, sr: usize, tp: &HostTransport) {
-    play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp });
+    play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp }, &mut |_| ());
 }
 
 /// Run `copy` over `events` (ascending) for at most `max` samples, latency
 /// removed. Ends early once it has been silent for a second after `off`, and
-/// then drops the silence. Also returns how many events were played.
+/// then drops the silence. `follow` gets the start of every block before it is
+/// played. Also returns how many events were played.
 fn play(
     copy: &dyn StageEntry,
     events: &[(usize, [u8; 3])],
@@ -248,6 +268,7 @@ fn play(
     max: usize,
     sr: usize,
     tp: &HostTransport,
+    follow: &mut dyn FnMut(usize),
 ) -> (Vec<f32>, usize) {
     let lat = copy.latency_samples() as usize;
     let mut out: Vec<f32> = Vec::new();
@@ -263,6 +284,7 @@ fn play(
             next += 1;
         }
         copy.set_transport(&tp.at_rel(at as i64));
+        follow(at);
         copy.process_with_midi(&[0.0; VST_BLOCK], &mut out[at..], &due);
         if let Some(i) = out[at..].iter().rposition(|x| x.abs() >= SILENCE) {
             loud = loud.max(at + i + 1);
