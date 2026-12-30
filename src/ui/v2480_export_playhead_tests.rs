@@ -262,6 +262,10 @@ fn v2480_export_starts_at_the_earliest_point_of_its_region() {
 fn v2480_edits_by_hand_and_a_removed_curve_reach_the_export() {
     let targets = [(0, au::TARGET_TRACK_VOL), (0, FX_OUT), (0, au::TARGET_MASTER_TEMPO)];
     let mut r = rig("v2480-hand", &targets, None);
+    // The volume curve starts late: the fader is heard before it (v2510).
+    let late = AT + 8_000;
+    r.app.arr.tracks[0].lanes[1].clips[0].pos = late;
+    r.publish();
     let peak = |files: Vec<(String, Vec<u8>)>| pcm(&files[0].1).iter().map(|v| v.unsigned_abs()).max().unwrap() as f32;
     let first = peak(r.export("track 1"));
     r.play(0, AT + 12_000);
@@ -271,7 +275,9 @@ fn v2480_edits_by_hand_and_a_removed_curve_reach_the_export() {
     let half = peak(r.export("track 1"));
     assert!((half / first - 0.5).abs() < 0.02, "effect level halved: {first} -> {half}");
     r.app.set_trk_vol(0, 0);
-    assert_eq!(peak(r.export("track 1")), 0.0, "fader down");
+    let down = pcm(&r.export("track 1")[0].1);
+    assert!(down[..late as usize - 256].iter().all(|v| *v == 0), "fader down");
+    assert!(down[late as usize..].iter().any(|v| v.abs() > 500), "the curve takes over");
 
     // Remove the curves: playback and the screen stay where they were left.
     r.play(0, AT + 12_000);

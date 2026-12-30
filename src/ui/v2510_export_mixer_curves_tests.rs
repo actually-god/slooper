@@ -18,10 +18,10 @@ const A_PLAY: u64 = 18_000;
 const B: u64 = A + 30_000;
 const B_LEN: u64 = 6_000;
 /// The strip as the user left it.
-const VOL: u8 = 80;
+const VOL: u8 = 110;
 const GAIN: u8 = 70;
 const PAN: u8 = 40;
-const MASTER: u8 = 90;
+const MASTER: u8 = 105;
 
 const TARGETS: [&str; 5] =
     [au::TARGET_TRACK_VOL, au::TARGET_TRACK_GAIN, au::TARGET_TRACK_PAN, au::TARGET_TRACK_MUTE, au::TARGET_MASTER_VOL];
@@ -143,8 +143,9 @@ fn check_target(target: &str) {
     e.seek_to(0);
     e.set_transport(true);
     let at = |p: u64| project.get(p as usize).map_or(0.0, |x| x.abs());
-    // The test callback has a master fader of its own, untouched before A.
-    let first = if target == au::TARGET_MASTER_VOL { A } else { 0 };
+    // The test callback has a master fader of its own: at 0 dB before A, then one
+    // block on its way to the curve.
+    let first = if target == au::TARGET_MASTER_VOL { A + 1_024 } else { 0 };
     while e.pos() < AT + LEN {
         let pos = e.pos();
         let heard = (r.block)();
