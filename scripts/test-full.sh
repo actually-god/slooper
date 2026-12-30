@@ -114,6 +114,10 @@ ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
 tag=$(git tag -l 'v[0-9]*' 2>/dev/null | sort -V | tail -1)
 top=$(grep -m1 '^## \[' CHANGELOG.md | sed -E 's/^## \[([^]]*)\].*/\1/')
 echo "   Cargo.toml=$ver  CHANGELOG-top=${top:-<none>}  newest-tag=${tag:-<none>}"
+pending=$(find changelog.d -name '*.md' ! -name README.md 2>/dev/null | wc -l)
+if [ "$pending" -gt 0 ]; then
+  echo "   $pending changelog.d fragment(s) not folded yet: changelog.d/README.md, Release prep"
+fi
 if [ -z "$tag" ]; then
   echo "   no local v* tags — tag leg skipped (a shallow clone has none)"
 elif [ "$top" != "Unreleased" ] && [ "$top" != "$ver" ]; then
