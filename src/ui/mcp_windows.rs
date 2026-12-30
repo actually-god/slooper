@@ -380,7 +380,7 @@ const OPEN_DESC: &str = "Open a window by id. Primaries (rack/binds/monitor/\
                          {asset} (automation asset); params ONLY by target id \
                          (params:synth:<track> or params:chain:<track>:<row>, \
                          needs a live plugin instance); fx:<track>:<row> needs a \
-                         script FX on that row. Native plugin EDITOR windows \
+                         script FX on that row (track 128 = MASTER). Native plugin EDITOR windows \
                          (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI \
                          action) — an already-open editor id returns its state. \
                          Ack echoes the window through the windows.list getter.";
@@ -403,7 +403,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         }
     };
     if let Some(t) = track_of(kind) {
-        if t >= app.n_tracks {
+        let master_fx = matches!(kind, DynKind::Fx(FX_MASTER, _));
+        if t >= app.n_tracks && !master_fx {
             return Err(ToolError::out_of_range(format!(
                 "track {t} out of range (0..{} for {id})",
                 app.n_tracks
@@ -535,20 +536,18 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
             app.save_config();
         }
         DynKind::Fx(t, r) => {
-            let is_script = matches!(
-                app.fx_rows.get(t).and_then(|rows| rows.get(r)),
-                Some(ChainRow::Script { .. })
-            );
+            let rows = if t == FX_MASTER { &app.master_fx_rows } else { &app.fx_rows[t] };
+            let is_script = matches!(rows.get(r), Some(ChainRow::Script { .. }));
+            let place = if t == FX_MASTER { "MASTER".to_string() } else { app.trk_phrase(t).into_owned() };
             let live = app.fx_live.get(t).and_then(|rows| rows.get(r)).is_some_and(|x| x.is_some());
             if !is_script || !live {
                 return Err(ToolError::not_found(format!(
-                    "no live script FX at track {} row {} — fx rows are loaded by the chain tools",
-                    t + 1,
+                    "no live script FX at {place} row {} — fx rows are loaded by the chain tools",
                     r + 1
                 )));
             }
             app.open_fx_editor(t, r);
-            let echo = format!("FX editor opened — {} row {}", app.trk_phrase(t), r + 1);
+            let echo = format!("FX editor opened — {place} row {}", r + 1);
             commit(app, echo);
         }
         DynKind::Vst(t) => return open_editor_guard(app, id, DynKind::Vst(t)),

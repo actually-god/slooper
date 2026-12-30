@@ -171,7 +171,7 @@ fn v1226_convolver_wet_history_excludes_dry_and_resets_on_close() {
     assert!((wet_db(&wet, points[1].y) - peak_db).abs() < 0.55);
     assert_eq!(trace(&rig.paint(), WET).unwrap(), points, "repainting must not scroll time");
 
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.inst.set_param(1, 0.0);
     for _ in 0..40 { feed(&rig.inst, &twin, |_| 0.0); }
     assert!(trace(&rig.open(), WET).is_none(), "stale or closed history survived reopening");

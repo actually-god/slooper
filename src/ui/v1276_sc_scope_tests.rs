@@ -22,7 +22,7 @@ fn toggle_in_editor(app: &mut App, ctx: &egui::Context, slot: usize, label: &str
     app.open_fx_editor(0, slot);
     settle(app, ctx);
     click(app, ctx, label);
-    app.fx_editor = None;
+    app.fx_editors.clear();
     settle(app, ctx);
 }
 

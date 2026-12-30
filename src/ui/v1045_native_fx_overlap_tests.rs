@@ -16,8 +16,8 @@
 //!    covers most of it, so transport/mixer galleys behind it read as
 //!    "owned" and pair up with FX text. Hiding via `set_visible` is NOT an
 //!    option for this surface: `dyn_set(Fx, false)` DESTROYS the editor
-//!    (v36: `fx_editor = None`, `true` is a no-op). The sweep instead
-//!    takes the editor OUT (`app.fx_editor.take()`), settles a frame with
+//!    (v36: the editor is dropped, `true` is a no-op). The sweep instead
+//!    takes the editor OUT (`app.fx_editors.pop()`), settles a frame with
 //!    it away, and puts it back — state-preserving (scroll, position and
 //!    the forced floor rect all survive; nothing in the main UI paints
 //!    off the editor's state). A galley/rect present at the same
@@ -365,9 +365,9 @@ fn force_rect(app: &mut App, idx: usize, r: [f32; 4]) {
 /// Settle one frame with the FX editor taken out (MAIN-only reference),
 /// then put it back. State-preserving hide — see the module doc.
 fn hide_settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2) -> (Vec<G>, Vec<R>) {
-    let saved = app.fx_editor.take();
+    let saved = app.fx_editors.pop();
     let t = settle(app, ctx, sz);
-    app.fx_editor = saved;
+    app.fx_editors.extend(saved);
     t
 }
 

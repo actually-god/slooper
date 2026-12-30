@@ -199,7 +199,7 @@ fn v1224_delay_wet_history_shows_keyed_duck_without_changing_audio() {
     near(feed_delay(&rig.inst, &twin, 0.5, 3), -18.06);
     near(latest_delay_db(&rig.paint(), "Wet level").unwrap(), -60.0);
 
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     feed_delay(&rig.inst, &twin, 0.5, 3);
     let reopened = rig.open();
     assert!(latest_delay_db(&reopened, "Wet level").is_none(), "new editor must start with an empty history");

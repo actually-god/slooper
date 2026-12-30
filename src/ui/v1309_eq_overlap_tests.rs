@@ -148,7 +148,7 @@ fn v1309_run(tag: &str, screen: egui::Vec2, minimum: bool) -> egui::Vec2 {
             v1309_click(&mut app, &ctx, screen, "type", &other);
             for (freq, gain, q, out) in [(20000.0, -120.0, 16.0, 0.0), (9990.0, -119.9, 10.0, 2.0)]
             {
-                let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+                let inst = app.fx_editors.last().unwrap().inst.clone();
                 let base = band * 4;
                 for (k, v) in [(base + 1, freq), (base + 2, gain), (base + 3, q), (25, out)] {
                     inst.set_param(k, v);

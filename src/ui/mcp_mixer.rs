@@ -786,10 +786,7 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
         _ => 0,
     };
     let editor_open = match row {
-        ChainRow::Script { .. } => app
-            .fx_editor
-            .as_ref()
-            .is_some_and(|e| e.loop_i == t && e.slot == k),
+        ChainRow::Script { .. } => app.fx_editor(t, k).is_some(),
         ChainRow::Vst { .. } => app
             .fx_vst_editors
             .get(&(t, k))
