@@ -14,7 +14,7 @@ fn v2480_published_project_ignores_live_tempo_too() {
         nodes: vec![crate::automation::Node { t: 0, v: 96.0, c: 0.0 }],
     };
     e.set_auto_assets(Arc::new(vec![Some(Arc::new(curve))]));
-    let bpm = || e.offline_render(e.published_offline_project()).host_transport(0).bpm;
+    let bpm = || e.offline_render(e.published_offline_project()).project.bpm;
     let before = bpm();
     e.set_transport(true);
     test_synth_pump(&e, 512)(&mut Vec::new());

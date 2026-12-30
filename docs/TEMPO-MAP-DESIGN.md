@@ -290,8 +290,9 @@ crosses into a differently-tempo'd section. Re-stamping is a clip-menu action
 `master.tempo` automation stays what it is: an **override of the playing
 section's bpm for the metronome and for `SyncInfoV1` only**. It never moves
 clips or notes in either mode (it does not today). Clips whose target is
-`master.tempo` are always `Time`. Whether that target should be retired in
-favor of the map is Q6.
+`master.tempo` are always `Time`. Hosted plugins get the same tempo, and an
+export hands it to effects and plugins along the timeline as playback does
+(v2550). Whether that target should be retired in favor of the map is Q6.
 
 ### 6.4 Where lengths become position-dependent
 
@@ -399,8 +400,8 @@ acceptable as the default. So:
   (`samples_to_q`), the playing section's `bpm`, and `beats_per_bar = bar_q`.
   **ABI unchanged** (field meanings are identical for 4/4 and single-section
   projects; `den ≠ 4` just reports the bar length in quarters). No ABI bump.
-* Offline renders (`offline_sync`, D7, and the MIDI stagers C8) must use the
-  SAME compiled map so export == playback.
+* Offline renders (`audio/export_clock.rs`, D7, and the MIDI stagers C8) must
+  use the SAME compiled map so export == playback.
 * MIDI note staging for `Rhythm` clips (C8, 4 render fns × 20 conversion
   sites) goes through `walk_ticks`; `Time` clips keep the legacy path
   byte-for-byte.
@@ -546,9 +547,9 @@ src/audio/mod.rs @@ let metro_grid = crate::tempo::metro::MetroGrid::new( @@ D3 
 src/audio/mod.rs @@ self.metro_tone = metro_grid.tone(idx); @@ D4 accent = `MetroGrid::tone` (per-section sub/num, v422) (≈L8575)
 src/audio/mod.rs @@ self.metro_idx = metro_grid.anchor_before(pos_now as f64); @@ D5 loop-wrap click re-anchor via `MetroGrid::anchor_before` (v422) (≈L8905)
 src/audio/mod.rs @@ crate::fx::SyncInfoV1::block_at(p0 as i64, playing, mb, bq, self.sr.max(1) as f64, pq) @@ D6 (v420 DONE: map push) RT script sync push (≈L6493)
-src/audio/mod.rs @@ fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 { @@ D7 offline-render sync push (≈L4112)
+src/audio/export_clock.rs @@ pub(super) fn sync(&self, pos: u64) -> SyncInfoV1 { @@ D7 offline-render sync push, by timeline position (v2550)
 src/fx.rs @@ pos_samples as f64 * bpm / (60.0 * sample_rate) @@ D8 SyncInfoV1 pos_beats derivation (≈L82)
-src/audio/mod.rs @@ crate::automation::TARGET_MASTER_TEMPO => { @@ D9 tempo automation -> AutoOut.tempo (≈L6633)
+src/audio/mod.rs @@ crate::automation::TARGET_MASTER_TEMPO => out.tempo = @@ D9 tempo automation -> AutoOut.tempo (≈L6633)
 src/audio/mod.rs @@ pub fn apply_auto_real(&self, auto: &AutoOut) { @@ D10 automation writes metro_bpm back (≈L2073)
 src/project.rs @@ pub struct ProjMetro { @@ E1 the ONLY persisted tempo (bpm,num,sub) (≈L143)
 src/project.rs @@ pub const VERSION: u32 = 4; @@ E2 newest READABLE project file version (v407: 4 = multi-section map; single-section saves still write BASE_VERSION 3) (≈L35)
