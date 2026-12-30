@@ -1,6 +1,7 @@
 //! One keyboard binding: a key plus optional Ctrl/Cmd and Shift. Learning,
 //! matching, saving and every label that names a bound key go through here.
 
+use super::{HISTORY_SLOTS, ROLL_EDIT_SLOTS, SAVE_SLOTS};
 use crate::midi::MidiAction;
 use egui::{Event, Key, Modifiers};
 
@@ -145,6 +146,30 @@ pub(super) fn redo_echo(keys: &[Option<KeyBind>]) -> String {
 /// some slot is bound to exactly that Shift combo.
 pub(super) fn effective(keys: &[Option<KeyBind>], press: KeyBind) -> KeyBind {
     if press.shift && !press.ctrl && !keys.contains(&Some(press)) { press.unshifted() } else { press }
+}
+
+/// Which of undo, redo, copy, cut and paste a press runs. Shift with the undo
+/// key is redo, unless a slot is bound to that.
+pub(super) fn edit_action(keys: &[Option<KeyBind>], press: KeyBind) -> Option<MidiAction> {
+    // An old table may hold Ctrl+C or Ctrl+S for undo or redo, from when those
+    // were fixed to another command: that command still wins.
+    let hit = effective(keys, press);
+    if let Some(&slot) = ROLL_EDIT_SLOTS.iter().chain(&SAVE_SLOTS).find(|&&s| keys[s] == Some(hit)) {
+        return match MidiAction::ALL[slot] {
+            a @ (MidiAction::CopyClips | MidiAction::CutClips | MidiAction::PasteClips) => Some(a),
+            _ => None,
+        };
+    }
+    let [undo, redo] = HISTORY_SLOTS.map(|s| keys[s]);
+    if undo == Some(press) {
+        Some(MidiAction::Undo)
+    } else if redo == Some(press)
+        || (press.shift && undo == Some(press.unshifted()) && !keys.contains(&Some(press)))
+    {
+        Some(MidiAction::Redo)
+    } else {
+        None
+    }
 }
 
 pub(super) fn is_modifier(k: Key) -> bool {

@@ -38,7 +38,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   settings.
 - **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
   turned in the plugin's own window or in slooper's parameter window. One drag
-  is one step. Press it with a slooper window in front.
+  is one step.
+- **Undo, redo, copy, cut and paste work inside plugin windows.** Turn a knob in
+  a VST2, VST3 or CLAP window and press `Ctrl+Z` right there. The keys are the
+  ones shown in Settings, and they act on your project even if the plugin has
+  its own undo or a text box. All other keys still go to the plugin.
 
 ### Fixed
 
