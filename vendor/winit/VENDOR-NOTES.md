@@ -1,7 +1,7 @@
 # `vendor/winit` — provenance and patch
 
 Vendored from **winit 0.30.13** (crates-io, Apache-2.0/MIT, `LICENSE` ships
-next to this file). One deviation, both instances marked `SLOOPER PATCH`:
+next to this file). Two deviations, every site marked `SLOOPER PATCH`:
 
 * `src/platform_impl/linux/x11/event_processor.rs` — the `FocusIn`/`FocusOut`
   handlers `.expect()` that focusing/unfocusing the X input context succeeds.
@@ -15,7 +15,12 @@ next to this file). One deviation, both instances marked `SLOOPER PATCH`:
 * `src/platform_impl/linux/x11/ime/context.rs` — same policy for the
   `XVaCreateNestedList` expects on the IC-creation and `set_spot` event
   paths, and lossy (instead of panicking) UTF-8 handling of IME payloads.
+* `src/platform_impl/linux/x11/event_processor.rs` (`XdndPosition`) and
+  `src/platform_impl/windows/drop_handler.rs` (`DragOver`, `Drop`) send
+  `CursorMoved` while a file from another program is dragged over the window.
+  The system sends no pointer motion then, so a drop was handled where the
+  pointer had been before the drag.
 
 `tests/` and `images/` trimmed from the vendored copy. Re-derive by copying
-a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the three
+a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the
 `SLOOPER PATCH` sites.

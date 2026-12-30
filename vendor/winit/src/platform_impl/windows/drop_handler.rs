@@ -5,18 +5,21 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows_sys::core::{IUnknown, GUID, HRESULT};
-use windows_sys::Win32::Foundation::{DV_E_FORMATETC, HWND, POINTL, S_OK};
+use windows_sys::Win32::Foundation::{DV_E_FORMATETC, HWND, POINT, POINTL, S_OK};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE};
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use tracing::debug;
 
 use crate::platform_impl::platform::definitions::{
     IDataObjectVtbl, IDropTarget, IDropTargetVtbl, IUnknownVtbl,
 };
-use crate::platform_impl::platform::WindowId;
+use crate::platform_impl::platform::{WindowId, DEVICE_ID};
 
+use crate::dpi::PhysicalPosition;
 use crate::event::Event;
 use crate::window::WindowId as RootWindowId;
 
@@ -110,6 +113,7 @@ impl FileDropHandler {
         pdwEffect: *mut u32,
     ) -> HRESULT {
         let drop_handler = unsafe { Self::from_interface(this) };
+        unsafe { drop_handler.send_cursor() };
         unsafe {
             *pdwEffect = drop_handler.cursor_effect;
         }
@@ -139,6 +143,7 @@ impl FileDropHandler {
     ) -> HRESULT {
         use crate::event::WindowEvent::DroppedFile;
         let drop_handler = unsafe { Self::from_interface(this) };
+        unsafe { drop_handler.send_cursor() };
         let hdrop = unsafe {
             Self::iterate_filenames(pDataObj, |filename| {
                 drop_handler.send_event(Event::WindowEvent {
@@ -211,6 +216,22 @@ impl FileDropHandler {
 }
 
 impl FileDropHandlerData {
+    /// SLOOPER PATCH: a drag from another program sends no WM_MOUSEMOVE. Report
+    /// where the pointer is, or the drop lands at a stale place.
+    unsafe fn send_cursor(&self) {
+        let mut at = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut at) == 0 || ScreenToClient(self.window, &mut at) == 0 } {
+            return;
+        }
+        self.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(self.window)),
+            event: crate::event::WindowEvent::CursorMoved {
+                device_id: DEVICE_ID,
+                position: PhysicalPosition::new(at.x as f64, at.y as f64),
+            },
+        });
+    }
+
     fn send_event(&self, event: Event<()>) {
         (self.send_event)(event);
     }

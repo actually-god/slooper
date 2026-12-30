@@ -3230,11 +3230,12 @@ impl Engine {
     /// note-off is a HELD note: it sustains until `release_audition` or
     /// `stop_audition` (that is how press-and-hold works). Works with the transport stopped and
     /// while the track's play flag is off.
-    pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) {
+    /// Returns the voice's id for `stop_voices` (0 = nothing to play).
+    pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) -> u64 {
         // One voice per routed track, and every track can be routed.
         const MAX_AUD_VOICES: usize = MAX_LOOPS;
         if ev.is_empty() {
-            return;
+            return 0;
         }
         let mut v = (**self.aud_voices.lock().unwrap()).clone();
         // v1630: a new start cuts what is left of a released key.
@@ -3257,6 +3258,7 @@ impl Engine {
         self.aud_drained.store(false, Ordering::Relaxed);
         self.aud_gen.fetch_add(1, Ordering::SeqCst);
         self.aud_on.store(true, Ordering::Relaxed);
+        vid
     }
 
     /// Purge every audition voice. On the generation bump the RT thread
@@ -3267,6 +3269,21 @@ impl Engine {
         self.aud_pos.store(0, Ordering::Relaxed);
         self.aud_gen.fetch_add(1, Ordering::SeqCst);
         self.aud_on.store(false, Ordering::Relaxed);
+    }
+
+    /// v2660: end these voices as `stop_audition` does; the others play on.
+    pub fn stop_voices(&self, vids: &[u64]) {
+        let mut pool = self.aud_voices.lock().unwrap();
+        let left: Vec<AudVoiceReq> = pool.iter().filter(|r| !vids.contains(&r.vid)).cloned().collect();
+        if left.len() == pool.len() {
+            return;
+        }
+        let released = self.aud_rel.load(Ordering::SeqCst);
+        if left.iter().all(|r| r.vid <= released) {
+            self.aud_on.store(false, Ordering::Relaxed);
+        }
+        *pool = Arc::new(left);
+        self.aud_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// v1630: the key is up. A voice the RT has already played for
@@ -7399,6 +7416,8 @@ struct Proc {
     /// with the transport stopped.
     aud: Vec<(crate::audio::AudVoiceReq, u64)>,
     aud_seen_gen: u64,
+    /// v2660: highest voice id taken from the pool so far.
+    aud_top: u64,
     /// Staged-but-not-released AUDITION notes per track. Like
     /// `live_notes` a held audition note keeps the synth advancing and the
     /// transport-stop cleanup from killing it mid-voice.
@@ -7639,6 +7658,7 @@ fn new_proc(
         // taken on the first generation bump like every other table.
         aud: Vec::new(),
         aud_seen_gen: engine.aud_gen(),
+        aud_top: 0,
         aud_held: [0i32; MAX_LOOPS],
         aud_mask: 0,
         aud_block: vec![Vec::new(); MAX_LOOPS],
@@ -9238,9 +9258,14 @@ impl Proc {
                 self.aud_pblock.clear();
                 self.aud_mask = 0;
             }
+            // v2660: a voice taken before and no longer in `aud` has played
+            // out. The pool may still list it; it must not start again.
             let old = std::mem::take(&mut self.aud);
+            let seen = self.aud_top;
+            self.aud_top = snap.last().map_or(seen, |r| r.vid.max(seen));
             self.aud = snap
                 .iter()
+                .filter(|r| r.vid > seen || old.iter().any(|(q, _)| q.vid == r.vid))
                 .map(|r| {
                     let cur = old
                         .iter()

@@ -174,7 +174,7 @@ fn v600_delete_key_removes_selected_sampler_lane() {
     assert_eq!(app.sampler_maps[0].as_ref().unwrap().slots.len(), 2);
     let root0 = app.sampler_maps[0].as_ref().unwrap().slots[0].root;
     // Lane 2 is selected by the add; pointer on the window, key pressed.
-    app.smap_sel = None;
+    app.smap_mut().sel = None;
     hover(&mut app, &ctx, add);
     frame_keys(&mut app, &ctx, tap(egui::Key::Delete));
     assert_eq!(
@@ -182,13 +182,13 @@ fn v600_delete_key_removes_selected_sampler_lane() {
         2,
         "no selected lane = nothing to delete"
     );
-    app.smap_sel = Some(1);
+    app.smap_mut().sel = Some(1);
     hover(&mut app, &ctx, add);
     frame_keys(&mut app, &ctx, tap(egui::Key::Delete));
     let m = app.sampler_maps[0].as_ref().unwrap();
     assert_eq!(m.slots.len(), 1, "the selected lane left the map");
     assert_eq!(m.slots[0].root, root0, "lane 1 survives");
-    assert_eq!(app.smap_sel, None, "selection cleared with the row");
+    assert_eq!(app.smap().sel, None, "selection cleared with the row");
     assert!(
         app.status.contains("removed"),
         "row-x echo: {:?}",

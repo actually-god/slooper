@@ -106,6 +106,7 @@ use crate::history::Bus;
 mod save_patches;
 mod chain_edits;
 mod fx_editors;
+mod sampler_windows;
 mod synth_windows;
 use chain_edits::ChainOp;
 mod instrument_undo;
@@ -3825,27 +3826,11 @@ pub struct App {
     /// (the `ProjTrack.clip_xf*` twins; a `custom` name resolves against
     /// the track's crossfade preset store at publish).
     track_xf: Vec<(u8, String)>,
-    /// v56 R3: audition note released with a short audible tail (the
-    /// watchdog in `sampler_map_inline` finishes the release once passed).
-    smap_hold_until: Option<f64>,
-    /// v56 R6: name typed into the key-map preset row.
-    smap_preset_name: String,
-    /// v196 (SAMP-XF-4): name box on the crossfade-preset row (the
-    /// save-target AND the rename-new-name source — one box, one row).
-    smap_xf_name: String,
-    /// v51: track whose sampler key-map (piano roll) window is open.
-
-    /// Harness hook: the last (keyboard-strip rect, lane-strip min-x) the
-    /// map window painted this frame, so tests can drive real drags/clicks
-    /// without color archaeology. Written every painted frame; read-only
-    /// cost for the app.
-    smap_probe: Option<(f32, f32, f32, f32, f32)>,
-    /// v52 R2: rect of the FIRST PAINTED BLACK KEY (note 37) — pins that
-    /// the painted black key sits in the same column its click binds.
-    smap_black_probe: Option<egui::Rect>,
+    /// v2660: notes previewed from sampler key maps, one per window.
+    smap_holds: Vec<sampler_windows::SmapHold>,
     /// v52 R3: harness probe — every drum-grid cell rect painted this frame
     /// as (pad, step, rect); tests drive real clicks without color
-    /// archaeology (same pattern as `smap_probe`). Written every painted frame.
+    /// archaeology (same pattern as `SmapEdit::probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
     /// A drum step or effect canvas claimed the last wheel; drain egui's smoothed tail.
     drum_wheel_claimed: bool,
@@ -3860,10 +3845,6 @@ pub struct App {
     /// button "doesn't work at all" after pressing it on an empty pattern.
     /// The popup is the honest, impossible-to-miss answer.
     drum_commit_note: Option<String>,
-    /// v51: selected slot row inside the open key-map window.
-    smap_sel: Option<usize>,
-    /// v51: note currently held by a key/lane press in the map window.
-    smap_hold: Option<u8>,
     show_drums: bool,
     /// v39: MASTER OUT panel open (dockable, docks next to the MIXER).
     show_master: bool,
@@ -4889,17 +4870,11 @@ impl App {
                 .map(|_| (crate::xfcurve::XfCurve::Sine.id(), String::new()))
                 .collect(),
 
-            smap_probe: None,
-            smap_black_probe: None,
-            smap_hold_until: None,
-            smap_preset_name: String::new(),
-            smap_xf_name: String::new(),
+            smap_holds: Vec::new(),
             drum_probe: Vec::new(),
             drum_wheel_claimed: false,
             del_hover: None,
             drum_commit_note: None,
-            smap_sel: None,
-            smap_hold: None,
             show_drums: cfg.show_drums,
             show_master: cfg.show_master,
             meter_state: None,
@@ -9934,8 +9909,8 @@ impl App {
                 self.status = "asset selection cleared".into();
                 return true;
             }
-            Some(DelHover::SmapLane(_)) if self.smap_sel.is_some() => {
-                self.smap_sel = None;
+            Some(DelHover::SmapLane(t)) if self.smap_sel(t).is_some() => {
+                self.set_smap_sel(t, None);
                 self.status = "sampler lane selection cleared".into();
                 return true;
             }
@@ -16920,7 +16895,7 @@ impl App {
                     .get(t)
                     .and_then(|o| o.as_ref())
                     .map_or(0, |m| m.slots.len());
-                match self.smap_sel.filter(|i| *i < n) {
+                match self.smap_sel(t).filter(|i| *i < n) {
                     Some(i) => {
                         self.smap_remove_lane(t, i);
                         true
@@ -18688,13 +18663,13 @@ impl App {
     }
 
     /// Start a private audition voice with a note-on and no note-off.
-    /// The owning surface releases it: `roll_pass` on button-up or
-    /// `sampler_map_inline` after the key-up tail.
+    /// `roll_pass` releases it on button-up.
     #[cfg(test)]
     fn roll_key_hold(&mut self, note: u8) {
         self.roll_key_hold_on(note, self.preview_route());
     }
 
+    #[cfg(test)]
     fn roll_key_hold_on(&mut self, note: u8, route: Vec<usize>) {
         self.roll_key_hold_at(note, 100, route);
     }
@@ -18710,6 +18685,7 @@ impl App {
         }
         // One audition at a time: drop any previous held/rolling voice
         // first (the sweep in the engine kills its held notes too).
+        self.stop_smap_holds();
         if self.roll_hold.take().is_some() {
             self.backend.engine.stop_audition();
         }
@@ -18718,7 +18694,7 @@ impl App {
         if !route.is_empty() {
             // v96 (sc-2): held note on EVERY routed track, so source and
             // target sustain together.
-            if self.audition_tracks(&route, ev) == 0 {
+            if self.audition_tracks(&route, ev).is_empty() {
                 self.roll_hold = None;
                 self.status = "audition: no synth available".into();
                 return;
@@ -18802,16 +18778,15 @@ impl App {
     /// v96 (sc-2): stage ONE event stream as an audition voice on EVERY
     /// track of the routing set, so a sidechain source and its target sound
     /// together and the v95 send tap ducks the target exactly like clip
-    /// playback would. Returns the number of voices actually staged.
-    fn audition_tracks(&mut self, set: &[usize], ev: Vec<crate::audio::MidiEv>) -> usize {
+    /// playback would. Returns (voice id, track) of the voices staged.
+    fn audition_tracks(&mut self, set: &[usize], ev: Vec<crate::audio::MidiEv>) -> Vec<(u64, usize)> {
         let ev: Arc<[crate::audio::MidiEv]> = ev.into();
-        let mut staged = 0usize;
+        let mut staged = Vec::with_capacity(set.len());
         for &t in set {
             let Some(inst) = self.audition_voice(t) else {
                 continue;
             };
-            self.backend.engine.play_audition(t, ev.clone(), inst);
-            staged += 1;
+            staged.push((self.backend.engine.play_audition(t, ev.clone(), inst), t));
         }
         staged
     }
@@ -18847,6 +18822,7 @@ impl App {
     /// AND audition voices) and clear the "playing" label.
     fn stop_previews(&mut self) {
         self.roll_hold = None;
+        self.stop_smap_holds();
         self.backend.cmd(Cmd::PreviewStop { id: None });
         self.backend.engine.stop_audition();
         self.preview_playing = None;
@@ -18979,7 +18955,7 @@ impl App {
             ev.sort_unstable();
             // v1520: hosted plugins preview on the live instance, scripts
             // on a copy; stopping releases whatever the voice still holds.
-            if self.audition_tracks(&route, ev) == 0 {
+            if self.audition_tracks(&route, ev).is_empty() {
                 self.status = ECHO_PREVIEW_NO_SYNTH.into();
                 return;
             }
@@ -19043,11 +19019,12 @@ impl App {
                     // v46: starting a pattern preview ends any
                     // held key before the pattern's own voices start.
                     self.roll_key_release();
+                    self.stop_smap_holds();
                     self.backend.engine.stop_audition();
                     // v296: a re-seek restarts a running preview — drop its
                     // metronome transient too, or the clicks stack.
                     self.backend.cmd(Cmd::PreviewStop { id: None });
-                    if self.audition_tracks(&route, ev) == 0 {
+                    if self.audition_tracks(&route, ev).is_empty() {
                         self.status = ECHO_PREVIEW_NO_SYNTH.into();
                     } else {
                         if self.metro_on {
@@ -19198,7 +19175,7 @@ impl App {
             .pat
             .ticks_to_samples(roll.start_tick.min(roll.pat.len_ticks), sr);
         let playhead = marker_samples
-            + if self.backend.engine.audition_active() && self.roll_hold.is_none() {
+            + if self.backend.engine.audition_active() && !self.key_held() {
                 // v38 R4: a LIVE audition moves the bar with the voice's
                 // own RT cursor; otherwise the offline preview voice.
                 self.backend.engine.audition_pos()
@@ -21797,7 +21774,7 @@ impl App {
                         marker_meter.pos_label(tk)
                     );
                     // Mid-play: re-seek the live preview voice to the marker.
-                    if self.preview_running() && self.roll_hold.is_none() {
+                    if self.preview_running() && !self.key_held() {
                         *preview = true;
                     }
                 } else if erases_at(&roll.pat, pt) {
@@ -22579,7 +22556,7 @@ impl App {
                 if was_seek {
                     // v296: a mid-play scrub re-seeks the voice ONCE, on release
                     // (an offline re-render per drag frame would stutter).
-                    if self.preview_running() && self.roll_hold.is_none() {
+                    if self.preview_running() && !self.key_held() {
                         *preview = true;
                     }
                 } else if let RollGesture::Marquee { from } = roll.gesture {
@@ -23596,41 +23573,6 @@ impl App {
         Some(id)
     }
 
-    /// Audition through a private copy of this track’s synth and key map.
-    /// `sampler_map_inline` releases the voice after the key-up tail.
-    fn smap_audition(&mut self, t: usize, note: u8) {
-        if self.sample_rate == 0 {
-            return;
-        }
-        if self.smap_hold == Some(note) {
-            return;
-        }
-        self.smap_hold = Some(note);
-        // A sampler-map key always sounds THAT sampler's track, joined by
-        // the preview route when 2+ tracks are selected (v1307).
-        let mut route = if self.track_sel.len() >= 2 {
-            self.preview_route()
-        } else {
-            Vec::new()
-        };
-        if !route.contains(&t) {
-            route.push(t);
-            route.sort_unstable();
-        }
-        self.roll_key_hold_on(note, route);
-    }
-
-    /// v56 R3: end a hold gesture, but let the note ring for a short tail
-    /// past button-up. A key CLICK's press+release can fit inside ONE RT
-    /// block — a note started and stopped in one drain never sounds — so
-    /// the release is deferred to the `sampler_map_inline` watchdog.
-    fn smap_aud_tail(&mut self, ui: &egui::Ui) {
-        let now = ui.ctx().input(|i| i.time);
-        self.smap_hold_until = Some(now + 0.35);
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(400));
-    }
-
     // ---- v56 R6: sampler presets (named maps in the data dir) ----------
 
     /// Presets live in the user's data dir, one JSON per preset (the same
@@ -23650,8 +23592,8 @@ impl App {
     fn sampler_preset_list() -> Vec<String> {
         Self::sampler_preset_store().list()
     }
-    fn sampler_preset_save(&mut self, t: usize) {
-        let name = Self::sampler_preset_sanitize(&self.smap_preset_name.clone());
+    fn sampler_preset_save(&mut self, t: usize, raw: &str) {
+        let name = Self::sampler_preset_sanitize(raw);
         if name.is_empty() {
             self.status = "sampler preset: type a name first".into();
             return;
@@ -23675,7 +23617,7 @@ impl App {
             Ok(m) => {
                 let n = m.slots.len();
                 self.sampler_maps[t] = Some(m);
-                self.smap_sel = None;
+                self.set_smap_sel(t, None);
                 // v93: resolve + warm BEFORE the echo — a slot whose file is
                 // genuinely gone is NAMED here (and painted "(missing)" in
                 // the window), never silently dropped.
@@ -24149,8 +24091,7 @@ impl App {
         Self::sampler_preset_list()
     }
     pub(crate) fn mcp05_sampler_preset_save(&mut self, t: usize, raw: &str) {
-        self.smap_preset_name = raw.to_string();
-        self.sampler_preset_save(t);
+        self.sampler_preset_save(t, raw);
     }
     pub(crate) fn mcp05_sampler_preset_load(&mut self, t: usize, name: &str) {
         self.sampler_preset_load(t, name);
@@ -24305,39 +24246,13 @@ impl App {
         };
     }
 
-    /// v51: end a held map-window audition.
-    fn smap_release(&mut self) {
-        self.smap_hold_until = None;
-        if self.smap_hold.take().is_some() {
-            self.roll_key_release();
-        }
-    }
-
     /// Inline key map for the track’s sampler. Drag a lane block or click
     /// a key with a lane selected to assign its root. Cutoff switches at
     /// the midpoint; crossfade uses the selected curve for the two neighbors.
     fn sampler_map_inline(&mut self, ui: &mut egui::Ui, t: usize, col_w: f32) {
-        // Release watchdog: a held map key dies with the mouse button,
-        // except for the short audible tail a key CLICK arms (v56 R3) —
-        // the piano roll's own watchdog only runs while the ROLL is open.
-        let (down, now) = ui.ctx().input(|i| (i.pointer.primary_down(), i.time));
-        if self.smap_hold.is_some() {
-            // Release ONLY on tail expiry: drag_stopped arms the grace,
-            // and a pointer that left without one (lost capture) arms the
-            // same grace on first sight — never on the button-up frame.
-            let due = match self.smap_hold_until {
-                Some(t) => now >= t,
-                None => {
-                    if !down {
-                        self.smap_hold_until = Some(now + 0.35);
-                    }
-                    false
-                }
-            };
-            if due {
-                self.smap_release();
-            }
-        }
+        let Some(win) = self.synth_wins.iter().position(|w| w.track == t) else {
+            return;
+        };
         // Legacy seed: the first open on a track that only ever used the
         // single-asset params materializes them as slot 0 — the map
         // becomes the single source of truth without changing the sound.
@@ -24458,7 +24373,7 @@ impl App {
             }
             ui.separator();
             ui.add(
-                egui::TextEdit::singleline(&mut self.smap_xf_name)
+                egui::TextEdit::singleline(&mut self.synth_wins[win].map.xf_name)
                     .desired_width(110.0)
                     .hint_text("new curve name"),
             );
@@ -24473,7 +24388,7 @@ impl App {
         if let Some(act) = xf_act {
             match act {
                 XfPresetAct::Save => {
-                    let raw = self.smap_xf_name.trim().to_string();
+                    let raw = self.synth_wins[win].map.xf_name.trim().to_string();
                     if raw.is_empty() {
                         self.status =
                             "sampler map: xf preset \u{b7} type a name first".into();
@@ -24499,7 +24414,7 @@ impl App {
                                 .collect()
                         };
                         let name = m.add_xf_curve(&raw, nodes);
-                        self.smap_xf_name = String::new();
+                        self.synth_wins[win].map.xf_name.clear();
                         self.push_sampler_map(t);
                         self.save_config();
                         self.status = format!("sampler map: xf preset \u{b7} saved {name}");
@@ -24519,7 +24434,7 @@ impl App {
                     }
                 }
                 XfPresetAct::Rename(old) => {
-                    let raw = self.smap_xf_name.trim().to_string();
+                    let raw = self.synth_wins[win].map.xf_name.trim().to_string();
                     if raw.is_empty() {
                         self.status =
                             "sampler map: xf preset \u{b7} type a name first".into();
@@ -24530,7 +24445,7 @@ impl App {
                                 self.status = format!(
                                     "sampler map: xf preset \u{b7} renamed {old} to {new}"
                                 );
-                                self.smap_xf_name = String::new();
+                                self.synth_wins[win].map.xf_name.clear();
                                 done = true;
                             }
                         }
@@ -24614,7 +24529,7 @@ impl App {
             // shift, so the echo carries the remaining count).
             m.slots.remove(i);
             let n = m.slots.len();
-            self.smap_sel = None;
+            self.set_smap_sel(t, None);
             self.push_sampler_map(t);
             self.save_config();
             self.status = format!(
@@ -24631,6 +24546,9 @@ impl App {
     /// smap_note_* geometry so they can never drift apart again. The roll
     /// is wider than any window, so it sits in a horizontal scroll (v52).
     fn smap_body(&mut self, ui: &mut egui::Ui, t: usize, col_w: f32) {
+        let Some(win) = self.synth_wins.iter().position(|w| w.track == t) else {
+            return;
+        };
         // Resolve the slot paths against the rack before painting missing
         // markers, including on the first frame after restore.
         self.warm_sampler_map(t);
@@ -24722,7 +24640,7 @@ impl App {
                                 // (count hoisted before the self-calls: the
                                 // m borrow must end before push/save.)
                                 let n = m.slots.len();
-                                self.smap_sel = Some(n - 1);
+                                self.set_smap_sel(t, Some(n - 1));
                                 self.push_sampler_map(t);
                                 self.save_config();
                                 self.status = format!(
@@ -24778,12 +24696,15 @@ impl App {
                 ui,
                 egui::Id::new(("smap_preset", t)),
                 &spec,
-                &mut self.smap_preset_name,
+                &mut self.synth_wins[win].map.preset_name,
                 &presets,
                 |_| {},
             ) {
                 match act {
-                    crate::presetbar::PresetBarAction::Save => self.sampler_preset_save(t),
+                    crate::presetbar::PresetBarAction::Save => {
+                        let name = self.synth_wins[win].map.preset_name.clone();
+                        self.sampler_preset_save(t, &name)
+                    }
                     crate::presetbar::PresetBarAction::Load(nm) => {
                         self.sampler_preset_load(t, &nm)
                     }
@@ -24910,7 +24831,7 @@ impl App {
         // ---- lane rows ----
         for i in 0..n {
             let (name, root, resolved) = infos[i].clone();
-            let sel = self.smap_sel == Some(i);
+            let sel = self.smap_sel(t) == Some(i);
             let cur_vel = self
                 .sampler_maps
                 .get(t)
@@ -24997,7 +24918,7 @@ impl App {
                 // over its own rect — v50 interact-order rule).
                 let lresp = ui.interact(lr, ui.id().with(("smlane", t, i)), egui::Sense::click());
                 if lresp.clicked() {
-                    self.smap_sel = Some(i);
+                    self.set_smap_sel(t, Some(i));
                 }
                 let base = if mode == 1 {
                     COL_SMAP_LANE_XF
@@ -25059,7 +24980,7 @@ impl App {
                     egui::Sense::drag(),
                 );
                 if bresp.drag_started() {
-                    self.smap_sel = Some(i);
+                    self.set_smap_sel(t, Some(i));
                     self.smap_audition(t, root);
                 }
                 if bresp.dragged() {
@@ -25089,7 +25010,6 @@ impl App {
                 if bresp.drag_stopped()
                     || (bresp.dragged() && !ui.ctx().input(|i| i.pointer.any_down()))
                 {
-                    self.smap_aud_tail(ui);
                     if dirty_order {
                         self.save_config();
                         dirty_order = false;
@@ -25197,7 +25117,7 @@ impl App {
             let (kr, kresp) =
                 ui.allocate_exact_size(egui::vec2(roll_w, SMAP_KEY_H), egui::Sense::click_and_drag());
             let sel_note = self
-                .smap_sel
+                .smap_sel(t)
                 .and_then(|i| infos.get(i))
                 .map(|(_, r, _)| note_name(*r))
                 .unwrap_or_else(|| "\u{2014}".into());
@@ -25257,20 +25177,20 @@ impl App {
                 );
                 ui.painter().rect_filled(r, 1.0, COL_SMAP_KEY_BLACK);
                 if bn == 37 {
-                    self.smap_black_probe = Some(r);
+                    self.synth_wins[win].map.black_probe = Some(r);
                 }
             }
             // Selected slot's root marker.
-            if let Some(i) = self.smap_sel.filter(|i| *i < n) {
+            if let Some(i) = self.smap_sel(t).filter(|i| *i < n) {
                 let root = infos[i].1;
                 let px = smap_note_center(kr.min.x, root);
                 ui.painter()
                     .circle_filled(egui::pos2(px, kr.min.y + 3.0), 3.0, COL_SMAP_ROOT);
             }
             if let (Some(lr0), Some(kr)) = (probe_lane, probe_kr) {
-                self.smap_probe = Some((kr.min.x, kr.min.y, lr0.0, lr0.1, roll_w));
+                self.synth_wins[win].map.probe = Some((kr.min.x, kr.min.y, lr0.0, lr0.1, roll_w));
             }
-            let sel = self.smap_sel.filter(|i| *i < n);
+            let sel = self.smap_sel(t).filter(|i| *i < n);
             let apply = |me: &mut Self, x: f32| {
                 let note = smap_note_at(kr.min.x, x);
                 if let Some(i) = sel {
@@ -25305,10 +25225,6 @@ impl App {
                 if let Some(pt) = kresp.interact_pointer_pos() {
                     apply(self, pt.x);
                 }
-            }
-            if kresp.drag_stopped() {
-                // v56 R3: audible tail so even the fastest click previews.
-                self.smap_aud_tail(ui);
             }
             // v90: piano-strip drop zone — the WHOLE-KEY half of the rule
             // (hover sense LAST; see `sampler_map_drop_asset`).
@@ -25345,12 +25261,7 @@ impl App {
         });
     }
 
-    /// The synth slider window doubles as a SAMPLER editor when the
-    /// bound script plays the track's key map. The last opened one counts.
-    fn sampler_editor_open(&self) -> Option<usize> {
-        self.synth_wins.iter().rev().map(|w| w.track).find(|&t| self.is_sampler_window(t))
-    }
-
+    /// The synth window of `t` shows a key map.
     fn is_sampler_window(&self, t: usize) -> bool {
         self.synth_window(t).is_some() && self.synth_preset_ctx(t).is_some_and(|(_, d)| d.has_key_map())
     }
@@ -30956,15 +30867,7 @@ impl App {
         for t in open {
             self.synth_sliders_window(ui, t);
         }
-        // v52 R2: the key map lives in the sampler window now — when no
-        // sampler window is open its drag probe and any still-held
-        // audition note must die with it.
-        if self.sampler_editor_open().is_none()
-            && (self.smap_probe.is_some() || self.smap_hold.is_some())
-        {
-            self.smap_release();
-            self.smap_probe = None;
-        }
+        self.smap_release_due(ui.ctx());
 
         let sp = self.synth_pick;
         if let Some(t) = sp {
@@ -57970,7 +57873,7 @@ mod tests {
         app.set_track_synth_stem(0, "piano");
         frame(&mut app, &ctx, vec![]);
         assert!(
-            app.smap_probe.is_none(),
+            app.smap().probe.is_none(),
             "map editor is gone when the sampler unbinds"
         );
     }
@@ -58023,7 +57926,7 @@ mod tests {
         assert_eq!(m.slots.len(), 2, "+ add sample appends a lane");
         assert_eq!(m.slots[1].root, 55, "new lane roots a fifth up");
         assert_eq!(m.slots[1].asset, m.slots[0].asset, "same selected asset");
-        assert_eq!(app.smap_sel, Some(1), "new lane is selected");
+        assert_eq!(app.smap().sel, Some(1), "new lane is selected");
         let inst = app.track_synth_inst[0].clone().expect("bound");
         let SynthHandle::Script(si) = inst.as_ref() else {
             panic!("script instance expected");
@@ -58048,7 +57951,7 @@ mod tests {
             "the row \u{d7} must drop ITS OWN lane (slot 0 survives)"
         );
         assert_eq!(si.map_snapshot().0.len(), 1, "engine map follows removal");
-        assert_eq!(app.smap_sel, None, "selection cleared after remove");
+        assert_eq!(app.smap().sel, None, "selection cleared after remove");
     }
 
     /// v51: dragging a lane block to a new key re-roots the slot (state
@@ -58093,7 +57996,7 @@ mod tests {
         assert_eq!((seeded.slots.len(), seeded.slots[0].root), (1, 48));
         // Geometry straight from the harness probe: (kr.min.x, kr.min.y,
         // lane-0 strip min-x/min-y, roll width). Deterministic, no colors.
-        let (kx, ky, lx, ly, _roll_w) = app.smap_probe.expect("window painted");
+        let (kx, ky, lx, ly, _roll_w) = app.smap().probe.expect("window painted");
         assert!(
             (kx - lx).abs() < 0.01,
             "v56: the keyboard strip shares the lane grid's x origin: {kx} vs {lx}"
@@ -76913,12 +76816,12 @@ mod tests {
         // boundary exactly where note_at() claims it — painted key, lane
         // block and click agree by construction — and the keyboard strip
         // shares the lane grid's x origin (the reported misalignment).
-        let (kx, _ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
+        let (kx, _ky, lx, ly, _rw) = app.smap().probe.expect("map painted");
         assert!(
             (kx - lx).abs() < 0.01,
             "keyboard strip must share the lane grid's x origin: {kx} vs {lx}"
         );
-        let bk = app.smap_black_probe.expect("black key painted");
+        let bk = app.smap().black_probe.expect("black key painted");
         let want_c = smap_note_center(kx, 37);
         assert!(
             (bk.center().x - want_c).abs() < 1.0,
@@ -76936,7 +76839,7 @@ mod tests {
         ] {
             frame(&mut app, &ctx, ev);
         }
-        assert_eq!(app.smap_sel, Some(0), "lane strip click selects");
+        assert_eq!(app.smap().sel, Some(0), "lane strip click selects");
         let kp = egui::pos2(smap_note_center(kx, 49), _ky + 10.0);
         for ev in [
             vec![moved(kp)],
@@ -80603,7 +80506,7 @@ mod tests {
         }
         app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
-        app.smap_probe.expect("key map painted");
+        app.smap().probe.expect("key map painted");
         (app, ctx)
     }
 
@@ -80645,7 +80548,7 @@ mod tests {
     fn v56_sampler_roll_keys_align_with_lane_grid() {
         let (mut app, ctx) = v56_open_sampler_map("v56align");
         // Select the lane so its block paints at full palette color.
-        let (_k0, _k1, lx, ly, _rw0) = app.smap_probe.expect("map painted");
+        let (_k0, _k1, lx, ly, _rw0) = app.smap().probe.expect("map painted");
         let pick = egui::pos2(lx + 400.0, ly + 12.0);
         for ev in [
             vec![moved(pick)],
@@ -80654,8 +80557,8 @@ mod tests {
         ] {
             frame(&mut app, &ctx, ev);
         }
-        assert_eq!(app.smap_sel, Some(0), "lane strip click selects");
-        let (kx, ky, lx, ly, rw) = app.smap_probe.expect("map repainted");
+        assert_eq!(app.smap().sel, Some(0), "lane strip click selects");
+        let (kx, ky, lx, ly, rw) = app.smap().probe.expect("map repainted");
         assert!(
             (kx - lx).abs() < 0.01,
             "keyboard strip must start at the lane grid's x origin: {kx} vs {lx}"
@@ -80720,7 +80623,7 @@ mod tests {
             "block must sit on its key's rect: {blk:?} vs {want:?}"
         );
         // The black-key probe straddles the white-key boundary.
-        let bk = app.smap_black_probe.expect("black key painted");
+        let bk = app.smap().black_probe.expect("black key painted");
         assert!(
             (bk.center().x - smap_note_center(kx, 37)).abs() < 1.0,
             "painted black key == note_at() black key"
@@ -80742,7 +80645,7 @@ mod tests {
         app.sampler_maps[0].as_mut().unwrap().slots[0].root = 127;
         app.push_sampler_map(0);
         frame(&mut app, &ctx, vec![]);
-        let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
+        let (_kx, _ky, lx, ly, _rw) = app.smap().probe.unwrap();
         let rects = v56_rects(&mut app, &ctx);
         let blk = rects
             .iter()
@@ -80797,7 +80700,7 @@ mod tests {
     #[test]
     fn v92_smap_black_keys_follow_piano_octave_pattern() {
         let (mut app, ctx) = v56_open_sampler_map("v92pat");
-        let (kx, ky, _lx, _ly, _rw) = app.smap_probe.expect("map painted");
+        let (kx, ky, _lx, _ly, _rw) = app.smap().probe.expect("map painted");
         let rects = v56_rects(&mut app, &ctx);
         let mut got: Vec<i32> = rects
             .iter()
@@ -80840,7 +80743,7 @@ mod tests {
     fn v92_smap_hit_test_round_trip_every_note() {
         let (mut app, ctx) = v56_open_sampler_map("v92hit");
         frame(&mut app, &ctx, vec![]);
-        let (kx, _ky, _lx, _ly, _rw) = app.smap_probe.expect("map painted");
+        let (kx, _ky, _lx, _ly, _rw) = app.smap().probe.expect("map painted");
         for n in 0..SMAP_NW as u8 {
             assert_eq!(
                 smap_note_at(kx, smap_note_center(kx, n)),
@@ -80866,8 +80769,8 @@ mod tests {
     fn v92_smap_black_key_audition_plays_the_painted_note() {
         let (mut app, ctx) = v56_open_sampler_map("v92aud");
         app.sample_rate = 44100; // NULL engine: audition bookkeeping only
-        let (kx, ky, _lx, _ly, _rw) = app.smap_probe.expect("map painted");
-        app.smap_sel = None; // pure preview: must not move any root
+        let (kx, ky, _lx, _ly, _rw) = app.smap().probe.expect("map painted");
+        app.smap_mut().sel = None; // pure preview: must not move any root
         for note in [37u8, 39, 42, 44, 46, 54, 66] {
             let p = egui::pos2(smap_note_center(kx, note), ky + 5.0);
             frame(&mut app, &ctx, vec![moved(p)]);
@@ -80880,22 +80783,18 @@ mod tests {
             // the RELEASE frame via `clicked()` (v56 finding).
             frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
             assert_eq!(
-                app.smap_hold,
+                app.smap_note(0),
                 Some(note),
                 "clicking black key {note}'s painted center arms it"
             );
-            assert_eq!(
-                app.roll_hold,
-                Some(note),
-                "black key {note} sounds through the roll voice"
-            );
+            assert_eq!(v1640_voices(&app), [(0, note, 100)], "black key {note} sounds, alone");
         }
     }
 
     #[test]
     fn v92_smap_octave_labels_land_on_c_keys() {
         let (mut app, ctx) = v56_open_sampler_map("v92lbl");
-        let (kx, ky, _lx, _ly, _rw) = app.smap_probe.expect("map painted");
+        let (kx, ky, _lx, _ly, _rw) = app.smap().probe.expect("map painted");
         let items = v56_texts(&mut app, &ctx);
         for wn in (0..=120u8).step_by(12) {
             let label = note_name(wn);
@@ -80920,8 +80819,8 @@ mod tests {
     fn v56_sampler_key_click_auditions() {
         let (mut app, ctx) = v56_open_sampler_map("v56aud");
         app.sample_rate = 44100; // NULL engine: audition bookkeeping only
-        let (kx, ky, _lx, _ly, _rw) = app.smap_probe.expect("map painted");
-        app.smap_sel = None; // pure preview: must not move any root
+        let (kx, ky, _lx, _ly, _rw) = app.smap().probe.expect("map painted");
+        app.smap_mut().sel = None; // pure preview: must not move any root
         let root_before = app.sampler_maps[0].as_ref().unwrap().slots[0].root;
         // A visible note: note 12 sits ~7 white keys into the viewport
         // (note 60 would be scrolled far out of view in full-range roll).
@@ -80935,12 +80834,8 @@ mod tests {
         // egui arms `drag_started` only after travel; an in-place click
         // applies on the RELEASE frame via `clicked()`.
         frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
-        assert_eq!(app.smap_hold, Some(12), "key press arms the audition");
-        assert_eq!(
-            app.roll_hold,
-            Some(12),
-            "the note sounds through the roll voice"
-        );
+        assert_eq!(app.smap_note(0), Some(12), "key press arms the audition");
+        assert_eq!(v1640_voices(&app), [(0, 12, 100)], "the note sounds");
         assert!(
             app.status.contains("\u{266a} C0"),
             "status names the previewed note: {}",
@@ -80954,16 +80849,12 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(
-            app.roll_hold,
-            Some(12),
-            "the release tail keeps even a fast click audible"
-        );
+        assert_eq!(v1640_voices(&app), [(0, 12, 100)], "the release tail keeps even a fast click audible");
         for _ in 0..50 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(app.roll_hold, None, "the tail expires via the watchdog");
-        assert!(app.smap_hold.is_none());
+        assert!(v1640_voices(&app).is_empty(), "the tail expires");
+        assert!(app.smap_note(0).is_none());
     }
 
     #[test]
@@ -81082,7 +80973,7 @@ mod tests {
         // The name editor still ECHOES "orchhit" and paints before the
         // popup — galley_at (first match) would click the TextEdit. Clear
         // it, exactly as a user would before picking from the list.
-        app.smap_preset_name.clear();
+        app.smap_mut().preset_name.clear();
         frame(&mut app, &ctx, vec![]);
         let lb = *galley_centers(&mut app, &ctx, "load", true)
             .first()
@@ -87044,8 +86935,7 @@ mod tests {
         // Seam half: a track that never opened the window has no key map;
         // the guard must refuse and write nothing (defence in depth).
         app.status = String::new();
-        app.smap_preset_name = "ghostmap".into();
-        app.sampler_preset_save(7);
+        app.sampler_preset_save(7, "ghostmap");
         assert!(
             app.status.contains("sampler preset: this track has no key map"),
             "map-less save must echo: {}",
@@ -89190,7 +89080,7 @@ mod tests {
     fn v90_open(app: &mut App, ctx: &egui::Context) {
         app.open_synth_window(0);
         frame(app, ctx, vec![]);
-        app.smap_probe.expect("key map painted");
+        app.smap().probe.expect("key map painted");
     }
 
     /// v90 helper: install an explicit key map (layers = asset idx, root, vel).
@@ -89299,7 +89189,7 @@ mod tests {
             egui::Rect::from_min_size(egui::pos2(40.0, 50.0), egui::vec2(1150.0, 520.0)),
         );
         frame(&mut app, &ctx, vec![]);
-        app.smap_probe.expect("map still painted after re-place");
+        app.smap().probe.expect("map still painted after re-place");
         (app, ctx)
     }
 
@@ -89488,7 +89378,7 @@ mod tests {
         let m = app.sampler_maps[0].as_ref().unwrap();
         assert_eq!(m.slots.len(), 2, "removal applied by frame end");
         assert_eq!((m.slots[0].root, m.slots[1].root), (19, 26), "order kept");
-        assert_eq!(app.smap_sel, None, "selection cleared with the row");
+        assert_eq!(app.smap().sel, None, "selection cleared with the row");
         let live = v90_live_map(&app);
         assert_eq!(live.len(), 2, "engine map follows");
         // R4 floor: the next frame self-heals visibly. The rows renumber and
@@ -89526,7 +89416,7 @@ mod tests {
         let m = app.sampler_maps[0].as_ref().unwrap();
         assert_eq!(m.slots.len(), 2, "removal applied by frame end");
         assert_eq!((m.slots[0].root, m.slots[1].root), (12, 26), "order kept");
-        assert_eq!(app.smap_sel, None, "selection cleared with the row");
+        assert_eq!(app.smap().sel, None, "selection cleared with the row");
         assert_eq!(v90_live_map(&app).len(), 2, "engine map follows");
     }
 
@@ -89541,7 +89431,7 @@ mod tests {
         // param 0 (asset 0 = zap) as slot 0, so rows + probe exist.
         app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
-        app.smap_probe.expect("key map painted");
+        app.smap().probe.expect("key map painted");
         // The auto-sized key-map window cascades over the rack dock:
         // park it clear of the left panel before dragging rows (v50).
         park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
@@ -89581,7 +89471,7 @@ mod tests {
         v90_set_map(&mut app, &[(k, 12, 127), (k, 19, 64)]);
         v90_open(&mut app, &ctx);
         park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
-        let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
+        let (_kx, _ky, lx, ly, _rw) = app.smap().probe.unwrap();
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
         let to = egui::pos2(lx + 300.0, ly + 24.0 * 1.5); // lane row 1
         assert!(v90_drag(&mut app, &ctx, row, to), "payload armed");
@@ -89598,7 +89488,7 @@ mod tests {
         assert_eq!(live.len(), 2, "live map pushed");
         assert_eq!(live[0].0, k as u32, "live slot 0 unchanged");
         assert_eq!(live[1].0, z as u32, "live slot 1 = the NEW sample (audition plays it)");
-        assert_eq!(app.smap_hold, Some(19), "the drop auditions the replaced key");
+        assert_eq!(app.smap_note(0), Some(19), "the drop auditions the replaced key");
         let texts: Vec<String> =
             v56_texts(&mut app, &ctx).into_iter().map(|(s, _)| s).collect();
         assert!(
@@ -89622,7 +89512,7 @@ mod tests {
         v90_set_map(&mut app, &[(k, 12, 127), (k, 12, 64), (s, 19, 127)]);
         v90_open(&mut app, &ctx);
         park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
-        let (kx, ky, _lx, _ly, _rw) = app.smap_probe.unwrap();
+        let (kx, ky, _lx, _ly, _rw) = app.smap().probe.unwrap();
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
         let to = egui::pos2(smap_note_center(kx, 12), ky + 10.0);
         assert!(v90_drag(&mut app, &ctx, row, to), "payload armed");
@@ -89642,7 +89532,7 @@ mod tests {
             "echo names the key + layer count: {}",
             app.status
         );
-        assert_eq!(app.smap_hold, Some(12), "the drop auditions the key");
+        assert_eq!(app.smap_note(0), Some(12), "the drop auditions the key");
         // A key WITHOUT layers gains exactly one layer at the drop note.
         let to2 = egui::pos2(smap_note_center(kx, 14), ky + 10.0);
         assert!(v90_drag(&mut app, &ctx, row, to2), "payload armed (second drag)");
@@ -89673,7 +89563,7 @@ mod tests {
 
     fn v1198_arm_snare_drag(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
         let row = galley_at(app, ctx, "snare").expect("snare rack row").center();
-        let (_, _, lx, ly, _) = app.smap_probe.expect("layer geometry");
+        let (_, _, lx, ly, _) = app.smap().probe.expect("layer geometry");
         let to = egui::pos2(lx + 300.0, ly + 12.0);
         frame(app, ctx, vec![moved(row)]);
         frame(app, ctx, vec![btn(row, egui::PointerButton::Primary, true)]);
@@ -89740,7 +89630,7 @@ mod tests {
         park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let before = app.sampler_maps[0].as_ref().unwrap().slots.clone();
         let live_before = v90_live_map(&app);
-        let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
+        let (_kx, _ky, lx, ly, _rw) = app.smap().probe.unwrap();
         let to = egui::pos2(lx + 300.0, ly + 12.0);
         let row = galley_at(&mut app, &ctx, "roll").expect("roll.mid rack row").center();
         assert!(v90_drag(&mut app, &ctx, row, to), "MIDI row arms the same payload");
@@ -89768,7 +89658,7 @@ mod tests {
         let k = app.ensure_asset(&samples.join("kick.wav")).expect("kick");
         v90_set_map(&mut app, &[(k, 12, 64)]);
         v90_open(&mut app, &ctx);
-        let (kx, ky, lx, ly, _rw) = app.smap_probe.unwrap();
+        let (kx, ky, lx, ly, _rw) = app.smap().probe.unwrap();
         let texts = hover_until_tip(
             &mut app,
             &ctx,
@@ -90173,7 +90063,7 @@ mod tests {
             for _ in 0..4 {
                 frame(&mut app, &ctx, vec![]);
             }
-            let (_, _, _, before, _) = app.smap_probe.expect("map painted");
+            let (_, _, _, before, _) = app.smap().probe.expect("map painted");
             let view = v89_sampler_view(&ctx);
             let hover = egui::pos2(view.center().x, (before + 15.0).min(view.bottom() - 3.0));
             let shapes = run(&mut app, &ctx, vec![moved(hover)]);
@@ -90188,7 +90078,7 @@ mod tests {
             for _ in 0..25 {
                 frame(&mut app, &ctx, vec![]);
             }
-            let (_, _, _, after, _) = app.smap_probe.expect("scrolled map painted");
+            let (_, _, _, after, _) = app.smap().probe.expect("scrolled map painted");
             if overflow {
                 assert!(before - after >= 150.0, "wheel must scroll lanes up: {before} -> {after}");
             } else {
@@ -90205,13 +90095,13 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (_, _, _, before, _) = app.smap_probe.expect("map painted");
+        let (_, _, _, before, _) = app.smap().probe.expect("map painted");
         let view = v89_sampler_view(&ctx);
         let shapes = run(&mut app, &ctx, vec![moved(view.center())]);
         let from = painted_thumb(&shapes, view, 1).expect("vertical thumb").center();
         drag_thumb(&mut app, &ctx, from, egui::pos2(from.x, view.bottom() + 12.0));
         frame(&mut app, &ctx, vec![]);
-        let (_, _, _, after, _) = app.smap_probe.expect("map painted after drag");
+        let (_, _, _, after, _) = app.smap().probe.expect("map painted after drag");
         assert!(before - after >= 100.0, "drag must scroll lanes up: {before} -> {after}");
     }
 
@@ -90227,8 +90117,8 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (_, _, _, ly_fit, _) = app.smap_probe.expect("map painted");
-        let (_, ky, _, _, _) = app.smap_probe.expect("map painted");
+        let (_, _, _, ly_fit, _) = app.smap().probe.expect("map painted");
+        let (_, ky, _, _, _) = app.smap().probe.expect("map painted");
         let pitch = (ky - ly_fit) / 3.0;
         // Overflow, small wheel scroll, then click the lane whose row is
         // safely inside the visible band just below the viewport top.
@@ -90236,7 +90126,7 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (_, _, _, ly0, _) = app.smap_probe.expect("map painted");
+        let (_, _, _, ly0, _) = app.smap().probe.expect("map painted");
         frame(&mut app, &ctx, vec![moved(egui::pos2(0.0, 0.0))]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, ly0 + 40.0))]);
@@ -90253,7 +90143,7 @@ mod tests {
         for _ in 0..20 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (_, _, lx, ly_now, _) = app.smap_probe.expect("map painted");
+        let (_, _, lx, ly_now, _) = app.smap().probe.expect("map painted");
         assert!(
             ly0 - ly_now >= 50.0,
             "wheel must actually scroll the overflowed map (the click below \
@@ -90276,7 +90166,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert_eq!(
-            app.smap_sel,
+            app.smap().sel,
             Some(k),
             "clicking lane {k}'s painted row (y={y}, pitch={pitch}) must select it"
         );
@@ -90435,7 +90325,7 @@ mod tests {
         );
         app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
-        app2.smap_probe.expect("key map painted");
+        app2.smap().probe.expect("key map painted");
         assert!(
             v93_missing(&mut app2, &ctx).is_empty(),
             "a restored map whose files exist must never paint (missing)"
@@ -90450,8 +90340,7 @@ mod tests {
     #[test]
     fn v93_smap_preset_load_after_restart_resolves() {
         let (mut app, _kick, _snare) = v93_map_app("v93load");
-        app.smap_preset_name = "orch2".into();
-        app.sampler_preset_save(0);
+        app.sampler_preset_save(0, "orch2");
         assert!(app.status.contains("saved: orch2"), "{}", app.status);
         // NO save_config: after the restart the PRESET is the only source.
         drop(app);
@@ -90478,10 +90367,10 @@ mod tests {
         click(&mut app2, &ctx, kick);
         app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
-        app2.smap_probe.expect("key map painted");
+        app2.smap().probe.expect("key map painted");
         // v56 lesson: the name box ECHOES shadow popup rows — clear first.
         app2.status.clear();
-        app2.smap_preset_name.clear();
+        app2.smap_mut().preset_name.clear();
         frame(&mut app2, &ctx, vec![]);
         let lb = *galley_centers(&mut app2, &ctx, "load", true)
             .first()
@@ -90514,8 +90403,7 @@ mod tests {
     #[test]
     fn v93_smap_missing_file_named_not_silent() {
         let (mut app, _kick, snare) = v93_map_app("v93gone");
-        app.smap_preset_name = "gone".into();
-        app.sampler_preset_save(0);
+        app.sampler_preset_save(0, "gone");
         std::fs::remove_file(&snare).unwrap();
         drop(app);
         let mut app2 = v93_reboot("v93gone");
@@ -90534,7 +90422,7 @@ mod tests {
         }
         app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
-        app2.smap_probe.expect("key map painted");
+        app2.smap().probe.expect("key map painted");
         // The widget flow of Load is pinned by pin 2; the degraded-path
         // ECHO is what matters here — drive the seam directly.
         app2.sampler_preset_load(0, "gone");
@@ -90579,7 +90467,7 @@ mod tests {
         v93_pump_bound(&mut app2, &ctx);
         app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
-        app2.smap_probe.expect("key map painted");
+        app2.smap().probe.expect("key map painted");
         assert!(
             v93_missing(&mut app2, &ctx).is_empty(),
             "a moved rack root must not lose the samples — re-resolve by name"
@@ -101698,7 +101586,7 @@ mod tests {
                     prod[start..].find("fn rekey_path_state").expect("se end")
                 }
                 _ => prod[start..]
-                    .find("fn sampler_editor_open")
+                    .find("fn is_sampler_window")
                     .expect("smap end"),
             };
             for line in prod[start..start + end_rel].lines() {
@@ -104787,7 +104675,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
-        app.smap_probe.expect("key map re-painted");
+        app.smap().probe.expect("key map re-painted");
         assert_eq!(
             app.sampler_maps[0].as_ref().expect("map persists").xf_curve,
             1,
@@ -104963,7 +104851,7 @@ mod tests {
             m.xf_curve, 3,
             "save is a LIBRARY op — the selection stays exp in"
         );
-        assert!(app.smap_xf_name.is_empty(), "the box clears after a save (automation twin)");
+        assert!(app.smap().xf_name.is_empty(), "the box clears after a save (automation twin)");
         let cfg = crate::config::Config::load();
         assert_eq!(
             cfg.sampler_maps
@@ -105047,7 +104935,7 @@ mod tests {
         );
         assert!(label_center(&mut app, &ctx, "deep hold").is_some(), "chip + combo show the new name");
         assert!(label_center(&mut app, &ctx, "soft dip").is_none(), "the old name is gone everywhere");
-        assert!(app.smap_xf_name.is_empty(), "the box clears after the rename");
+        assert!(app.smap().xf_name.is_empty(), "the box clears after the rename");
         let cfg = crate::config::Config::load();
         let saved = cfg.sampler_maps.first().and_then(|o| o.as_ref()).expect("saved map");
         assert_eq!(
@@ -105157,7 +105045,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
-        app.smap_probe.expect("key map re-painted");
+        app.smap().probe.expect("key map re-painted");
         let m = app.sampler_maps[0].as_ref().expect("map persists");
         assert_eq!(
             (m.xf_curve, m.xf_custom_name.as_str(), m.xf_curves.len()),
@@ -108939,7 +108827,7 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("v220-scan-focus-void")));
         v89_set_slots(&mut app, 3);
         frame(&mut app, &ctx, vec![]);
-        let (kx, ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
+        let (kx, ky, lx, ly, _rw) = app.smap().probe.expect("map painted");
         // The window's single-zone drop box (compliant per card: the whole
         // window IS its landing) also paints 2px ACCENT whenever a drag is
         // armed, so the map scan only looks at the map body below it.
@@ -108975,13 +108863,13 @@ mod tests {
         // Reset the key-only probe and use the next painted key rect to check
         // the key strip’s drop target in the empty map.
         v89_set_slots(&mut app, 0);
-        app.smap_black_probe = None;
+        app.smap_mut().black_probe = None;
         frame(&mut app, &ctx, vec![]);
         let lbl = galley_centers(&mut app, &ctx, "no samples mapped", false)[0];
         let (e1, _ex, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(lbl)], vec![], map_band);
         assert_eq!(e1.len(), 1, "empty row treated under the pointer — and alone");
         assert!((e1[0].center().y - lbl.y).abs() < 10.0, "the frame is the empty row: {:?}", e1[0]);
-        let kp = app.smap_black_probe.expect("keys painted after emptying");
+        let kp = app.smap().black_probe.expect("keys painted after emptying");
         let (e2, _e2x, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(kp.center())], vec![], map_band);
         assert_eq!(e2.len(), 1, "over the key strip the empty row is plain again");
         assert!(
@@ -109004,7 +108892,7 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(egui::Id::new("v220-scan-focus-void")));
         v89_set_slots(&mut app, 2);
         frame(&mut app, &ctx, vec![]);
-        let (_kx, _ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
+        let (_kx, _ky, lx, ly, _rw) = app.smap().probe.expect("map painted");
         // Below the window's always-armed drop box (see sibling pin note).
         let map_band = egui::Rect::from_min_max(
             egui::pos2(0.0, ly - SMAP_LANE_H * 0.5),
