@@ -93,6 +93,8 @@ struct PMeta {
     labels: Vec<String>,
     /// See `fx::choice_index`.
     floor: bool,
+    /// Named settings of a synth param, each with the value that sets it.
+    choices: Option<crate::synth::SynthChoices>,
 }
 
 /// `SLOOPER_UNIT_*` -> name (docs/EFFECT-SUITE.md / effect_api.rs codes).
@@ -127,6 +129,9 @@ fn meta_json(i: usize, m: &PMeta) -> Value {
     if !m.labels.is_empty() {
         v["labels"] = json!(m.labels);
     }
+    if let Some(c) = &m.choices {
+        v["choices"] = c.names.iter().zip(&c.values).map(|(n, x)| json!({"name": n, "value": x})).collect();
+    }
     v
 }
 
@@ -135,6 +140,9 @@ fn meta_json(i: usize, m: &PMeta) -> Value {
 fn human(m: &PMeta, v: f32) -> String {
     if !m.labels.is_empty() {
         return m.labels[fx::choice_index(v, m.min, m.max, m.labels.len(), m.floor)].clone();
+    }
+    if let Some(c) = &m.choices {
+        return c.names[c.index(v)].clone();
     }
     fx::fmt_param_value(v, m.unit)
 }
@@ -256,6 +264,7 @@ fn target_read(app: &App, tgt: &Target) -> Result<(String, Vec<PMeta>, Vec<f32>)
                     step: 0.0,
                     labels: Vec::new(),
                     floor: false,
+                    choices: p.choices.clone(),
                 })
                 .collect();
             Ok((stem, metas, inst.values()))
@@ -286,6 +295,7 @@ fn target_read(app: &App, tgt: &Target) -> Result<(String, Vec<PMeta>, Vec<f32>)
                     step: p.step,
                     labels: p.labels.clone(),
                     floor: p.floor,
+                    choices: None,
                 })
                 .collect();
             let n = desc.params.len();
@@ -558,6 +568,7 @@ fn plugins_list(app: &mut App, args: &Value) -> ToolResult {
                             step: p.step,
                             labels: p.labels.clone(),
                             floor: p.floor,
+                            choices: None,
                         }))
                         .collect::<Vec<_>>(),
                 }));
@@ -583,6 +594,7 @@ fn plugins_list(app: &mut App, args: &Value) -> ToolResult {
                             step: 0.0,
                             labels: Vec::new(),
                             floor: false,
+                            choices: p.choices.clone(),
                         }))
                         .collect::<Vec<_>>(),
                 }));

@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
-    SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
+    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthMetaV1, SynthParamV1, XfNodeV1,
+    SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3, SLOOPER_SYNTH_META_ABI,
 };
 
 pub const MAX_PARAMS: usize = SLOOPER_MAX_SYNTH_PARAMS;
@@ -659,7 +659,29 @@ extern "C" fn host_load_xf(nodes: *mut XfNodeV1, max: u32) -> u32 {
 // Descriptors & instances
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+/// The named settings of a param that is a choice, not an amount.
+#[derive(Clone, Debug)]
+pub struct SynthChoices {
+    pub names: Vec<String>,
+    /// The param value each name sets.
+    pub values: Vec<f32>,
+    /// The script's own rule; the library stays loaded (see [`LibHandle`]).
+    index_of: Option<extern "C" fn(f32) -> u32>,
+}
+
+impl SynthChoices {
+    /// The choice that plays at param value `v`.
+    pub fn index(&self, v: f32) -> usize {
+        let last = self.values.len() - 1;
+        if let Some(f) = self.index_of {
+            return (f(v) as usize).min(last);
+        }
+        let far = |i: &usize| (self.values[*i] - v).abs();
+        (0..=last).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SynthParamDesc {
     pub label: String,
     pub min: f32,
@@ -667,6 +689,8 @@ pub struct SynthParamDesc {
     pub default: f32,
     /// v2250: set when the range is wider than in older versions.
     pub widened: Option<Widened>,
+    /// `None` = a slider.
+    pub choices: Option<SynthChoices>,
 }
 
 /// v2250: a setting whose range grew. Curves and MIDI binds saved before that
@@ -908,6 +932,7 @@ impl Instance {
                     max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
                     widened: self.widened.get(k).copied().flatten(),
+                    choices: None,
                 })
                 .collect(),
         };
@@ -1612,7 +1637,7 @@ unsafe fn load_one(stem: &str, lib_path: &Path, cached: Option<&Path>) -> SynthE
             }
         }
     }
-    let params = (0..d.n_params as usize)
+    let mut params: Vec<SynthParamDesc> = (0..d.n_params as usize)
         .filter(|_| !d.params.is_null())
         .map(|k| unsafe { &*d.params.add(k) })
         .map(|p| {
@@ -1623,9 +1648,29 @@ unsafe fn load_one(stem: &str, lib_path: &Path, cached: Option<&Path>) -> SynthE
                 min: p.min,
                 max: p.max,
                 default: p.default,
+                choices: None,
             }
         })
         .collect();
+    // OPTIONAL named choices. A missing or mis-stamped table, or a bad entry,
+    // leaves the slider in place.
+    if let Ok(sym) = lib.get::<extern "C" fn() -> *const SynthMetaV1>(b"slooper_synth_meta\0") {
+        let m = sym();
+        if !m.is_null() && (*m).abi == SLOOPER_SYNTH_META_ABI && !(*m).params.is_null() {
+            for e in std::slice::from_raw_parts((*m).params, ((*m).n_params as usize).min(MAX_PARAMS)) {
+                let Some(p) = params.get_mut(e.param as usize) else { continue };
+                if e.choices.is_null() || !(2..=32).contains(&e.n_choices) {
+                    continue;
+                }
+                let list = std::slice::from_raw_parts(e.choices, e.n_choices as usize);
+                let names: Vec<String> = list.iter().filter_map(|c| cstr(c.label)).collect();
+                let values: Vec<f32> = list.iter().map(|c| c.value).collect();
+                if names.len() == list.len() && values.iter().all(|v| (p.min..=p.max).contains(v)) {
+                    p.choices = Some(SynthChoices { names, values, index_of: e.index_of });
+                }
+            }
+        }
+    }
     let desc = SynthDesc {
         name,
         author: cstr(d.author),
