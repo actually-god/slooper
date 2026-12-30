@@ -130983,6 +130983,7 @@ mod tests {
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v2290_strip_sample_fades_tests.rs");
     include!("ui/v2560_sample_undo_tests.rs");
+    include!("ui/v2590_undo_docs_tests.rs");
     include!("ui/v1141_sample_header_pitch_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");
