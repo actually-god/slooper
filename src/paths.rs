@@ -664,6 +664,21 @@ mod tests {
         print!("{stdout}");
     }
 
+    /// v2580 (t_8e866046): changelog.d fragments merge side by side, and a
+    /// rehearsed cut puts each one into the published notes exactly once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2580_changelog_fragments_reach_release_notes_once() {
+        let output = std::process::Command::new("bash")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("scripts/tests/v2580_changelog_fragments.sh")
+            .output()
+            .expect("run the changelog fragment fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        print!("{stdout}");
+    }
+
     /// v246 (OPT-R2 sweep #4, t_c80efae0): the Linux CI job must carry NO
     /// shipping-profile (`--release`) build — it ran fat-LTO minutes per
     /// push/PR while NOTHING downstream consumed target/release/ (the slow
