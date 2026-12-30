@@ -8158,10 +8158,25 @@ struct MixLists {
     n_acc: usize,
 }
 
+/// v2470: which pass carries a selected track's live input this block. A
+/// chain is stateful, so exactly ONE pass may advance it per sample.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum MonPath {
+    /// The monitor pass drives the chain: nothing is playing through it.
+    #[default]
+    Own,
+    /// The playback pass drives the chain; the input joins its chain input.
+    Joined,
+    /// The playback pass drives the chain for a preview take, which must not
+    /// contain live input: the input is heard without the chain.
+    Dry,
+}
+
 /// v1306: one track's place in this block's live-input monitor walk.
 #[derive(Clone, Copy, Default)]
 struct MonTrack {
     t: usize,
+    path: MonPath,
     /// Input gain at the block head and its per-sample step.
     gain: f32,
     gain_step: f32,
@@ -8172,6 +8187,16 @@ struct MonTrack {
     vst: bool,
     /// Last pre-pan chain output: keeps a ringing tail driven.
     pre: (f32, f32),
+}
+
+impl MonTrack {
+    /// v2470: input gain at sample `i` when the playback pass carries the
+    /// input. The chain's output keeps playing then, so joining and leaving
+    /// fade the input instead.
+    #[inline]
+    fn joined_gain(&self, i: usize) -> f32 {
+        (self.gain + self.gain_step * i as f32) * (self.fade + self.fade_step * i as f32)
+    }
 }
 
 fn build_mix_lists(
@@ -9467,8 +9492,6 @@ impl Proc {
             let alone = (window_open & !monitored) & (1u128 << t) != 0;
             vst_mask[t] = (audible[t] || alone) && !chain_skip[t] && self.fx_cache[t].has_vst();
         }
-        let mon_vst = mon_list[..n_mon].iter().any(|m| m.vst);
-        let has_vst = vst_mask.iter().any(|v| *v) || mon_vst;
 
         // ---- v186 (MIX-RT-1): routing graph block setup -------------------
         // Re-materialize ONLY when a route write bumped the generation: a
@@ -9500,6 +9523,35 @@ impl Proc {
             self.rt_off = g.off;
         }
 
+        // v2470: a chain is advanced by ONE pass per block. Two passes splice
+        // the clip and the input into one stateful plugin (or script), which
+        // is heard as low-frequency hum.
+        let mut plays = audible;
+        let mut joined = [u8::MAX; MAX_LOOPS];
+        for (k, m) in mon_list[..n_mon].iter_mut().enumerate() {
+            let t = m.t;
+            let script = audible[t] && mixer_live && chain_mask[t] && !chain_skip[t];
+            if !monitor_live || !(vst_mask[t] || script) {
+                continue;
+            }
+            m.path = if any_pv && pv_mask & (1u128 << t) != 0 {
+                MonPath::Dry
+            } else if !self.rt_master[t] {
+                // Not routed to MASTER: the playback pass's output is thrown
+                // away while the input is still heard, so the input alone
+                // drives the chain. The sends read the pre-chain sum.
+                vst_mask[t] = false;
+                plays[t] = false;
+                MonPath::Own
+            } else {
+                joined[t] = k as u8;
+                MonPath::Joined
+            };
+            m.vst &= m.path == MonPath::Own;
+        }
+        let mon_vst = mon_list[..n_mon].iter().any(|m| m.vst);
+        let has_vst = vst_mask.iter().any(|v| *v) || mon_vst;
+
         // v0.10 (128 tracks): compact per-block lists of the tracks that can
         // actually contribute — clip windows, live MIDI, or a non-empty FX
         // chain (whose tail must keep decaying). The per-sample loop below
@@ -9513,7 +9565,7 @@ impl Proc {
             entry_mask,
             has_midi,
             &self.midi_live,
-            &audible,
+            &plays,
             &vst_mask,
             &chain_mask,
             &self.rt_has_in,
@@ -9947,6 +9999,11 @@ impl Proc {
                         trk_bufs[t][i] = x;
                         trk_bufs2[t][i] = x;
                     } else {
+                        // v2470: the live input shares this one chain pass.
+                        let x = match mon_list[..n_mon].get(joined[t] as usize) {
+                            Some(m) => x + src_in * m.joined_gain(i),
+                            None => x,
+                        };
                         // v32 R5: this track's scripted chain sees last
                         // block's sidechain sum (0.0 when no send routed).
                         let scv = if self.sc_active[t] {
@@ -10125,7 +10182,9 @@ impl Proc {
             let mut mon = (0.0f32, 0.0f32);
             if monitor_live {
                 for m in &mut mon_list[..n_mon] {
-                    if m.vst {
+                    // v2470: a joined input already went through the playback
+                    // pass (scripts: only the samples that pass covered).
+                    if m.vst || m.path == MonPath::Joined && (vst_mask[m.t] || live) {
                         continue;
                     }
                     // Runs only while input is present or the monitor's own
@@ -10139,7 +10198,7 @@ impl Proc {
                     // v189: monitor mixes keep the documented sc-silence
                     // law — empty srows = per-slot rows also read 0.0.
                     let dry = src_in * (m.gain + m.gain_step * i as f32);
-                    m.pre = if chain_skip[t] {
+                    m.pre = if chain_skip[t] || m.path == MonPath::Dry {
                         (dry, dry)
                     } else {
                         let w = self.fx_mix(t, dry, 0.0, i, &[]);
@@ -10184,6 +10243,16 @@ impl Proc {
                     continue;
                 }
                 let (buf, buf2, tmp) = (&mut trk_bufs[t], &mut trk_bufs2[t], &mut vst_tmp);
+                // v2470: the live input shares this one chain pass.
+                if let Some(m) = mon_list[..n_mon].get(joined[t] as usize) {
+                    for i in 0..n {
+                        // SAFETY: the cycle's input buffers, `n` frames each.
+                        let src: f32 = ins.iter().map(|b| unsafe { *b.add(i) }).sum();
+                        let v = src * m.joined_gain(i);
+                        buf[i] += v;
+                        buf2[i] += v;
+                    }
+                }
                 // v32 R5: scripted slots inside a plugin-bearing chain get
                 // their sidechain row too; the plugin slots ignore it.
                 let scrow: &[f32] = if self.sc_active[t] {
@@ -10232,6 +10301,7 @@ impl Proc {
                     }
                 }
             }
+            // Chains the playback pass did not run (v2470).
             // v1306: plugin monitor chains run one after another through
             // the same two buffers, so a bigger selection needs no more.
             for m in mon_list[..n_mon].iter().filter(|m| m.vst && monitor_live) {
@@ -15635,6 +15705,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     }
 
     include!("v1306_monitor_selection_tests.rs");
+    include!("v2470_one_chain_pass_tests.rs");
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
@@ -17272,6 +17343,8 @@ mod w12g_tests {
     #[derive(Default)]
     pub(super) struct V261Probe {
         pub(in crate::audio) got: std::sync::Mutex<Vec<Vec<f32>>>,
+        /// v2470: the audio each process call received.
+        pub(in crate::audio) heard: std::sync::Mutex<Vec<Vec<f32>>>,
     }
     impl crate::vsthost::StageEntry for V261Probe {
         fn name(&self) -> &str {
@@ -17306,11 +17379,13 @@ mod w12g_tests {
         fn set_param_rt(&self, _i: usize, _v: f32) {}
         fn process(&self, i: &[f32], o: &mut [f32]) {
             self.got.lock().unwrap().push(Vec::new());
+            self.heard.lock().unwrap().push(i.to_vec());
             let n = i.len().min(o.len());
             o[..n].copy_from_slice(&i[..n]);
         }
         fn process_with_sc(&self, i: &[f32], sc: &[f32], o: &mut [f32]) {
             self.got.lock().unwrap().push(sc.to_vec());
+            self.heard.lock().unwrap().push(i.to_vec());
             let n = i.len().min(o.len());
             o[..n].copy_from_slice(&i[..n]);
         }

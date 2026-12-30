@@ -181,7 +181,12 @@ Laws:
    tap; pre-amendment the cascade forwarded post-chain post-pan pairs.)*
 4. **Master is a pure sink.** `play_l/play_r` receive the contributions of
    tracks routed to MASTER. The metronome and input monitoring keep today's
-   law: output-mix-only, never routed, never recorded.
+   law: output-mix-only, never routed, never recorded. *(Amended 2026-12-30,
+   v2470:)* a chain is advanced by ONE pass per block, so the monitored input
+   of a playing track is added to that track's chain input, after the sends
+   and sidechain taps have read it. A track not routed to MASTER runs its
+   chain on the input alone, and during a preview take the input bypasses the
+   chain.
 5. **No added latency.** Routes must be sample-aligned (this is an audio
    path, unlike the SC bus whose one-block lag is pinned acceptable).
    Implementation shape (v253): the receive accumulators are summed from
