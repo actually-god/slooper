@@ -4,9 +4,9 @@
 
 use super::*;
 
-/// How long a previewed key rings after the button is up, in seconds. A key
+/// How long a previewed key rings after the button is up. A key
 /// click can be shorter than one audio block, so it must not end with it.
-const TAIL: f64 = 0.35;
+const TAIL: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// The key map's editing state in one window.
 #[derive(Clone, Default)]
@@ -97,7 +97,7 @@ impl App {
         let now = ctx.input(|i| i.time);
         let mut next = f64::INFINITY;
         for mut h in std::mem::take(&mut self.smap_holds) {
-            let until = *h.until.get_or_insert(now + TAIL);
+            let until = *h.until.get_or_insert(now + TAIL.as_secs_f64());
             if now >= until || !self.is_sampler_window(h.track) {
                 self.stop_smap_hold(&h);
             } else {

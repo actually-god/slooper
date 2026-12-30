@@ -141,6 +141,11 @@ fn voices(app: &App) -> Vec<(usize, u8)> {
     v
 }
 
+/// The engine's id of the voice on track `t`: a key struck again gets a new one.
+fn voice_id(app: &App, t: usize) -> u64 {
+    app.backend.engine.audition_snapshot().iter().find(|r| r.track == t).expect("a voice").vid
+}
+
 /// Where `text` is painted inside the window of track `t`.
 fn text_in(app: &mut App, ctx: &egui::Context, t: usize, text: &str) -> egui::Pos2 {
     let window = rect(app, t);
@@ -289,8 +294,10 @@ fn v2660_a_key_in_one_sampler_does_not_cut_another() {
     hold(&mut app, &ctx, b);
     assert_eq!(voices(&app), [(0, 12), (1, 12)], "{}", app.status);
     // Held on: the first ends in its own time, the held one does not.
+    let held = voice_id(&app, 1);
     frames(&mut app, &ctx, 40);
     assert_eq!(voices(&app), [(1, 12)], "the held key outlives the other's tail");
+    assert_eq!(voice_id(&app, 1), held, "it is not struck again");
     // Dragged to the next key.
     let next = key(&app, 1, 14);
     frame_keys(&mut app, &ctx, vec![moved(next)]);
