@@ -6,7 +6,7 @@
 use super::tests::headless_app;
 use super::*;
 use crate::vstedit::EditorWindow;
-use crate::vsthost::{StageEntry, VstKind, VstParamDesc, VstParams};
+use crate::vsthost::{EditorProbe, StageEntry, VstEntry, VstKind, VstParamDesc, VstParams};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -77,6 +77,8 @@ impl StageEntry for Windowed {
     }
 }
 
+type Loader = std::sync::mpsc::Sender<Result<Arc<dyn StageEntry>, String>>;
+
 struct Rig {
     app: App,
     ctx: egui::Context,
@@ -119,6 +121,37 @@ impl Rig {
             program: None,
         });
         self.app.rebuild_fx(t);
+    }
+
+    /// Pick the plugin from the list, as the user does. It is loaded once the
+    /// returned channel says so; what the real loader makes of the file is not
+    /// used.
+    fn pick_effect(&mut self, t: usize, e: &Arc<Windowed>) -> Loader {
+        let (path, kind) = e.spec.clone();
+        let name = format!("plugin {}", e.width);
+        self.app.add_fx_plugin(
+            t,
+            &VstEntry { path, kind, name, vendor: String::new(), instrument: false, plugin_id: None, error: None },
+        );
+        let slot = self.app.fx_rows[t].len() - 1;
+        self.loader(t, slot)
+    }
+
+    /// Take over the load of a slot.
+    fn loader(&mut self, t: usize, slot: usize) -> Loader {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ChainRow::Vst { open_rx, .. } = &mut self.app.fx_rows[t][slot] else { panic!("no plugin in {t}/{slot}") };
+        *open_rx = Some(rx);
+        tx
+    }
+
+    /// The plugin's window has never been checked; the check of the copy in
+    /// `t`/`slot` is running and ends when the returned channel says so.
+    fn checking(&mut self, t: usize, slot: usize, e: &Arc<Windowed>) -> std::sync::mpsc::Sender<EditorProbe> {
+        self.app.editor_probe.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app.editor_probes.push((GuiTarget::Chain(t, slot), e.spec.0.clone(), rx, e.clone()));
+        tx
     }
 
     fn bind_synth(&mut self, t: usize, e: &Arc<Windowed>) {
@@ -217,4 +250,101 @@ fn v2500_hosted_editors_stay_open_side_by_side() {
     closes(&vst3);
     assert_eq!(rig.open(), [(0, None, 105), (1, Some(0), 104)]);
     assert!(synth.is_open() && copy.is_open());
+}
+
+/// v2650 (card t_58813463): every copy the user adds opens its own window,
+/// once, whatever other windows of the same plugin are open.
+#[test]
+fn v2650_every_added_copy_opens_its_own_window() {
+    let mut rig = Rig::new("v2650copies");
+    let [synth, a, b, c] = [100, 101, 102, 103].map(|w| rig.plugin("a.so", VstKind::V2, w));
+    rig.bind_synth(2, &synth);
+    rig.app.toggle_synth_gui(2);
+    let mut want = vec![(2, None, 100)];
+    assert_eq!(rig.open(), want);
+    for (t, slot, e) in [(0, 0, &a), (1, 0, &b), (0, 1, &c)] {
+        let load = rig.pick_effect(t, e);
+        assert_eq!(rig.open(), want, "nothing opens before the plugin is there");
+        load.send(Ok(e.clone())).unwrap();
+        want.push((t, Some(slot), e.width));
+        want.sort_unstable();
+        assert_eq!(rig.open(), want, "{}", rig.app.status);
+    }
+    for e in [&synth, &a, &b, &c] {
+        assert!(e.is_open(), "window {} closed on the way", e.width);
+    }
+    // The user closes one: it stays closed.
+    rig.app.vst_row_gui(1, 0);
+    closes(&b);
+    want.retain(|w| w.2 != 102);
+    assert_eq!(rig.open(), want);
+}
+
+/// Copies picked in a row load side by side; whichever is ready first, each
+/// opens. One that fails to load opens nothing.
+#[test]
+fn v2650_copies_loading_together_each_open() {
+    let mut rig = Rig::new("v2650together");
+    let [a, b, c] = [101, 102, 103].map(|w| rig.plugin("a.so", VstKind::V2, w));
+    let loads = [&a, &b, &c].map(|e| rig.pick_effect(0, e));
+    loads[1].send(Ok(b.clone())).unwrap();
+    assert_eq!(rig.open(), [(0, Some(1), 102)], "{}", rig.app.status);
+    loads[2].send(Err("broken".into())).unwrap();
+    assert_eq!(rig.open(), [(0, Some(1), 102)]);
+    loads[0].send(Ok(a.clone())).unwrap();
+    assert_eq!(rig.open(), [(0, Some(0), 101), (0, Some(1), 102)], "{}", rig.app.status);
+    assert!(rig.app.vst_pending_gui.is_empty());
+}
+
+/// The first window of a plugin is checked in a child process. Copies added
+/// meanwhile open when the check is done, unless they are gone by then.
+#[test]
+fn v2650_a_copy_added_during_the_window_check_opens_after_it() {
+    let mut rig = Rig::new("v2650check");
+    let [a, b, c] = [101, 102, 103].map(|w| rig.plugin("a.so", VstKind::V2, w));
+    rig.add_effect(0, &a);
+    let check = rig.checking(0, 0, &a);
+    for (t, e) in [(0, &b), (1, &c)] {
+        rig.pick_effect(t, e).send(Ok(e.clone())).unwrap();
+    }
+    assert!(rig.open().is_empty());
+    assert!(rig.app.status.contains("check still running"), "{}", rig.app.status);
+    rig.app.remove_fx_row(1, 0);
+    check.send(EditorProbe::Safe).unwrap();
+    assert_eq!(rig.open(), [(0, Some(0), 101), (0, Some(1), 102)], "{}", rig.app.status);
+    assert!(rig.app.vst_pending_gui.is_empty());
+}
+
+/// A loaded project opens no plugin window, not even for a plugin that was
+/// being added, checked or shown in the same slot before.
+#[test]
+fn v2650_loading_a_project_opens_no_window() {
+    let mut rig = Rig::new("v2650project");
+    let [old, new] = [101, 102].map(|w| rig.plugin("a.so", VstKind::V2, w));
+    rig.add_effect(0, &old);
+    let project = rig.app.build_project("v2650".into());
+    let verdicts = rig.app.editor_probe.clone();
+    for before in ["idle", "adding", "checked", "shown"] {
+        rig.app.remove_fx_row(0, 0);
+        rig.app.editor_probe = verdicts.clone();
+        match before {
+            "adding" => drop(rig.pick_effect(0, &old)),
+            _ => rig.add_effect(0, &old),
+        }
+        let check = (before == "checked").then(|| rig.checking(0, 0, &old));
+        if before == "shown" {
+            rig.app.vst_row_gui(0, 0);
+            assert_eq!(rig.open(), [(0, Some(0), 101)]);
+        }
+        let dir = rig.dir.clone();
+        rig.app.apply_load(&dir, &project, &LoadSel::all());
+        rig.loader(0, 0).send(Ok(new.clone())).unwrap();
+        assert!(rig.open().is_empty(), "{before}: {:?} {}", rig.open(), rig.app.status);
+        if let Some(check) = check {
+            check.send(EditorProbe::Safe).unwrap();
+        }
+        assert!(rig.open().is_empty(), "{before}: {:?} {}", rig.open(), rig.app.status);
+        assert!(rig.app.target_entry(GuiTarget::Chain(0, 0)).is_some(), "{before}: the plugin is there");
+    }
+    closes(&old);
 }
