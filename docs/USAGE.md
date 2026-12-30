@@ -480,8 +480,9 @@ on the clip). Three buttons then act on the selected asset:
 
 - **Place**: drag an asset from the rack; a ghost outline shows the landing
   spot. It snaps to the **snap subdivision** grid (grid toolbar).
-- **Move**: drag a placed clip along its lane (same snap); drag it **over
-  the lane lines** to move it to another lane. Clips on a track in
+- **Move**: drag a placed clip along its lane (same snap); it stays under the
+  point you grabbed. Drag it **over the lane lines** to move it to another
+  lane; straight up or down keeps its time. Clips on a track in
   different lanes **add together**, and child lanes always stack additively.
   Two clips that overlap on the same lane **crossfade** across the overlap
   instead of hard-summing: right-click the track head → **Clip crossfade**
