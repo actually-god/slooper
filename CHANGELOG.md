@@ -54,6 +54,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The ruler's tempo marker keeps what you typed.** Clicking a beat value button
   right after typing a bpm no longer drops the bpm, and an open marker follows
   the tempo when a MIDI knob moves it.
+- **Undo covers the sample editor.** `Ctrl+Z` takes back a change to a sample's
+  fades, pitch, stretch, loop, trims or envelope, a sample reset and **apply to
+  all**. One drag is one step. The source file is never changed. Quantizing or
+  trimming the silence of an asset drops its earlier sample steps.
 - **Undo covers automation curves.** `Ctrl+Z` takes back the latest curve edit in
   order with your other changes. It used to work only with the pointer over the
   curve. A freehand stroke is one step. Saved edits can still be undone after you

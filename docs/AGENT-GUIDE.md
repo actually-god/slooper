@@ -319,6 +319,9 @@ src/            application source (Rust 2021 edition)
                   saving (docs/UNDO-DESIGN.md "Automation curves")
   ui/tempo_undo.rs v2450: Ctrl+Z for the first section's tempo; user seams call
                   `App::tempo_edit` (docs/UNDO-DESIGN.md "Tempo")
+  ui/sample_undo.rs
+                  v2560: Ctrl+Z for sample-editor settings; `se_commit_now` and
+                  apply-to-all record them (docs/UNDO-DESIGN.md "Sample settings")
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/

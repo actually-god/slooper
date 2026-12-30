@@ -1371,7 +1371,12 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if dialog_primary(ui, ask.confirm_label, "do it now \u{2014} this cannot be undone")
+                // Sample settings are in the undo history.
+                let hover = match ask.kind {
+                    "sample_reset" | "env_apply_all" => "do it now",
+                    _ => "do it now \u{2014} this cannot be undone",
+                };
+                if dialog_primary(ui, ask.confirm_label, hover)
                     .clicked()
                 {
                     verdict = Confirm::Yes;

@@ -257,11 +257,12 @@ fn v2410_the_roll_hint_hover_names_the_undo_key() {
     }
 }
 
-/// Sample edits are outside undo, and both dialogs that say so name its key.
+/// Both sample dialogs name the key that takes their change back.
 #[test]
 fn v2410_the_sample_dialogs_name_the_undo_key() {
     for (state, key) in V2410_STATES.into_iter().zip(["Ctrl+Z", "Ctrl+U", "Undo"]) {
-        let want = format!("{key} does not cover sample edits");
+        let reset_note = format!("{key} brings them back.");
+        let env_note = format!("{key} puts every envelope back.");
 
         let tag = format!("v2410reset{state}");
         let mut app = headless_app(&tag);
@@ -274,7 +275,7 @@ fn v2410_the_sample_dialogs_name_the_undo_key() {
         click_pt(&mut app, &ctx, reset);
         frame(&mut app, &ctx, vec![]);
         assert!(v170_text_painted(&mut app, &ctx, "Reset sample?"), "{state}");
-        assert!(v170_text_painted(&mut app, &ctx, &want), "{state}: reset");
+        assert!(v170_text_painted(&mut app, &ctx, &reset_note), "{state}: reset");
 
         let (mut app, ctx, ..) = v1079_open(&format!("v2410env{state}"));
         v2410_bind(&mut app, &ctx, MidiAction::Undo, state, egui::Key::U);
@@ -283,7 +284,7 @@ fn v2410_the_sample_dialogs_name_the_undo_key() {
         click_pt(&mut app, &ctx, all);
         frame(&mut app, &ctx, vec![]);
         let note = app.pending_confirm.as_ref().expect("asks").ask.note.clone().unwrap();
-        assert!(note.contains(&want), "{state}: {note}");
+        assert!(note.contains(&env_note), "{state}: {note}");
     }
 }
 

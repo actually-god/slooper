@@ -110,6 +110,7 @@ use chain_edits::ChainOp;
 mod instrument_undo;
 mod template_undo;
 mod tempo_undo;
+mod sample_undo;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -12818,7 +12819,7 @@ impl App {
             self.se_drag = None;
             self.se_defer = None;
         }
-        self.se_commit(&key, ed, reset);
+        self.se_user_commit(ui.ctx(), &key, ed, reset);
         if save_as {
             self.se_save_draft(&key);
         }
@@ -12853,7 +12854,7 @@ impl App {
                         asset.name
                     ),
                     note: Some(format!(
-                        "{} does not cover sample edits.",
+                        "{} brings them back.",
                         key_or(&self.short_keys, MidiAction::Undo, "Undo")
                     )),
                     confirm_label: "Reset sample",
@@ -12881,6 +12882,7 @@ impl App {
             };
             let aname = self.assets[asset_idx].name.clone();
             self.sample_edits.insert(key.to_string(), ed.clone());
+            self.record_sample_edit(asset_idx, cur.clone(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
@@ -13036,8 +13038,8 @@ impl App {
     }
 
     /// v1079: the shared confirmation (v170 seam) names the count, the
-    /// values and what is overwritten. No never-warn latch: sample edits
-    /// are outside the project undo history.
+    /// values and what is overwritten. No never-warn latch: it rewrites
+    /// recordings that are not on screen.
     pub(crate) fn request_env_apply_all(&mut self, key: &str, name: &str, n: usize) {
         if self.pending_confirm.is_some() {
             return;
@@ -13074,8 +13076,7 @@ impl App {
                 ),
                 note: Some(format!(
                     "Their other edits (fades, pitch, loop, trims) are untouched. \
-                     {} does not cover sample edits \u{2014} restore a recording \
-                     from its own editor (auto button).",
+                     {} puts every envelope back.",
                     key_or(&self.short_keys, MidiAction::Undo, "Undo")
                 )),
                 confirm_label: "Apply",
@@ -13097,24 +13098,19 @@ impl App {
             .map(|(i, a)| (i, a.edit_key(i)))
             .collect();
         let n = targets.len();
+        self.hist.seal();
         for (idx, k) in targets {
-            let mut e = self.sample_edits.get(&k).cloned().unwrap_or_default();
+            let old = self.sample_edits.get(&k).cloned().unwrap_or_default();
+            let mut e = old.clone();
             e.env_attack_ms = env.attack_ms;
             e.env_decay_ms = env.decay_ms;
             e.env_sustain = env.sustain;
             e.env_release_ms = env.release_ms;
             e.env_curve = env.curve;
-            if e.is_identity() {
-                if let Some(p) = self.se_source.remove(&k) {
-                    self.assets[idx].data = p;
-                }
-                self.sample_edits.remove(&k);
-            } else {
-                let cur = self.assets[idx].data.clone();
-                self.se_source.entry(k.clone()).or_insert(cur);
-                self.sample_edits.insert(k, e);
-            }
+            self.record_sample_edit(idx, old, e.clone());
+            self.se_store_unrendered(idx, &k, e);
         }
+        self.hist.seal_as("envelope apply to all".into());
         self.push_project();
         self.status = format!(
             "envelope applied to {n} other recording{} \u{b7} their own envelope settings were overwritten",
@@ -27435,6 +27431,8 @@ impl App {
                 let nm = a.name.clone();
                 let new = a.edit_key(k);
                 self.rekey_path_state(|p| (p == old).then(|| new.clone()));
+                // Rendering an older setting again would drop this change.
+                self.hist.forget(|p| p == crate::history::Place::Sample(k));
                 self.wave.remove_asset(k as u32);
                 self.status = if mode == 0 {
                     format!("asset “{nm}”: quantized to the grid")
@@ -130982,6 +130980,7 @@ mod tests {
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v2290_strip_sample_fades_tests.rs");
+    include!("ui/v2560_sample_undo_tests.rs");
     include!("ui/v1141_sample_header_pitch_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");

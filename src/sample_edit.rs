@@ -256,6 +256,30 @@ impl SampleEdit {
         *self == SampleEdit::default()
     }
 
+    /// True when [`render`] returns the same buffer for both: the sampler's
+    /// loop, trim and envelope settings only act at playback.
+    pub(crate) fn same_audio(&self, other: &Self) -> bool {
+        let rendered = |e: &Self| {
+            let d = Self::default();
+            Self {
+                loop_on: d.loop_on,
+                loop_start_ms: d.loop_start_ms,
+                loop_end_ms: d.loop_end_ms,
+                attack_offset_ms: d.attack_offset_ms,
+                tail_cut_ms: d.tail_cut_ms,
+                loop_xf_curve: d.loop_xf_curve,
+                loop_xf_name: d.loop_xf_name,
+                env_attack_ms: None,
+                env_decay_ms: None,
+                env_sustain: None,
+                env_release_ms: None,
+                env_curve: None,
+                ..e.clone()
+            }
+        };
+        rendered(self) == rendered(other)
+    }
+
     /// Includes saved loop settings even with looping off and explicit
     /// envelope overrides even if they currently sound the same as auto.
     pub(crate) fn has_sampler_settings(&self) -> bool {
