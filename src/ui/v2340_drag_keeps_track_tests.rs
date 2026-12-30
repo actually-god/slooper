@@ -193,6 +193,7 @@ fn auto_rig(tag: &str, frac: f32) -> (App, Context, usize, Pos2) {
         pattern: None,
         automation: Some(Arc::new(auto)),
         project: false,
+        missing: None,
     });
     app.arr.remove_clip(T, 0, 0);
     app.arr.insert(T, 0, Clip::new(idx as u32, 0));

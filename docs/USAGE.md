@@ -1353,6 +1353,10 @@ windowing lives on the clip — see [Clip trimming](#clip-trimming).)
   `<projects folder>/<name> audio/`, and a moved or renamed file is
   re-found by file name inside the project's audio folder or the rack
   folders when loading.
+- If a file is **missing or cannot be read**, its clips stay in place but are
+  silent, and the status line names it on load and on save. The project still
+  saves and remembers the file: put it back and load the project again to hear
+  it.
 
 <!-- UI sweep: #647 (v988), #730 (v1038). -->
 
