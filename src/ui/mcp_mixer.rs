@@ -550,7 +550,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 }
                 Some(i as u8)
             };
-            app.set_trk_color(t, col);
+            app.mix_edit(Bus::Track(t), Ctl::Color, |app| app.set_trk_color(t, col));
             app.status = format!(
                 "MCP: {} color = {}",
                 app.trk_phrase(t),
