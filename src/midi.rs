@@ -450,13 +450,13 @@ pub enum MidiAction {
     /// The bare `S` shipped hardcoded for ages — this slot makes it the
     /// default, so the key is rebindable (and honestly unbindable).
     SplitSelection,
-    /// v210: duplicate the selection at the playhead (Ctrl+D stays fixed).
+    /// v210: duplicate the selection at the playhead (default Ctrl+D).
     DuplicateSelection,
-    /// v210: merge the selected same-kind clips into one asset (Ctrl+M stays).
+    /// v210: merge the selected same-kind clips into one asset (default Ctrl+M).
     MergeSelection,
-    /// v210: select every clip (Ctrl+A stays fixed).
+    /// v210: select every clip (default Ctrl+A).
     SelectAllClips,
-    /// v210: remove the selected clips (Delete/Backspace vocabulary stays).
+    /// v210: remove the selected clips (default Delete; Backspace always).
     DeleteSelection,
     /// v210: copy the selection (default Ctrl+C).
     CopyClips,
@@ -464,7 +464,7 @@ pub enum MidiAction {
     CutClips,
     /// v210: paste the clipboard at the playhead (default Ctrl+V).
     PasteClips,
-    /// v210: open/close the command palette (Ctrl+K stays fixed).
+    /// v210: open/close the command palette (default Ctrl+K).
     CommandPalette,
     /// v210: flip the grid ↔ full-page mix view (F9 stays fixed).
     ToggleMixPage,

@@ -173,13 +173,15 @@ fn v2030_fixed_combos_are_refused_and_do_not_run() {
     for (key, m, name) in [
         (Key::S, Modifiers::COMMAND, "Ctrl+S"),
         (Key::S, CTRL_SHIFT, "Ctrl+Shift+S"),
-        (Key::K, Modifiers::COMMAND, "Ctrl+K"),
+        (Key::F, Modifiers::COMMAND, "Ctrl+F"),
         (Key::Num0, Modifiers::COMMAND, "Ctrl+0"),
     ] {
         learn(&mut app, &ctx, a, key, m);
         assert!(app.status.contains(&format!("{name} is a fixed shortcut")), "{}", app.status);
         assert!(!app.show_save_prompt && app.palette.is_none(), "{name} ran its command");
     }
+    learn(&mut app, &ctx, a, Key::K, Modifiers::COMMAND);
+    assert!(app.status.contains("Ctrl+K is already bound") && app.palette.is_none(), "{}", app.status);
     // The shipped app gets Ctrl+C as a clipboard event with no key.
     frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
     assert!(app.status.contains("Ctrl+C is already bound"), "{}", app.status);

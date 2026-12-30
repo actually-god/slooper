@@ -9,13 +9,10 @@ use egui::{Event, Key, Modifiers};
 pub(super) const MIXER_LAYOUT_KEY: Key = Key::F9;
 
 /// Keys whose Ctrl combo (with or without Shift) still has a hardcoded
-/// command: save, palette, rack search, select all, duplicate, merge, GUI
-/// zoom. A slot bound to one would act twice, so none can be.
+/// command: save, rack search, GUI zoom. A slot bound to one would act twice,
+/// so none can be.
 /// Remove an entry when its command moves into the binding table.
-const FIXED_CTRL_KEYS: [Key; 10] = [
-    Key::S, Key::K, Key::F, Key::A, Key::D, Key::M,
-    Key::Equals, Key::Plus, Key::Minus, Key::Num0,
-];
+const FIXED_CTRL_KEYS: [Key; 6] = [Key::S, Key::F, Key::Equals, Key::Plus, Key::Minus, Key::Num0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyBind {
@@ -47,6 +44,21 @@ impl KeyBind {
     /// Owned by a hardcoded command, so no slot may hold it.
     pub(super) fn reserved(self) -> bool {
         if self.ctrl { FIXED_CTRL_KEYS.contains(&self.key) } else { self.key == MIXER_LAYOUT_KEY }
+    }
+
+    /// Types, moves the cursor or edits in a focused text field. Ctrl+K does
+    /// too in egui, but the palette has always taken it first.
+    pub(super) fn used_by_text_fields(self) -> bool {
+        if self.ctrl {
+            matches!(
+                self.key,
+                Key::A | Key::C | Key::X | Key::V | Key::Z | Key::Y | Key::H | Key::U | Key::W
+                    | Key::Enter | Key::Home | Key::End
+                    | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown
+            )
+        } else {
+            !(Key::F1..=Key::F35).contains(&self.key)
+        }
     }
 
     /// What the user reads: `J`, `Ctrl+J`, `Ctrl+Shift+J`.
@@ -121,8 +133,8 @@ pub(super) fn is_modifier(k: Key) -> bool {
     )
 }
 
-/// Delete clears a binding, Escape cancels, Backspace deletes like Delete,
-/// and egui turns the clipboard keys into clipboard events.
+/// Can a cell learn it? Delete clears a binding, Escape cancels, Backspace
+/// always deletes, and egui turns the clipboard keys into clipboard events.
 pub(super) fn bindable(k: Key) -> bool {
     !is_modifier(k)
         && !matches!(k, Key::Delete | Key::Backspace | Key::Escape | Key::Copy | Key::Cut | Key::Paste)
