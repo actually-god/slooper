@@ -1,6 +1,7 @@
 //! v2520 (card t_2079089e): the open editor windows of built-in effects, any
 //! number at once. Each belongs to one chain slot; the id of its window is
-//! `DynKind::Fx(track, slot)`.
+//! `DynKind::Fx(track, slot)`. v2620: a chain edit keeps the ones whose effect
+//! is still there.
 
 use super::*;
 use crate::fxgui::FxEditor;
@@ -19,7 +20,7 @@ impl App {
         self.fx_editors.retain(|e| (e.loop_i, e.slot) != (t, r));
     }
 
-    /// Close every editor of one chain: its instances are being replaced.
+    /// Close every editor of one chain: other effects take the place of its own.
     pub(super) fn close_fx_editors_of(&mut self, t: usize) {
         self.fx_editors.retain(|e| e.loop_i != t);
     }
@@ -71,15 +72,32 @@ impl App {
         }
     }
 
-    /// Slot `k` left the chain and `kept` are the editors of the slots that
-    /// stay. Each goes on with the new instance of its effect, in the same
-    /// window: what is remembered per window moves with the slot numbers.
-    pub(super) fn fx_editors_after_removal(&mut self, t: usize, k: usize, kept: Vec<FxEditor>) {
-        // The removed slot's window takes the number that became free.
-        let last = self.fx_live[t].len();
+    /// The slots of chain `t` get new numbers: `map` takes an old one to the new
+    /// one, `None` for a slot that left. Call it after the rows changed and
+    /// before the chain is rebuilt. Every editor goes with its effect, and so
+    /// does what is remembered about its window, open or not.
+    pub(super) fn renumber_fx_editors(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) {
+        self.fx_editors.retain_mut(|ed| {
+            if ed.loop_i == t {
+                match map(ed.slot) {
+                    Some(n) => ed.slot = n,
+                    None => return false,
+                }
+            }
+            true
+        });
+        // A slot that left takes a number past the chain, and one that joins
+        // takes over the window kept there: undo finds the old place again.
+        let old = self.fx_live[t].len();
+        let rows = if t == FX_MASTER { &self.master_fx_rows } else { &self.fx_rows[t] };
+        let n = old.max(rows.len());
+        let mut to: Vec<Option<usize>> = (0..n).map(|r| if r < old { map(r) } else { None }).collect();
+        let mut free = (0..n).filter(|r| !to.contains(&Some(*r))).collect::<Vec<_>>().into_iter();
+        for slot in &mut to {
+            *slot = slot.or_else(|| free.next());
+        }
         let moved = |kind: DynKind| match kind {
-            DynKind::Fx(t2, r) if t2 == t && r == k => DynKind::Fx(t, last),
-            DynKind::Fx(t2, r) if t2 == t && r > k && r <= last => DynKind::Fx(t, r - 1),
+            DynKind::Fx(t2, r) if t2 == t => DynKind::Fx(t, to.get(r).copied().flatten().unwrap_or(r)),
             other => other,
         };
         for w in &mut self.dyn_wins {
@@ -95,13 +113,40 @@ impl App {
                 _ => (key, v),
             })
             .collect();
-        for mut ed in kept {
-            let slot = if ed.slot > k { ed.slot - 1 } else { ed.slot };
-            // No instance: the script is gone, and its editor with it.
-            if let Some(inst) = self.fx_live[t].get(slot).cloned().flatten() {
-                ed.rebind(slot, inst, self.sample_rate as f64);
-                self.fx_editors.push(ed);
+    }
+
+    /// Chain `t` was rebuilt: its open editors go on with the new instances.
+    /// One whose effect has none (the script is gone) closes.
+    pub(super) fn rebind_fx_editors(&mut self, t: usize) {
+        let rows = if t == FX_MASTER { &self.master_fx_rows } else { &self.fx_rows[t] };
+        let (live, dir) = (&self.fx_live[t], self.fx_registry.dir());
+        let rate = self.sample_rate as f64;
+        self.fx_editors.retain_mut(|ed| {
+            if ed.loop_i != t {
+                return true;
             }
-        }
+            let same = matches!(rows.get(ed.slot), Some(ChainRow::Script { stem, .. }) if *stem == ed.stem);
+            match live.get(ed.slot).cloned().flatten().filter(|_| same) {
+                Some(inst) => {
+                    ed.rebind(inst, rate, dir);
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+
+    /// Where each of `rows` goes when the ones without a script are dropped.
+    pub(super) fn rows_with_script(&self, rows: &[ChainRow]) -> Vec<Option<usize>> {
+        let mut next = 0;
+        let place = |r: &ChainRow| {
+            let alive = match r {
+                ChainRow::Script { stem, .. } => self.fx_registry.desc(stem).is_some(),
+                ChainRow::Vst { .. } => true,
+            };
+            next += usize::from(alive);
+            alive.then(|| next - 1)
+        };
+        rows.iter().map(place).collect()
     }
 }

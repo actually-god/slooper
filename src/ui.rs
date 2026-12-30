@@ -7147,9 +7147,6 @@ impl App {
     }
 
     fn rebuild_fx_inner(&mut self, i: usize, queue_lazy_opens: bool) {
-        // An editor window edits one specific live instance; a chain
-        // rebuild replaces that instance, so the window must not outlive it.
-        self.close_fx_editors_of(i);
         let sr = self.sample_rate.max(48_000);
         let mut live: Vec<Option<std::sync::Arc<fx::Instance>>> = Vec::new();
         let mut slots: Vec<FxSlot> = Vec::new();
@@ -7261,6 +7258,7 @@ impl App {
             }
         }
         self.fx_live[i] = live;
+        self.rebind_fx_editors(i);
         self.backend.cmd(Cmd::SetTrackEffects {
             i,
             chain: TrackFx {
@@ -7278,10 +7276,6 @@ impl App {
     /// v272 law: no plugin rows — a Vst row (only reachable from a
     /// future format) is skipped with an honest echo, never queued.
     fn rebuild_master_fx(&mut self) {
-        // v33 instance-swap rule (the track twin at rebuild_fx_inner's
-        // head): a chain rebuild replaces the live instances, so the
-        // master editors must not outlive it.
-        self.close_fx_editors_of(FX_MASTER);
         let mut slots: Vec<FxSlot> = Vec::new();
         let mut live: Vec<Option<std::sync::Arc<fx::Instance>>> = Vec::new();
         let mut skipped = 0usize;
@@ -7326,6 +7320,7 @@ impl App {
         // v272: the master live row keeps the track law — row/instance
         // alignment.
         self.fx_live[FX_MASTER] = live;
+        self.rebind_fx_editors(FX_MASTER);
         self.backend.cmd(Cmd::SetMasterEffects {
             chain: TrackFx {
                 slots: std::sync::Arc::new(slots),
@@ -9096,7 +9091,9 @@ impl App {
         });
         let mut sc_edit = None;
         let mut moved: Vec<(usize, f32, f32)> = Vec::new(); // v2180: undo
+        let win = self.dyn_wins.iter().position(|w| w.kind == DynKind::Fx(t, r));
         if let Some(ed) = self.fx_editors.iter_mut().find(|e| (e.loop_i, e.slot) == (t, r)) {
+            ed.win = win.unwrap_or(ed.win);
             let mut before = [0.0; fx::MAX_PARAMS];
             ed.inst.read_params(&mut before);
             sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, full, last_amount)| {
@@ -9211,27 +9208,7 @@ impl App {
             // v115: retain() COMPACTS — every survivor below a dead row
             // slides up, so curves/bindings/views ride a per-track
             // old->new map computed from the same liveness decision.
-            let map: Vec<Option<usize>> = {
-                let mut next = 0usize;
-                self.fx_rows[i]
-                    .iter()
-                    .map(|r| {
-                        let alive = match r {
-                            ChainRow::Script { stem, .. } => {
-                                self.fx_registry.desc(stem).is_some()
-                            }
-                            ChainRow::Vst { .. } => true,
-                        };
-                        if alive {
-                            let at = next;
-                            next += 1;
-                            Some(at)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            };
+            let map = self.rows_with_script(&self.fx_rows[i]);
             if map.iter().any(|m| m.is_none()) {
                 self.chain_forget(i);
             }
@@ -9239,8 +9216,9 @@ impl App {
                 ChainRow::Script { stem, .. } => self.fx_registry.desc(stem).is_some(),
                 ChainRow::Vst { .. } => true,
             });
-            self.rebuild_fx(i);
             let moved = |r: usize| map.get(r).copied().flatten();
+            self.renumber_fx_editors(i, &moved);
+            self.rebuild_fx(i);
             self.remap_fx_rows(i, &moved);
             if map.contains(&None) {
                 self.renumber_curve_steps(i, &moved);
@@ -9248,16 +9226,18 @@ impl App {
         }
         // v272 (card t_caf1b643): master rows follow the same liveness
         // law (script rows only — the master bus carries no plugin rows;
-        // no remap table rides the master bus in v272).
-        let before = self.master_fx_rows.len();
+        // of the remap table only the editors apply to it).
+        let map = self.rows_with_script(&self.master_fx_rows);
         self.master_fx_rows.retain(|r| match r {
             ChainRow::Script { stem, .. } => self.fx_registry.desc(stem).is_some(),
             ChainRow::Vst { .. } => true,
         });
-        if self.master_fx_rows.len() != before {
+        if map.contains(&None) {
             self.chain_forget(FX_MASTER);
-            self.rebuild_master_fx();
         }
+        // Always, like a track: an edited script runs after the rescan.
+        self.renumber_fx_editors(FX_MASTER, &|r| map.get(r).copied().flatten());
+        self.rebuild_master_fx();
     }
 
     /// Compile/load every script in the folder again and refresh all rows.
@@ -28102,6 +28082,7 @@ impl App {
                     })
                     .collect()
             };
+            self.close_fx_editors_of(t); // other effects, even if they look the same
             self.fx_rows[t] = chain_src.iter().filter_map(chain_row_from_save).collect();
             self.rebuild_fx(t);
         }
@@ -28118,6 +28099,7 @@ impl App {
                     None => {}
                 }
             }
+            self.close_fx_editors_of(FX_MASTER);
             self.master_fx_rows = rows;
             if skipped > 0 {
                 self.status = format!(
@@ -28517,10 +28499,9 @@ impl App {
     /// Live views + pending loads that hold a ROW INDEX (same trap class v110
     /// fixed for MCP relocation; now every mutator shares it).
     fn remap_fx_views(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) {
-        // Every current mutator rebuilds the chain first, which closes its
-        // script editors; a removal hands the surviving ones to
-        // `fx_editors_after_removal` instead. Params windows and pending
-        // loads ride the map.
+        // Script editors are not here: they have to move before the chain is
+        // rebuilt (`renumber_fx_editors`). Params windows and pending loads
+        // ride the map.
         if let Some(GuiTarget::Chain(t2, r)) = self.params_win {
             if t2 == t {
                 self.params_win = map(r).map(|n| GuiTarget::Chain(t2, n));
