@@ -227,5 +227,7 @@
 #[path = "v2270_real_editor_tests.rs"] mod v2270_real_editor_pins;
 // v2480: an export does not depend on the playhead.
 #[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
+// v2510: volume, gain, pan, mute and master curves in an export.
+#[path = "v2510_export_mixer_curves_tests.rs"] mod v2510_export_mixer_curves_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
