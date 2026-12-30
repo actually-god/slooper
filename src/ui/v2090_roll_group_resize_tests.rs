@@ -66,18 +66,19 @@ fn v2090_with_snap_off_the_change_is_still_equal() {
 
 #[test]
 fn v2090_the_group_stops_together_at_the_minimum_length_and_at_the_start() {
-    let sel = [0, 1, 2];
-    // The first note may lose 120 ticks, so none of them loses more.
-    let (mut app, ctx) = v2090_rig("v2090-min-end", true, &V2090_NOTES, &sel);
-    v2090_drag(&mut app, &ctx, 62, &[1080.0, 900.0, 620.0]);
-    assert_eq!(v2090_spans(&app), v2090_want(0, -120));
-    let (mut app, ctx) = v2090_rig("v2090-min-start", true, &V2090_NOTES, &sel);
-    v2090_drag(&mut app, &ctx, 62, &[600.0, 800.0, 1070.0]);
-    assert_eq!(v2090_spans(&app), v2090_want(120, -120));
-    // The third note starts at 240, so none starts more than 240 earlier.
-    let (mut app, ctx) = v2090_rig("v2090-zero", true, &V2090_NOTES, &sel);
-    v2090_drag(&mut app, &ctx, 62, &[600.0, 300.0, 10.0]);
-    assert_eq!(v2090_spans(&app), v2090_want(-240, 240));
+    // One rig per pass: an unoptimised build keeps a separate stack copy of
+    // `App` for every rig in the function, and three overflow a test thread.
+    for (tag, ticks, start, len) in [
+        // The first note may lose 120 ticks, so none of them loses more.
+        ("min-end", [1080.0, 900.0, 620.0], 0, -120),
+        ("min-start", [600.0, 800.0, 1070.0], 120, -120),
+        // The third note starts at 240, so none starts more than 240 earlier.
+        ("zero", [600.0, 300.0, 10.0], -240, 240),
+    ] {
+        let (mut app, ctx) = v2090_rig(&format!("v2090-{tag}"), true, &V2090_NOTES, &[0, 1, 2]);
+        let status = v2090_drag(&mut app, &ctx, 62, &ticks);
+        assert_eq!(v2090_spans(&app), v2090_want(start, len), "{tag}: {status}");
+    }
 }
 
 #[test]
