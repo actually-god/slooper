@@ -1204,12 +1204,11 @@ fn v173_echo_program_scan() {
         "echo scan classified only {} command fns — broken scan (current main carries ~87)",
         ea.fn_checked
     );
-    // Only blocks WITHOUT an echo are counted, so each one that gets fixed or
-    // moves into a method lowers this. A scan that misses a single block is
-    // caught below: its exemption row goes stale.
+    // Only blocks WITHOUT an echo are counted: 39 today. Fixing one, or moving
+    // it into a method, lowers this number together with its exemption row.
     assert!(
-        ea.blk_checked >= 30,
-        "echo scan classified only {} clicked-block seams — broken scan (staging carries 39)",
+        ea.blk_checked >= 39,
+        "echo scan classified only {} clicked-block seams — broken scan (39 expected)",
         ea.blk_checked
     );
     let mut offenders = Vec::new();
