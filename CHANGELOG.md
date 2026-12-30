@@ -84,6 +84,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Effects and instruments survive a power cut.** If the computer went down
   just after slooper built one, it could stay unavailable ("invalid ELF
   header") or crash slooper at every start. slooper now builds it again.
+- **Exports play your mixer automation.** Automation clips for track volume,
+  gain, pan and mute, and for the master volume, were missing from every
+  exported file. They now sound as in playback, for the whole project, single
+  tracks, every track and a selection. A selection uses only the automation
+  clips you selected.
 - **An export no longer depends on the playhead.** Playing a project with
   automation moved faders, tempo and plugin knobs, and the next export started
   from wherever they had stopped. It now uses the values you set, so the same

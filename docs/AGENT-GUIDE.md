@@ -612,7 +612,10 @@ so concurrent additions survive. Do not add new registrations or pin
    write the live values only, and an export reads the value the user set, kept
    beside each (`Engine::set_mix`, `set` in the param tables, `App::bpm_curve`).
    User writes go through the plain setters, curve writes through `drive` /
-   `set_param_rt` / `set_param_norm`.
+   `set_param_rt` / `set_param_norm`. Volume, gain, pan, mute and master curves
+   are in the file (v2510): `src/audio/export_curves.rs` reads the clips at
+   timeline positions, `Automation::in_clip` is the one clip rule for playback
+   and export. Plugin and tempo curves are not exported yet; add them there.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,

@@ -522,6 +522,9 @@ its wording — the master chain is strictly additive downstream of them.*
   selection exports (`render_tracks(Some(t))`) do NOT run it — stems are
   per-track/clip contributions and the master bus is not part of a stem
   (consistent with the v215 stem law).
+* Master volume (v2510): the fader is not in any export, unless an automation
+  clip drives it. Then every scope follows the curve, stems and selections
+  included, with the fader set by hand before the first clip.
 * With an empty chain the tap is bit-identical to pre-v272, so every
   existing meter pin stands (§ 13.4).
 
