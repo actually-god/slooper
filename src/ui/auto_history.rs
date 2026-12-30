@@ -137,6 +137,28 @@ impl App {
         }
     }
 
+    /// Track `t`'s effect slots were renumbered without an edit (a script left
+    /// the folder). Saved curves that only this track plays were retargeted,
+    /// so their recorded versions are renumbered the same way.
+    pub(super) fn renumber_curve_steps(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) {
+        use crate::audio::{parse_plugin_target, PluginTarget};
+        let (log, arr) = (&self.auto_log, &self.arr);
+        let only_on_t = |id: u32| {
+            let mut tracks = arr.tracks.iter().enumerate();
+            tracks.all(|(i, tr)| tr.lanes.iter().any(|l| l.clips.iter().any(|c| c.asset == id)) == (i == t))
+        };
+        self.hist.revise(|place, curve: &mut Arc<Automation>| {
+            let Place::Automation(session) = place else { return };
+            let Some(PluginTarget::Fx(slot, param)) = parse_plugin_target(&curve.target) else { return };
+            if map(slot) != Some(slot) && log.saved_to(session).is_some_and(only_on_t) {
+                Arc::make_mut(curve).target = match map(slot) {
+                    Some(to) => format!("fx:{to}:{param}"),
+                    None => format!("fx:gone:{param}"),
+                };
+            }
+        });
+    }
+
     fn record_curve(&mut self, session: u64, asset: Option<usize>, old: Arc<Automation>, new: Arc<Automation>) {
         let label = match asset.and_then(|k| self.assets.get(k)) {
             Some(a) => format!("automation \u{201c}{}\u{201d}", a.name),

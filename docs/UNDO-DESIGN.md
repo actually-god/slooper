@@ -253,8 +253,10 @@ and nodes. Name and snap settings are not part of it.
 * The wheel on a curve in the arranger and MCP `automation.write` with an `asset`
   change the asset directly and record it the same way. They use a session that
   counts as saved from the start.
-* Retargeting curves when effect slots move is part of the chain edit. If slots
-  move without a step (`chain_forget`), the curve steps are dropped as well.
+* Retargeting curves when effect slots move is part of the chain edit. When a
+  script leaves the folder, slots move without a step: the recorded versions of
+  the curves that were retargeted are renumbered in place (`History::revise`),
+  so no curve step is lost.
 
 ### Plugin state
 

@@ -9229,7 +9229,11 @@ impl App {
                 ChainRow::Vst { .. } => true,
             });
             self.rebuild_fx(i);
-            self.remap_fx_rows(i, &|r| map.get(r).copied().flatten());
+            let moved = |r: usize| map.get(r).copied().flatten();
+            self.remap_fx_rows(i, &moved);
+            if map.contains(&None) {
+                self.renumber_curve_steps(i, &moved);
+            }
         }
         // v272 (card t_caf1b643): master rows follow the same liveness
         // law (script rows only — the master bus carries no plugin rows;

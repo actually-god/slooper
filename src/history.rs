@@ -301,6 +301,24 @@ impl<S: Clone, T> History<S, T> {
         });
     }
 
+    /// Correct recorded values in place, after something they name by number
+    /// was renumbered without an edit of its own.
+    pub fn revise<V: PartialEq + 'static>(&mut self, mut fix: impl FnMut(Place, &mut V))
+    where
+        T: 'static,
+    {
+        let filed = self.undo.iter_mut().chain(self.redo.iter_mut()).filter_map(|e| match e {
+            Entry::State(_) => None,
+            Entry::Edits(e) => Some(&mut e.parts),
+        });
+        for part in filed.flatten().chain(self.open.iter_mut()) {
+            if let Some(set) = part.as_any_mut().downcast_mut::<Set<T, V>>() {
+                fix(set.scope.place, &mut set.old);
+                fix(set.scope.place, &mut set.new);
+            }
+        }
+    }
+
     /// Drop every edit made to the places `gone` selects: they can no longer
     /// be put back. Snapshots are never affected.
     pub fn forget(&mut self, gone: impl Fn(Place) -> bool) {

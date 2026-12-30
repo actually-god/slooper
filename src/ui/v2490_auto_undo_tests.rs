@@ -367,13 +367,47 @@ fn v2490_a_midi_take_is_one_step_and_the_undo_button_sees_it() {
     assert_eq!((v2490_ed(&app).nodes[0].v, v2490_steps(&app)), (0.5, (0, 1)), "{}", app.status);
 }
 
+/// A script that left the folder drops its slot without a history entry. Only
+/// what named a renumbered slot changes: every curve step stays.
 #[test]
-fn v2490_renumbered_effect_slots_drop_curve_steps() {
-    // A script that left the folder renumbers slots without a step of its own.
-    let (mut app, ctx, _) = v406_rig("v2490-forget", false, "fx:1:0");
+fn v2490_a_vanished_script_keeps_every_curve_step() {
+    let mut app = headless_app("v2490-vanished");
+    let ctx = egui::Context::default();
+    app.sample_rate = 48_000;
+    app.add_fx_script(0, "chorus");
+    app.fx_rows[0].insert(0, ChainRow::Script {
+        stem: "not_there".into(), params: Vec::new(), bypass: false,
+        sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0,
+    });
+    app.master_fx_rows.push(app.fx_rows[0][0].clone());
     frame_keys(&mut app, &ctx, vec![]);
-    v2490_drag(&mut app, &ctx, true, &V2490_STROKE);
-    assert_eq!(v2490_steps(&app), (1, 0));
-    app.chain_forget(0);
-    assert_eq!(v2490_steps(&app), (0, 0));
+    let write = |app: &mut App, args: serde_json::Value, v: f32| {
+        let mut args = args;
+        args["nodes"] = serde_json::json!([{"t": 0, "v": v}, {"t": 48_000, "v": v}]);
+        crate::mcp::testkit::structured(app, "automation.write", args);
+    };
+    // One curve drives the chorus behind the missing slot, one the volume.
+    write(&mut app, serde_json::json!({"name": "wet", "target": "fx:1:0", "track": 0}), 0.1);
+    let wet = app.assets.len() - 1;
+    write(&mut app, serde_json::json!({"name": "level", "target": "track.vol", "track": 0}), 0.1);
+    let level = app.assets.len() - 1;
+    frame_keys(&mut app, &ctx, vec![]);
+    app.hist.reset();
+    frame_keys(&mut app, &ctx, vec![]);
+    write(&mut app, serde_json::json!({"asset": level}), 0.2);
+    write(&mut app, serde_json::json!({"asset": wet}), 0.3);
+    write(&mut app, serde_json::json!({"asset": level}), 0.4);
+    let now = |app: &App| {
+        let (w, l) = (v2490_saved(app, wet), v2490_saved(app, level));
+        (w.target, w.nodes[0].v, l.target, l.nodes[0].v)
+    };
+    let want = |w: f32, l: f32| ("fx:0:0".to_string(), w, TARGET_TRACK_VOL.to_string(), l);
+    app.prune_dead_script_rows();
+    assert_eq!((now(&app), v2490_steps(&app)), (want(0.3, 0.4), (3, 0)), "{}", app.status);
+    for (redo, values) in [(false, [(0.3, 0.2), (0.1, 0.2), (0.1, 0.1)]), (true, [(0.1, 0.2), (0.3, 0.2), (0.3, 0.4)])] {
+        for (w, l) in values {
+            v377_combo(&mut app, &ctx, egui::Key::Z, redo);
+            assert_eq!(now(&app), want(w, l), "redo {redo}: {}", app.status);
+        }
+    }
 }

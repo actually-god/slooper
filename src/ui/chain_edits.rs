@@ -326,10 +326,7 @@ impl App {
     /// The chain changed in a way undo cannot follow (rescan).
     pub(super) fn chain_forget(&mut self, t: usize) {
         let b = bus(t);
-        // Curves name effect slots by number too.
-        self.hist.forget(|p| {
-            p == Place::Chain(b) || matches!(p, Place::Slot(x, _) if x == b) || matches!(p, Place::Automation(_))
-        });
+        self.hist.forget(|p| p == Place::Chain(b) || matches!(p, Place::Slot(x, _) if x == b));
     }
 
     /// A landed plugin knows its settings better than the row does: a state
