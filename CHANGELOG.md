@@ -52,6 +52,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Effects past the eighth slot of a chain work.** With eight slots already in
+  use, a built-in effect added below them was silently skipped: it did not
+  change the sound, and clicking it opened nothing. Every slot now plays and
+  opens, on tracks and on the master.
 - **Dragging a clip you hadn't selected no longer moves it to another track.**
   Pressing it showed the clip row, which pushed the grid down under the
   pointer. The row now waits until you let go of the button.
