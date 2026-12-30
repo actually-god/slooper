@@ -705,7 +705,8 @@ the plugin's OWN window — every hosted generation, VST2, VST3 and CLAP
 alike (requires an X11 display on Linux; XWayland counts). Plugins without
 a drawable editor say so in the status line (a CLAP without a GUI opens its
 automatic parameter window); script synths keep the **sliders**
-window. In **PARAMETERS**, the filter, result count and help text share
+window. You can keep the windows of any number of tracks open at once; one
+closes when you close it or its instrument goes. In **PARAMETERS**, the filter, result count and help text share
 one row above the parameter list and wrap if needed. On Windows, an embedded plugin editor can
 scroll if it is larger than its slot. On Linux, an X11 plugin editor is
 its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).

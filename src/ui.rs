@@ -60220,7 +60220,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(app.dock_rects[8][2] > 8.0, "docked sliders painted");
         set_visible(&mut app, 8, false);
-        assert!(app.synth_wins.is_empty(), "dock close clears synth_win");
+        assert!(app.synth_wins.is_empty(), "dock close clears the synth window");
         frame(&mut app, &ctx, vec![]); // and frames cleanly
         drop(app);
         settle_plugin_drop();

@@ -1508,7 +1508,7 @@ mod tests {
         // Stem-only = the state an async VST bind leaves (the instance
         // lands via poll_vst_opens): the gate must refuse BEFORE any
         // instance exists — the GUI's own ♪ button also refuses these
-        // (it routes hosted plugins to toggle_synth_gui, never synth_win;
+        // (it routes hosted plugins to toggle_synth_gui, never the sliders;
         // the draw-path Vst guard self-parks the window). Poked directly:
         // the gate reads exactly this stem-only state.
         app.track_synth[0] = Some("vst3:/nonexistent/Synth.vst3".to_string());

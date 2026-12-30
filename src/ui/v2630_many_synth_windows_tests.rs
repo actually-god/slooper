@@ -1,7 +1,7 @@
 // v2630 (card t_5e560897): windows of built-in synths stay open side by side.
 // The pins use the painted windows: drag their sliders, click their buttons.
 
-use super::tests::{clear_canvas, frame_keys, galleys_all, headless_app, moved, test_time};
+use super::tests::{clear_canvas, frame_keys, headless_app, moved, test_time};
 use super::*;
 use crate::mcp::testkit::{is_error, structured};
 use serde_json::json;
@@ -110,6 +110,16 @@ fn shapes(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape>
     out.shapes
 }
 
+/// Every place where exactly `text` is painted.
+fn texts(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
+    shapes(app, ctx).iter().filter_map(|c| match &c.shape {
+        egui::Shape::Text(s) if s.galley.text().trim() == text => {
+            Some(s.galley.rect.translate(s.pos.to_vec2()).center())
+        }
+        _ => None,
+    }).collect()
+}
+
 /// Where `text` is painted inside the window of track `t`.
 fn text_in(app: &mut App, ctx: &egui::Context, t: usize, text: &str) -> Option<egui::Rect> {
     let window = rect(app, t);
@@ -212,7 +222,7 @@ fn v2630_the_mixer_button_opens_a_window_per_track() {
     app.side_wins.mixer = [240.0, 90.0, 620.0, 690.0];
     app.mixer_view.float = MixerView::Strip;
     frames(&mut app, &ctx, 4);
-    let gui = galleys_all(&mut app, &ctx, "GUI");
+    let gui = texts(&mut app, &ctx, "GUI");
     assert!(gui.len() >= 2, "a button for both tracks: {gui:?}");
     click(&mut app, &ctx, gui[0]);
     // Out of the way of the second button.
@@ -231,11 +241,28 @@ fn v2630_each_window_edits_its_own_track() {
     turn_down(&mut app, &ctx, 0, "tone", &all);
     turn_down(&mut app, &ctx, 1, "level", &all);
     turn_down(&mut app, &ctx, 2, "gain", &all);
+    // Docked on the right, where the third window was.
+    place(&mut app, &ctx, 2, [480.0, 60.0, 470.0, 780.0]);
     dock(&mut app, &ctx, 1);
     turn_down(&mut app, &ctx, 1, "tone", &all);
-    let texts = super::tests::painted_texts(&mut app, &ctx);
-    assert!(!texts.iter().any(|t| t.contains("use of")), "widget ids clash: {texts:?}");
+    let all_texts = super::tests::painted_texts(&mut app, &ctx);
+    assert!(!all_texts.iter().any(|t| t.contains("use of")), "widget ids clash: {all_texts:?}");
     assert_eq!(opened(&app), all, "editing closes nothing");
+}
+
+/// Docked windows share one layer, so two of a kind must not share widget ids.
+#[test]
+fn v2630_docked_twins_have_their_own_widgets() {
+    for stem in ["tri_osc", "granular", "sampler", "fm", "additive"] {
+        let (mut app, ctx) = rig(&format!("v2630twin-{stem}"), &[stem, stem]);
+        ctx.options_mut(|o| o.warn_on_id_clash = true);
+        open_all(&mut app, &ctx, 0..2);
+        dock(&mut app, &ctx, 0);
+        dock(&mut app, &ctx, 1);
+        let texts = super::tests::painted_texts(&mut app, &ctx);
+        assert!(texts.iter().filter(|t| *t == "Output waveform / spectrum").count() == 2, "{stem}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("use of")), "{stem}: widget ids clash: {texts:?}");
+    }
 }
 
 #[test]
@@ -251,7 +278,7 @@ fn v2630_closing_one_window_leaves_the_others() {
     dock(&mut app, &ctx, 2);
     dock(&mut app, &ctx, 3);
     let head = rect(&app, 2);
-    let x = galleys_all(&mut app, &ctx, "x").into_iter()
+    let x = texts(&mut app, &ctx, "x").into_iter()
         .find(|p| p.x > head.max.x - 90.0 && p.x < head.max.x && p.y >= head.min.y && p.y < head.min.y + 40.0)
         .expect("the dock header's x");
     click(&mut app, &ctx, x);
@@ -278,7 +305,8 @@ fn v2630_a_window_closes_only_with_its_own_synth() {
     app.set_track_synth_stem(3, "fm");
     frames(&mut app, &ctx, 2);
     assert_eq!(opened(&app), [0, 3, 4]);
-    assert!(text_in(&mut app, &ctx, 3, "ratio x").is_some() || values(&app, 3).0.len() > 2);
+    let title = synth_title(&app.arr, 3, "fm");
+    assert!(text_in(&mut app, &ctx, 3, &title).is_some(), "its title names the new synth");
     // Fewer tracks.
     app.n_tracks = 4;
     frames(&mut app, &ctx, 2);
@@ -443,7 +471,7 @@ fn v2630_a_dropped_file_lands_in_the_window_under_the_pointer() {
     let (mut app, ctx) = rig("v2630drop", &["granular", "granular", "piano"]);
     let dir = std::env::temp_dir().join("sp-uity-v2630drop").join("outside");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut drop_at = |app: &mut App, name: &str, at: egui::Pos2| {
+    let drop_at = |app: &mut App, name: &str, at: egui::Pos2| {
         let path = dir.join(name);
         let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
         crate::audio_io::export(&path, 48_000, &tone, crate::audio_io::ExportFormat::Wav).unwrap();
@@ -455,6 +483,7 @@ fn v2630_a_dropped_file_lands_in_the_window_under_the_pointer() {
     };
     open_all(&mut app, &ctx, 0..3);
     tile(&mut app, &ctx, &[0, 1, 2]);
+    place(&mut app, &ctx, 2, [480.0, 60.0, 470.0, 780.0]);
     dock(&mut app, &ctx, 1);
     for (t, name) in [(0, "one.wav"), (1, "two.wav"), (0, "three.wav")] {
         let other = values(&app, 1 - t).0[0];

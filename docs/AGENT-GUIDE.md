@@ -302,6 +302,9 @@ src/            application source (Rust 2021 edition)
   ui/fx_editors.rs
                   v2520: the open built-in effect editors, one per chain
                   slot: find, close, bring to front, place, follow a removal
+  ui/synth_windows.rs
+                  v2630: the open windows of built-in synths, one per track:
+                  open, close, preset names and lists, target of a dropped file
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")
