@@ -34,6 +34,8 @@ pub use crate::hosttransport::HostTransport;
 use crate::hosttransport::{V2Time, V3Sent};
 use crate::vstedit::knobs::{Gesture, Report, Reports};
 
+pub(crate) mod presets;
+
 /// Fixed processing granularity handed to plugins (samples).
 pub const VST_BLOCK: usize = 512;
 /// Upper bound on tracked parameters per plugin. Surge XT alone
@@ -2939,6 +2941,7 @@ fn norm_to_program(v: f64, count: usize) -> i32 {
 /// normalized 0..=1 for both plugin generations — the space both APIs use
 /// for `setParameter`.
 pub struct VstParams {
+    pub(crate) presets: presets::Journal,
     slots: Vec<AtomicU32>,
     /// v1890: the value the plugin itself last received per slot. A slot that
     /// differs is a host edit still on its way; otherwise the plugin's own
@@ -2971,6 +2974,7 @@ impl VstParams {
             sent: cells(),
             generation: AtomicU64::new(1),
             reports,
+            presets: Default::default(),
             gestures: Mutex::default(),
             gestures_ready: AtomicBool::new(false),
             knobs: descs.iter().map(|d| d.writable && !d.program_change).collect(),
@@ -3466,6 +3470,9 @@ pub struct EntryCore {
     /// open. MUST stay the first field: dropping `control` tears the plugin
     /// down, so these COM references go first.
     live_editor: Mutex<Option<vst3_host::LiveEditor>>,
+    // Independent references to the SAME component, even while the window
+    // has borrowed live_editor. Only touched by the vst2-gui thread.
+    preset_ctl: Option<vst3_host::LiveEditor>,
     /// True while that window holds the handle (read by the RT thread).
     editor_open: AtomicBool,
     /// Self-reference for the editor window, which keeps its instance alive.
@@ -4251,14 +4258,14 @@ fn open_inner_raw(
         VstKind::V2 => open_v2(path, sample_rate, saved, patch)?,
         VstKind::Clap => unreachable!(),
     };
-    Ok(VstLoad {
-        entry: Arc::new_cyclic(|me| RtStageEntry {
-            core: std::mem::ManuallyDrop::new(Box::new(EntryCore {
-                me: me.clone(),
-                ..entry
-            })),
-        }),
-    })
+    let entry = Arc::new_cyclic(|me| RtStageEntry {
+        core: std::mem::ManuallyDrop::new(Box::new(EntryCore {
+            me: me.clone(),
+            ..entry
+        })),
+    });
+    entry.params.presets.bind(entry.clone());
+    Ok(VstLoad { entry })
 }
 
 fn stage_buf() -> Vec<f32> {
@@ -4427,6 +4434,7 @@ struct RtParts {
     control: Option<vst3_host::realtime::RtControl>,
     /// VST3 only: see `RtStageEntry::live_editor`.
     live_editor: Option<vst3_host::LiveEditor>,
+    preset_ctl: Option<vst3_host::LiveEditor>,
     /// v261: extra input channels fed to a SideChain bus (VST3 only).
     sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
@@ -4513,6 +4521,7 @@ fn assemble(
     let latency = parts.latency;
     EntryCore {
         live_editor: Mutex::new(parts.live_editor),
+        preset_ctl: parts.preset_ctl,
         me: std::sync::Weak::new(),
         editor_open: AtomicBool::new(false),
         state: UnsafeCell::new(state),
@@ -4886,6 +4895,7 @@ fn open_v3(
     // thread before the runner takes the plugin.
     let latency = plugin.latency_samples();
     let live_editor = plugin.live_editor();
+    let preset_ctl = plugin.live_editor();
     // v1670: taken before the runner owns the plugin. Whatever the probes
     // above made it emit is not part of any performance.
     let notes_rx = plugin.info().has_midi_output.then(|| plugin.output_event_handle()).flatten();
@@ -4907,6 +4917,7 @@ fn open_v3(
             v3_bufs: Some(bufs),
             control: Some(control),
             live_editor,
+            preset_ctl,
             sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
@@ -5168,6 +5179,7 @@ fn open_v2(
             v3_bufs: None,
             control: None,
             live_editor: None,
+            preset_ctl: None,
             sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,

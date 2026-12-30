@@ -586,7 +586,11 @@ impl LiveSync {
             let v = self.params.get(k);
             if v != self.seen_cell[k] && self.writable.get(k).copied().unwrap_or(false) {
                 editor.forget_queued_edits(id);
-                editor.set_controller_value(id, v as f64);
+                // A preset restore may already have set this controller.
+                // Re-selecting the same program would lose unsaved tweaks.
+                if (editor.controller_value(id) as f32 - v).abs() > f32::EPSILON {
+                    editor.set_controller_value(id, v as f64);
+                }
                 self.seen_cell[k] = v;
                 self.seen_model[k] = editor.controller_value(id);
             }
