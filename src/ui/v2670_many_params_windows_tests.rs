@@ -471,6 +471,10 @@ fn v2670_a_window_closes_only_with_its_own_plugin() {
     rig.frames(2);
     assert_eq!(rig.app.params_targets(), effects[..2]);
     // A loaded project brings its own plugins, even if they look the same.
+    let keys = rig.plugins[3].1.clone();
+    rig.app.track_synth_inst[0] = Some(Arc::new(SynthHandle::Vst(keys)));
+    rig.open(&[Synth(0)]);
+    assert!(rig.app.params_open(Synth(0)));
     let pr = rig.app.build_project("v2670".into());
     rig.app.apply_load(Path::new("."), &pr, &LoadSel::all());
     rig.frames(2);
