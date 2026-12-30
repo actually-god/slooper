@@ -224,7 +224,8 @@ impl Rig {
             }
             _ => None,
         });
-        rails.max_by(|a, b| a.width().total_cmp(&b.width())).expect("slider rail")
+        let rail = rails.max_by(|a, b| a.width().total_cmp(&b.width()));
+        rail.unwrap_or_else(|| panic!("{g:?}: no slider before {label} at {cap:?} in {window:?}"))
     }
 
     /// Turn `label` down in the window of `g`: plugin `n` follows, no other.
@@ -326,10 +327,14 @@ fn v2670_each_window_edits_its_own_plugin() {
     }
     // Docked windows share one layer; their widgets must not.
     rig.place(Synth(1), [5.0, 60.0, 470.0, 385.0]);
+    rig.place(Chain(1, 0), [5.0, 455.0, 470.0, 385.0]);
     for (n, g) in ALL.into_iter().enumerate().take(2) {
         rig.dock(g);
         rig.plugins[n].1.set_param(0, 0.8);
     }
+    let i = rig.index(ALL[0]);
+    win_rect_mut(&mut rig.app, i)[3] = 390.0; // half of the dock each
+    rig.frames(4);
     for (n, g) in ALL.into_iter().enumerate().take(2) {
         rig.turn_down(g, "cutoff", n);
     }
@@ -486,10 +491,10 @@ fn v2670_new_windows_do_not_cover_each_other() {
         rig.frames(3);
         let docked = saved.is_some_and(|s| s.0[0] == 1);
         for (n, &g) in ALL.iter().enumerate() {
-            assert_eq!(is_docked(&rig.app, rig.index(g)), docked, "{saved:?}");
+            assert_eq!(is_docked(&rig.app, rig.index(g)), docked, "{saved:?}: {g:?}");
             for &o in &ALL[..n] {
                 let d = rig.rect(g).min - rig.rect(o).min;
-                assert!(docked || d.x.abs() > 12.0 || d.y.abs() > 12.0, "{saved:?}: {g:?} covers {o:?}");
+                assert!(docked || d.x.abs() > 12.0 || d.y.abs() > 12.0, "{saved:?}: {g:?} covers {o:?}: {:?} {:?}", rig.rect(g), rig.rect(o));
             }
         }
         if docked {
@@ -497,11 +502,12 @@ fn v2670_new_windows_do_not_cover_each_other() {
             assert_eq!(active, [Synth(1)], "tabs of one slot, the last one opened in front");
         }
         // Reopened alone, a window returns to where it was.
+        rig.open(&[Chain(0, 1)]);
         let was = rig.rect(Chain(0, 1));
         rig.app.close_params_window(Chain(0, 1));
         rig.frames(2);
         rig.open(&[Chain(0, 1)]);
-        assert!((rig.rect(Chain(0, 1)).min - was.min).length() < 2.0, "{saved:?}");
+        assert!((rig.rect(Chain(0, 1)).min - was.min).length() < 2.0, "{saved:?}: {was:?} {:?}", rig.rect(Chain(0, 1)));
     }
 }
 
