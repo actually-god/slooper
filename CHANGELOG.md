@@ -45,6 +45,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Undo covers the tempo boxes.** `Ctrl+Z` takes back a change to the bpm or
   beat box in the top bar. Tempo moves from a MIDI knob or a tempo curve are
   not undo steps.
+- **Undo covers automation curves.** `Ctrl+Z` takes back the latest curve edit in
+  order with your other changes. It used to work only with the pointer over the
+  curve. A freehand stroke is one step. Saved edits can still be undone after you
+  close the automation window; closing without saving discards them.
 - **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
   turned in the plugin's own window or in slooper's parameter window. One drag
   is one step.

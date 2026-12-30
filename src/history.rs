@@ -21,7 +21,6 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Snapshots and edits share one limit (oldest evicted first). This bounds
 /// the number of gestures, not their byte size. For example, 100 snapshots
@@ -177,13 +176,6 @@ impl<T> Edits<T> {
     }
 }
 
-/// Orders the entries of separate histories: later is larger. Every move of an
-/// entry counts, so the newest redo entry is the one undone last.
-fn stamp() -> u64 {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    LAST.fetch_add(1, Ordering::Relaxed) + 1
-}
-
 enum Entry<S, T> {
     State(S),
     Edits(Edits<T>),
@@ -205,9 +197,8 @@ pub struct History<S: Clone, T = ()> {
     /// (the owner seeds lazily on its first observation, so a project that
     /// was assembled before the first frame starts with an EMPTY stack).
     base: Option<S>,
-    /// Entries with their [`stamp`].
-    undo: VecDeque<(u64, Entry<S, T>)>,
-    redo: Vec<(u64, Entry<S, T>)>,
+    undo: VecDeque<Entry<S, T>>,
+    redo: Vec<Entry<S, T>>,
     /// Edits of the gesture still in progress; [`Self::seal`] ends it.
     open: Vec<Box<dyn Change<T>>>,
     /// Between `step` and `settle` of an edit: the setters it runs through
@@ -269,7 +260,7 @@ impl<S: Clone, T> History<S, T> {
         if self.undo.len() >= HISTORY_CAP {
             self.undo.pop_front();
         }
-        self.undo.push_back((stamp(), e));
+        self.undo.push_back(e);
     }
 
     /// The gesture is over: everything recorded during it becomes ONE entry
@@ -303,7 +294,7 @@ impl<S: Clone, T> History<S, T> {
     /// unique old handle still identifies it after other edits or moves.
     pub(crate) fn cancel_edit<V: PartialEq + 'static>(&mut self, old: &V)
     where T: 'static {
-        self.undo.retain_mut(|(_, entry)| {
+        self.undo.retain_mut(|entry| {
             let Entry::Edits(edits) = entry else { return true };
             let [part] = edits.parts.as_mut_slice() else { return true };
             part.as_any_mut().downcast_ref::<Set<T, V>>().is_none_or(|s| &s.old != old)
@@ -313,7 +304,7 @@ impl<S: Clone, T> History<S, T> {
     /// Drop every edit made to the places `gone` selects: they can no longer
     /// be put back. Snapshots are never affected.
     pub fn forget(&mut self, gone: impl Fn(Place) -> bool) {
-        let mut keep = |(_, e): &mut (u64, Entry<S, T>)| match e {
+        let mut keep = |e: &mut Entry<S, T>| match e {
             Entry::State(_) => true,
             Entry::Edits(e) => {
                 e.parts.retain(|p| !gone(p.scope().place));
@@ -328,7 +319,7 @@ impl<S: Clone, T> History<S, T> {
     /// Step back (`redo`: forward) over the newest entry.
     pub fn step(&mut self, redo: bool) -> Option<Step<T>> {
         self.seal();
-        let (_, e) = if redo { self.redo.pop() } else { self.undo.pop_back() }?;
+        let e = if redo { self.redo.pop() } else { self.undo.pop_back() }?;
         match e {
             Entry::State(s) => {
                 if let Some(cur) = self.base.replace(s) {
@@ -358,13 +349,8 @@ impl<S: Clone, T> History<S, T> {
         if redo {
             self.push_undo(e);
         } else {
-            self.redo.push((stamp(), e));
+            self.redo.push(e);
         }
-    }
-
-    /// When the entry the next step takes was filed; compares across histories.
-    pub fn next_stamp(&self, redo: bool) -> Option<u64> {
-        if redo { self.redo.last() } else { self.undo.back() }.map(|e| e.0)
     }
 
     pub fn undo_len(&self) -> usize {
@@ -401,25 +387,25 @@ impl<S: Clone, T: 'static> History<S, T> {
     }
 }
 
-/// Snapshot-only stacks (a piano roll's, an automation editor's).
-impl<S: Clone> History<S> {
-    /// Step back: the previous state becomes the base (and is returned);
-    /// the state left behind goes onto the redo stack.
-    pub fn undo(&mut self) -> Option<&S> {
-        self.step(false)?;
-        self.base.as_ref()
-    }
-
-    /// Step forward again.
-    pub fn redo(&mut self) -> Option<&S> {
-        self.step(true)?;
-        self.base.as_ref()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stack that only holds snapshots.
+    impl<S: Clone> History<S> {
+        /// Step back: the previous state becomes the base (and is returned);
+        /// the state left behind goes onto the redo stack.
+        pub fn undo(&mut self) -> Option<&S> {
+            self.step(false)?;
+            self.base.as_ref()
+        }
+
+        /// Step forward again.
+        pub fn redo(&mut self) -> Option<&S> {
+            self.step(true)?;
+            self.base.as_ref()
+        }
+    }
 
     #[test]
     fn v377_history_commit_undo_redo_round_trip() {

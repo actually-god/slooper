@@ -101,7 +101,7 @@ impl<'de> Deserialize<'de> for Node {
 
 /// A saved automation asset: target + curve. Stored as one `.slauto` JSON
 /// file in a rack folder, listed in the rack's AUTOMATION section.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Automation {
     /// Target id, e.g. `"track.vol"` (see `describe_target`).
     pub target: String,
