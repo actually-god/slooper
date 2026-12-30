@@ -106,6 +106,8 @@ wayland = [
     "sctk",
     "ahash",
     "memmap2",
+    # SLOOPER PATCH: `seat::file_drop` decodes file names.
+    "percent-encoding",
 ]
 wayland-csd-adwaita = [
     "sctk-adwaita",

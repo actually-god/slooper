@@ -12,6 +12,8 @@ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 use sctk::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 
+use sctk::data_device_manager::data_device::DataDevice;
+use sctk::data_device_manager::DataDeviceManagerState;
 use sctk::seat::pointer::{ThemeSpec, ThemedPointer};
 use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
 
@@ -19,6 +21,7 @@ use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
 
+mod file_drop;
 mod keyboard;
 mod pointer;
 mod text_input;
@@ -28,6 +31,7 @@ pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
 pub use text_input::{TextInputState, ZwpTextInputV3Ext};
 
+use file_drop::FileDrag;
 use keyboard::{KeyboardData, KeyboardState};
 use text_input::TextInputData;
 use touch::TouchPoint;
@@ -57,11 +61,30 @@ pub struct WinitSeatState {
 
     /// Whether we have pending modifiers.
     modifiers_pending: bool,
+
+    /// SLOOPER PATCH: brings the files dragged from other programs.
+    data_device: Option<DataDevice>,
+
+    /// SLOOPER PATCH: the file drag over one of our windows.
+    file_drag: Option<FileDrag>,
 }
 
 impl WinitSeatState {
     pub fn new() -> Self {
         Default::default()
+    }
+
+    /// SLOOPER PATCH: a seat that takes dragged files, see `file_drop`.
+    ///
+    /// Mutter only serves the data device a program made last. Make ours with
+    /// the seat, so the one of the clipboard comes later and pasting works.
+    pub fn with_data_device(
+        manager: Option<&DataDeviceManagerState>,
+        queue_handle: &QueueHandle<WinitState>,
+        seat: &WlSeat,
+    ) -> Self {
+        let data_device = manager.map(|manager| manager.get_data_device(queue_handle, seat));
+        Self { data_device, ..Self::new() }
     }
 }
 
@@ -202,10 +225,13 @@ impl SeatHandler for WinitState {
     fn new_seat(
         &mut self,
         _connection: &Connection,
-        _queue_handle: &QueueHandle<Self>,
+        queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        self.seats.insert(seat.id(), WinitSeatState::new());
+        // SLOOPER PATCH: see `WinitSeatState::with_data_device`.
+        let manager = self.data_device_manager.as_ref();
+        let seat_state = WinitSeatState::with_data_device(manager, queue_handle, &seat);
+        self.seats.insert(seat.id(), seat_state);
     }
 
     fn remove_seat(
@@ -214,6 +240,8 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
+        // SLOOPER PATCH: see `file_drop`.
+        self.cancel_file_drag(&seat.id());
         let _ = self.seats.remove(&seat.id());
         self.on_keyboard_destroy(&seat.id());
     }
