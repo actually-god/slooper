@@ -241,6 +241,8 @@
 #[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+// v2610: a dragged clip stays under the grab point.
+#[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 
 // v2100: named synth settings are a dropdown in the instrument window.
 #[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
