@@ -1330,7 +1330,7 @@ impl Instance {
     /// written). v2480: the user's own value stays beside it for exports.
     pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
         let v = desc.params.get(k)?.denorm(n);
-        if let Some(p) = self.params.get(k) {
+        if let Some(p) = self.params.get(k).filter(|_| v.is_finite()) {
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }

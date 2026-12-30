@@ -1584,6 +1584,7 @@ pub struct Engine {
     count_in_left: AtomicU64,
     metro_on: AtomicU8,
     metro_bpm: AtomicU32,
+    metro_bpm_set: AtomicU32, // v2480: SetMetro without live automation
     metro_sub: AtomicU32,
     metro_num: AtomicU32,
 
@@ -1928,6 +1929,7 @@ impl Engine {
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
             metro_bpm: AtomicU32::new(120),
+            metro_bpm_set: AtomicU32::new(120),
             metro_sub: AtomicU32::new(1),
             metro_num: AtomicU32::new(4),
             preview_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
@@ -2418,7 +2420,7 @@ impl Engine {
     // ---- mixer --------------------------------------------------------------
     /// v35 R1: automation drives REAL controls. While a curve owns its
     /// target, the value also lands on the manual control itself (the
-    /// engine atomic every fallback / mirror / export reads): pausing
+    /// engine atomic every live fallback / mirror reads): pausing
     /// holds it, seeking outside the clip keeps it, and the user grabs
     /// the control FROM the automated value. (Master out is stored by the
     /// caller — the atomic lives on the Backend.) Called once per RT block
@@ -2744,7 +2746,9 @@ impl Engine {
     /// v2480: a control whose curve is gone stays where the curve left it, on
     /// screen and in playback, so that value is the user's now. Controls that
     /// still have a curve in `project` keep the value set by hand.
-    fn keep_undriven(&self, project: &OfflineProject) {
+    fn keep_undriven(
+        &self, project: &OfflineProject, chains: &[TrackFx], synths: &[Option<Arc<SynthHandle>>],
+    ) {
         use crate::automation::{TARGET_TRACK_GAIN, TARGET_TRACK_PAN, TARGET_TRACK_VOL};
         let curves = project.curves();
         for t in 0..MAX_LOOPS {
@@ -2757,7 +2761,7 @@ impl Engine {
         }
         let params: std::collections::HashSet<(usize, PluginTarget)> =
             curves.iter().filter_map(|&(t, s)| Some((t, parse_plugin_target(s)?))).collect();
-        for (t, chain) in self.fx.lock().unwrap().iter().enumerate() {
+        for (t, chain) in chains.iter().enumerate() {
             for (row, slot) in chain.slots().iter().enumerate() {
                 let driven = |k| params.contains(&(t, PluginTarget::Fx(row, k)));
                 match &slot.kind {
@@ -2766,11 +2770,14 @@ impl Engine {
                 }
             }
         }
-        let synths = self.synths();
+        // Visit a shared instrument just once. A curve on any binding drives it.
+        let mut visited = std::collections::HashSet::new();
         for h in synths.iter().flatten() {
-            // Tracks can share an instrument; a curve on any of them drives it.
-            let on: Vec<usize> =
-                (0..MAX_LOOPS).filter(|&t| synths[t].as_ref().is_some_and(|s| Arc::ptr_eq(s, h))).collect();
+            if !visited.insert(Arc::as_ptr(h)) {
+                continue;
+            }
+            let on: Vec<usize> = synths.iter().enumerate()
+                .filter_map(|(t, s)| Arc::ptr_eq(s.as_ref()?, h).then_some(t)).collect();
             let driven = |k| {
                 let ids = [PluginTarget::Synth(k), PluginTarget::SynthFull(k)];
                 on.iter().any(|&t| ids.iter().any(|id| params.contains(&(t, *id))))
@@ -3350,7 +3357,7 @@ impl Engine {
             midi: self.midi(),
             tempo: self.tempo_map(),
             rate: self.sample_rate(),
-            bpm: self.metro_bpm.load(Ordering::Relaxed),
+            bpm: self.metro_bpm_set.load(Ordering::Relaxed),
             beats: self.metro_num.load(Ordering::Relaxed),
             auto: self.auto_assets(),
             sampler_edits: None,
@@ -3361,10 +3368,12 @@ impl Engine {
     /// For UI export the latter comes directly from the UI, not the live
     /// manager's queue. DSP instances are still spawned privately on render.
     pub(crate) fn offline_render(&self, project: OfflineProject) -> OfflineRender {
-        self.keep_undriven(&project);
+        let chains = self.fx.lock().unwrap().clone();
+        let synths = self.synths();
+        self.keep_undriven(&project, &chains[..], &synths[..]);
         OfflineRender {
             project,
-            chains: self.fx.lock().unwrap().clone(),
+            chains,
             master_fx: self.master_fx_table(),
             clip_xf: self.clip_xf_cfg(),
             tracks: std::array::from_fn(|t| {
@@ -3384,7 +3393,7 @@ impl Engine {
                 }
             }),
             sc_recv: self.sc_recv.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).collect(),
-            synths: self.synths(),
+            synths,
             default_synth: self.default_synth(),
             shifters: Default::default(),
         }
@@ -4635,9 +4644,9 @@ fn manager_loop(
             }
             Ok(Cmd::SetMetro { on, bpm, sub, num }) => {
                 engine.metro_on.store(on as u8, Ordering::Relaxed);
-                engine
-                    .metro_bpm
-                    .store(bpm.clamp(20, 300), Ordering::Relaxed);
+                let bpm = bpm.clamp(20, 300);
+                engine.metro_bpm.store(bpm, Ordering::Relaxed);
+                engine.metro_bpm_set.store(bpm, Ordering::Relaxed);
                 engine.metro_sub.store(sub.clamp(1, 16), Ordering::Relaxed);
                 engine.metro_num.store(num.clamp(1, 16), Ordering::Relaxed);
             }

@@ -17,7 +17,7 @@ const SYNTH_GAIN: &str = "synth:0";
 struct Rig {
     app: App,
     ctx: egui::Context,
-    block: Box<dyn FnMut(&mut Vec<(u32, Vec<u8>)>)>,
+    block: Box<dyn FnMut() -> f32>,
     out: PathBuf,
 }
 
@@ -82,7 +82,7 @@ fn rig(tag: &str, targets: &[(usize, &str)], synth: Option<Arc<dyn crate::vsthos
     }
     let out = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("out");
     std::fs::create_dir_all(&out).unwrap();
-    let block = Box::new(crate::audio::test_synth_pump(&app.backend.engine, 512));
+    let block = Box::new(crate::audio::test_output_pump(&app.backend.engine, 512));
     let ctx = egui::Context::default();
     let mut r = Rig { app, ctx, block, out };
     r.publish();
@@ -94,8 +94,8 @@ impl Rig {
     fn publish(&mut self) {
         self.app.push_project();
         let (app, e) = (&self.app, &self.app.backend.engine);
-        let col = |f: &dyn Fn(&Asset) -> Arc<[f32]>| Arc::new(app.assets.iter().map(f).collect::<Vec<_>>());
-        e.set_project(col(&|a| a.data.clone()), Arc::new(app.arr.clone()), app.total_len());
+        let assets = Arc::new(app.assets.iter().map(|a| a.data.clone()).collect());
+        e.set_project(assets, Arc::new(app.arr.clone()), app.total_len());
         e.set_midi_assets(Arc::new(app.assets.iter().map(|a| a.pattern.clone()).collect()));
         e.set_auto_assets(Arc::new(app.assets.iter().map(|a| a.automation.clone()).collect()));
     }
@@ -104,12 +104,12 @@ impl Rig {
     fn play(&mut self, from: u64, to: u64) {
         self.app.backend.engine.seek_to(from);
         self.app.backend.engine.set_transport(true);
-        let mut n = 0;
+        let mut n = 0_usize;
         while self.app.backend.engine.pos() < to {
-            (self.block)(&mut Vec::new());
+            (self.block)();
             n += 1;
             assert!(n < 2_000, "the transport does not move");
-            if n % 16 == 0 {
+            if n.is_multiple_of(16) {
                 frame(&mut self.app, &self.ctx, vec![]);
             }
         }
@@ -118,7 +118,7 @@ impl Rig {
 
     fn stop(&mut self) {
         self.app.backend.engine.set_transport(false);
-        (self.block)(&mut Vec::new());
+        (self.block)();
         frame(&mut self.app, &self.ctx, vec![]);
     }
 
@@ -143,6 +143,7 @@ impl Rig {
         assert!(app.status.starts_with("exported"), "{scope}: {}", app.status);
         let mut files: Vec<_> = std::fs::read_dir(&self.out).unwrap().map(|f| f.unwrap()).collect();
         files.sort_by_key(|f| f.file_name());
+        assert_eq!(files.len(), if app.export_tracks { 2 } else { 1 }, "{scope}");
         files.iter().map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read(f.path()).unwrap())).collect()
     }
 
@@ -197,7 +198,7 @@ fn moves(r: &mut Rig, target: &str) -> Result<(), String> {
     r.stop();
     check(r, "past the end");
     r.app.backend.engine.seek_to(0);
-    (r.block)(&mut Vec::new());
+    (r.block)();
     frame(&mut r.app, &r.ctx, vec![]);
     check(r, "back at the start");
     if bad.is_empty() { Ok(()) } else { Err(format!("{target}: {}", bad.join("; "))) }

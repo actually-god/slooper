@@ -1,6 +1,27 @@
 // v2480 (card t_5201689c): what an export's private plugin copy starts from
 // after a curve has moved the live plugin.
 
+#[test]
+fn v2480_published_project_ignores_live_tempo_too() {
+    let e = Engine::new();
+    e.set_sample_rate(48_000);
+    let mut arr = Arrangement::new();
+    arr.insert(0, 0, Clip::new(0, 0));
+    e.set_project(Arc::new(vec![Arc::from([])]), Arc::new(arr), 48_000);
+    let curve = crate::automation::Automation {
+        target: crate::automation::TARGET_MASTER_TEMPO.into(),
+        len_samples: 48_000,
+        nodes: vec![crate::automation::Node { t: 0, v: 96.0, c: 0.0 }],
+    };
+    e.set_auto_assets(Arc::new(vec![Some(Arc::new(curve))]));
+    let bpm = || e.offline_render(e.published_offline_project()).host_transport(0).bpm;
+    let before = bpm();
+    e.set_transport(true);
+    test_synth_pump(&e, 512)(&mut Vec::new());
+    assert_eq!(e.metro_bpm_now(), 96);
+    assert_eq!(bpm(), before, "offline sync copied the live tempo");
+}
+
 fn v2480_copy(e: &dyn crate::vsthost::StageEntry) -> f32 {
     super::spawn_entry_as_set(e, 48_000).expect("private copy").params().get(0)
 }
