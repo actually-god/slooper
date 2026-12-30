@@ -10,10 +10,10 @@ use egui::Key;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-type Plugin = Arc<dyn StageEntry>;
+pub(super) type Plugin = Arc<dyn StageEntry>;
 
 /// App with the history seeded, so instrument changes are recorded.
-fn rig(tag: &str) -> (App, egui::Context) {
+pub(super) fn rig(tag: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     app.show_rack = false;
     app.vst_scanned = true; // nothing but what a test lists
@@ -22,15 +22,15 @@ fn rig(tag: &str) -> (App, egui::Context) {
     (app, ctx)
 }
 
-fn undo(app: &mut App, ctx: &egui::Context) {
+pub(super) fn undo(app: &mut App, ctx: &egui::Context) {
     v377_combo(app, ctx, Key::Z, false);
 }
 
-fn redo(app: &mut App, ctx: &egui::Context) {
+pub(super) fn redo(app: &mut App, ctx: &egui::Context) {
     v377_combo(app, ctx, Key::Z, true);
 }
 
-fn fixture(dir: &str, unix: &str, windows: &str, kind: VstKind) -> VstEntry {
+pub(super) fn fixture(dir: &str, unix: &str, windows: &str, kind: VstKind) -> VstEntry {
     let file = if cfg!(windows) { windows } else { unix };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests").join("fixtures").join(dir).join(file);
@@ -41,16 +41,16 @@ fn fixture(dir: &str, unix: &str, windows: &str, kind: VstKind) -> VstEntry {
     }
 }
 
-fn chunk_synth() -> VstEntry {
+pub(super) fn chunk_synth() -> VstEntry {
     fixture("v1890", "v1890-chunk.so", "v1890-chunk.dll", VstKind::V2)
 }
 
-fn stem(e: &VstEntry) -> String {
+pub(super) fn stem(e: &VstEntry) -> String {
     vst_synth_encode(e.kind, &e.path.to_string_lossy(), e.plugin_id.as_deref())
 }
 
 /// Bind to track 1 without opening the plugin's window.
-fn bind(app: &mut App, stem: &str) {
+pub(super) fn bind(app: &mut App, stem: &str) {
     app.set_track_synth_stem_opt(0, stem, false);
 }
 
@@ -63,15 +63,15 @@ fn land(app: &mut App) {
     }
 }
 
-fn hosted(app: &App) -> Plugin {
+pub(super) fn hosted(app: &App) -> Plugin {
     app.target_entry(GuiTarget::Synth(0)).unwrap_or_else(|| panic!("no plugin on track 1: {}", app.status))
 }
 
 /// Parameters, state and program.
-type Held = (Vec<f32>, Option<(Vec<u8>, Option<i32>)>);
+pub(super) type Held = (Vec<f32>, Option<(Vec<u8>, Option<i32>)>);
 
 /// Everything the plugin would hand to a copy of itself.
-fn held(e: &Plugin) -> Held {
+pub(super) fn held(e: &Plugin) -> Held {
     let (values, patch) = e.live_patch();
     (values, patch.map(|p| (p.chunk, p.program)))
 }
@@ -86,7 +86,7 @@ fn note(app: &App) -> Vec<f32> {
 }
 
 /// Binding, saved settings and live settings of a built-in instrument.
-fn built_in(app: &App) -> (Option<String>, Vec<f32>, Vec<f32>) {
+pub(super) fn built_in(app: &App) -> (Option<String>, Vec<f32>, Vec<f32>) {
     let live = match app.track_synth_inst[0].as_deref() {
         Some(SynthHandle::Script(i)) => i.values(),
         Some(_) => panic!("a plugin is live"),
@@ -96,7 +96,7 @@ fn built_in(app: &App) -> (Option<String>, Vec<f32>, Vec<f32>) {
 }
 
 /// Track 1 plays one note; returns the app's own piano to it.
-fn midi_clip(app: &mut App) {
+pub(super) fn midi_clip(app: &mut App) {
     let mut p = Pattern::new(120);
     p.notes.push(crate::midipat::Note { ch: 0, note: 60, vel: 100, press: 0, start: 0, len: 960, bend: None });
     let id = app.mcp05_test_add_pattern_asset("n", "n.mid".into());
@@ -516,22 +516,6 @@ fn v2430_undo_to_a_deleted_script_says_so_and_keeps_the_track_playing() {
     assert_eq!(app.hist.undo_len(), 1, "only track 2's step is left");
     undo(&mut app, &ctx);
     assert_eq!((built_in(&app), app.track_synth[1].as_deref()), (now, None));
-}
-
-/// A template changes the instrument without a step, so older ones go.
-#[test]
-fn v2430_a_track_template_forgets_the_instrument_steps() {
-    let (mut app, ctx) = rig("v2430tpl");
-    app.set_track_synth_stem(1, "pad");
-    bind(&mut app, "fm");
-    app.tpl_name = "v2430".into();
-    app.track_template_save(0);
-    bind(&mut app, "additive");
-    app.track_template_apply(0, "v2430");
-    frame_keys(&mut app, &ctx, vec![]);
-    assert_eq!(app.hist.undo_len(), 1, "track 2 keeps its step");
-    undo(&mut app, &ctx);
-    assert_eq!((app.track_synth[0].as_deref(), app.track_synth[1].as_deref()), (Some("fm"), None));
 }
 
 /// The plugin's window closes with it. What only the window knew comes back.

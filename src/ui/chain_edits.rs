@@ -132,6 +132,41 @@ pub(super) fn reopen(
     rx
 }
 
+/// Close the plugin of a slot that leaves its chain. `older` is what it was
+/// last opened with, for one that never loaded.
+pub(super) fn unload_row(
+    row: &mut ChainRow,
+    window: Option<crate::vstedit::EditorWindow>,
+    older: Option<Settings>,
+) -> Option<Settings> {
+    let ChainRow::Vst { params, entry, open_rx, state, program, .. } = row else { return None };
+    if let Some(e) = entry {
+        *params = e.params().values();
+        *program = e.current_program().map(|p| p as i32).or(*program);
+    }
+    let known = (
+        params.clone(),
+        (state.is_some() || program.is_some()).then(|| VstPatch {
+            chunk: state.clone().unwrap_or_default(),
+            params: Vec::new(),
+            program: *program,
+        }),
+    );
+    match (entry.take(), open_rx.take()) {
+        (Some(e), _) => Some(read_settings(window, move || Some(e), older, known)),
+        // Removed while loading: the load finishes on the worker.
+        (None, Some(rx)) => Some(read_settings(window, move || rx.recv().ok()?.ok(), older, known)),
+        (None, None) => older,
+    }
+}
+
+/// Start loading the plugin of a slot that returns to its chain.
+pub(super) fn reload_row(row: &mut ChainRow, settings: Option<Settings>, sr: u32) {
+    if let (ChainRow::Vst { path, kind, plugin_id, open_rx, .. }, Some(s)) = (row, settings) {
+        *open_rx = Some(reopen(path, *kind, plugin_id.as_deref(), sr.max(48_000), s));
+    }
+}
+
 impl App {
     fn chain_rows_mut(&mut self, t: usize) -> &mut Vec<ChainRow> {
         if t == FX_MASTER {
@@ -165,30 +200,8 @@ impl App {
 
     fn chain_take_with(&mut self, t: usize, k: usize, older: Option<Settings>) -> (Removed, String) {
         let mut row = self.chain_rows_mut(t).remove(k);
-        let mut settings = None;
-        if let ChainRow::Vst { params, entry, open_rx, state, program, .. } = &mut row {
-            let window = self.fx_vst_editors.remove(&(t, k));
-            if let Some(e) = entry {
-                *params = e.params().values();
-                *program = e.current_program().map(|p| p as i32).or(*program);
-            }
-            let known = (
-                params.clone(),
-                (state.is_some() || program.is_some()).then(|| VstPatch {
-                    chunk: state.clone().unwrap_or_default(),
-                    params: Vec::new(),
-                    program: *program,
-                }),
-            );
-            settings = match (entry.take(), open_rx.take()) {
-                (Some(e), _) => Some(read_settings(window, move || Some(e), older, known)),
-                // Removed while loading: the load finishes on the worker.
-                (None, Some(rx)) => {
-                    Some(read_settings(window, move || rx.recv().ok()?.ok(), older, known))
-                }
-                (None, None) => older,
-            };
-        }
+        let window = self.fx_vst_editors.remove(&(t, k));
+        let settings = unload_row(&mut row, window, older);
         let doomed = format!("fx:{k}:");
         let mut curves: Vec<(usize, String)> = Vec::new();
         for (id, a) in self.assets.iter().enumerate() {
@@ -207,16 +220,14 @@ impl App {
         (Removed { row, settings, curves }, note)
     }
 
-    fn curve_target(&self, id: usize) -> &str {
+    pub(super) fn curve_target(&self, id: usize) -> &str {
         self.assets.get(id).and_then(|a| a.automation.as_ref()).map_or("", |c| c.target.as_str())
     }
 
     /// Put a removed slot back at `k`.
     fn chain_put(&mut self, t: usize, k: usize, r: Removed) {
         let Removed { mut row, settings, curves } = r;
-        if let (ChainRow::Vst { path, kind, plugin_id, open_rx, .. }, Some(s)) = (&mut row, settings) {
-            *open_rx = Some(reopen(path, *kind, plugin_id.as_deref(), self.sample_rate.max(48_000), s));
-        }
+        reload_row(&mut row, settings, self.sample_rate);
         let k = k.min(self.chain_rows_mut(t).len());
         self.chain_rows_mut(t).insert(k, row);
         self.chain_rebuild(t);
@@ -312,7 +323,7 @@ impl App {
         }
     }
 
-    /// The chain changed in a way undo cannot follow (template, rescan).
+    /// The chain changed in a way undo cannot follow (rescan).
     pub(super) fn chain_forget(&mut self, t: usize) {
         let b = bus(t);
         self.hist.forget(|p| p == Place::Chain(b) || matches!(p, Place::Slot(x, _) if x == b));

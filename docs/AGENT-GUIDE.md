@@ -302,6 +302,9 @@ src/            application source (Rust 2021 edition)
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")
+  ui/template_undo.rs
+                  v2440: loading a track template and its undo
+                  (docs/UNDO-DESIGN.md "Track templates")
   ui/param_history.rs
                   v2180/v2270: Ctrl+Z for plugin parameters, built-in and
                   hosted; edits made in a plugin's own window are found by

@@ -118,11 +118,18 @@ impl<T: 'static, V: PartialEq + 'static> Change<T> for Set<T, V> {
 /// Everything one gesture changed outside the snapshot: one undo step.
 pub struct Edits<T> {
     parts: Vec<Box<dyn Change<T>>>,
+    /// What the whole step is called, if not after its first part.
+    name: Option<String>,
+    /// Why a part could not be put back although the rest was.
+    lost: Option<String>,
 }
 
 impl<T> Edits<T> {
     /// What the status line calls this step.
     pub fn label(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
         let first = self.parts.first().map_or("", |p| p.label());
         match self.parts.len() {
             0 | 1 => first.to_string(),
@@ -157,8 +164,16 @@ impl<T> Edits<T> {
         }
         match gone {
             Some(why) if self.parts.is_empty() => Applied::Gone(why),
-            _ => Applied::Done,
+            why => {
+                self.lost = why;
+                Applied::Done
+            }
         }
+    }
+
+    /// Why the last [`Self::apply`] left a part out, for the status line.
+    pub fn take_lost(&mut self) -> Option<String> {
+        self.lost.take()
     }
 }
 
@@ -261,10 +276,20 @@ impl<S: Clone, T> History<S, T> {
     /// and redo is dropped. Values that ended where they began leave no
     /// trace.
     pub fn seal(&mut self) {
+        self.seal_named(None);
+    }
+
+    /// [`Self::seal`] for a gesture that changed many things at once and has
+    /// a name of its own.
+    pub fn seal_as(&mut self, name: String) {
+        self.seal_named(Some(name));
+    }
+
+    fn seal_named(&mut self, name: Option<String>) {
         let mut parts = std::mem::take(&mut self.open);
         parts.retain(|p| !p.is_noop());
         if !parts.is_empty() {
-            self.push_undo(Entry::Edits(Edits { parts }));
+            self.push_undo(Entry::Edits(Edits { parts, name, lost: None }));
             self.redo.clear();
         }
     }
