@@ -311,6 +311,8 @@ src/            application source (Rust 2021 edition)
                   vstedit/knobs.rs (docs/UNDO-DESIGN.md "Hosted plugins")
   ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
                   setter call in `App::mix_edit`, MIDI/automation do not
+  ui/tempo_undo.rs v2450: Ctrl+Z for the bpm and beat boxes in the top bar
+                  (docs/UNDO-DESIGN.md "Tempo")
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/

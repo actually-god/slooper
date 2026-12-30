@@ -9,8 +9,9 @@ the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
-(v2180) and of hosted plugins (v2270), the choice of instrument (v2430) and track
-templates (v2440) are in it today; other controls follow. The automation editor still
+(v2180) and of hosted plugins (v2270), the choice of instrument (v2430), track
+templates (v2440) and the tempo boxes (v2450) are in it today; other controls follow.
+The automation editor still
 keeps its own stack.
 
 ## Snapshots: taken at rest
@@ -131,7 +132,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | Mixer control (built, v2200) | `Mixer(bus)`; item = which control (`Ctl`) | `Mix` | a user seam wraps its setter call in `App::mix_edit` | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
 | Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
 | Track instrument (built, v2430) | `Instrument(track)` | the instrument that is off the track | it is chosen, swapped or removed | exchange it with the one on the track, see "Track instruments" |
-| Tempo boxes | `Tempo` | bpm + beats | a box edit or drag | the box setter |
+| Tempo boxes (built, v2450) | `Tempo`; item = bpm or beats | `u32` | a box edit is committed, see "Tempo" | write the box and commit it |
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation editor | `Automation(session)` | `(target, nodes)` | `hist_observe` sees a finished edit | write the open editor |
 | Sample editor | `Sample(asset)` | the asset's edit settings | a setting changes | the normal settings path |
@@ -200,6 +201,25 @@ each thing it replaces: instrument, effect chain, volume, pan, gain and color.
 * If one part cannot come back (its script was deleted), the rest does and the
   status line says which part is missing (`Edits::take_lost`).
 
+### Tempo (v2450)
+
+`src/ui/tempo_undo.rs`. What the top bar boxes change in the first section is an
+edit; later sections and the first one's beat value are in the snapshot. A tempo
+curve and a MIDI knob move the first section all the time, and in a snapshot
+each move would be a step.
+
+* **A box is recorded when it is committed** (Enter or leaving it), not
+  per key: on the way to 90 the box reads 9. It writes its text straight into
+  the app, so `tempo_typed` keeps the value from before the first key. Undo
+  from a MIDI pad or MCP while typing commits first, then takes it back. A
+  press elsewhere ends the edit at once (`leave_on_press`), so a drag that
+  starts there is the next step.
+* If a knob or a curve replaces a half-typed value, nothing is recorded.
+* The bar 1 marker, "Set value" and the MCP tools change the same bpm and beats
+  without a step.
+* Slooper has no tap tempo and no external sync. When they come, they must call
+  the plain setters (`commit_grid_tempo`), like MIDI binds do.
+
 ### Piano roll
 
 Note edits are edits on `Place::Roll(session)`, holding the whole pattern before
@@ -258,6 +278,9 @@ Instruments: choosing, swapping and removing a track's instrument.
 
 Track templates: loading one, as a single step.
 
+Tempo: the bpm and beat boxes in the top bar. MIDI bindings and tempo curves add
+nothing.
+
 Mixer (v2200): volume, gain, pan, mute, solo, color (v2440), sidechain keys and their levels,
 route, plugin-note route and master volume, from the mouse, a key, Set value or
 MCP; also the sidechain sources picked for one effect. MIDI bindings and
@@ -266,7 +289,8 @@ automation playback add nothing.
 Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
-**Not undoable yet**, each has its own card: the tempo boxes, sample-editor settings.
+**Not undoable yet**, each has its own card: bpm and beats of the first section set
+in its ruler marker, by "Set value" or by MCP; sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
@@ -307,10 +331,10 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
-`v2240_*`, `v2270_hosted_*`, `v2430_*` and `v2440_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*` and `v2450_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
 `ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`, `ui::v2430_instrument_undo_pins`,
-`ui::v2440_template_undo_pins`,
+`ui::v2440_template_undo_pins`, `ui::v2450_tempo_undo_pins`,
 `vstedit::knobs::tests` and `history::tests`. `ui::v2270_real_editor_pins` turns
 knobs in real plugin windows on a display of its own (see the file header).
 

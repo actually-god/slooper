@@ -107,6 +107,7 @@ mod chain_edits;
 use chain_edits::ChainOp;
 mod instrument_undo;
 mod template_undo;
+mod tempo_undo;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -1008,8 +1009,8 @@ struct ProjSnap {
     short_keys: [Option<KeyBind>; N_ACTIONS],
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
-    /// v424: the tempo-map sections AFTER section 0 (section 0 is the
-    /// metronome boxes, exactly as before — box edits stay out of history).
+    /// v424: the tempo-map sections AFTER section 0. Automation and MIDI move
+    /// section 0, so edits in its boxes are recorded one by one (`tempo_undo`).
     tempo_rest: Vec<crate::tempo::TempoSection>,
     /// v1380: section 0's beat value (no box holds it, so history must).
     tempo_den: u32,
@@ -3316,6 +3317,8 @@ pub struct App {
     metro_on: bool,
     metro_bpm: String,
     metro_num: String,
+    /// v2450: the edit being typed into one of the two (`tempo_undo`).
+    tempo_typing: Option<tempo_undo::Typed>,
     /// Index into [`SUBDIVISIONS`] (click subdivision).
     metro_sub: usize,
     /// Project default tempo-follow mode inherited by new clips. Stored as
@@ -4681,6 +4684,7 @@ impl App {
             follow_default: crate::tempo::Follow::default(),
             metro_bpm: cfg.metro_bpm.to_string(),
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
+            tempo_typing: None,
             metro_sub: SUBDIVISIONS
                 .iter()
                 .position(|(c, _)| *c == cfg.metro_sub)
@@ -6735,7 +6739,7 @@ impl App {
 
     /// Is there an edit the history has not filed yet?
     fn edit_unfiled(&self) -> bool {
-        self.hist.pending() || self.hosted_edits_waiting() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
+        self.hist.pending() || self.tempo_unfiled() || self.hosted_edits_waiting() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
     }
 
     pub(crate) fn redo_project(&mut self) {
@@ -6746,6 +6750,9 @@ impl App {
     fn history_step(&mut self, redo: bool) {
         use crate::history::{Applied, Step};
         let verb = if redo { "redo" } else { "undo" };
+        if self.tempo_unfiled() {
+            self.commit_tempo_box();
+        }
         self.history_observe(false, true);
         let what = match self.hist.step(redo) {
             None => {
@@ -28135,6 +28142,7 @@ impl App {
         self.restore_sample_edits(&pr.sample_edits);
         self.arr = arr;
         self.hist.reset(); // v377: a loaded project starts a fresh history
+        self.tempo_typing = None;
         // The saved project carries its own configured track count.
         self.n_tracks = pr.n_tracks.unwrap_or(16).clamp(1, MAX_LOOPS);
         // v94: a loaded project starts a fresh selection — the OLD set
@@ -32368,6 +32376,7 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
     } else {
         "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.".to_string()
     };
+    let was = (app.metro_bpm_parsed(), app.metro_num_parsed());
     let bpm_rt = ui
         .add(
             egui::TextEdit::singleline(if sec > 0 {
@@ -32381,6 +32390,10 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
         )
         .on_hover_text(bpm_hover);
     app.bpm_rect = Some(bpm_rt.rect);
+    if sec == 0 && bpm_rt.changed() {
+        app.tempo_typed(tempo_undo::Part::Bpm, was.0);
+    }
+    tempo_undo::leave_on_press(&bpm_rt);
     let lost_bpm = bpm_rt.lost_focus();
     ui.label(lab("beat"));
     let num_hover = if sec > 0 {
@@ -32404,12 +32417,16 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
             .font(egui::TextStyle::Monospace),
         )
         .on_hover_text(num_hover);
+    if sec == 0 && num_rt.changed() {
+        app.tempo_typed(tempo_undo::Part::Beats, was.1);
+    }
+    tempo_undo::leave_on_press(&num_rt);
     let lost_num = num_rt.lost_focus();
     if lost_bpm || lost_num {
         if sec > 0 {
-            app.commit_section_boxes();
+            app.commit_section_edit();
         } else {
-            app.commit_grid_tempo();
+            app.commit_tempo_box();
         }
     }
     // v424: add a time section at the playhead (nearest bar). Rides the
