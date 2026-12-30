@@ -105,6 +105,7 @@ fn v2540_shared_instrument_follows_the_curves_of_all_its_tracks() {
 /// Bent notes play on copies of their own. The second note starts before the curve
 /// does, while the first one's copy has already heard it.
 #[test]
+#[allow(clippy::type_complexity)]
 fn v2540_bent_notes_follow_the_curve() {
     let bend: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 100.0)];
     let render = |notes: &[(u8, u32, u32, &[(f32, f32)])]| {
