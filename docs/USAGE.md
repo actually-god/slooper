@@ -26,6 +26,7 @@ run live and in export.
 - [Projects: save & load](#projects-save--load)
 - [Master out & loudness](#master-out--loudness)
 - [Export](#export)
+- [Undo and redo](#undo-and-redo)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [MIDI control](#midi-control)
 - [Track effects & plugins](#track-effects--plugins)
@@ -520,7 +521,8 @@ on the clip). Three buttons then act on the selected asset:
   asset), then `Ctrl+V` — the whole group lands on the **nearest track to
   your last click** at the playhead, snapped, trims and relative offsets
   intact, opening child lanes where needed, and the view **scrolls to the
-  pasted clips**. `Ctrl+D` duplicates the selection in place.
+  pasted clips**. `Ctrl+D` does both in one step: it
+  puts a copy of the selection at the playhead.
 - **Clear**: press `C` on the selected track, or right-click a lane and choose
   **Clear this track's clips**. Your rack assets stay untouched and
   `Ctrl+Z` brings the clips back.
@@ -710,7 +712,7 @@ its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
 Turn a knob in the plugin window and press `Ctrl+Z` there to undo it.
 Undo, redo, copy, cut and paste use your shortcuts from Settings, even in a
 plugin text box. They act on the project, not on the plugin's own clipboard
-or undo history. Other keys go to the plugin. Separate dialogs keep their
+or undo history (see [Undo and redo](#undo-and-redo)). Other keys go to the plugin. Separate dialogs keep their
 keys, and a menu that grabs the keyboard can keep them too.
 
 <!-- UI sweep: #690 (v1011), #495 (v456). -->
@@ -980,7 +982,7 @@ Shown by default:
 | **Paste notes** | `Ctrl+V` | paste the note clipboard at the roll's playhead, in any track's roll |
 | **Duplicate notes** | `Ctrl+D` | place a copy of the selected notes right after them |
 | **Delete notes** | `Delete` | delete the selected notes, or the selected legacy glide. A selected pitch-curve point goes first |
-| **Undo** | `Ctrl+Z` | undo the latest change, in this roll or anywhere else in the project |
+| **Undo** | `Ctrl+Z` | undo the latest change, whichever window it was made in: [what it covers](#undo-and-redo) |
 | **Redo** | `Ctrl+Y` | redo the latest undone change |
 | **Select all notes** | `Ctrl+A` | select every note |
 | **Deselect notes** | `Esc` | clear the selection. The button leaves an active mode on; `Esc` turns the mode off first |
@@ -1008,8 +1010,8 @@ undo then changes the saved pattern. Closing the roll without saving discards
 the edits made since the last save, along with their undo steps.
 
 The roll's playhead is the start marker while stopped, and the moving bar
-during a preview. The Undo, Redo and arrow keys are defaults; you can change
-them in Settings.
+during a preview. The keys in both tables are defaults you can change in
+Settings, except `Esc`, `PageUp` and `PageDown`.
 
 ### Pitch curves on the notes
 
@@ -1428,10 +1430,76 @@ click the title-bar **X**.
 
 <!-- UI sweep (file dialogs): #647 (v988), #721 (v1031), #730 (v1038). -->
 
+## Undo and redo
+
+`Ctrl+Z` takes back the latest change, whichever window it was made in.
+`Ctrl+Y` or `Ctrl+Shift+Z` brings it back. There is one history for the whole
+project, and it works from the main window, the piano roll and a plugin's own
+window. A drag, a typed value or a preset load is one step. slooper keeps the
+last 100 steps.
+
+**Undo covers:**
+
+- **Clips and tracks**: every clip edit, child lanes, clearing a track, track
+  names and colors.
+- **Notes and curves**: piano-roll notes and automation curves. Closing either
+  editor without saving discards its unsaved edits and their steps.
+- **Mixer**: volume, gain, pan, mute, solo, sidechain, routing and master volume.
+- **Effects and instruments**: adding, removing, moving or muting an effect,
+  turning a whole chain on or off, choosing or removing an instrument, and
+  loading a track template. A plugin that comes back has its settings, but its
+  window stays closed.
+- **Knobs and presets**: those of built-in effects and instruments, and of VST2,
+  VST3 and CLAP plugins, also when you turn them in the plugin's own window.
+- **Samples**: every sample-editor setting, sample reset, **apply to all**, and
+  **Trim** and **Quantize** on a rack asset.
+- **Tempo and time signature**, in every time section.
+- **Shortcuts and MIDI bindings**, including **Reset to Defaults**.
+
+**Undo does not cover:**
+
+- Controls moved by a MIDI controller or by automation.
+- The sample a sampler or granular track plays, the sampler key map, the drum
+  kit and drum grid, a track's clip crossfade curve and its pitch-bend range.
+- Loop, snap, the metronome, the number of tracks, window layout and other
+  settings.
+- Renaming, moving or deleting files in the asset rack.
+- A change inside a plugin that the plugin does not report to slooper.
+
+Loading a project or removing an asset from it clears the history. The history
+is not saved with the project.
+
+### Edit keys
+
+Each of these has a row in Settings → **MIDI + KEYBOARD BINDINGS**, under
+*editing*. Click its key cell and press the new key; the old one then stops
+working. Undo, redo, copy, cut and paste use the same keys in plugin windows.
+
+| Settings row | Default |
+| --- | --- |
+| undo | `Ctrl+Z` |
+| redo | `Ctrl+Y` |
+| copy selection | `Ctrl+C` |
+| cut selection | `Ctrl+X` |
+| paste at playhead | `Ctrl+V` |
+| duplicate selection | `Ctrl+D` |
+| merge selection | `Ctrl+M` |
+| select all clips | `Ctrl+A` |
+| delete selected clips | `Delete` |
+| split clips at playhead | `S` |
+
+`Shift` with the undo key also redoes, unless you gave that combination to
+another row. `Backspace` always deletes. While you type in a text box, these
+keys go to the text. An open dialog blocks them, except that undo and redo still
+work in the track template window.
+
 ## Keyboard shortcuts
 
-Defaults (every one rebindable in settings; keys are ignored while you type
-in **any** text box; auto-repeat never re-fires an action, except the arrow nudges, which repeat while held):
+These are the defaults. You can change them in Settings → **MIDI + KEYBOARD
+BINDINGS**, except `Backspace`, `Esc`, `F9`, `PageUp` / `PageDown` and the
+`Ctrl+Shift+Z` redo. Most keys are ignored while you type in a text box; save,
+save as, the command palette and the rack search still work there. Holding undo,
+redo, a zoom key or an arrow key repeats it; plain keys such as `Space` act once.
 
 | Key | Action |
 | --- | --- |
