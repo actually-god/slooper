@@ -429,11 +429,11 @@ pub struct ParamRowOut {
     pub norm: f32,
 }
 
-/// Hover text of a stock picker (auto grid and script canvas).
-const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automation for this param";
+/// Hover text of a stock picker (auto grid, script canvas, synth window).
+pub(crate) const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automation for this param";
 
 /// The dropdown for named choices: the auto grid, the hosted PARAMETERS
-/// window and the script canvas all draw this one.
+/// window, the script canvas and the synth window all draw this one.
 fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) -> egui::Response {
     ComboBox::from_id_salt(id)
         .width(width)
@@ -442,7 +442,7 @@ fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) ->
 
 /// [`picker`] with the param's name after it, as on a slider. `ui` lays out
 /// left to right. The response covers both, so the name answers a right-click.
-fn captioned_picker(
+pub(crate) fn captioned_picker(
     ui: &mut Ui,
     id: Id,
     width: f32,
