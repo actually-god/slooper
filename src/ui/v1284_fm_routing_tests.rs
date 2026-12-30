@@ -106,7 +106,7 @@ fn v1284_only_the_fm_instrument_has_operator_routing() {
     for stem in std::iter::once("fm").chain(stems) {
         app.set_track_synth_stem(0, stem);
         assert!(app.track_synth_inst[0].is_some(), "{stem} must bind");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         for _ in 0..4 {
             run(&mut app, &ctx, vec![]);
         }
@@ -117,7 +117,7 @@ fn v1284_only_the_fm_instrument_has_operator_routing() {
             let drawn = all.iter().any(|t| t.0.starts_with(title));
             assert_eq!(drawn, stem == owner, "{stem}: {title:?} belongs to {owner} alone");
         }
-        app.synth_win = None;
+        app.synth_wins.clear();
         run(&mut app, &ctx, vec![]);
     }
 }
