@@ -50,6 +50,15 @@ fn ready(app: &mut App, sample_rate: u32) {
 
 type Edit = (&'static str, fn(&mut App, usize));
 
+/// An effects folder of the test's own; the default one belongs to all tests.
+fn use_folder(app: &mut App, name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    app.fx_dir_edit = dir.display().to_string();
+    dir
+}
+
 #[test]
 fn v2620_editors_keep_effect_and_place_through_chain_edits() {
     for t in [0, FX_MASTER] {
@@ -205,9 +214,9 @@ fn v2620_replacing_a_chain_closes_its_editors() {
 #[test]
 fn v2620_a_deleted_script_closes_only_its_editor() {
     let (mut app, ctx) = rig("v2620gone", &[], "overdrive");
-    let file = app.fx_registry.dir().join("v2620probe.rs");
+    let file = use_folder(&mut app, "v2620gone-effects").join("v2620probe.rs");
     std::fs::write(&file, PROBE).unwrap();
-    app.rescan_fx();
+    app.apply_fx_dir();
     let chains = [0, FX_MASTER];
     let slots: Vec<Slot> = chains.iter().flat_map(|&t| [(t, 0), (t, 1), (t, 2)]).collect();
     for t in chains {
@@ -245,9 +254,9 @@ fn v2620_a_deleted_script_closes_only_its_editor() {
 #[test]
 fn v2620_an_open_editor_follows_a_rescan() {
     let (mut app, ctx) = rig("v2620rescan", &[], "overdrive");
-    let dir = app.fx_registry.dir().to_path_buf();
+    let dir = use_folder(&mut app, "v2620rescan-effects");
     std::fs::write(dir.join("v2620probe.rs"), PROBE).unwrap();
-    app.rescan_fx();
+    app.apply_fx_dir();
     let slots = [(0, 0), (FX_MASTER, 0)];
     for (t, _) in slots {
         app.add_fx_script(t, "v2620probe");
@@ -262,14 +271,11 @@ fn v2620_an_open_editor_follows_a_rescan() {
         assert_eq!(app.fx_live[t][r].as_ref().unwrap().editor_desc().name, "Second probe", "the new script runs");
     }
 
-    let other = dir.parent().unwrap().join("v2620-effects");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::copy(dir.join("v2620probe.rs"), other.join("v2620probe.rs")).unwrap();
-    app.fx_dir_edit = other.display().to_string();
+    let to = use_folder(&mut app, "v2620rescan-effects2");
+    std::fs::copy(dir.join("v2620probe.rs"), to.join("v2620probe.rs")).unwrap();
     app.apply_fx_dir();
     frames(&mut app, &ctx, 2);
-    let to = app.fx_registry.dir().to_path_buf();
-    assert_ne!(to, dir);
+    assert_eq!(app.fx_registry.dir(), to);
     for ((t, r), name) in slots.into_iter().zip(["one", "two"]) {
         app.fx_editor_mut(t, r).expect("stays open").save_user_preset(name);
         assert!(fx::user_preset_path(&to, "v2620probe", name).is_file(), "saved in the folder in use");
