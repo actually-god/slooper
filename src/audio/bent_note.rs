@@ -68,7 +68,7 @@ impl Shifter {
         let takes = KEYS.map(|key| {
             copy.all_notes_off();
             rest(copy, rate, tp);
-            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, tp, &mut |_| ()).0
+            play(copy, &[(0, [0x90, key, 100])], 0, at * 3, rate, &mut |at| tp.at_rel(at as i64)).0
         });
         copy.all_notes_off();
         if copy.is_dead() {
@@ -158,16 +158,17 @@ impl BentNote {
     /// A copy can be used again, but it keeps controller values this note set
     /// (pedals and the wheel are reset).
     pub fn render(&self, copy: &dyn StageEntry, tp: &HostTransport, shifter: Shifter) -> Option<Vec<f32>> {
-        self.render_until(copy, tp, shifter, &[]).map(|r| r.0)
+        self.render_until(copy, &|at| tp.at_rel((at - self.on) as i64), shifter, &[]).map(|r| r.0)
     }
 
-    /// [`BentNote::render`] with the instrument's automation `curves`. Also returns
+    /// [`BentNote::render`] with the instrument's automation `curves` and the
+    /// transport `tp` at a timeline sample. Also returns
     /// the timeline sample up to which `copy` has heard messages and curves: it
     /// cannot play a note from before that.
     pub(super) fn render_until(
         &self,
         copy: &dyn StageEntry,
-        tp: &HostTransport,
+        tp: &dyn Fn(u64) -> HostTransport,
         shifter: Shifter,
         curves: &[ParamCurve],
     ) -> Option<(Vec<f32>, u64)> {
@@ -221,7 +222,7 @@ impl BentNote {
     fn record(
         &self,
         copy: &dyn StageEntry,
-        tp: &HostTransport,
+        tp: &dyn Fn(u64) -> HostTransport,
         place: &dyn Fn(usize) -> usize,
         curves: &[ParamCurve],
     ) -> (Vec<f32>, u64) {
@@ -236,17 +237,19 @@ impl BentNote {
             let msgs: Vec<_> = msgs.iter().map(|m| (0, *m)).collect();
             copy.process_with_midi(&[0.0; VST_BLOCK], &mut [0.0; VST_BLOCK], &msgs);
         }
-        rest(copy, sr, tp);
+        rest(copy, sr, &tp(self.on));
         let events: Vec<_> = self.events.iter().filter(|e| e.0 < end).map(|&(i, msg)| (place(i), msg)).collect();
-        // Sample of the note that is being played. Curves move like messages.
+        // Sample of the note that is being played. Curves and the tempo move like
+        // messages; the plugin's position counts on with what it plays.
         let mut now = 0;
         let mut follow = |at: usize| {
             while now < end && place(now + 1) <= at {
                 now += 1;
             }
             drive_plugin(curves, self.on + now as u64, copy);
+            tp(self.on + now as u64).at_rel(at as i64 - now as i64)
         };
-        let (audio, n) = play(copy, &events, place(len) + 1, place(end) + 1, sr, tp, &mut follow);
+        let (audio, n) = play(copy, &events, place(len) + 1, place(end) + 1, sr, &mut follow);
         let last = n.checked_sub(1).map_or(0, |i| self.events[i].0);
         (audio, (self.on + last as u64).max(last_start(curves, self.on + now as u64)))
     }
@@ -254,21 +257,20 @@ impl BentNote {
 
 /// Wait until `copy` has been silent for a second.
 fn rest(copy: &dyn StageEntry, sr: usize, tp: &HostTransport) {
-    play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp }, &mut |_| ());
+    play(copy, &[], 0, TAIL_S * sr, sr, &mut |_| HostTransport { playing: false, ..*tp });
 }
 
 /// Run `copy` over `events` (ascending) for at most `max` samples, latency
 /// removed. Ends early once it has been silent for a second after `off`, and
 /// then drops the silence. `follow` gets the start of every block before it is
-/// played. Also returns how many events were played.
+/// played and gives its transport. Also returns how many events were played.
 fn play(
     copy: &dyn StageEntry,
     events: &[(usize, [u8; 3])],
     off: usize,
     max: usize,
     sr: usize,
-    tp: &HostTransport,
-    follow: &mut dyn FnMut(usize),
+    follow: &mut dyn FnMut(usize) -> HostTransport,
 ) -> (Vec<f32>, usize) {
     let lat = copy.latency_samples() as usize;
     let mut out: Vec<f32> = Vec::new();
@@ -283,8 +285,7 @@ fn play(
             due.push((s - at, msg));
             next += 1;
         }
-        copy.set_transport(&tp.at_rel(at as i64));
-        follow(at);
+        copy.set_transport(&follow(at));
         copy.process_with_midi(&[0.0; VST_BLOCK], &mut out[at..], &due);
         if let Some(i) = out[at..].iter().rposition(|x| x.abs() >= SILENCE) {
             loud = loud.max(at + i + 1);

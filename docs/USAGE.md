@@ -1407,7 +1407,11 @@ and for instrument and effect parameters play in every export as they do in play
 repeating inside a longer clip, and holding the last value after it. Before the
 first clip of a control, the value you set by hand applies. A selection export
 uses only the automation clips you selected. The master fader itself is in the
-file only when an automation clip drives it. Tempo automation is not exported.
+file only when an automation clip drives it.
+
+A tempo curve also plays in exports as it does in playback: synced effects and
+plugins follow its tempo. Clips and notes stay where they are on the timeline,
+so the file is as long as without the curve.
 
 | Format | Notes |
 | --- | --- |

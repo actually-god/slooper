@@ -50,6 +50,7 @@ pub mod bent_note;
 /// v2380: which notes of a hosted track are bent, and what the plugin still plays.
 mod bent_track;
 /// v2510: automation clips read at timeline positions, for exports.
+mod export_clock;
 mod export_curves;
 /// v1950: change a note's pitch and keep its formants.
 pub mod voice_shift;
@@ -63,6 +64,7 @@ mod rt_recovery;
 mod synth_output;
 
 use crate::arrange::Arrangement;
+use export_clock::Clock;
 use export_curves::{drive, drive_plugin, ExportCurves, Level, ParamCurve, CURVE_STEP};
 
 /// Fixed pool of mix slots; `Apply` maps the selected ports onto slots 0..n-1.
@@ -3575,13 +3577,11 @@ impl OfflineRender {
         Level::Curve(Box::new(move |p| curve.at(p).unwrap_or(hand).max(0.0)))
     }
 
-    fn sync(&self, pos: i64) -> crate::fx::SyncInfoV1 {
-        render_sync(self.project.tempo.as_deref(), self.sample_rate(), self.project.bpm, self.project.beats, pos)
-    }
-
-    fn host_transport(&self, pos: i64) -> crate::vsthost::HostTransport {
+    /// v2550: the tempo and position that synced effects and plugins get.
+    fn clock<'a>(&self, curves: &ExportCurves<'a>) -> Clock<'a> {
         let p = &self.project;
-        render_host_transport(p.tempo.as_deref(), self.sample_rate(), p.bpm, p.beats, pos)
+        let curve = curves.global(crate::automation::TARGET_MASTER_TEMPO);
+        Clock::new(p.tempo.clone(), self.sample_rate(), p.bpm, p.beats, curve)
     }
 
     /// v1670: the notes other tracks' plugins send to track `t` over
@@ -3602,6 +3602,7 @@ impl OfflineRender {
             return done.clone();
         }
         let mut notes = Vec::new();
+        let clock = self.clock(curves);
         for (s, src) in self.tracks.iter().enumerate() {
             if src.note_dest != Some(t) || !(src.on || selection) {
                 continue;
@@ -3618,9 +3619,8 @@ impl OfflineRender {
             }
             let Some(copy) = spawn_entry_export(&**e, self.sample_rate(), &ev, self.curve_range(e)) else { continue };
             let mut unheard = vec![0.0f32; len];
-            let tp = self.host_transport(from as i64);
             let driven = self.instrument_curves(curves, &h);
-            render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &tp, &driven, &mut |at, got| {
+            render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &|at| clock.host(at), &driven, &mut |at, got| {
                 notes.extend(got.iter().map(|&(o, k, c, d1, d2)| (from + (at + o) as u64, k, c, d1, d2)));
             });
         }
@@ -3654,6 +3654,8 @@ impl OfflineRender {
         curves: &ExportCurves,
     ) -> Vec<f32> {
         let sr = self.sample_rate();
+        let clock = self.clock(curves);
+        let tp = |at: u64| clock.host(at);
         let curves = self.instrument_curves(curves, h);
         let tc = crate::tempo::TickCtx::new(self.project.tempo.as_deref(), sr);
         let mut bent_audio = Vec::new();
@@ -3674,7 +3676,6 @@ impl OfflineRender {
                     let mut pick = self.shifters.borrow().get(&instance).copied();
                     let controls = track.plain(&bent);
                     let open = || spawn_entry_export(&**e, sr, &controls, curve_range);
-                    let tp = |at: u64| self.host_transport(at as i64);
                     let failed = track.render(&bent, &open, &mut pick, &tp, from, &mut bent_audio);
                     if let Some(pick) = pick {
                         self.shifters.borrow_mut().insert(instance, pick);
@@ -3693,7 +3694,7 @@ impl OfflineRender {
         }
         ev.extend_from_slice(routed);
         let mut out = vec![0.0f32; len];
-        render_midi_any(h, &mut ev, from, len, &mut out, sr, &self.host_transport(from as i64), curve_range, &curves);
+        render_midi_any(h, &mut ev, from, len, &mut out, sr, &tp, curve_range, &curves);
         out.iter_mut().zip(bent_audio).for_each(|(o, x)| *o += x);
         out
     }
@@ -3711,6 +3712,7 @@ impl OfflineRender {
         let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let chains = &self.chains;
         let curves = self.curves(only);
+        let clock = self.clock(&curves);
         let mut out = vec![0.0f32; len.max(1)];
         let mut any = false;
 
@@ -4001,7 +4003,7 @@ impl OfflineRender {
                 &chains[t],
                 sr,
                 trk,
-                &self.sync(0),
+                &clock,
                 &sc_vec,
                 &slot_sc_rows(t),
                 &curves.chain(t, chains[t].slots().len()),
@@ -4088,7 +4090,7 @@ impl OfflineRender {
                         &chains[t],
                         sr,
                         c,
-                        &self.sync(0),
+                        &clock,
                         &sc_vec,
                         &slot_sc_rows(t),
                         &curves.chain(t, chains[t].slots().len()),
@@ -4127,7 +4129,7 @@ impl OfflineRender {
                     &chains[t],
                     sr,
                     trk,
-                    &self.sync(0),
+                    &clock,
                     &sc_vec,
                     &slot_sc_rows(t),
                     &curves.chain(t, chains[t].slots().len()),
@@ -4148,7 +4150,7 @@ impl OfflineRender {
             let mch = &self.master_fx;
             if !mch.is_empty() {
                 // The master chain is not an automation target (§ 13.1).
-                run_chain_over(mch, sr, &mut out, &self.sync(0), &[], &[], &[]);
+                run_chain_over(mch, sr, &mut out, (&clock, 0), &[], &[], &[]);
             }
         }
         // v2510: after the master chain, like the live fader.
@@ -4209,6 +4211,7 @@ impl OfflineRender {
         let len = (to - from) as usize;
         let mut out = vec![0.0f32; len];
         let curves = ExportCurves::new(&self.project.auto, clips.iter().map(|&(t, _, c)| (t, c)));
+        let clock = self.clock(&curves);
         let chains = self.chains_effective();
         // v48 EXPORT IDENTITY applies inside the window too: per track all
         // selected clips sum dry (gain x fade x trim) and ONE fresh
@@ -4296,7 +4299,7 @@ impl OfflineRender {
                 &chains[t],
                 sr,
                 trk,
-                &self.sync(from as i64),
+                &clock,
                 &[],
                 &[],
                 &curves.chain(t, chains[t].slots().len()),
@@ -4890,11 +4893,11 @@ unsafe impl Send for ClipEntry {}
 /// a no-op when the track has no insert. Fresh per render PASS (v48: one
 /// continuous chain pass per track over the whole render span; the live
 /// chain is never advanced).
-/// v2540: `curves` drive the copy, read at the timeline position `at` gives for a
-/// sample of `chunk`.
+/// v2540: `curves` drive the copy, and v2550 `clock` its transport, both read at
+/// timeline positions; `chunk` starts at `from`.
 fn vst_chunk(
     e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: &[f32],
-    curves: &[ParamCurve], at_tl: &dyn Fn(usize) -> u64,
+    curves: &[ParamCurve], (clock, from): (&Clock, u64),
 ) {
     if let Some(e) = e {
         let lat = e.latency_samples() as usize;
@@ -4904,8 +4907,8 @@ fn vst_chunk(
         // ~1.4 s through a hosted plugin was misaligned). VST_BLOCK
         // multiples keep the plugin's internal block grid unchanged.
         const SLICE: usize = crate::vsthost::VST_BLOCK * 16;
-        // A plugin takes a new value once per block.
-        let slice = if curves.is_empty() { SLICE } else { crate::vsthost::VST_BLOCK };
+        // A plugin takes a new value or tempo once per block.
+        let slice = if curves.is_empty() && !clock.moves() { SLICE } else { crate::vsthost::VST_BLOCK };
         // v710 (card t_473f1089): plugin-delay compensation for the OFFLINE
         // passes. A plugin reporting `lat` samples of latency emits
         // input[k] at output[k + lat]: feed `lat` extra zeros after the
@@ -4922,7 +4925,9 @@ fn vst_chunk(
         let mut at = 0usize;
         while at < src.len() {
             let end = (at + slice).min(src.len());
-            drive_plugin(curves, at_tl(at), e);
+            // A plugin counts on from this position within one call only.
+            e.set_transport(&clock.host(from + at as u64));
+            drive_plugin(curves, from + at as u64, e);
             let scs: &[f32] = if at < sc.len() { &sc[at..end.min(sc.len())] } else { &[] };
             e.process_with_sc(&src[at..end], scs, &mut out[at..end]);
             at = end;
@@ -4951,6 +4956,10 @@ fn spawn_entry_as_set(
     e: &dyn crate::vsthost::StageEntry,
     sr: u32,
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
+    #[cfg(test)]
+    if let Some(copy) = tests::V2380_COPY.with_borrow(|open| open.as_ref().map(|f| f())) {
+        return Some(copy);
+    }
     let (mut params, patch) = e.live_patch();
     e.params().restore_set(&mut params);
     open_private(e, sr, (params, patch))
@@ -4986,10 +4995,6 @@ fn spawn_entry_export(
     ev: &[MidiEv],
     curve_range: u8,
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
-    #[cfg(test)]
-    if let Some(copy) = tests::V2380_COPY.with_borrow(|open| open.as_ref().map(|f| f())) {
-        return Some(copy);
-    }
     let copy = spawn_entry_as_set(e, sr)?;
     let tuned = crate::tune::get().0 != 12 || crate::tune::ref_offset_st() != 0.0;
     let wheel = ev.iter().filter(|e| e.1 == 5);
@@ -5017,35 +5022,6 @@ pub fn spawn_synth_copy(h: &SynthHandle, sr: u32) -> Option<Arc<SynthHandle>> {
     }
 }
 
-/// Tier-6: sync snapshot for an offline chain pass — a render pass counts
-/// as "transport running"; `pos0` is where `buf[0]` sits on the timeline
-/// (per-clip passes are fed the clip's own start, whole-project renders 0).
-/// Scripts self-advance between pushes, so one push covers the whole pass.
-fn render_sync(map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
-    if let Some(m) = map.filter(|m| m.len() > 1 && m.sample_rate() == sr) {
-        let (mb, bq, pq) = m.sync_at(pos0.max(0) as u64);
-        return crate::fx::SyncInfoV1::block_at(pos0, true, mb, bq, sr.max(1) as f64, pq);
-    }
-    let den = map.map_or(4, crate::tempo::CompiledMap::lone_den);
-    crate::fx::SyncInfoV1::block(
-        pos0,
-        true,
-        bpm as f64,
-        beats.max(1) as f64 * 4.0 / den as f64,
-        sr.max(1) as f64,
-    )
-}
-
-/// v520 (card t_d2de8ad2): the hosted-plugin transport for an offline pass
-/// whose first sample sits at timeline `pos` — [`render_sync`] widened
-/// with the exact signature / bar edge from the tempo map (same map gate).
-fn render_host_transport(
-    map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos: i64,
-) -> crate::vsthost::HostTransport {
-    let map = map.filter(|m| m.sample_rate() == sr);
-    crate::vsthost::HostTransport::live(&render_sync(map, sr, bpm, beats, pos), map, beats)
-}
-
 /// Run the whole chain (scripted + plugins, in order) over a full render
 /// buffer using fresh private copies. Plugin slots consume the buffer
 /// block-wise; scripted slots run sample-wise like the live path, fed the
@@ -5065,14 +5041,14 @@ fn chain_fold_into(
     chain: &TrackFx,
     sr: u32,
     mut trk: Vec<f32>,
-    sync: &crate::fx::SyncInfoV1,
+    clock: &Clock,
     sc: &[f32],
     slot_sc: &[Vec<f32>],
     curves: &[Vec<ParamCurve>],
     (pan, from): (&Level, u64),
     out: &mut [f32],
 ) -> bool {
-    run_chain_over(chain, sr, &mut trk, sync, sc, slot_sc, curves);
+    run_chain_over(chain, sr, &mut trk, (clock, from), sc, slot_sc, curves);
     pan.ride(&mut trk, from);
     let pdown = pan.fixed();
     for (o, s) in out.iter_mut().zip(trk.iter()) {
@@ -5085,7 +5061,9 @@ fn run_chain_over(
     chain: &TrackFx,
     sr: u32,
     buf: &mut [f32],
-    sync: &crate::fx::SyncInfoV1,
+    // v2550: the transport, and the timeline position of `buf[0]`. Curves are read
+    // there too: plugin latency is already taken out of an export.
+    (clock, from): (&Clock, u64),
     sc: &[f32],
     // v189 (MIX-SC-1): per-consumer rows, aligned to the slot index.
     // A slot carrying its OWN source mask consumes `slot_sc[k]` EXCLUSIVELY
@@ -5097,9 +5075,6 @@ fn run_chain_over(
     // v2540: the automation of each slot's parameters, on the private copies.
     curves: &[Vec<ParamCurve>],
 ) {
-    // Curves are read where the sound is on the timeline: plugin latency is
-    // already taken out of an export.
-    let at_tl = |i: usize| sync.pos_samples.max(0) as u64 + i as u64;
     for (k, slot) in chain.slots().iter().enumerate() {
         // v80: export identity — a muted slot is skipped offline exactly
         // as the live bus skips it (the render must mirror the mix).
@@ -5110,9 +5085,6 @@ fn run_chain_over(
         match &slot.kind {
             FxKind::Scripted { inst, desc } => {
                 if let Some(f) = inst.spawn_fresh(desc) {
-                    // Tier-6: fresh private copy gets the pass's sync
-                    // origin before its first sample (no-op for v1..v3).
-                    f.push_sync(sync);
                     // Tier-3: offline renders are mono — a v3 stereo slot
                     // is fed (mid, mid) and keeps its LEFT output (the
                     // documented fold, see effect_api.rs ABI v3). v48: the
@@ -5132,10 +5104,16 @@ fn run_chain_over(
                     // Only a curve moves a private copy's sliders, so one
                     // read holds for the whole pass or, v2540, for one step
                     // of the curves.
-                    let step = if curves.is_empty() { buf.len().max(1) } else { CURVE_STEP };
+                    let still = curves.is_empty() && !clock.moves();
+                    let step = if still { buf.len().max(1) } else { CURVE_STEP };
                     for (n, part) in buf.chunks_mut(step).enumerate() {
                         let at = n * step;
-                        drive(curves, at_tl(at), |p, v, _| {
+                        // Tier-6: the transport before the first sample. A copy
+                        // counts on by itself until the tempo changes.
+                        if n == 0 || clock.moves() {
+                            f.push_sync(&clock.sync(from + at as u64));
+                        }
+                        drive(curves, from + at as u64, |p, v, _| {
                             f.set_param_norm(desc, p, v);
                         });
                         let frozen = f.frozen_params();
@@ -5162,10 +5140,7 @@ fn run_chain_over(
                     } else {
                         sc
                     };
-                    // v520: the offline pass's transport (tempo map at the
-                    // pass origin, "playing") reaches the private copy.
-                    pv.set_transport(&crate::vsthost::HostTransport::from_sync(sync));
-                    vst_chunk(Some(pv.as_ref()), buf, scol, curves, &at_tl);
+                    vst_chunk(Some(pv.as_ref()), buf, scol, curves, (clock, from));
                 }
             }
         }
@@ -5183,7 +5158,7 @@ fn render_midi_any(
     len: usize,
     out: &mut [f32],
     sr: u32,
-    tp: &crate::vsthost::HostTransport,
+    tp: &dyn Fn(u64) -> crate::vsthost::HostTransport,
     curve_range: u8,
     curves: &[ParamCurve],
 ) {
@@ -5211,7 +5186,7 @@ fn render_midi_vst_aligned(
     from: u64,
     len: usize,
     out: &mut [f32],
-    tp: &crate::vsthost::HostTransport,
+    tp: &dyn Fn(u64) -> crate::vsthost::HostTransport,
     curves: &[ParamCurve],
 ) {
     let lat = e.latency_samples() as usize;
@@ -5231,14 +5206,15 @@ fn render_midi_vst(
     from: u64,
     len: usize,
     out: &mut [f32],
-    tp: &crate::vsthost::HostTransport,
+    tp: &dyn Fn(u64) -> crate::vsthost::HostTransport,
     curves: &[ParamCurve],
 ) {
     render_midi_vst_notes(e, ev, from, len, out, tp, curves, &mut |_, _| {});
 }
 
 /// [`render_midi_vst`] that also hands over the notes the plugin generates,
-/// per chunk: `(chunk start in out, notes)`.
+/// per chunk: `(chunk start in out, notes)`. `tp` = the transport at a timeline
+/// position.
 #[allow(clippy::too_many_arguments)]
 fn render_midi_vst_notes(
     e: &dyn crate::vsthost::StageEntry,
@@ -5246,7 +5222,7 @@ fn render_midi_vst_notes(
     from: u64,
     len: usize,
     out: &mut [f32],
-    tp: &crate::vsthost::HostTransport,
+    tp: &dyn Fn(u64) -> crate::vsthost::HostTransport,
     curves: &[ParamCurve],
     notes: &mut dyn FnMut(usize, &[crate::vsthost::NoteEv]),
 ) {
@@ -5288,8 +5264,8 @@ fn render_midi_vst_notes(
             }
             i += 1;
         }
-        // v520: offline transport — the pass origin advanced to this chunk.
-        e.set_transport(&tp.at_rel(done as i64));
+        // v520: this chunk's transport.
+        e.set_transport(&tp(from + done as u64));
         drive_plugin(curves, from + done as u64, e);
         e.process_with_midi(&sil[..n], &mut out[done..done + n], &evq);
         got.clear();
@@ -8021,9 +7997,7 @@ impl Proc {
                         crate::automation::TARGET_TRACK_PAN => out.pan[t] = Some(v),
                         crate::automation::TARGET_TRACK_MUTE => out.muted[t] = v >= 0.5,
                         crate::automation::TARGET_MASTER_VOL => out.master_vol = Some(v),
-                        crate::automation::TARGET_MASTER_TEMPO => {
-                            out.tempo = Some((v.round() as i64).clamp(20, 300) as u32)
-                        }
+                        crate::automation::TARGET_MASTER_TEMPO => out.tempo = Some(crate::automation::curve_bpm(v)),
                         other => {
                             // v115: a well-formed target whose slot vanished
                             // (chain edited under a live curve) used to die
@@ -8039,6 +8013,21 @@ impl Proc {
             }
         }
         out
+    }
+
+    /// v2550: the tempo the curves set at `p0`, by the rules of
+    /// [`Self::eval_automation`]. The instruments render before that pass runs.
+    fn curve_tempo(&self, p0: u64) -> Option<u32> {
+        if self.auto_cache_gen == 0 {
+            return None;
+        }
+        let tracks = self.arr.tracks.iter().enumerate().filter(|t| self.engine.track_on(t.0));
+        let clips = tracks.flat_map(|t| &t.1.lanes).flat_map(|l| &l.clips);
+        let mut values = clips.filter_map(|cl| {
+            let a = self.auto_cache.get(cl.asset as usize)?.as_deref()?;
+            (a.target == crate::automation::TARGET_MASTER_TEMPO).then(|| a.in_clip(cl, p0 as i64))?
+        });
+        values.next_back().map(crate::automation::curve_bpm)
     }
 
     /// Write one automated value to a `synth:<idx>` / `fx:<row>:<idx>`
@@ -9410,6 +9399,13 @@ impl Proc {
         // A voice whose every event is staged can already have retired
         // while its tail decays; aud_on stays true until the pool drains,
         // then the roll's stop button flips back on the next UI frame.
+        // v2550: a tempo curve first, so the instruments get this block's tempo, as
+        // the effects do and as an export does.
+        if transport || seek.is_some() {
+            if let Some(bpm) = self.curve_tempo(p0) {
+                self.engine.metro_bpm.store(bpm, Ordering::Relaxed);
+            }
+        }
         self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
         let has_midi = self.render_midi_block(p0, block_n, midi_live_on);
         // Observe the final per-track synth sum (including track
@@ -10751,21 +10747,23 @@ impl Proc {
     }
 }
 
-// Test-only: the live engine's sync and transport for an offline pass (renders
-// use `OfflineRender::sync` / `host_transport`). Kept down here because the
-// source pins read everything above the first top-level test attribute as
-// production code.
+// Test-only: the clock of an offline pass over the live engine's project, without
+// curves (renders use `OfflineRender::clock`). Kept down here because the source
+// pins read everything above the first top-level test attribute as production code.
+#[cfg(test)]
+fn offline_clock(engine: &Engine, sr: u32) -> Clock<'static> {
+    let (bpm, beats) = (engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed));
+    Clock::new(engine.tempo_map(), sr, bpm, beats, ExportCurves::new(&[], std::iter::empty()).global(""))
+}
+
 #[cfg(test)]
 fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
-    render_sync(engine.tempo_map().as_deref(), sr, engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0)
+    offline_clock(engine, sr).sync(pos0 as u64)
 }
 
 #[cfg(test)]
 fn offline_host_tp(engine: &Engine, sr: u32, pos0: i64) -> crate::vsthost::HostTransport {
-    render_host_transport(
-        engine.tempo_map().as_deref(), sr,
-        engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0,
-    )
+    offline_clock(engine, sr).host(pos0 as u64)
 }
 
 #[cfg(test)]
@@ -15815,7 +15813,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &chain(0.5, 1),
             sr,
             &mut a,
-            &offline_sync(&e, sr, 0),
+            (&offline_clock(&e, sr), 0),
             &[],
             std::slice::from_ref(&sc_row),
             &[],
@@ -15831,7 +15829,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &chain(0.5, 0),
             sr,
             &mut b,
-            &offline_sync(&e, sr, 0),
+            (&offline_clock(&e, sr), 0),
             &sc_row,
             &[],
             &[],
@@ -15848,7 +15846,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &chain(1.0, 1),
             sr,
             &mut c,
-            &offline_sync(&e, sr, 0),
+            (&offline_clock(&e, sr), 0),
             &[],
             std::slice::from_ref(&sc_row),
             &[],
@@ -15873,14 +15871,14 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         };
         let trk: Vec<f32> = (0..8).map(|i| i as f32 * 0.25 - 1.0).collect();
         let mut out = vec![0.5f32; 10];
-        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_sync(&e, sr, 0), &[], &[], &[], (&Level::Fixed(0.5), 0), &mut out);
+        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_clock(&e, sr), &[], &[], &[], (&Level::Fixed(0.5), 0), &mut out);
         assert!(any, "a non-empty row must report contribution");
         for k in 0..8 {
             assert_eq!(out[k], 0.5 + trk[k] * 0.5, "fold math at {k}");
         }
         assert_eq!(&out[8..], &[0.5, 0.5], "samples past the row stay untouched");
         let mut out2 = vec![0.25f32; 4];
-        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_sync(&e, sr, 0), &[], &[], &[], (&Level::Fixed(1.0), 0), &mut out2);
+        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_clock(&e, sr), &[], &[], &[], (&Level::Fixed(1.0), 0), &mut out2);
         assert!(!any2, "an empty row contributes nothing");
         assert_eq!(out2, vec![0.25f32; 4]);
     }
@@ -15959,6 +15957,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v2480_export_values_tests.rs");
     include!("v2510_export_curves_tests.rs");
     include!("v2540_export_plugin_curves_tests.rs");
+    include!("v2550_export_tempo_tests.rs");
     include!("v1930_bent_note_tests.rs");
     include!("v1950_voice_shift_tests.rs");
     include!("v1700_one_instrument_tests.rs");
@@ -17288,7 +17287,7 @@ mod w12g_tests {
             slots: Arc::new(vec![mk_slot(true)]),
         };
         let mut buf = inp.clone();
-        run_chain_over(&chain_on, 48000, &mut buf, &offline_sync(&e, 48000, 0), &[], &[], &[]);
+        run_chain_over(&chain_on, 48000, &mut buf, (&offline_clock(&e, 48000), 0), &[], &[], &[]);
         assert!(
             buf.iter().all(|v| (*v - 0.8).abs() < 1e-6),
             "a muted slot must pass audio through untouched; got {buf:?}"
@@ -17299,7 +17298,7 @@ mod w12g_tests {
             slots: Arc::new(vec![mk_slot(false)]),
         };
         let mut buf2 = inp.clone();
-        run_chain_over(&chain_off, 48000, &mut buf2, &offline_sync(&e, 48000, 0), &[], &[], &[]);
+        run_chain_over(&chain_off, 48000, &mut buf2, (&offline_clock(&e, 48000), 0), &[], &[], &[]);
         assert!(
             (buf2[1000] - 0.2).abs() < 1e-4,
             "un-muted quarter-gain renders 0.2 from 0.8; got {}",
@@ -17766,7 +17765,7 @@ mod w12g_tests {
             (700, 3, 2, 62, 0),  // note-on with vel 0 -> must clamp to 1
         ];
         let mut out = vec![0f32; 1024];
-        render_midi_vst(e, &ev, 0, 1024, &mut out, &crate::vsthost::HostTransport::idle(), &[]);
+        render_midi_vst(e, &ev, 0, 1024, &mut out, &|_| crate::vsthost::HostTransport::idle(), &[]);
         let msgs = rec.got.lock().unwrap().1.clone();
         let status = |m: [u8; 3]| m[0] & 0xF0;
         let by = |st: u8| -> Vec<(usize, [u8; 3])> {
@@ -20009,8 +20008,7 @@ mod v520_tests {
 
     /// Offline passes (export / bounce / audition render) hand private
     /// plugin copies the SAME tempo the live path would: `offline_host_tp`
-    /// follows the map at the pass origin, and `render_midi_vst` advances
-    /// it per internal chunk.
+    /// follows the map, and `render_midi_vst` asks for it per internal chunk.
     #[test]
     fn v520_offline_pass_transport_follows_map_and_chunks() {
         let e = Engine::new();
@@ -20024,7 +20022,7 @@ mod v520_tests {
         assert_eq!((t.bpm, t.num, t.den), (90.0, 3, 4), "offline pass at the 90 BPM section");
         let rec = Rec::default();
         let mut out = vec![0.0f32; 1024];
-        render_midi_vst(&rec, &[], 0, 1024, &mut out, &t, &[]);
+        render_midi_vst(&rec, &[], 224_000, 1024, &mut out, &|at| offline_host_tp(&e, SR, at as i64), &[]);
         let got = rec.tp.lock().unwrap();
         assert_eq!(got.len(), 2, "one push per internal VST_BLOCK chunk");
         assert_eq!(got[0].pos_samples, 224_000);
@@ -20061,9 +20059,8 @@ mod v520_tests {
             "chain Vst arm pushes the block transport"
         );
         assert!(
-            active.iter().any(|l| l
-                .contains(concat!("pv.set_transport(&crate::vsthost::", "HostTransport::from_sync(sync));"))),
-            "offline chain pass pushes the pass transport"
+            active.iter().any(|l| l.contains(concat!("e.set_transport(", "&clock.host(from + at as u64));"))),
+            "offline chain pass pushes the transport for every slice"
         );
     }
 }
@@ -20171,7 +20168,7 @@ mod v710_tests {
                 slots: Arc::new(vec![FxSlot::vst(ent)]),
             };
             let mut buf = impulse(4096, 1000);
-            run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[], &[]);
+            run_chain_over(&chain, SR, &mut buf, (&offline_clock(&e, SR), 0), &[], &[], &[]);
             let (at, pk) = argmax(&buf);
             assert!(pk > 0.5, "{f}: impulse survived the pass (peak {pk})");
             assert_eq!(at, 1000, "{f}: compensated pass lands on the dry position");
@@ -20191,7 +20188,7 @@ mod v710_tests {
             slots: Arc::new(vec![FxSlot::vst(ent)]),
         };
         let mut buf = impulse(300_000, 250_000);
-        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[], &[]);
+        run_chain_over(&chain, SR, &mut buf, (&offline_clock(&e, SR), 0), &[], &[], &[]);
         let (at, pk) = argmax(&buf);
         assert!(pk > 0.5, "impulse survived (peak {pk})");
         assert_eq!(at, 250_000);
@@ -20214,7 +20211,7 @@ mod v710_tests {
         assert_eq!(TrackFx { slots: Arc::new(vec![]) }.latency_samples(), 0, "empty = 0");
         let e = Engine::new();
         let mut buf = impulse(4096, 500);
-        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[], &[]);
+        run_chain_over(&chain, SR, &mut buf, (&offline_clock(&e, SR), 0), &[], &[], &[]);
         assert_eq!(argmax(&buf).0, 500, "a two-plugin chain compensates the SUM");
     }
 
@@ -20289,7 +20286,7 @@ mod v710_tests {
                 due: Default::default(),
             };
             let mut out = vec![0f32; 1024];
-            render_midi_vst_aligned(&s, &ev, 0, 1024, &mut out, &tp, &[]);
+            render_midi_vst_aligned(&s, &ev, 0, 1024, &mut out, &|_| tp, &[]);
             let hits: Vec<usize> = out.iter().enumerate().filter(|(_, x)| **x > 0.5).map(|(i, _)| i).collect();
             assert_eq!(hits, vec![10, 700], "{label}: notes sit on their grid samples");
         }

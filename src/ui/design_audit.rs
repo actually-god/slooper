@@ -708,6 +708,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "const SILENT_TAKE_FLOOR: f32 = 1e-5;", 1), // non-UI file audio/mod.rs: v199 take-capture silence floor (DSP plumbing const, single home read by take_captured in ship_take; pinned by v199_silent_floor_law)
     ("audio/export_curves.rs", "pub(super) const CURVE_STEP: usize = 256;", 1), // v2510 (card t_b3ffa7af): samples between two readings of an automation curve in an export (audio plumbing, zero geometry), single home read by Level::ride and, v2540, by the script instrument and effect passes; card comment on t_2076e182
     ("ui/v2540_export_plugin_curves_tests.rs", "const HAND: f32 = 0.4;", 1), // v2540 (card t_9ad74c84): test-only parameter value set by hand before the first curve (zero geometry); card comment on t_2076e182
+    ("ui/v2550_export_tempo_curve_tests.rs", "const RATE: f64 = 4.0;", 1), // v2550 (card t_2a9d072e): test-only gate cycles per beat of the bundled gater (zero geometry); card comment on t_2076e182
     ("audio/mod.rs", "const MAX_XF_R: usize = 4;", 1), // non-UI file audio/mod.rs: v219 per-entry inline overlap-ramp slots cap (RT plumbing const, read only by collect_clips attach / ClipEntry / clip_xf_gain; pinned by v219_rt_ramp_gain_matches_the_offline_law; card comment on t_2076e182)
     ("midiin.rs", "pub const STALL_SKIP: u32 = 256;", 1), // non-UI file midiin.rs: ABI/plumbing const
     ("quantize.rs", "pub const TRIM_FLOOR_DB: f32 = -60.0;", 1), // non-UI file quantize.rs: ABI/plumbing const

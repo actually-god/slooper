@@ -622,7 +622,11 @@ so concurrent additions survive. Do not add new registrations or pin
    and export. Instrument and effect parameter curves (v2540) go on the private
    copies only: `ExportCurves::instrument` / `chain`, applied by `drive` every
    `CURVE_STEP` samples for scripts and every `VST_BLOCK` for hosted plugins.
-   Tempo curves are not exported yet; add them there.
+   Tempo, signature and beat position (v2550) come from
+   `src/audio/export_clock.rs` by timeline position, on the same steps: it is
+   the export's twin of `Proc::sync_for` / `host_tp_for`; change them together.
+   A tempo curve never moves clips or notes. Playback reads it
+   (`Proc::curve_tempo`) before the instruments render.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,
