@@ -439,29 +439,25 @@ fn v2440_undo_after_a_failed_load() {
     assert!(app.track_synth[0].as_deref().unwrap().contains("not-there"), "{}", app.status);
 }
 
-/// The old plugin's file is away for a while: undo cannot load it, but its
-/// settings are kept for the next try.
+/// The old plugin refuses to load on undo; its settings are kept for the next
+/// try.
 #[test]
 fn v2440_a_failed_reload_keeps_the_settings() {
-    let (mut app, ctx) = rig("v2440away");
+    let (mut app, ctx) = rig("v2440refuse");
     lead(&mut app, &ctx);
-    let mut e = chunk_synth();
-    let ext = e.path.extension().unwrap().to_owned();
-    let path = std::env::temp_dir().join("sp-uity-v2440away").join("own").with_extension(ext);
-    std::fs::copy(&e.path, &path).unwrap();
-    e.path = path.clone();
-    add_plugin(&mut app, &e);
+    add_plugin(&mut app, &chunk_synth());
     land(&mut app);
     tune(&entry(&app, 0).unwrap(), 1, 0.25);
     let want = held(&entry(&app, 0).unwrap());
     app.track_template_apply(0, "lead");
-    let away = path.with_file_name("away");
-    std::fs::rename(&path, &away).unwrap();
     undo(&mut app, &ctx);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Err("no licence".to_string())).unwrap();
+    let ChainRow::Vst { open_rx, .. } = &mut app.fx_rows[0][0] else { panic!("the plugin's slot") };
+    *open_rx = Some(rx);
     land(&mut app);
     assert!(entry(&app, 0).is_none(), "{}", app.status);
     redo(&mut app, &ctx);
-    std::fs::rename(&away, &path).unwrap();
     undo(&mut app, &ctx);
     land(&mut app);
     assert_eq!(held(&entry(&app, 0).expect("back")), want, "{}", app.status);
