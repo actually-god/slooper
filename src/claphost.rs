@@ -3113,7 +3113,7 @@ impl StageEntry for ClapStageEntry {
         self.set_param_cell(index, value);
     }
     fn set_param_rt(&self, index: usize, value: f32) {
-        self.set_param_cell(index, value);
+        self.params.drive(index, value);
     }
     fn midi_drops(&self) -> u64 {
         self.midi_drops.load(Ordering::Relaxed)

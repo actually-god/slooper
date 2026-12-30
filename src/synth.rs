@@ -809,6 +809,9 @@ pub struct Instance {
     /// v2250: what changed for the settings whose range grew.
     widened: Box<[Option<Widened>]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
+    /// v2480: the values the user set. A playing curve writes only `params`;
+    /// exports read these.
+    set: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
     /// `map[0..map_n]` holds packed `(asset_id << 16) | (velocity << 8) |
@@ -850,6 +853,12 @@ impl Instance {
         if state.is_null() {
             return None;
         }
+        let cells = || {
+            Box::new(core::array::from_fn(|k| {
+                let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
+                AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
+            }))
+        };
         let inst = Arc::new(Instance {
             fns,
             state,
@@ -857,10 +866,8 @@ impl Instance {
             n_params: desc.params.len().min(MAX_PARAMS),
             ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
             widened: desc.params.iter().take(MAX_PARAMS).map(|p| p.widened).collect(),
-            params: Box::new(core::array::from_fn(|k| {
-                let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
-                AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
-            })),
+            params: cells(),
+            set: cells(),
             param_gen: AtomicU64::new(1),
             map: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             map_n: AtomicU32::new(0),
@@ -875,7 +882,16 @@ impl Instance {
     /// — offline bounces use one per clip so live state never leaks into a
     /// render (mirrors `fx::Instance::spawn_fresh`).
     pub fn spawn_fresh(&self) -> Option<Arc<Self>> {
-        let vals = self.values();
+        self.spawn_with(self.values())
+    }
+
+    /// v2480: [`Self::spawn_fresh`] for an export: the values the user set,
+    /// not what a playing curve made of them.
+    pub(crate) fn spawn_as_set(&self) -> Option<Arc<Self>> {
+        self.spawn_with(self.set[..self.n_params].iter().map(|p| f32::from_bits(p.load(Ordering::Relaxed))).collect())
+    }
+
+    fn spawn_with(&self, vals: Vec<f32>) -> Option<Arc<Self>> {
         let desc = SynthDesc {
             name: String::new(),
             author: None,
@@ -917,6 +933,22 @@ impl Instance {
 
     pub fn set_param(&self, k: usize, v: f32) {
         if k < self.n_params {
+            self.set[k].store(v.to_bits(), Ordering::Relaxed);
+            self.drive(k, v);
+        }
+    }
+
+    /// v2480: a parameter no curve is on (`driven` says no) keeps what the
+    /// last one left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        for k in (0..self.n_params).filter(|&k| !driven(k)) {
+            self.set[k].store(self.params[k].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a curve's write. What the user set stays beside it.
+    fn drive(&self, k: usize, v: f32) {
+        if k < self.n_params {
             self.params[k].store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
@@ -928,11 +960,12 @@ impl Instance {
     /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
     /// native value written (None = param not declared, nothing written).
     /// v2250: a widened setting keeps its OLD range here (`synth:<k>`).
+    /// v2480: counts as a curve's write; the GUI confirms with `set_param`.
     pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
         let &range = self.ranges.get(k)?;
         let (min, max) = self.widened.get(k).copied().flatten().map_or(range, |w| w.old);
         let v = denorm_range(min, max, n);
-        self.set_param(k, v);
+        self.drive(k, v);
         Some(v)
     }
 
@@ -940,7 +973,7 @@ impl Instance {
     pub fn set_param_full(&self, k: usize, n: f32) -> Option<f32> {
         let &(min, max) = self.ranges.get(k)?;
         let v = full_denorm(min, max, self.widened.get(k).copied().flatten(), n);
-        self.set_param(k, v);
+        self.drive(k, v);
         Some(v)
     }
 

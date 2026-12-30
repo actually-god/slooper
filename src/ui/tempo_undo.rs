@@ -143,7 +143,7 @@ pub(super) fn leave_on_press(field: &egui::Response) {
 
 fn put_back(app: &mut App, scope: Scope, v: &u32) -> Applied {
     match scope.item {
-        0 => app.metro_bpm = v.to_string(),
+        0 => app.set_bpm_box(v.to_string()),
         1 => app.metro_num = v.to_string(),
         _ => {
             let s = app.tempo_now().sections()[0];

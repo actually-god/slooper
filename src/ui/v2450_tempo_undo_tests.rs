@@ -320,12 +320,18 @@ fn v2450_the_ruler_marker_set_value_and_mcp_undo() {
         enter(app, ctx);
         assert_eq!(app.bpm(), 77, "{}", app.status);
     });
+    // v2480: a bpm set by hand also replaces the one kept from before a tempo
+    // curve moved the box, or an export would still use the old one.
     one_step(&mut app, &ctx, "transport.set", |app, _| {
+        app.bpm_curve = Some(95);
         structured(app, "transport.set", json!({"bpm": 100, "beats": 3}));
+        assert_eq!(app.bpm_curve, None);
     });
     for (name, value) in [("metro_bpm", 110), ("metro_num", 5)] {
         one_step(&mut app, &ctx, name, |app, _| {
+            app.bpm_curve = Some(95);
             structured(app, "settings.set", json!({"name": name, "value": value}));
+            assert_eq!(app.bpm_curve.is_none(), name == "metro_bpm");
         });
     }
     one_step(&mut app, &ctx, "tempo.sections.set", |app, _| {

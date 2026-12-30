@@ -2943,6 +2943,10 @@ fn norm_to_program(v: f64, count: usize) -> i32 {
 pub struct VstParams {
     pub(crate) presets: presets::Journal,
     slots: Vec<AtomicU32>,
+    /// v2480: the value the user set, for slots a curve has written
+    /// ([`Self::drive`]) since. Exports start from it.
+    set: Vec<AtomicU32>,
+    curved: Vec<AtomicBool>,
     /// v1890: the value the plugin itself last received per slot. A slot that
     /// differs is a host edit still on its way; otherwise the plugin's own
     /// value is the newer one.
@@ -2971,6 +2975,8 @@ impl VstParams {
         let cells = || descs.iter().enumerate().map(|(k, d)| AtomicU32::new(value(k, d).to_bits())).collect();
         Arc::new(Self {
             slots: cells(),
+            set: cells(),
+            curved: descs.iter().map(|_| AtomicBool::new(false)).collect(),
             sent: cells(),
             generation: AtomicU64::new(1),
             reports,
@@ -2999,12 +3005,17 @@ impl VstParams {
 
     /// Take over a value the plugin already has: it is not sent back.
     pub(crate) fn adopt(&self, index: usize, value: f32) {
-        self.set(index, value);
+        self.follow(index, value);
         self.mark_sent(index, self.get(index));
     }
 
     /// The user finished an edit in the plugin's own window.
     pub(crate) fn file_gesture(&self, g: Gesture) {
+        for &(k, _, new) in &g.changes {
+            if let Some(s) = self.set.get(k) {
+                s.store(new.to_bits(), Ordering::Relaxed);
+            }
+        }
         let mut all = self.gestures.lock().unwrap_or_else(|p| p.into_inner());
         if !all.last_mut().is_some_and(|last| last.join(&g)) {
             all.push(g);
@@ -3062,6 +3073,57 @@ impl VstParams {
 
     /// UI side: store a normalized value and bump the generation counter.
     pub fn set(&self, index: usize, value: f32) {
+        if let (Some(set), Some(curved)) = (self.set.get(index), self.curved.get(index)) {
+            set.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            curved.store(false, Ordering::Relaxed);
+        }
+        self.put(index, value);
+    }
+
+    /// v2480: a curve's write. What the user set stays beside it.
+    pub(crate) fn drive(&self, index: usize, value: f32) {
+        if let Some(c) = self.curved.get(index) {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.put(index, value);
+    }
+
+    /// v2480: the plugin's window shows `value`. On a slot a curve writes that
+    /// can be the curve's own value coming back, so there only a finished user
+    /// edit ([`Self::file_gesture`]) changes what the user set.
+    pub(crate) fn follow(&self, index: usize, value: f32) {
+        self.put(index, value);
+        if !self.is_curved(index) {
+            self.keep(index);
+        }
+    }
+
+    fn is_curved(&self, index: usize) -> bool {
+        self.curved.get(index).is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// v2480: the live value is the user's own.
+    pub(crate) fn keep(&self, index: usize) {
+        if let (Some(set), Some(curved)) = (self.set.get(index), self.curved.get(index)) {
+            set.store(self.get(index).to_bits(), Ordering::Relaxed);
+            curved.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a slot no curve is on (`driven` says no) keeps what the last one
+    /// left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        (0..self.len()).filter(|&k| !driven(k)).for_each(|k| self.keep(k));
+    }
+
+    /// v2480: put the user's value back wherever a curve wrote.
+    pub(crate) fn restore_set(&self, values: &mut [f32]) {
+        for (k, v) in values.iter_mut().enumerate().filter(|(k, _)| self.is_curved(*k)) {
+            *v = f32::from_bits(self.set[k].load(Ordering::Relaxed));
+        }
+    }
+
+    fn put(&self, index: usize, value: f32) {
         if let Some(slot) = self.slots.get(index) {
             let v = value.clamp(0.0, 1.0);
             if slot.swap(v.to_bits(), Ordering::Relaxed) != v.to_bits() {
@@ -5401,7 +5463,7 @@ impl RtStageEntry {
     /// the value; the VST3 controller push rides `try_lock`, and a lock
     /// contention just means the next write wins.
     pub fn set_param_rt(&self, index: usize, value: f32) {
-        self.params.set(index, value);
+        self.params.drive(index, value);
         if let Some(d) = self.descs.get(index) {
             if let Ok(mut guard) = self.control.try_lock() {
                 if let Some(c) = guard.as_mut() {
