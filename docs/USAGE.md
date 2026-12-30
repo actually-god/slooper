@@ -779,6 +779,11 @@ Every number has a slider and a box. Drag the slider for a quick change, or
 click the box and type. The fade, skip and cut sliders end at the length of
 the sample; the box accepts up to 60000 ms.
 
+A fade's **curve** menu has seven presets. For any shape in between, drag the
+dot on the curve in the waveform up or down: the curve follows the pointer, you
+hear it as drawn, and the menu reads **custom**. Pick a preset to go back to it.
+The small picture beside the menu shows the curve, here and in the clip row.
+
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 
 Sample edits are saved with the project. If two clips use the same asset,

@@ -7,7 +7,7 @@
 //! preview action, and export shares the editor's per-asset draft and save action.
 
 use super::App;
-use crate::sample_edit::{Curve, SampleEdit};
+use crate::sample_edit::{Curve, FadeShape, SampleEdit};
 use egui::{Popup, PopupCloseBehavior, Response, SetOpenCommand, Ui};
 
 pub(super) struct Tool {
@@ -537,55 +537,78 @@ pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) ->
 
 const FADE_HELP: &str = "Sample fade length \u{b7} affects every clip that uses this sample \u{b7} \
     the ring in the sample editor is the same fade";
-const FADE_CURVE_HELP: &str = "fade curve shape: how the gain ramps \u{b7} affects every clip that uses this sample";
+const FADE_CURVE_HELP: &str = "fade curve shape: how the gain ramps \u{b7} affects every clip that uses this sample \u{b7} \
+    drag the dot on the curve in the sample editor for a custom shape";
 
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
-    fade(ui, label, len_ms, &mut ed.fade_in_ms, &mut ed.fade_in)
+    let shape = ed.fade_in_shape();
+    fade(ui, label, true, len_ms, &mut ed.fade_in_ms, shape, |k| (ed.fade_in, ed.fade_in_curvature) = (k, None))
 }
 
 pub(super) fn fade_out(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
-    fade(ui, label, len_ms, &mut ed.fade_out_ms, &mut ed.fade_out)
+    let shape = ed.fade_out_shape();
+    fade(ui, label, false, len_ms, &mut ed.fade_out_ms, shape, |k| (ed.fade_out, ed.fade_out_curvature) = (k, None))
 }
 
 /// One sample fade renderer for the editor and the header. The number and its
 /// curve picker share a line whenever the row has room for both.
-fn fade(ui: &mut Ui, label: &str, len_ms: f32, ms: &mut f32, curve: &mut Curve) -> Response {
+/// `pick` stores a chosen preset, which also ends a custom shape.
+fn fade(ui: &mut Ui, label: &str, is_in: bool, len_ms: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(Curve)) -> Response {
     let number = Number::within_sample(len_ms);
     let caption_w = text_width(ui, label, egui::TextStyle::Small).max(crate::kit::SE_CAPTION_COL_W);
-    let width = number.width(ui, caption_w) + ui.spacing().item_spacing.x + ui.spacing().combo_width;
+    let width = number.width(ui, caption_w) + ui.spacing().item_spacing.x + picker_width(ui);
     if width <= row_width(ui) {
-        cell(ui, width, |ui| fade_parts(ui, label, &number, caption_w, ms, curve))
+        cell(ui, width, |ui| fade_parts(ui, label, is_in, &number, caption_w, ms, shape, pick))
     } else {
-        fade_parts(ui, label, &number, caption_w, ms, curve)
+        fade_parts(ui, label, is_in, &number, caption_w, ms, shape, pick)
     }
 }
 
-fn fade_parts(ui: &mut Ui, label: &str, number: &Number, caption_w: f32, ms: &mut f32, curve: &mut Curve) -> Response {
+/// The picture of a fade's curve beside its picker.
+const FADE_PICTURE: egui::Vec2 = egui::vec2(2.0 * crate::kit::CLIP_SLIDER_H, crate::kit::CLIP_SLIDER_H);
+
+/// A curve picker and its picture, which stay together.
+fn picker_width(ui: &Ui) -> f32 {
+    ui.spacing().combo_width + ui.spacing().item_spacing.x + FADE_PICTURE.x
+}
+
+/// v2600: the fade's curve, drawn by the sample editor's own fade painter.
+fn fade_picture(ui: &mut Ui, shape: FadeShape, is_in: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(FADE_PICTURE, egui::Sense::click());
+    ui.painter().rect_filled(rect, 0.0, super::COL_SE_CANVAS);
+    let tone = if is_in { super::COL_SE_FI } else { super::COL_SE_FO };
+    super::se_paint_fade(ui, rect, rect.min.x, rect.max.x, shape, is_in, tone);
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(Curve)) -> Response {
     let time = number.cell(ui, caption_w, |ui| {
         let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
             .interact(egui::Sense::click())
             .on_hover_text(FADE_HELP);
         caption | number.show(ui, ms, FADE_HELP, |b| b.speed(1.0).suffix(" ms")).0
     });
-    let before_curve = *curve;
-    let picker_w = ui.spacing().combo_width;
+    let mut picked = None;
+    let picker_w = picker_width(ui);
     let picker = cell(ui, picker_w, |ui| egui::ComboBox::from_id_salt(("se-curve", label))
         // Keep the existing ComboBox geometry; use the kit's compact label
         // text so the closed readout fits even in the docked header.
-        .selected_text(egui::RichText::new(format!("curve: {}", curve.name())).small())
+        .selected_text(egui::RichText::new(format!("curve: {}", shape.name())).small())
         .wrap_mode(egui::TextWrapMode::Extend)
         .show_ui(ui, |ui| {
             for k in Curve::ALL {
-                if ui.selectable_label(*curve == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
-                    *curve = k;
+                if ui.selectable_label(shape == FadeShape::Preset(k), k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
+                    picked = Some(k);
                 }
             }
         })
-        .response)
-        .on_hover_text(FADE_CURVE_HELP);
+        .response | fade_picture(ui, shape, is_in))
+        .on_hover_text(format!("{} \u{b7} {FADE_CURVE_HELP}", shape.label()));
     let mut response = time | picker;
     // ComboBox does not mark its button changed for a menu selection.
-    if *curve != before_curve {
+    if let Some(k) = picked.filter(|k| shape != FadeShape::Preset(*k)) {
+        pick(k);
         response.mark_changed();
     }
     response

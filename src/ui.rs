@@ -27,7 +27,7 @@ use crate::midi::{hex, note_name, scale_axis, MidiAction, MidiBind, MidiMsg};
 use crate::midipat::{Pattern, PPQ};
 use crate::project::{self, ProjAsset, ProjClip, ProjMetro, ProjQuantize, ProjTrack, Project};
 use crate::quantize::{self, snap_start};
-use crate::sample_edit::{Curve as SeCurve, SampleEdit};
+use crate::sample_edit::{Curve as SeCurve, FadeShape, SampleEdit};
 use crate::synth;
 
 /// v111/MCP-03: the `windows.*` tool family. A child module so the tools
@@ -12532,12 +12532,12 @@ impl App {
                 let fin_s = (ed.fade_in_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
                 let fout_s = (ed.fade_out_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
                 let fi_mid = if fin_s > 0.0 {
-                    se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI)
+                    se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in_shape(), true, COL_SE_FI)
                 } else {
                     rect.min
                 };
                 let fo_mid = if fout_s > 0.0 {
-                    se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO)
+                    se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out_shape(), false, COL_SE_FO)
                 } else {
                     rect.right_top()
                 };
@@ -12687,11 +12687,11 @@ impl App {
                         }
                         SeDragKind::FadeInShape => {
                             let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                            ed.fade_in = se_shape_at(g);
+                            ed.fade_in_curvature = Some(crate::automation::curvature_through(g));
                         }
                         SeDragKind::FadeOutShape => {
                             let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                            ed.fade_out = se_shape_at(g);
+                            ed.fade_out_curvature = Some(crate::automation::curvature_through(g));
                         }
                         SeDragKind::Stretch => {
                             // The painted end stays on the measured duration axis.
@@ -12943,18 +12943,18 @@ impl App {
                 }
                 // The sliders set tenths; whole times stay whole.
                 let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
-                if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in != cur.fade_in {
+                if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in_shape() != cur.fade_in_shape() {
                     v.push(format!(
                         "fade in {} ms \u{b7} {}",
                         tenths(ed.fade_in_ms),
-                        ed.fade_in.name()
+                        ed.fade_in_shape().label()
                     ));
                 }
-                if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out != cur.fade_out {
+                if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out_shape() != cur.fade_out_shape() {
                     v.push(format!(
                         "fade out {} ms \u{b7} {}",
                         tenths(ed.fade_out_ms),
-                        ed.fade_out.name()
+                        ed.fade_out_shape().label()
                     ));
                 }
                 // v198 (SAMP-LP-4): the loop section shares the commit
@@ -32722,7 +32722,7 @@ fn se_paint_fade(
     canvas: egui::Rect,
     x0: f32,
     x1: f32,
-    curve: SeCurve,
+    curve: FadeShape,
     fade_in: bool,
     col: egui::Color32,
 ) -> egui::Pos2 {
@@ -32922,22 +32922,6 @@ fn se_hit(g: &SeGeom, pos: egui::Pos2) -> Option<SeDragKind> {
         return Some(SeDragKind::Stretch);
     }
     None
-}
-
-/// v63: the shape whose midpoint gain is nearest `g` (the fade curve
-/// shape grip's vertical position). `Curve::ALL` order breaks exact ties
-/// deterministically (strict improvement keeps the earlier entry).
-fn se_shape_at(g: f32) -> SeCurve {
-    let mut best = SeCurve::ALL[0];
-    let mut bd = f32::MAX;
-    for c in SeCurve::ALL {
-        let d = (c.gain(0.5) - g).abs();
-        if d < bd {
-            bd = d;
-            best = c;
-        }
-    }
-    best
 }
 
 /// v0.15: the right-click menu shared by every automatable widget (mixer
@@ -82452,7 +82436,8 @@ mod tests {
     }
 
     /// R2: the dot riding the curve morphs its SHAPE by vertical drag
-    /// (automation-manager style), snapping to the nearest gain-midpoint.
+    /// (automation-manager style). v2600: it stays under the pointer, on a
+    /// custom shape, instead of snapping to the nearest preset.
     #[test]
     fn v63_se_fade_shape_grip_morphs_curve() {
         let mut app = headless_app("v63grip");
@@ -82469,19 +82454,15 @@ mod tests {
         app.se_apply(&key);
         frame(&mut app, &ctx, vec![]);
         let g = app.se_geom.unwrap();
-        v63_drag(&mut app, &ctx, g.fi_mid, egui::pos2(g.fi_mid.x, g.fi_mid.y + 90.0));
-        let c = app.sample_edits[&key].fade_in;
-        assert!(
-            c.gain(0.5) < 0.45,
-            "dragging the grip DOWN flattened the curve toward exp/sq: {c:?}"
-        );
-        let g = app.se_geom.unwrap();
-        v63_drag(&mut app, &ctx, g.fi_mid, egui::pos2(g.fi_mid.x, g.rect.min.y + 4.0));
-        let c = app.sample_edits[&key].fade_in;
-        assert!(
-            c.gain(0.5) > 0.65,
-            "dragging UP front-loads the curve: {c:?}"
-        );
+        for y in [g.fi_mid.y + 90.0, g.rect.min.y + 4.0] {
+            let from = app.se_geom.unwrap().fi_mid;
+            v63_drag(&mut app, &ctx, from, egui::pos2(from.x, y));
+            let shape = app.sample_edits[&key].fade_in_shape();
+            assert!(matches!(shape, FadeShape::Custom(_)), "{shape:?}");
+            let gain = (g.rect.max.y - 2.0 - y) / (g.rect.height() - 4.0);
+            assert!((shape.gain(0.5) - gain).abs() < 0.001, "halfway gain {gain} at the pointer: {shape:?}");
+            assert!((app.se_geom.unwrap().fi_mid.y - y).abs() < 0.5, "the grip is where it was dropped");
+        }
     }
 
     fn se_value_pos(app: &mut App, ctx: &egui::Context, caption: &str, value: &str) -> egui::Pos2 {
@@ -83032,11 +83013,11 @@ mod tests {
                 v63_drag(&mut app, &ctx, from, from + egui::vec2(0.0, 65.0));
                 let after = &app.sample_edits[&key];
                 let (curve, expected) = if fade_in {
-                    (after.fade_in, SampleEdit { fade_in: after.fade_in, ..before.clone() })
+                    (after.fade_in_shape(), SampleEdit { fade_in_curvature: after.fade_in_curvature, ..before.clone() })
                 } else {
-                    (after.fade_out, SampleEdit { fade_out: after.fade_out, ..before.clone() })
+                    (after.fade_out_shape(), SampleEdit { fade_out_curvature: after.fade_out_curvature, ..before.clone() })
                 };
-                assert_ne!(curve, SeCurve::Flat, "vertical drag morphs the picked Flat dot (fade_in={fade_in}): {after:?}");
+                assert_ne!(curve, FadeShape::Preset(SeCurve::Flat), "vertical drag morphs the picked Flat dot (fade_in={fade_in}): {after:?}");
                 assert_eq!(*after, expected, "vertical shape drag cannot change a duration or the other fade");
             }
         }
@@ -101822,8 +101803,8 @@ mod tests {
     /// ends and stretch marker) are the gesture twins of the corresponding
     /// numeric boxes, but the boxes are the typed-precision path
     /// (hidden-twin rule: a gesture never replaces its visible control),
-    /// and the fade-curve combo is the ONLY route to `log` (the grip's
-    /// midpoint-gain search ties sine/log at 0.7071 and keeps sine).
+    /// and the fade-curve combo is the ONLY route to a preset (v2600: the
+    /// grip bends a custom shape).
     /// This roster pins the audited inventory — adding a control forces
     /// the author to extend it (and re-answer the twin question).
     #[test]
@@ -101868,15 +101849,7 @@ mod tests {
                  audit the new control for a visible twin / dead field, then update this roster"
             );
         }
-        // The one non-twin reason the curve combo survives: the shape grip
-        // cannot reach `log` (sine and log share midpoint gain sqrt(0.5)).
-        assert_eq!(
-            se_shape_at(SeCurve::Log.gain(0.5)),
-            SeCurve::Sin,
-            "grip tie-break: log is unreachable by the grip, so its combo is the only route"
-        );
-        // Survivors really commit (the twin that stays): the combo path
-        // writes the same field the grip does.
+        // Survivors really commit (the twin that stays).
         let ed = SampleEdit { fade_in: SeCurve::Log, ..SampleEdit::default() };
         assert_ne!(ed, SampleEdit::default(), "a combo-picked curve is a real edit");
     }
@@ -131010,6 +130983,7 @@ mod tests {
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v2290_strip_sample_fades_tests.rs");
     include!("ui/v2560_sample_undo_tests.rs");
+    include!("ui/v2600_fade_curvature_tests.rs");
     include!("ui/v2590_undo_docs_tests.rs");
     include!("ui/v1141_sample_header_pitch_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");

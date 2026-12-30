@@ -240,6 +240,16 @@ pub fn warp_wide(c: f32, u: f32) -> f32 {
     }
 }
 
+/// v2600: the curvature whose [`warp_wide`] curve passes through `mid`
+/// (0..=1) at its halfway point, so a dot on the curve can follow the
+/// pointer. The ends of the range give the widest curvature, ±2.
+pub fn curvature_through(mid: f32) -> f32 {
+    // `warp_wide` at u = 0.5 is 0.5^e, or 1 - 0.5^e when it leads.
+    let e = -(mid.min(1.0 - mid).max(0.0)).log2();
+    let m = if e <= 3.0 { (e - 1.0) * 0.5 } else { 1.0 + (e / 3.0).log2() / 7.0 };
+    m.clamp(0.0, 2.0).copysign(mid - 0.5)
+}
+
 /// v264 (card t_0dc36e26): the named curve TYPE law for per-node
 /// curvature. Each type IS its `Node::c` value — the bottom strips of
 /// the automation manager and the piano roll offer these buttons, the
@@ -615,6 +625,16 @@ mod tests {
         assert!((a.eval(500) - 0.95).abs() < 1e-4, "mid {}", a.eval(500));
         assert!((a.eval(1000) - 1.7).abs() < 1e-6);
         assert!((a.eval(9999) - 1.7).abs() < 1e-6, "clamped past the end");
+    }
+
+    #[test]
+    fn v2600_curvature_goes_through_the_halfway_point() {
+        for i in 0..=1000 {
+            let mid = i as f32 / 1000.0;
+            let c = curvature_through(mid);
+            assert!((warp_wide(c, 0.5) - mid).abs() < 1e-4, "{mid}: c {c}");
+        }
+        assert_eq!(curvature_through(0.5), 0.0, "straight");
     }
 
     #[test]
