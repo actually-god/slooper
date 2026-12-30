@@ -48,6 +48,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The ruler's tempo marker keeps what you typed.** Clicking a beat value button
   right after typing a bpm no longer drops the bpm, and an open marker follows
   the tempo when a MIDI knob moves it.
+- **Undo covers automation curves.** `Ctrl+Z` takes back the latest curve edit in
+  order with your other changes. It used to work only with the pointer over the
+  curve. A freehand stroke is one step. Saved edits can still be undone after you
+  close the automation window; closing without saving discards them.
 - **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
   turned in the plugin's own window or in slooper's parameter window. One drag
   is one step.

@@ -16,7 +16,7 @@ impl App {
                 continue;
             }
             match a {
-                MidiAction::Undo | MidiAction::Redo => self.undo_key(a == MidiAction::Redo, None),
+                MidiAction::Undo | MidiAction::Redo => self.history_step(a == MidiAction::Redo),
                 _ if self.piano_roll.as_ref().is_some_and(|r| r.focused) => {
                     if let Some(mut roll) = self.piano_roll.take() {
                         self.roll_clipboard_key(a, &mut roll);

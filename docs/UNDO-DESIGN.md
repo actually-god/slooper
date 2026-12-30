@@ -1,4 +1,4 @@
-# Undo / redo — design (v377, v2060, v2240)
+# Undo / redo — design (v377, v2060, v2240, v2490)
 
 Card t_ab112cd0 (REF-AUDIT-KEYS-R1). Ctrl+Z undoes, Ctrl+Shift+Z / Ctrl+Y
 redoes. Code: `src/history.rs` (the stack), `ProjSnap` + `App::history_*`
@@ -10,9 +10,8 @@ outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
 (v2180) and of hosted plugins (v2270), the choice of instrument (v2430), track
-templates (v2440) and the tempo (v2450) are in it today; other controls follow.
-The automation editor still
-keeps its own stack.
+templates (v2440), the tempo (v2450) and automation curves (v2490) are in it
+today; other controls follow.
 
 ## Snapshots: taken at rest
 
@@ -134,7 +133,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | Track instrument (built, v2430) | `Instrument(track)` | the instrument that is off the track | it is chosen, swapped or removed | exchange it with the one on the track, see "Track instruments" |
 | First section's tempo (built, v2450) | `Tempo`; item = bpm, beats or beat value | `u32` | a tempo edit is committed, see "Tempo" | write the box and commit it |
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
-| Automation editor | `Automation(session)` | `(target, nodes)` | `hist_observe` sees a finished edit | write the open editor |
+| Automation curve (built, v2490) | `Automation(session)` | `Arc<Automation>`: target, length, nodes | the curve changed since the last look | write the saved asset, the open editor, or both ("Automation curves" below) |
 | Sample editor | `Sample(asset)` | the asset's edit settings | a setting changes | the normal settings path |
 
 Rolls and automation editors use a session number because a new roll has no
@@ -241,6 +240,29 @@ are not compared. MCP note tools record the same way.
   notices that the session is gone, so every way to close a roll is covered.
 * If the file cannot be written the answer is `Busy`, and nothing moves.
 
+### Automation curves (v2490)
+
+`src/ui/auto_history.rs`. Sessions, saving and closing work exactly as in the
+piano roll; both use `SessionLog`. An edit holds the whole curve: target, length
+and nodes. Name and snap settings are not part of it.
+
+* **Edits are found by comparing**, after the editor has run and once more at the
+  start of each frame, so keys, the target picker and the wheel are covered
+  without a call of their own. A freehand stroke, a node drag, typing in a value
+  box and a run of the wheel are one step each (`hold_edit`).
+* While the editor's REC flag is set (nothing sets it today) nothing is
+  recorded; a take counts once it has ended.
+* **The value boxes must not change a curve by painting it.** egui clamps a value
+  to the box's range by default. Right after an undo that would be a new edit
+  and drop redo, hence `clamp_existing_to_range(false)`.
+* The wheel on a curve in the arranger and MCP `automation.write` with an `asset`
+  change the asset directly and record it the same way. They use a session that
+  counts as saved from the start.
+* Retargeting curves when effect slots move is part of the chain edit. When a
+  script leaves the folder, slots move without a step: the recorded versions of
+  the curves that were retargeted are renumbered in place (`History::revise`),
+  so no curve step is lost.
+
 ### Plugin state
 
 `vsthost/presets.rs` (v2420) keeps a journal per live instance. The factory
@@ -272,9 +294,7 @@ paste / split / merge / move,
 
 Piano roll notes: see "Piano roll" below.
 
-Automation: `AutoEdit` still owns `(target, nodes)` history; a freehand stroke
-is one step (v406). With the pointer over its canvas, undo and redo take the
-newer of its next entry and the global one (`History::next_stamp`, v2240).
+Automation curves: see "Automation curves" above.
 
 Effect chains: adding, removing, moving and muting a slot, on tracks and the
 master, also through the `chain.*` MCP tools.
@@ -335,7 +355,7 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
-`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*` and `v2450_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*`, `v2450_*` and `v2490_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
 `ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`, `ui::v2430_instrument_undo_pins`,
 `ui::v2440_template_undo_pins`, `ui::v2450_tempo_undo_pins`,

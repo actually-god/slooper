@@ -428,7 +428,14 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
         .map_err(|e| ToolError::invalid(format!("curve does not serialize: {e}")))?;
     let (k, said) = match (over, create) {
         (Some(k), _) => {
-            let Some(nm) = app.write_auto_asset_over(k, &auto, &json) else {
+            // v2490: one undo step, like a curve saved in the manager.
+            let written = app.own_step(|app| {
+                let old = app.assets[k].automation.clone();
+                let name = app.write_auto_asset_over(k, &auto, &json)?;
+                app.record_asset_curve(k, old);
+                Some(name)
+            });
+            let Some(nm) = written else {
                 return Err(ToolError::invalid(format!(
                     "the .slauto file could not be written \u{2014} {}",
                     app.assets[k].path.display()

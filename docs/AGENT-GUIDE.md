@@ -311,6 +311,9 @@ src/            application source (Rust 2021 edition)
                   vstedit/knobs.rs (docs/UNDO-DESIGN.md "Hosted plugins")
   ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
                   setter call in `App::mix_edit`, MIDI/automation do not
+  ui/auto_history.rs
+                  v2490: Ctrl+Z for automation curves, in the editor and after
+                  saving (docs/UNDO-DESIGN.md "Automation curves")
   ui/tempo_undo.rs v2450: Ctrl+Z for the first section's tempo; user seams call
                   `App::tempo_edit` (docs/UNDO-DESIGN.md "Tempo")
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
