@@ -61,7 +61,10 @@ run live and in export.
 5. Live input **monitoring** rides every *selected* track's chain: each
    track's gain × volume × effects × pan shape its own copy of the
    pass-through, so you hear exactly what those tracks will do to your
-   signal. Ctrl- or Shift-click selects more than one. Takes always capture the raw,
+   signal. Ctrl- or Shift-click selects more than one. While a track plays,
+   your input and its clips share one pass through its effects. During a
+   preview bounce (**p**) the input skips that track's effects, so it never
+   ends up in the bounce. Takes always capture the raw,
    unprocessed input. Switch the pass-through off entirely in the settings
    panel (**MONITORING → live input monitoring**, default on) — levels,
    recording and playback keep working.
