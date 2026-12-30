@@ -267,7 +267,7 @@ fn slots_play_and_open(rig: &mut Rig, t: usize, slots: [(String, usize); 2]) {
     rig.open_chain(t);
     for (name, slot) in slots {
         let at = format!("{} slot {}", if t == FX_MASTER { "master" } else { "track" }, slot + 1);
-        rig.app.fx_editor = None;
+        rig.app.fx_editors.clear();
         rig.app.params_win = None;
         rig.click_row(&name);
         let hosted = t != FX_MASTER && matches!(rig.app.fx_rows[t][slot], ChainRow::Vst { .. });
@@ -275,7 +275,7 @@ fn slots_play_and_open(rig: &mut Rig, t: usize, slots: [(String, usize); 2]) {
             assert_eq!(rig.app.params_win, Some(GuiTarget::Chain(t, slot)), "{at}: {}", rig.app.status);
             "Host gain"
         } else {
-            let ed = rig.app.fx_editor.as_ref().unwrap_or_else(|| panic!("{at}: the click opened no editor"));
+            let ed = rig.app.fx_editors.last().unwrap_or_else(|| panic!("{at}: the click opened no editor"));
             assert_eq!((ed.loop_i, ed.slot, &ed.name), (t, slot, &name), "{at}");
             assert!(Arc::ptr_eq(&ed.inst, rig.app.fx_live[t][slot].as_ref().unwrap()), "{at}");
             "out"
@@ -363,9 +363,9 @@ fn v2460_missing_script_does_not_shift_the_editors_below_it() {
             app.rebuild_fx(t);
         }
         app.open_fx_editor(t, 0);
-        assert!(app.fx_editor.is_none(), "a missing script has no editor");
+        assert!(app.fx_editors.is_empty(), "a missing script has no editor");
         app.open_fx_editor(t, 1);
-        let ed = app.fx_editor.as_ref().expect("the row below opens");
+        let ed = app.fx_editors.last().expect("the row below opens");
         assert_eq!((ed.slot, ed.stem.as_str()), (1, "enhancer"));
         assert_eq!(ed.inst.editor_desc().name, ed.name);
     }

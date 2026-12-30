@@ -104,6 +104,7 @@ use mixer_undo::Ctl;
 use crate::history::Bus;
 mod save_patches;
 mod chain_edits;
+mod fx_editors;
 use chain_edits::ChainOp;
 mod instrument_undo;
 mod template_undo;
@@ -4095,7 +4096,7 @@ pub struct App {
     vst_synth_open: Vec<SynthOpenSlot>,
     /// v2430: what the bound plugin is being opened with, until it has landed.
     synth_opened_with: Vec<Option<chain_edits::Settings>>,
-    fx_editor: Option<Box<crate::fxgui::FxEditor>>,
+    fx_editors: Vec<crate::fxgui::FxEditor>,
     fx_dir_edit: String,
     fx_note: String,
     fx_save_pending: bool,
@@ -4989,7 +4990,7 @@ impl App {
             params_filter: String::new(),
             synth_patch_params: vec![Vec::new(); MAX_LOOPS],
             vst_note: String::new(),
-            fx_editor: None,
+            fx_editors: Vec::new(),
             fx_dir_edit: fx_dir.display().to_string(),
             fx_note: String::new(),
             fx_save_pending: false,
@@ -7155,11 +7156,9 @@ impl App {
     }
 
     fn rebuild_fx_inner(&mut self, i: usize, queue_lazy_opens: bool) {
-        // The editor window edits one specific live instance; a chain
+        // An editor window edits one specific live instance; a chain
         // rebuild replaces that instance, so the window must not outlive it.
-        if self.fx_editor.as_ref().is_some_and(|ed| ed.loop_i == i) {
-            self.fx_editor = None;
-        }
+        self.close_fx_editors_of(i);
         let sr = self.sample_rate.max(48_000);
         let mut live: Vec<Option<std::sync::Arc<fx::Instance>>> = Vec::new();
         let mut slots: Vec<FxSlot> = Vec::new();
@@ -7290,14 +7289,8 @@ impl App {
     fn rebuild_master_fx(&mut self) {
         // v33 instance-swap rule (the track twin at rebuild_fx_inner's
         // head): a chain rebuild replaces the live instances, so the
-        // master editor must not outlive it.
-        if self
-            .fx_editor
-            .as_ref()
-            .is_some_and(|ed| ed.loop_i == FX_MASTER)
-        {
-            self.fx_editor = None;
-        }
+        // master editors must not outlive it.
+        self.close_fx_editors_of(FX_MASTER);
         let mut slots: Vec<FxSlot> = Vec::new();
         let mut live: Vec<Option<std::sync::Arc<fx::Instance>>> = Vec::new();
         let mut skipped = 0usize;
@@ -8985,8 +8978,12 @@ impl App {
     /// Open the editor for a scripted chain effect on a track or the master.
     /// A script with a custom GUI supplies its own canvas; hosted rows use
     /// `vst_row_gui` and its separate editor/fallback policy.
+    /// An editor that is already open comes to the front.
     fn open_fx_editor(&mut self, i: usize, row: usize) {
-        self.fx_editor = None; // closing an old window frees its GUI state
+        if let Some(ed) = self.fx_editor_mut(i, row) {
+            ed.raise = true;
+            return;
+        }
         // v272: FX_MASTER reads the master row table (script-only bus);
         // its live instances ride fx_live[FX_MASTER] (same alignment
         // law as the tracks).
@@ -9009,7 +9006,7 @@ impl App {
         };
         let desc = inst.editor_desc().clone();
         let gui = inst.editor_gui();
-        self.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
+        self.fx_editors.push(crate::fxgui::FxEditor::new(
             i,
             row,
             stem,
@@ -9020,19 +9017,23 @@ impl App {
             // The ACTIVE effects folder (not the possibly-unapplied edit
             // box): that's where `user presets/` lives for these scripts.
             self.fx_registry.dir().to_path_buf(),
-        )));
+        ));
     }
 
-    /// Draw the scripted FX editor. Floating and docked hosts share
+    /// Draw one scripted FX editor. Floating and docked hosts share
     /// `fx_editor_body`; parameter rides flush to the config via
     /// `fx_save_pending` once the pointer is up. The window is
     /// RESIZABLE for auto and custom GUIs alike (a custom script GUI
     /// receives the real canvas size through `GuiFrameV1`).
-    fn fx_editor_window(&mut self, ui: &mut egui::Ui) {
-        let Some(ed) = self.fx_editor.as_ref() else {
+    fn fx_editor_window(&mut self, ui: &mut egui::Ui, t: usize, r: usize) {
+        let Some(ed) = self.fx_editor_mut(t, r) else {
             return;
         };
-        let (t, r) = (ed.loop_i, ed.slot);
+        let raise = std::mem::take(&mut ed.raise);
+        let fresh = std::mem::take(&mut ed.fresh);
+        let Some(ed) = self.fx_editor(t, r) else {
+            return;
+        };
         // v272: the master editor titles as MASTER (FX_MASTER sentinel).
         let title = if t == FX_MASTER {
             format!("{} \u{2014} MASTER", ed.name)
@@ -9046,6 +9047,16 @@ impl App {
             hh += crate::kit::TB_BTN_H + ui.spacing().item_spacing.y;
         }
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
+        // Named after the registry slot: the window stays the same one when
+        // its effect gets another place in the chain.
+        let id = egui::Id::new(("fxeditor", idx));
+        if raise {
+            self.reveal_window(ui.ctx(), idx, id);
+        }
+        let known = self.dyn_rect(idx).is_some();
+        if fresh && known {
+            self.place_clear(idx);
+        }
         // The scripted editor supplies its own content minimum; use that
         // rather than the generic clipped-body floor.
         let (open, _) = self.dyn_window(
@@ -9053,13 +9064,18 @@ impl App {
             idx,
             true,
             RichText::new(title).strong(),
-            egui::Id::new(("fxeditor", t, r)),
+            id,
             |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + crate::kit::SCROLLBAR_W, hh + 64.0]),
             false,
             |app, ui| app.fx_editor_body(ui, t, r),
         );
+        // Never placed before: egui just chose the spot, in a frame it does
+        // not show yet.
+        if fresh && !known {
+            self.place_clear(idx);
+        }
         if !open {
-            self.fx_editor = None;
+            self.close_fx_editor(t, r);
         }
     }
 
@@ -9069,7 +9085,7 @@ impl App {
     fn fx_editor_body(&mut self, ui: &mut egui::Ui, t: usize, r: usize) {
         // v20 R3: editor gesture requests (right-click = automation asset,
         // double-click = Set value) — collected here, applied after the
-        // borrow of `self.fx_editor` ends (the handlers take `&mut self`).
+        // borrow of `self.fx_editors` ends (the handlers take `&mut self`).
         let mut ctx_req: Option<(usize, String, f32)> = None;
         let mut dbl_req: Option<(usize, String, f32)> = None;
         let sidechain = self.fx_rows.get(t).and_then(|rows| rows.get(r)).and_then(|row| {
@@ -9089,10 +9105,7 @@ impl App {
         });
         let mut sc_edit = None;
         let mut moved: Vec<(usize, f32, f32)> = Vec::new(); // v2180: undo
-        if let Some(ed) = self.fx_editor.as_mut() {
-            if ed.loop_i != t || ed.slot != r {
-                return;
-            }
+        if let Some(ed) = self.fx_editors.iter_mut().find(|e| (e.loop_i, e.slot) == (t, r)) {
             let mut before = [0.0; fx::MAX_PARAMS];
             ed.inst.read_params(&mut before);
             sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, full, last_amount)| {
@@ -28524,23 +28537,10 @@ impl App {
     /// Live views + pending loads that hold a ROW INDEX (same trap class v110
     /// fixed for MCP relocation; now every mutator shares it).
     fn remap_fx_views(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) {
-        // The script editor is defensively remapped here, but every current
-        // mutator calls rebuild_fx first, which RETIRES editors of the track
-        // anyway (v33 instance-swap rule) — so a script editor can never
-        // outlive a shift; params windows and pending loads CAN, and ride
-        // the map.
-        if let Some(ed) = self.fx_editor.as_ref() {
-            if ed.loop_i == t && map(ed.slot).is_none() {
-                self.fx_editor = None;
-            }
-        }
-        if let Some(ed) = self.fx_editor.as_mut() {
-            if ed.loop_i == t {
-                if let Some(n) = map(ed.slot) {
-                    ed.slot = n;
-                }
-            }
-        }
+        // Every current mutator rebuilds the chain first, which closes its
+        // script editors; a removal hands the surviving ones to
+        // `fx_editors_after_removal` instead. Params windows and pending
+        // loads ride the map.
         if let Some(GuiTarget::Chain(t2, r)) = self.params_win {
             if t2 == t {
                 self.params_win = map(r).map(|n| GuiTarget::Chain(t2, n));
@@ -30936,8 +30936,9 @@ impl App {
         if self.fx_window.is_some() {
             effects_window(ui, self);
         }
-        if self.fx_editor.is_some() {
-            self.fx_editor_window(ui);
+        let open: Vec<_> = self.fx_editors.iter().map(|e| (e.loop_i, e.slot)).collect();
+        for (t, r) in open {
+            self.fx_editor_window(ui, t, r);
         }
         if self.piano_roll.is_some() {
             self.piano_roll_window(ui);
@@ -33590,10 +33591,7 @@ fn dyn_open(app: &App, k: DynKind) -> bool {
         DynKind::Params => app.params_win.is_some(),
         DynKind::Chain(t) => app.fx_window == Some(t),
         DynKind::Synth(t) => app.synth_win == Some(t),
-        DynKind::Fx(t, r) => app
-            .fx_editor
-            .as_ref()
-            .is_some_and(|e| e.loop_i == t && e.slot == r),
+        DynKind::Fx(t, r) => app.fx_editor(t, r).is_some(),
         DynKind::Drums => app.show_drums,
         DynKind::Master => app.show_master,
         DynKind::Roll => app.piano_roll.is_some(),
@@ -33620,9 +33618,9 @@ fn dyn_set(app: &mut App, k: DynKind, v: bool) {
         DynKind::Synth(_) => app.synth_win = if v { app.synth_win } else { None },
         // v36: dropping the editor IS closing the window (opening needs
         // the row's live instance + desc, so `true` is a no-op here).
-        DynKind::Fx(_, _) => {
+        DynKind::Fx(t, r) => {
             if !v {
-                app.fx_editor = None;
+                app.close_fx_editor(t, r);
             }
         }
         DynKind::Drums => app.show_drums = v,
@@ -37010,9 +37008,7 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
         Some(DynKind::Chain(_) | DynKind::Synths(_)) => [240.0, 120.0],
         // v1309: a custom canvas with a floor keeps its window that large.
         Some(DynKind::Fx(t, r)) => app
-            .fx_editor
-            .as_ref()
-            .filter(|e| (e.loop_i, e.slot) == (*t, *r))
+            .fx_editor(*t, *r)
             .and_then(|e| e.min_canvas())
             .map_or([240.0, 140.0], |m| [m.x + 26.0, m.y + 100.0]),
         Some(DynKind::Drums | DynKind::Synth(_)) => [80.0, NATIVE_SCROLL_WIN_MIN_H],
@@ -48677,10 +48673,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             };
             // v80: is THIS row's editor window live right now?
             let editor_open = match row {
-                ChainRow::Script { .. } => app
-                    .fx_editor
-                    .as_ref()
-                    .is_some_and(|e| e.loop_i == loop_i && e.slot == k),
+                ChainRow::Script { .. } => app.fx_editor(loop_i, k).is_some(),
                 ChainRow::Vst { .. } => app
                     .fx_vst_editors
                     .get(&(loop_i, k))
@@ -48717,8 +48710,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                         format!("{ident}not loaded \u{2014} fix the folder or rescan below")
                     })
                 } else if editor_open {
+                    let click = match row {
+                        ChainRow::Script { .. } => "bring it to the front",
+                        ChainRow::Vst { .. } => "close it",
+                    };
                     resp.on_hover_text(format!(
-                        "{ident}its editor window is open \u{2014} click to close it"
+                        "{ident}its editor window is open \u{2014} click to {click}"
                     ))
                 } else {
                     resp.on_hover_text(format!("{ident}click to open controls"))
@@ -55692,8 +55689,8 @@ mod tests {
         );
         frame(&mut app, &ctx, vec![]);
         let ed = app
-            .fx_editor
-            .as_ref()
+            .fx_editors
+            .last()
             .expect("row click opened the editor");
         assert_eq!(
             ed.loop_i,
@@ -62870,7 +62867,7 @@ mod tests {
         // Press the title bar: arms the carry like every other dynamic
         // window. The window title is an exact galley; the body may show
         // fragments of the same words, so match the full title string.
-        let title_text = format!("{} \u{2014} track 1", app.fx_editor.as_ref().unwrap().name);
+        let title_text = format!("{} \u{2014} track 1", app.fx_editors.last().unwrap().name);
         let title = galleys_all(&mut app, &ctx, &title_text)
             .into_iter()
             .min_by(|a, b| a.y.total_cmp(&b.y))
@@ -62955,7 +62952,7 @@ mod tests {
             vec![btn(close, egui::PointerButton::Primary, false)],
         );
         frame(&mut app, &ctx, vec![]);
-        assert!(app.fx_editor.is_none(), "dock close cleared the editor");
+        assert!(app.fx_editors.is_empty(), "dock close cleared the editor");
 
         // Reopen: the SAME slot answers, still docked where it was.
         app.open_fx_editor(0, 0);
@@ -80024,7 +80021,7 @@ mod tests {
     /// Use a private preset folder without changing the bundled scripts or
     /// the shared effects registry used by the other headless tests.
     fn native_fx_picker_fixture(app: &mut App) -> f32 {
-        let ed = app.fx_editor.take().expect("native FX editor open");
+        let ed = app.fx_editors.pop().expect("native FX editor open");
         let dir = crate::paths::data_dir().join("native-fx-picker-fixture");
         fx::ensure_user_presets_dir(&dir).unwrap();
         let name = "Picker test preset";
@@ -80032,10 +80029,10 @@ mod tests {
         let target = param.max;
         let json = fx::preset_to_json(&ed.stem, name, &[(param.label.clone(), target)]).unwrap();
         std::fs::write(fx::user_preset_path(&dir, &ed.stem, name), json).unwrap();
-        app.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
+        app.fx_editors.push(crate::fxgui::FxEditor::new(
             ed.loop_i, ed.slot, ed.stem.clone(), ed.desc.clone(), ed.inst.clone(),
             app.fx_registry.gui(&ed.stem), app.sample_rate as f64, dir,
-        )));
+        ));
         target
     }
 
@@ -80075,7 +80072,7 @@ mod tests {
     fn v997_native_fx_preset_picker_reapplies_without_load_button() {
         let (mut app, ctx) = open_script_fx_editor("v997nativefx", "vfilter");
         let target = native_fx_picker_fixture(&mut app);
-        let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+        let inst = app.fx_editors.last().unwrap().inst.clone();
         let previous = inst.param(0);
         assert_ne!(previous, target, "the preset must make an observable edit");
         click_native_fx_preset(&mut app, &ctx, "select…");
@@ -87240,14 +87237,14 @@ mod tests {
             frame(&mut app, &ctx, ev);
         }
         assert!(
-            app.fx_editor.is_some(),
+            !app.fx_editors.is_empty(),
             "clicking the loaded row opened its editor"
         );
         assert!(
             !galleys_all(&mut app, &ctx, "editor open").is_empty(),
             "the row marks its live editor"
         );
-        app.fx_editor = None; // the editor's own X
+        app.fx_editors.clear(); // the editor's own X
         frame(&mut app, &ctx, vec![]);
         assert!(
             galleys_all(&mut app, &ctx, "editor open").is_empty(),
@@ -93079,20 +93076,20 @@ mod tests {
             app.add_fx_script(0, stem);
         }
         // A params window pinned to row 2, a plugin load pending on row 1,
-        // and a script editor on row 2 — which the rebuild's instance swap
-        // retires (v33): a script editor NEVER survives a chain mutation.
+        // and a script editor on row 2, which follows its effect (v2520).
         app.open_fx_editor(0, 2);
-        assert!(app.fx_editor.is_some(), "script editor opens headless");
+        assert!(!app.fx_editors.is_empty(), "script editor opens headless");
         app.params_win = Some(GuiTarget::Chain(0, 2));
         v115_hold_row(&mut app, 0); // row 3
         app.vst_pending_gui.push((0, 1));
         app.remove_fx_row(0, 0);
-        assert!(app.fx_editor.is_none(), "editor retired by the rebuild (never left on a stale slot)");
+        assert!(app.fx_editor(0, 1).is_some(), "the editor follows its row");
+        assert_eq!(app.fx_editors.len(), 1, "and is not left on the old one");
         assert!(matches!(app.params_win, Some(GuiTarget::Chain(0, 1))), "params window follows: {:?}", app.params_win);
         assert_eq!(app.vst_pending_gui, vec![(0usize, 0usize)], "pending load follows its row");
         // Deleting the params window's row CLOSES it (never retargets chrome).
         app.remove_fx_row(0, 1);
-        assert!(app.fx_editor.is_none(), "editor of a destroyed row closes");
+        assert!(app.fx_editors.is_empty(), "editor of a destroyed row closes");
         assert!(app.params_win.is_none(), "params window on a destroyed row closes");
         assert_eq!(app.vst_pending_gui, vec![(0usize, 0usize)], "survivor keeps its row");
         app.remove_fx_row(0, 0);
@@ -119862,7 +119859,7 @@ mod tests {
         ];
         v307_fx_editor(&mut app, &ctx);
         out.push(v307_measure_shapes(&mut app, &ctx, "plugin editor", None, Some("chorus"), None));
-        app.fx_editor = None;
+        app.fx_editors.clear();
         let c = open_roll_headless(&mut app, &ctx);
         out.push(v307_measure_shapes(
             &mut app,
@@ -120369,7 +120366,7 @@ mod tests {
             match surface {
                 "plugin editor" => v307_fx_editor(&mut app, &ctx),
                 "piano roll" => {
-                    app.fx_editor = None;
+                    app.fx_editors.clear();
                     open_roll_headless(&mut app, &ctx);
                 }
                 _ => frame(&mut app, &ctx, vec![]),
@@ -120498,7 +120495,7 @@ mod tests {
     fn v307_parity_plugin_open_save_close() {
         let (mut app, ctx) = v307_rig("v307fx", "minimal");
         v307_fx_editor(&mut app, &ctx);
-        assert!(app.fx_editor.is_some(), "the editor opens under minimal");
+        assert!(!app.fx_editors.is_empty(), "the editor opens under minimal");
         // The REAL Save button with an empty name answers in the editor
         // (the v53 contract), exactly as under the built-in.
         let b = galley_at_last(&mut app, &ctx, "Save").expect("Save button painted");
@@ -120511,11 +120508,11 @@ mod tests {
         // A private fixture keeps the shared effects folder preset-free
         // for other pins and lets us exercise the surviving picker.
         let target = native_fx_picker_fixture(&mut app);
-        assert_ne!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        assert_ne!(app.fx_editors.last().unwrap().inst.param(0), target);
         click_native_fx_preset(&mut app, &ctx, "select…");
-        assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        assert_eq!(app.fx_editors.last().unwrap().inst.param(0), target);
         assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
-        app.fx_editor = None;
+        app.fx_editors.clear();
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "Save").map(|r| r.min.y < 60.0).unwrap_or(true), "editor closed");
         v307_reset();
@@ -127804,7 +127801,7 @@ mod tests {
         let (mut app, ctx) = open_script_fx_editor("v982knob", "vfilter");
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         v396_analog_on(&mut app, &ctx);
-        let ed = app.fx_editor.as_ref().expect("stock FX editor open");
+        let ed = app.fx_editors.last().expect("stock FX editor open");
         let mix = ed.desc.params.iter().position(|p| p.label == "mix").expect("mix parameter");
         let inst = ed.inst.clone();
         let pal = crate::kit::active_palette();

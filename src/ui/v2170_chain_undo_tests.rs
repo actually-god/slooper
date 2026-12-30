@@ -58,7 +58,7 @@ fn v2170_every_chain_window_click_undoes_and_redoes() {
     let at = row(&mut app, &chorus);
     let on = (0..400).map(|dx| at.x + dx as f32).find(|&x| {
         click(&mut app, &ctx, egui::pos2(x, at.y));
-        app.fx_editor = None;
+        app.fx_editors.clear();
         slots(&app, 0)[0].1
     });
     assert!(on.is_some(), "no mute button on the row: {}", app.status);

@@ -183,7 +183,7 @@ fn v1243_vocoder_reopens_empty_and_capture_is_bit_transparent() {
     assert!(!live.is_empty());
     assert_eq!(bars(&rig.paint()), live, "repainting must not advance the meter");
     rig.feed(1300.0, 0.7, BUCKET - 1, false, Some(&twin));
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.feed(6500.0, 0.7, BUCKET * 4, false, Some(&twin));
     assert!(bars(&rig.open()).is_empty(), "a new editor must not show the old session's data");
     rig.feed(500.0, 0.7, BUCKET - 1, false, Some(&twin));

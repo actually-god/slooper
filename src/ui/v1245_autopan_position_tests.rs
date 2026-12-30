@@ -115,7 +115,7 @@ fn near(got: f32, want: f32, tol: f32) {
 fn v1245_autopan_default_custom_canvas_keeps_controls_and_contrast() {
     let mut rig = Rig::new("v1245-autopan-layout");
     let shapes = rig.open();
-    assert!(rig.app.fx_editor.as_ref().unwrap().is_custom());
+    assert!(rig.app.fx_editors.last().unwrap().is_custom());
     let dark = egui::Visuals::dark();
     let light = egui::Visuals::light();
     let mut labels = Vec::new();
@@ -196,7 +196,7 @@ fn v1245_autopan_reports_independent_output_peaks_and_clears_capture() {
     assert!(pan_path(&silent).is_some(), "position is independent of signal amplitude");
 
     rig.feed(1.0, 1.0, BUCKET / 2, Some(&twin));
-    rig.app.fx_editor = None; // Real script destroy callback disarms capture.
+    rig.app.fx_editors.clear(); // Real script destroy callback disarms capture.
     rig.feed(1.0, 1.0, BUCKET * 3, Some(&twin));
     assert!(pan_path(&rig.open()).is_none(), "reopen must not display past samples");
     rig.feed(0.0, 0.0, BUCKET / 2, Some(&twin));

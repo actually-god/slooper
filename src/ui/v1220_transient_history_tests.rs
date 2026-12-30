@@ -185,7 +185,7 @@ fn v1220_transient_history_reopens_empty_without_changing_audio() {
     assert!(trace(&rig.open(), "Input").is_none(), "cold editor should not show closed audio");
     feed(&rig.inst, Some(&twin), 0.4, 2 * BUCKET);
     assert!(trace(&rig.paint(), "Input").is_some(), "open editor should capture audio");
-    rig.app.fx_editor = None; // The owner drops the bridge when the window closes.
+    rig.app.fx_editors.clear(); // The owner drops the bridge when the window closes.
     feed(&rig.inst, Some(&twin), 0.9, 2 * BUCKET);
     let reopened = rig.open();
     for name in ["Input", "Output"] {

@@ -203,7 +203,7 @@ fn v1231_enhancer_spectrum_starts_fresh_and_does_not_change_audio() {
     feed(&rig.inst, Some(&twin), 0.0);
     assert!(bars(&rig.paint(), "Output").is_empty(), "live silence must clear output bars");
     feed(&rig.inst, Some(&twin), 0.22);
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     feed(&rig.inst, Some(&twin), 0.22);
     let reopened = rig.open();
     assert!(bars(&reopened, "Input").is_empty() && bars(&reopened, "Output").is_empty());

@@ -143,7 +143,7 @@ fn v1227_flanger_comb_sweeps_with_audio_and_flattens_at_dry_mix() {
     feed(&rig.inst, &twin, 5500);
     let b = rig.paint();
     assert!((curve_db(&a, 320.0) - curve_db(&b, 320.0)).abs() > 2.0, "audio phase should move the response");
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     feed(&rig.inst, &twin, 4200);
     let reopened = rig.open();
     assert!(label(&reopened, "Preview").is_some(), "closed frames do not publish a snapshot");

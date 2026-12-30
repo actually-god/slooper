@@ -79,6 +79,10 @@ pub struct FxEditor {
     pub wheel_claimed: bool,
     /// Named choice to echo in the status bar this frame.
     pub(crate) picker_echo: Option<String>,
+    /// Bring the window to the front in its next frame.
+    pub(crate) raise: bool,
+    /// Not drawn yet.
+    pub(crate) fresh: bool,
     // --- user presets (files in `<fx_dir>/user presets/`, see fx.rs) ---
     fx_dir: PathBuf,
     /// Preset names owned by this stem, refreshed on open/save/delete.
@@ -107,10 +111,7 @@ impl FxEditor {
         fx_dir: PathBuf,
     ) -> Self {
         let name = desc.name.clone();
-        let custom = gui.and_then(|g| {
-            let gs = g.create(sample_rate);
-            (!gs.is_null()).then(|| Custom { gui: g, gs })
-        });
+        let custom = Custom::create(gui, sample_rate);
         let preset_list = fx::list_user_presets(&fx_dir, &stem);
         Self {
             loop_i,
@@ -128,12 +129,26 @@ impl FxEditor {
             dbl_set: None,
             wheel_claimed: false,
             picker_echo: None,
+            raise: true,
+            fresh: true,
             fx_dir,
             preset_list,
             preset_sel: None,
             preset_name: String::new(),
             preset_msg: String::new(),
         }
+    }
+
+    /// Go on editing the same effect after its chain was rebuilt: `slot` and
+    /// `inst` are its new place and instance.
+    pub(crate) fn rebind(&mut self, slot: usize, inst: Arc<fx::Instance>, sample_rate: f64) {
+        // A script's canvas may touch the instance it drew for while it is
+        // destroyed, so it goes first.
+        self.custom = None;
+        self.custom = Custom::create(inst.editor_gui(), sample_rate);
+        self.desc = inst.editor_desc().clone();
+        self.inst = inst;
+        self.slot = slot;
     }
 
     pub fn is_custom(&self) -> bool {
@@ -164,6 +179,14 @@ impl FxEditor {
 
     fn visualizer_height(canvas: &Custom) -> f32 {
         canvas.gui.size_hint().1.min(520.0)
+    }
+}
+
+impl Custom {
+    fn create(gui: Option<fx::EffectGuiRef>, sample_rate: f64) -> Option<Self> {
+        let gui = gui?;
+        let gs = gui.create(sample_rate);
+        (!gs.is_null()).then_some(Self { gui, gs })
     }
 }
 
@@ -923,13 +946,7 @@ extern "C" fn tr_knob(
     let br = unsafe { &mut *(ctx as *mut Bridge) };
     let d = size.clamp(20.0, 256.0);
     let rect = Rect::from_min_size(br.pos(x, y), Vec2::new(d, d));
-    let id = Id::new((
-        "fxknob",
-        x as i32,
-        y as i32,
-        br.base.x as i32,
-        br.base.y as i32,
-    ));
+    let id = br.ui.id().with(("fxknob", x as i32, y as i32));
     let resp = br.ui.interact(
         rect,
         id,
@@ -1625,11 +1642,12 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
         // the host rows or window behind it.
         response.contains_pointer()
     } else {
-        // A click in an open dropdown list is not a click on the canvas below.
+        // A click in an open dropdown list or in a window stacked over this
+        // one is not a click on the canvas below. A held button belongs to
+        // whatever it went down on.
+        let origin = ui.input(|i| i.pointer.press_origin());
         ptr.0.is_some_and(|p| {
-            rect.contains(p)
-                && (!egui::Popup::is_any_open(ui.ctx())
-                    || ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+            rect.contains(p) && ui.ctx().layer_id_at(origin.unwrap_or(p)) == Some(ui.layer_id())
         })
     };
     let (mx, my) = ptr
