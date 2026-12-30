@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::bent_note::{BentNote, Shifter};
-use super::export_curves::{drive_plugin, ParamCurve};
+use super::export_curves::ParamCurve;
 use super::{midi3_raw, stage_midi_events, MidiEv};
 use crate::arrange::Clip;
 use crate::midipat::{bake_seg, bend_to_st, Note, NoteBend, Pattern};
@@ -176,7 +176,6 @@ impl<'a> BentTrack<'a> {
                 };
                 let (copy, heard) = &mut copies[k];
                 let tp = tp(note.on);
-                drive_plugin(self.curves, note.on, &**copy);
                 if pick.is_none() {
                     *pick = Some(Shifter::pick(&**copy, self.sr, &tp)?);
                 }

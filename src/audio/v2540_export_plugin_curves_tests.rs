@@ -143,6 +143,20 @@ fn v2540_note_source_follows_its_curve() {
     assert!(levels.len() == 2 && levels[0] == 0.25 && levels[1] != 0.25, "source, then instrument: {levels:?}");
 }
 
+/// The first note's copy is free when the second starts, but while the first rang
+/// out the copy heard the curve, which starts later than the second note.
+#[test]
+fn v2540_a_bent_note_before_the_curve_plays_the_value_set_by_hand() {
+    let bend: &[(f32, f32)] = &[(0.0, 0.0), (1.0, 100.0)];
+    let notes = v2380_pattern(&[(57, 0, 480, bend), (69, 480, 1440, bend)]);
+    let song = v2380_song(v1890_open(V1890::Program), notes, 0);
+    v2540_curve(&song, 0, "synth:0", 48_000, (0.125, 0.125), 1_000);
+    let x = song.render_project().expect("content");
+    let (before, after) = (v2540_level(&x, 40_000), v2540_level(&x, 60_000));
+    assert!((before - 0.5).abs() < 0.02, "by hand {before}");
+    assert!((after - 0.125).abs() < 0.02, "on the curve {after}");
+}
+
 /// `synth:<k>:full` covers the whole range of a setting whose range grew.
 #[test]
 fn v2540_full_range_curve_reaches_the_export_copy() {
