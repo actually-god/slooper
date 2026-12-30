@@ -8752,42 +8752,37 @@ impl App {
                 finished.push(i);
             }
         }
-        for i in finished {
+        for &i in &finished {
             // v270: republish WITHOUT re-arming the lazy open — a failed
             // row must stay failed (the spin wall), a landed row republishes.
             self.republish_fx(i);
             self.save_config();
             changed = true;
-            // On completion of a user-added row, try its vendor editor if
-            // it has one and no editor for the same plugin is already open.
-            // The queue is remapped when rows move and pruned on removal.
-            let mut keep: Vec<(usize, usize)> = Vec::new();
-            while let Some((t, row)) = self.vst_pending_gui.pop() {
-                if t != i {
-                    keep.push((t, row));
+        }
+        // v2650: every row the user added (the queue holds no other) opens its
+        // own window once it is loaded, whatever other copies of the plugin
+        // are open. It waits while it loads, and while another copy's window
+        // check runs: that verdict counts for this one too. The queue is
+        // remapped when rows move and pruned on removal.
+        for (t, row) in std::mem::take(&mut self.vst_pending_gui) {
+            let entry = match self.fx_rows.get(t).and_then(|rows| rows.get(row)) {
+                Some(ChainRow::Vst { open_rx: Some(_), .. }) => {
+                    self.vst_pending_gui.push((t, row));
                     continue;
                 }
-                let plan = match self.fx_rows.get(t).and_then(|rows| rows.get(row)) {
-                    Some(ChainRow::Vst { entry: Some(e), .. }) if e.has_editor() => {
-                        let already = self
-                            .fx_vst_editors
-                            .keys()
-                            .map(|&(t, r)| GuiTarget::Chain(t, r))
-                            .chain(self.vst_editors.keys().map(|&t| GuiTarget::Synth(t)))
-                            .filter_map(|open| self.target_entry(open))
-                            .any(|open| same_plugin(&*open, &**e));
-                        (!already).then(|| e.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(entry) = plan {
-                    // v23: gated — the window may be probe-checked or banned.
-                    // The pending queue only ever holds rows the USER added
-                    // (add_fx_plugin), landing after their click.
-                    self.open_plugin_gui(GuiTarget::Chain(t, row), entry, true);
+                Some(ChainRow::Vst { entry: Some(e), .. }) if e.has_editor() => e.clone(),
+                _ => continue, // failed, or no window of its own
+            };
+            if self.editor_probes.iter().any(|(_, _, _, probed)| same_plugin(&**probed, &*entry)) {
+                self.vst_pending_gui.push((t, row));
+                if finished.contains(&t) {
+                    self.open_plugin_gui(GuiTarget::Chain(t, row), entry, true); // says so
                 }
+            } else {
+                // v23: gated — the window may be probe-checked or banned.
+                self.open_plugin_gui(GuiTarget::Chain(t, row), entry, true);
+                changed = true;
             }
-            self.vst_pending_gui = keep;
         }
         // v33: drain the async ♪-synth binding loaders. Landing swaps the
         // engine handle (retiring any editor of the previous instance) and
@@ -28088,6 +28083,7 @@ impl App {
                     .collect()
             };
             self.close_fx_editors_of(t); // other effects, even if they look the same
+            self.remap_fx_views(t, &|_| None); // so are plugin windows, running checks and pending opens
             self.fx_rows[t] = chain_src.iter().filter_map(chain_row_from_save).collect();
             self.rebuild_fx(t);
         }
