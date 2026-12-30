@@ -749,7 +749,7 @@ grid stays put while you click or drag in it.
 On an audio clip, fade in and fade out are the **sample's** fades: the same
 values, with the same curve pickers, as in the sample editor. A change in one
 shows at once in the other, and it affects every clip that uses the sample.
-`Ctrl+Z` does not cover sample edits, so set a fade back to 0 to remove it.
+`Ctrl+Z` takes back a fade change like any other edit.
 
 A MIDI clip has no sample, so its fades belong to the clip: linear ramps,
 applied sample-accurately in playback, bounce and export. Fades that an older
@@ -829,9 +829,8 @@ sets that one value; the **auto** button returns all five to automatic.
 auto) onto every other recording in the project, overwriting their own
 envelope settings; their fades, pitch, loop and trims are untouched. It asks
 first — the confirmation names how many recordings it will change and the
-values it will copy. `Ctrl+Z` does not cover sample edits, so use a
-recording's own **auto** button to put it back. The button is greyed out
-when the project has only one recording.
+values it will copy. One `Ctrl+Z` puts every recording's envelope back. The
+button is greyed out when the project has only one recording.
 
 ## Piano roll
 
@@ -1304,7 +1303,9 @@ the surrounding grid: the cut snaps to the nearest subdivision multiple,
 refined to the nearest zero crossing (±5 ms) with a short seam crossfade so
 it stays click-free. **Trim** finds the first/last sample above a small
 threshold and cuts the silence off both ends (with tiny fades). Both edit
-the asset in place, so every clip referencing it follows. (Per-*placement*
+the asset in place, so every clip referencing it follows, and `Ctrl+Z` takes
+either one back. The settings already heard in the result (reverse, pitch,
+stretch, fades) go back to their defaults; loop, trims and envelope stay. (Per-*placement*
 windowing lives on the clip — see [Clip trimming](#clip-trimming).)
 
 ## Projects: save & load
@@ -1445,7 +1446,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+S` | save project (name prompt on first save). Save, save as, the rack search and the three zoom keys are rebindable rows under Settings ▸ global |
 | `Ctrl+Shift+S` | save under a new name |
 | `Delete` or `Backspace` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Neither key acts while a text field has focus. *Delete* is a rebindable row under Settings ▸ editing; Backspace always deletes |
-| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, automation curves, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, color, sidechain, routing, master volume; not moves from a MIDI controller), the tempo and time signature (not moves from a MIDI controller or a tempo curve), choosing, swapping or removing a track's instrument, loading a track template, settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
+| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, automation curves, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, color, sidechain, routing, master volume; not moves from a MIDI controller), the tempo and time signature (not moves from a MIDI controller or a tempo curve), choosing, swapping or removing a track's instrument, loading a track template, sample-editor settings (fades, pitch, stretch, loop, trims, envelope, sample reset), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |

@@ -1,4 +1,4 @@
-# Undo / redo — design (v377, v2060, v2240, v2490)
+# Undo / redo — design (v377, v2060, v2240, v2490, v2560)
 
 Card t_ab112cd0 (REF-AUDIT-KEYS-R1). Ctrl+Z undoes, Ctrl+Shift+Z / Ctrl+Y
 redoes. Code: `src/history.rs` (the stack), `ProjSnap` + `App::history_*`
@@ -10,8 +10,8 @@ outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
 (v2180) and of hosted plugins (v2270), the choice of instrument (v2430), track
-templates (v2440), the tempo (v2450) and automation curves (v2490) are in it
-today; other controls follow.
+templates (v2440), the tempo (v2450), automation curves (v2490) and sample
+settings (v2560) are in it today; other controls follow.
 
 ## Snapshots: taken at rest
 
@@ -134,7 +134,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | First section's tempo (built, v2450) | `Tempo`; item = bpm, beats or beat value | `u32` | a tempo edit is committed, see "Tempo" | write the box and commit it |
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation curve (built, v2490) | `Automation(session)` | `Arc<Automation>`: target, length, nodes | the curve changed since the last look | write the saved asset, the open editor, or both ("Automation curves" below) |
-| Sample editor | `Sample(asset)` | the asset's edit settings | a setting changes | the normal settings path |
+| Sample settings (built, v2560) | `Sample(asset)` | `SampleEdit` | a setting changes | store it and render from the source, see "Sample settings" |
 
 Rolls and automation editors use a session number because a new roll has no
 asset until it is saved. Closing without saving calls `forget` for the session.
@@ -263,6 +263,23 @@ and nodes. Name and snap settings are not part of it.
   the curves that were retargeted are renumbered in place (`History::revise`),
   so no curve step is lost.
 
+### Sample settings (v2560)
+
+`src/ui/sample_undo.rs`. The editor, the clip row and the canvas all end in
+`se_commit_now`, which records the whole `SampleEdit` of one asset.
+
+* **A setting step stores only settings.** Undo renders again from the source
+  in `se_source`, so no audio is kept per step and no file is written.
+* A step that differs only in loop, trim or envelope settings renders nothing
+  (`SampleEdit::same_audio`).
+* Apply to all is one step with a part for each recording it wrote.
+* A canvas, slider or box gesture is one step (`se_user_commit`).
+* Trim silence and quantize rewrite the audio itself. Their result is the new
+  source and the settings it already contains go back to default (`se_bake`);
+  sampler settings stay. The step holds the audio before and after, so earlier
+  setting steps stay valid. After a save in between, undo leaves the asset
+  unsaved.
+
 ### Plugin state
 
 `vsthost/presets.rs` (v2420) keeps a journal per live instance. The factory
@@ -314,10 +331,12 @@ automation playback add nothing.
 Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
-**Not undoable yet**, each has its own card: sample-editor settings.
+Sample settings: fades, pitch, bend, stretch, reverse, ping-pong, loop, seam
+curve, attack skip, tail cut, envelope, reset, apply to all, and Trim and
+Quantize on a rack asset.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
-leaves the disk), quantize-asset, takes being recorded, transport position,
+leaves the disk), takes being recorded, transport position,
 window layout.
 
 ## Bound and clearing
@@ -355,7 +374,7 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
-`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*`, `v2450_*` and `v2490_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*`, `v2450_*`, `v2490_*` and `v2560_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
 `ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`, `ui::v2430_instrument_undo_pins`,
 `ui::v2440_template_undo_pins`, `ui::v2450_tempo_undo_pins`,

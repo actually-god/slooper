@@ -529,7 +529,7 @@ pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) ->
         let r = draw(ui, &mut ed, len_ms);
         right |= r.secondary_clicked() || secondary_on(ui, &r);
         if r.changed() {
-            app.se_commit(key, ed, false);
+            app.se_user_commit(ui.ctx(), key, ed, false);
         }
     }
     right
@@ -769,7 +769,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
         // can open the checklist without a secondary-click response.
         right |= r.secondary_clicked() || secondary_on(ui, &r);
         if let Some(ed) = edit.filter(|_| r.changed()) {
-            app.se_commit(key, ed, false);
+            app.se_user_commit(ui.ctx(), key, ed, false);
         }
         // Readouts flow as their own cells, rather than forcing the whole
         // stretch group onto one wide row. Read the buffer after the commit.
