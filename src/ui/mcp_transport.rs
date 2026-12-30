@@ -282,7 +282,7 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
     let mut did: Vec<String> = Vec::new();
     if bpm.is_some() || beats.is_some() {
         if let Some(b) = bpm {
-            app.metro_bpm = b.to_string();
+            app.set_bpm_box(b.to_string());
         }
         if let Some(n) = beats {
             app.metro_num = n.to_string();

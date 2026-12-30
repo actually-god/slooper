@@ -57,7 +57,8 @@ impl crate::vsthost::StageEntry for V1930Synth {
         &[]
     }
     fn params(&self) -> &Arc<crate::vsthost::VstParams> {
-        unreachable!()
+        static P: std::sync::OnceLock<Arc<crate::vsthost::VstParams>> = std::sync::OnceLock::new();
+        P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
     }
     fn has_editor(&self) -> bool {
         false

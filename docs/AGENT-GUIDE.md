@@ -605,7 +605,11 @@ so concurrent additions survive. Do not add new registrations or pin
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
    clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
-   sources, muted ones included.
+   sources, muted ones included. The playhead never matters (v2480): curves
+   write the live values only, and an export reads the value the user set, kept
+   beside each (`Engine::set_mix`, `set` in the param tables, `App::bpm_curve`).
+   User writes go through the plain setters, curve writes through `drive` /
+   `set_param_rt` / `set_param_norm`.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,

@@ -221,7 +221,10 @@ fn publish(e: &dyn StageEntry, p: &Patch) {
             return; // program cell must still travel to the processor
         }
     }
-    for (k, &v) in p.values.iter().enumerate() { e.params().adopt(k, v); }
+    for (k, &v) in p.values.iter().enumerate() {
+        e.params().adopt(k, v);
+        e.params().keep(k);
+    }
 }
 
 impl RtStageEntry {
