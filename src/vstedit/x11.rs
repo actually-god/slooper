@@ -64,6 +64,11 @@ use super::ClapEditorReq;
 mod cursor;
 use cursor::CursorGuard;
 
+/// v2380: slooper's edit keys, taken from the plugin (see the module docs).
+#[path = "x11_keys.rs"]
+mod keys;
+use keys::KeyGrab;
+
 // ------------------------------------------------------------------ xlib FFI
 #[repr(C)]
 struct Display {
@@ -472,6 +477,7 @@ unsafe fn drain_events(
     wm_protocols: Atom,
     wm_delete: Atom,
     resized: &mut Option<(u32, u32)>,
+    keys: &mut KeyGrab,
 ) -> bool {
     let mut drained = 0;
     while XPending(d) > 0 && drained < 256 {
@@ -479,6 +485,12 @@ unsafe fn drain_events(
         XNextEvent(d, &mut ev);
         drained += 1;
         match (ev[0] as u32) as i32 {
+            EVENT_KEY_PRESS if keys.take(d, win, &ev) => {}
+            // XFocusChangeEvent: mode@40, detail@44. The key grab taking the
+            // keyboard from the plugin's child and giving it back is no
+            // focus change (NotifyGrab / NotifyUngrab, NotifyInferior).
+            EVENT_FOCUS_IN | EVENT_FOCUS_OUT if matches!(ev[5] as u32, 1 | 2) && ev[5] >> 32 == 2 => {}
+            keys::MAPPING_NOTIFY => keys.keymap_changed(&mut ev),
             EVENT_KEY_PRESS | EVENT_KEY_RELEASE | EVENT_FOCUS_IN | EVENT_FOCUS_OUT => {
                 // Relay to the plugin's own top window (XKeyEvent window
                 // field lives at byte 32 -> ev[4]; send_event at byte 16).
@@ -993,6 +1005,7 @@ struct Editor {
     house: Instant,
     dead_ticks: u32,
     cursor: CursorGuard,
+    keys: KeyGrab,
 }
 
 /// Create the container, map it, and dispatch `effEditOpen` — all on the
@@ -1077,6 +1090,7 @@ unsafe fn make_editor(
         house: Instant::now(),
         dead_ticks: 0,
         cursor: CursorGuard::new(),
+        keys: KeyGrab::new(),
     })
 }
 
@@ -1097,6 +1111,7 @@ impl Editor {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut _resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
@@ -1152,11 +1167,13 @@ impl Editor {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
                     }
                     self.cursor.tick(self.d, self.win);
+                    self.keys.tick(self.d, self.win);
                     // v0.11 R1b: the user dragged the editor frame (or the
                     // WM auto-maximised it). Route that through the plugin:
                     // VST2.4 editors with effEditCanSizeWindow take it as
@@ -1251,6 +1268,7 @@ impl Editor {
                         });
                         self.watch.pulled(n);
                     }
+                    self.watch.send_keys(self.win);
                     // v36: audioMasterSizeWindow — the plugin asked to
                     // resize its own window (FLTK editors and friends do
                     // this from idle). Grow the container to exactly what
@@ -1420,6 +1438,7 @@ impl Editor {
                 }
                 XDestroySubwindows(self.d, self.win);
                 XDestroyWindow(self.d, self.win);
+                super::edit_keys::forget(self.win);
                 XFlush(self.d);
                 XCloseDisplay(self.d);
                 self.d = ptr::null_mut();
@@ -1480,6 +1499,7 @@ struct Editor3 {
     house: Instant,
     dead_ticks: u32,
     cursor: CursorGuard,
+    keys: KeyGrab,
     /// v20/v221: harvest gate — sticky "the user demonstrably edited
     /// through this window" verdict (performEdit reached us, the plugin
     /// raised restartComponent, a model-sync diff, host injection) gating
@@ -1700,6 +1720,7 @@ unsafe fn make_editor3(
         house: Instant::now(),
         dead_ticks: 0,
         cursor: CursorGuard::new(),
+        keys: KeyGrab::new(),
         harvest: super::HarvestGate::new(),
         sync: Instant::now(),
     })
@@ -1733,6 +1754,7 @@ impl Editor3 {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut _resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
@@ -1808,17 +1830,19 @@ impl Editor3 {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
                     }
                     self.cursor.tick(self.d, self.win);
+                    self.keys.tick(self.d, self.win);
                     // The VST3 message pump: this IS the editor's idle
                     // service (timers + registered X fds), and the edit
                     // drain is the slider path back into the cells.
                     plugin.service_run_loop();
-                    self.live.watch_edits(plugin, || cursor::mouse(self.d, self.win));
-                    if self.live.drain_edits(plugin) {
+                    let named = self.live.watch_edits(plugin, || cursor::mouse(self.d, self.win));
+                    if self.live.drain_edits(plugin) || named {
                         self.harvest.mark_edit();
                     }
                     self.live.push_host(plugin);
@@ -1831,6 +1855,7 @@ impl Editor3 {
                             self.harvest.mark_edit();
                         }
                     }
+                    self.live.send_keys(self.win);
                     // The plugin may request a size change (e.g. the
                     // view only commits its real rect once mapped).
                     if let Some((w, h)) = plugin.take_resize_request() {
@@ -1971,8 +1996,8 @@ impl Editor3 {
         }
         if let Some(p) = self.plugin.as_mut() {
             // Gestures made since the last pump.
-            self.live.watch_edits(p, || unsafe { cursor::mouse(self.d, self.win) });
-            let edited = self.live.drain_edits(p);
+            let named = self.live.watch_edits(p, || unsafe { cursor::mouse(self.d, self.win) });
+            let edited = self.live.drain_edits(p) || named;
             if self.live.pull_model(p) || edited {
                 self.harvest.mark_edit();
             }
@@ -2035,6 +2060,7 @@ impl Editor3 {
                 EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
                 XDestroySubwindows(self.d, self.win);
                 XDestroyWindow(self.d, self.win);
+                super::edit_keys::forget(self.win);
                 XFlush(self.d);
                 XCloseDisplay(self.d);
                 self.d = ptr::null_mut();
@@ -2095,6 +2121,7 @@ struct EditorClap {
     house: Instant,
     dead_ticks: u32,
     cursor: CursorGuard,
+    keys: KeyGrab,
 }
 
 /// Size a BARE container, then run the CLAP gui handshake ON the live
@@ -2179,6 +2206,7 @@ unsafe fn make_editor_clap(req: ClapEditorReq, shared: Shared) -> Option<EditorC
         house: Instant::now(),
         dead_ticks: 0,
         cursor: CursorGuard::new(),
+        keys: KeyGrab::new(),
     };
     let (parented, shown, can) = {
         let _loader = crate::vsthost::vst_loader_lock();
@@ -2240,6 +2268,7 @@ impl EditorClap {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut _resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
@@ -2293,11 +2322,13 @@ impl EditorClap {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
                     }
                     self.cursor.tick(self.d, self.win);
+                    self.keys.tick(self.d, self.win);
                     // clap_host_gui requests (thread-safe sink, drained
                     // here on the GUI thread — see claphost::GuiSlot).
                     let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
@@ -2395,6 +2426,7 @@ impl EditorClap {
                         });
                         self.watch.pulled(n);
                     }
+                    self.watch.send_keys(self.win);
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
                         let kids = count_children_local(self.d, self.win);
@@ -2541,6 +2573,7 @@ impl EditorClap {
                 }
                 XDestroySubwindows(self.d, self.win);
                 XDestroyWindow(self.d, self.win);
+                super::edit_keys::forget(self.win);
                 XFlush(self.d);
                 XCloseDisplay(self.d);
                 self.d = ptr::null_mut();

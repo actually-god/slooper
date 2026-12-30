@@ -326,3 +326,28 @@ fn v2270_hosted_a_reported_lfo_makes_no_step_when_hovered() {
     r.run(1000);
     assert!(r.steps().is_empty());
 }
+
+/// v2380: CHOWTapeModel (CLAP) names the knob but not its value. An undo that
+/// comes before the next pull still has to reach the plugin, and the last
+/// stretch of the drag counts even when a pull saw the middle of it.
+#[test]
+fn v2380_an_unreported_value_is_in_the_cell_when_the_edit_is_filed() {
+    for (middle, ms) in [(0.8, 10), (0.7, 600)] {
+        let mut r = Rig::new(1);
+        r.mouse = HERE;
+        r.tell(Report::Begin(0));
+        r.plug[0] = middle;
+        r.run(ms);
+        r.plug[0] = 0.8;
+        r.run(10);
+        r.tell(Report::End(0));
+        r.mouse = HOVER;
+        r.run(30);
+        assert_eq!(r.steps(), [vec![(0, 0.5, 0.8)]], "pull at {middle}");
+        assert_eq!(r.cells.get(0), 0.8);
+        r.cells.set(0, 0.5); // undo
+        r.run(1000);
+        assert_eq!((r.plug[0], r.cells.get(0)), (0.5, 0.5), "pull at {middle}");
+        assert!(r.steps().is_empty());
+    }
+}

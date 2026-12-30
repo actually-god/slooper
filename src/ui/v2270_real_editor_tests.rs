@@ -5,6 +5,8 @@
 //   Xvfb :97 -screen 0 1600x1200x24 &
 //   DISPLAY=:97 SLOOPER_TEST_MOUSE=:97 cargo test --lib v2270_hosted_real_ -- --ignored --nocapture
 //
+// The v2380_ tests press the keys with the plugin's window focused instead of
+// slooper's. SLOOPER_TEST_PLUGIN=<path> tries another plugin of the same format.
 // SLOOPER_TEST_SHOTS=<dir> also saves the window before, after, undone, redone.
 
 use super::tests::{frame_keys, real_home, v377_combo, v377_rig};
@@ -14,7 +16,7 @@ use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// A mouse on a connection of its own (XTEST).
+/// A mouse and keyboard on a connection of their own (XTEST).
 struct Hand {
     d: *mut c_void,
     x11: libloading::Library,
@@ -57,6 +59,40 @@ impl Hand {
         }
         self.flush();
     }
+
+    /// What a window manager does when the user clicks a window.
+    fn focus(&self, xid: u64) {
+        unsafe {
+            let f: libloading::Symbol<unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_ulong) -> c_int> =
+                self.x11.get(b"XSetInputFocus\0").unwrap();
+            f(self.d, xid, 1, 0);
+        }
+        self.flush();
+    }
+
+    /// Ctrl(+Shift)+`letter`, typed into whatever has the keyboard.
+    fn combo(&self, letter: char, shift: bool) {
+        unsafe {
+            let code: libloading::Symbol<unsafe extern "C" fn(*mut c_void, c_ulong) -> u8> =
+                self.x11.get(b"XKeysymToKeycode\0").unwrap();
+            let f: libloading::Symbol<unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int> =
+                self.tst.get(b"XTestFakeKeyEvent\0").unwrap();
+            let key = |sym: u64, down: bool| f(self.d, code(self.d, sym) as c_uint, down as c_int, 0);
+            const CTRL: u64 = 0xffe3;
+            const SHIFT: u64 = 0xffe1;
+            key(CTRL, true);
+            if shift {
+                key(SHIFT, true);
+            }
+            key(letter as u64, true);
+            key(letter as u64, false);
+            if shift {
+                key(SHIFT, false);
+            }
+            key(CTRL, false);
+        }
+        self.flush();
+    }
 }
 
 fn shot(plugin: &str, when: &str) {
@@ -75,13 +111,13 @@ fn idle(app: &mut App, ctx: &egui::Context, ms: u64) {
     }
 }
 
-fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
+fn turn_undo_redo(tag: &str, file: &str, kind: VstKind, in_plugin: bool) {
     let display = std::env::var("DISPLAY").unwrap_or_default();
     if display.is_empty() || std::env::var("SLOOPER_TEST_MOUSE").ok() != Some(display) {
         eprintln!("skip {tag}: SLOOPER_TEST_MOUSE does not name this display");
         return;
     }
-    let path = format!("{}/{file}", real_home());
+    let path = std::env::var("SLOOPER_TEST_PLUGIN").unwrap_or_else(|_| format!("{}/{file}", real_home()));
     if !std::path::Path::new(&path).exists() {
         eprintln!("skip {tag}: {path} is not installed");
         return;
@@ -132,6 +168,18 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
     // No window manager: the window is at 0,0. Drag across it until a knob
     // answers.
     let hand = Hand::new();
+    let xid = app.fx_vst_editors[&(0, 0)].xid();
+    if in_plugin {
+        hand.focus(xid);
+    }
+    let history = |app: &mut App, redo: bool| {
+        if in_plugin {
+            hand.combo('z', redo);
+        } else {
+            v377_combo(app, &ctx, egui::Key::Z, redo);
+        }
+    };
+    let mut knob = (0, 0);
     'found: for y in (30..height - 10).step_by(24) {
         for x in (16..width - 10).step_by(24) {
             hand.to(x, y);
@@ -147,6 +195,7 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
             idle(&mut app, &ctx, 120);
             if app.hist.undo_len() > 0 {
                 eprintln!("{tag}: knob at {x},{y}");
+                knob = (x, y);
                 break 'found;
             }
         }
@@ -160,7 +209,7 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
     for k in moved(&before, &turned) {
         eprintln!("{tag}: {} {} -> {}", entry.descs()[k].name, before[k], turned[k]);
     }
-    v377_combo(&mut app, &ctx, egui::Key::Z, false);
+    history(&mut app, false);
     eprintln!("{tag}: {}", app.status);
     idle(&mut app, &ctx, 1500);
     shot(tag, "3-undone");
@@ -168,7 +217,7 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
     assert_ne!(moved(&before, &turned), [0usize; 0], "{tag}: the drag moved a parameter");
     assert_eq!(moved(&before, &undone), [0usize; 0], "{tag}: undo restored every value");
     assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (0, 1), "{tag}: the undo is not an edit");
-    v377_combo(&mut app, &ctx, egui::Key::Z, true);
+    history(&mut app, true);
     idle(&mut app, &ctx, 1500);
     shot(tag, "4-redone");
     let redone = entry.params().values();
@@ -177,9 +226,64 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
     }
     assert_eq!(moved(&turned, &redone), [0usize; 0], "{tag}: redo");
     assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (1, 0));
+    if in_plugin {
+        // The key right after the mouse button, faster than the plugin reads
+        // the mouse.
+        hand.to(knob.0, knob.1);
+        idle(&mut app, &ctx, 100);
+        hand.button(true);
+        idle(&mut app, &ctx, 50);
+        hand.to(knob.0 - 5, knob.1 + 20);
+        idle(&mut app, &ctx, 100);
+        hand.button(false);
+        hand.combo('z', false);
+        hand.to(1590, 1190);
+        idle(&mut app, &ctx, 1500);
+        assert_eq!(moved(&turned, &entry.params().values()), [0usize; 0], "{tag}: undo right after a drag: {}", app.status);
+        assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (1, 1), "{tag}: {}", app.status);
+        // Copy, paste and cut act on the selected clip.
+        let clips = |app: &App| app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).sum::<usize>();
+        app.sel_clips = vec![(0, 0, 0)];
+        // Showing the clip's row rounds its gain, a step of its own.
+        idle(&mut app, &ctx, 300);
+        let steps = app.hist.undo_len();
+        for (key, n) in [('c', 1), ('v', 2), ('x', 1)] {
+            hand.combo(key, false);
+            idle(&mut app, &ctx, 300);
+            assert_eq!(clips(&app), n, "{tag}: Ctrl+{key}: {}", app.status);
+        }
+        assert!(app.clipboard.is_some(), "{tag}: {}", app.status);
+        for _ in 0..2 {
+            hand.combo('z', false);
+            idle(&mut app, &ctx, 300);
+        }
+        assert_eq!((clips(&app), app.hist.undo_len(), app.hist.redo_len()), (1, steps, 2), "{tag}: {}", app.status);
+        app.sel_clips.clear();
+        idle(&mut app, &ctx, 100);
+        assert!((1..=2).contains(&steps), "{tag}: unexpected history depth {steps}");
+        if steps == 2 {
+            app.undo_project();
+        }
+        // A rebound key moves here as well. Undoing the rebinding, the newest
+        // step, brings the old key back.
+        app.arm_key_slot(MidiAction::idx(MidiAction::Undo));
+        v377_combo(&mut app, &ctx, egui::Key::U, false);
+        idle(&mut app, &ctx, 300);
+        assert_eq!(app.hist.undo_len(), 2, "{tag}");
+        for (key, left) in [('z', 2), ('u', 1), ('u', 1), ('z', 0)] {
+            hand.combo(key, false);
+            idle(&mut app, &ctx, 1500);
+            assert_eq!(app.hist.undo_len(), left, "{tag}: Ctrl+{key}: {}", app.status);
+        }
+        assert_eq!(moved(&before, &entry.params().values()), [0usize; 0], "{tag}: {}", app.status);
+        hand.combo('y', false);
+        idle(&mut app, &ctx, 1500);
+        assert_eq!(moved(&turned, &entry.params().values()), [0usize; 0], "{tag}: Ctrl+Y: {}", app.status);
+    }
     // An open window with audio running and nobody touching it.
     idle(&mut app, &ctx, 3000);
     assert_eq!(app.hist.undo_len(), 1, "{tag}: a plugin left alone makes no step");
+    let redos = app.hist.redo_len();
     // With no audio block running (a bypassed slot), the window itself must
     // hand the undone value to the plugin.
     stop.store(true, Ordering::Relaxed);
@@ -192,7 +296,7 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
         let unsent = (0..before.len()).filter(|&k| entry.params().pending(k).is_some()).count();
         assert_eq!(unsent, 0, "{tag}: the plugin has the value");
     }
-    assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (0, 1), "{tag}");
+    assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (0, redos + 1), "{tag}");
     // This thread pumps the CLAP window, so `close` could not wait for it.
     let mut w = app.fx_vst_editors.remove(&(0, 0)).unwrap();
     assert!(crate::vstedit::request_wm_delete(w.xid()));
@@ -210,17 +314,35 @@ fn turn_undo_redo(tag: &str, file: &str, kind: VstKind) {
 #[test]
 #[ignore = "slow-tier: drives the mouse in a real VST2 window (needs its own X display)"]
 fn v2270_hosted_real_vst2_knob_undoes() {
-    turn_undo_redo("vst2", ".vst/DragonflyRoomReverb-vst.so", VstKind::V2);
+    turn_undo_redo("vst2", ".vst/DragonflyRoomReverb-vst.so", VstKind::V2, false);
 }
 
 #[test]
 #[ignore = "slow-tier: drives the mouse in a real VST3 window (needs its own X display)"]
 fn v2270_hosted_real_vst3_knob_undoes() {
-    turn_undo_redo("vst3", ".vst3/DragonflyRoomReverb.vst3", VstKind::V3);
+    turn_undo_redo("vst3", ".vst3/DragonflyRoomReverb.vst3", VstKind::V3, false);
 }
 
 #[test]
 #[ignore = "slow-tier: drives the mouse in a real CLAP window (needs its own X display)"]
 fn v2270_hosted_real_clap_knob_undoes() {
-    turn_undo_redo("clap", ".clap/CHOWTapeModel.clap", VstKind::Clap);
+    turn_undo_redo("clap", ".clap/CHOWTapeModel.clap", VstKind::Clap, false);
+}
+
+#[test]
+#[ignore = "slow-tier: types into a real VST2 window (needs its own X display)"]
+fn v2380_real_vst2_window_undoes_its_own_knob() {
+    turn_undo_redo("vst2", ".vst/DragonflyRoomReverb-vst.so", VstKind::V2, true);
+}
+
+#[test]
+#[ignore = "slow-tier: types into a real VST3 window (needs its own X display)"]
+fn v2380_real_vst3_window_undoes_its_own_knob() {
+    turn_undo_redo("vst3", ".vst3/DragonflyRoomReverb.vst3", VstKind::V3, true);
+}
+
+#[test]
+#[ignore = "slow-tier: types into a real CLAP window (needs its own X display)"]
+fn v2380_real_clap_window_undoes_its_own_knob() {
+    turn_undo_redo("clap", ".clap/CHOWTapeModel.clap", VstKind::Clap, true);
 }

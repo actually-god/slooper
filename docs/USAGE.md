@@ -704,6 +704,12 @@ one row above the parameter list and wrap if needed. On Windows, an embedded plu
 scroll if it is larger than its slot. On Linux, an X11 plugin editor is
 its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
 
+Turn a knob in the plugin window and press `Ctrl+Z` there to undo it.
+Undo, redo, copy, cut and paste use your shortcuts from Settings, even in a
+plugin text box. They act on the project, not on the plugin's own clipboard
+or undo history. Other keys go to the plugin. Separate dialogs keep their
+keys, and a menu that grabs the keyboard can keep them too.
+
 <!-- UI sweep: #690 (v1011), #495 (v456). -->
 
 The preview path is the same: piano-roll and rack auditions of MIDI go
