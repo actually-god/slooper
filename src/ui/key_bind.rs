@@ -8,12 +8,6 @@ use egui::{Event, Key, Modifiers};
 /// they can be discarded after slot migration; never learn it as a shortcut.
 pub(super) const MIXER_LAYOUT_KEY: Key = Key::F9;
 
-/// Keys whose Ctrl combo (with or without Shift) still has a hardcoded
-/// command: save, rack search, GUI zoom. A slot bound to one would act twice,
-/// so none can be.
-/// Remove an entry when its command moves into the binding table.
-const FIXED_CTRL_KEYS: [Key; 6] = [Key::S, Key::F, Key::Equals, Key::Plus, Key::Minus, Key::Num0];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyBind {
     pub(super) key: Key,
@@ -43,7 +37,7 @@ impl KeyBind {
 
     /// Owned by a hardcoded command, so no slot may hold it.
     pub(super) fn reserved(self) -> bool {
-        if self.ctrl { FIXED_CTRL_KEYS.contains(&self.key) } else { self.key == MIXER_LAYOUT_KEY }
+        !self.ctrl && self.key == MIXER_LAYOUT_KEY
     }
 
     /// Types, moves the cursor or edits in a focused text field. Ctrl+K does
@@ -119,6 +113,11 @@ pub(super) fn menu_key(keys: &[Option<KeyBind>], a: MidiAction) -> String {
     keys[MidiAction::idx(a)].map_or_else(String::new, |k| format!("  ({})", k.label()))
 }
 
+/// The same after a sentence, such as a hover text: ` (Ctrl+S)`.
+pub(super) fn tip_key(keys: &[Option<KeyBind>], a: MidiAction) -> String {
+    keys[MidiAction::idx(a)].map_or_else(String::new, |k| format!(" ({})", k.label()))
+}
+
 /// The binding a press stands for: Shift is ignored on a plain key unless
 /// some slot is bound to exactly that Shift combo.
 pub(super) fn effective(keys: &[Option<KeyBind>], press: KeyBind) -> KeyBind {
@@ -144,6 +143,9 @@ pub(super) fn bindable(k: Key) -> bool {
 pub(super) fn key_display(k: Key) -> String {
     match k {
         Key::Space => "space".into(),
+        Key::Equals => "=".into(),
+        Key::Plus => "+".into(),
+        Key::Minus => "-".into(),
         other => {
             let name = format!("{other:?}");
             name.strip_prefix("Num").map(str::to_owned).unwrap_or(name)

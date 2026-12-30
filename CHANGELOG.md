@@ -21,6 +21,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Duplicate, merge, select all, delete and the command palette do too.** Their
   rows now start at `Ctrl+D`, `Ctrl+M`, `Ctrl+A`, `Delete` and `Ctrl+K`, and the
   old key stops when you change one. `Backspace` always deletes.
+- **Save, save as, rack search and interface zoom have rows too.** They start at
+  `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+F` and `Ctrl` with `=`, `-` and `0`, and can
+  also run from a MIDI pad.
 
 ### Added
 

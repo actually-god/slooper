@@ -1019,6 +1019,9 @@ const HISTORY_SLOTS: [usize; 2] = [108, 109];
 /// pointer is on (automation node, mixer tracks), else on the clips.
 const ROLL_EDIT_SLOTS: [usize; 6] = [97, 98, 99, 93, 95, 96];
 
+/// Save and save as.
+const SAVE_SLOTS: [usize; 2] = [110, 111];
+
 /// v377: the history combo in this frame's events, read from the rebindable
 /// Undo/Redo slots: `Some(false)` = undo, `Some(true)` = redo (the redo
 /// slot's combo, OR Shift + the undo combo unless a slot is bound to that).
@@ -1029,9 +1032,9 @@ fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Optio
         i.events.iter().find_map(|e| {
             let (key, modifiers, _) = key_bind::press_event(e, i.modifiers)?;
             let press = KeyBind::from_press(key, &modifiers)?;
-            // An old table may hold Ctrl+C or Ctrl+D here, from when those
+            // An old table may hold Ctrl+C or Ctrl+S here, from when those
             // were fixed to another command: that command still wins.
-            if ROLL_EDIT_SLOTS.iter().any(|s| keys[*s] == Some(press)) {
+            if ROLL_EDIT_SLOTS.iter().chain(&SAVE_SLOTS).any(|s| keys[*s] == Some(press)) {
                 return None;
             }
             if undo == Some(press) {
@@ -1176,6 +1179,13 @@ const SHORTCUT_DEFAULTS: [Option<KeyBind>; N_ACTIONS] = {
     // v377 (card t_ab112cd0): the history pair, see `undo_combo`.
     a[108] = Some(KeyBind::ctrl(egui::Key::Z)); // undo
     a[109] = Some(KeyBind::ctrl(egui::Key::Y)); // redo
+    // v2400 (card t_6190fb02)
+    a[110] = Some(KeyBind::ctrl(egui::Key::S)); // save
+    a[111] = Some(KeyBind { shift: true, ..KeyBind::ctrl(egui::Key::S) }); // save as
+    a[112] = Some(KeyBind::ctrl(egui::Key::F)); // rack search
+    a[113] = Some(KeyBind::ctrl(egui::Key::Equals)); // zoom in, see `edit_combo`
+    a[114] = Some(KeyBind::ctrl(egui::Key::Minus)); // zoom out
+    a[115] = Some(KeyBind::ctrl(egui::Key::Num0)); // zoom 100 %
     a
 };
 
@@ -1203,7 +1213,6 @@ pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 /// * the [`SHORTCUT_UNBOUND`] marker means "user cleared this cell";
 /// * a saved F9 is also unbound, after remapping its legacy slot. The
 ///   fixed mixer shortcut owns that key, so do not fill the slot with a default.
-///   A combo with a hardcoded command is unbound the same way.
 /// * a bare name in an Undo/Redo slot means Ctrl+key ([`HISTORY_SLOTS`]).
 fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<KeyBind>; N_ACTIONS] {
     // Migrate the saved names, not the parsed keys: the unbound marker has to
@@ -3536,7 +3545,7 @@ pub struct App {
 
     // --- asset rack ---
     rack: Vec<RackFolder>,
-    /// v1370: the open rack search box (Ctrl+F); `None` = closed. Session
+    /// v1370: the open rack search box; `None` = closed. Session
     /// view state, never persisted.
     rack_search: Option<RackSearch>,
     /// v1390: the rack's type ticks, indexed by kind (audio, MIDI,
@@ -5337,6 +5346,9 @@ impl App {
     /// and scoped gestures have their own branches. Ordinary bindings act
     /// on press edges; arrow nudges also accept repeats.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // v2400: the zoom keys are ours. egui's own Ctrl+/-/0 would go on
+        // zooming for a frame after those rows moved to another key.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // v377 (card t_ab112cd0): the history detector runs FIRST every
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
@@ -5359,7 +5371,7 @@ impl App {
         }
 
         // A listening key cell owns the keyboard, so it runs before every
-        // fixed command: Ctrl+S offered to a cell must not also save.
+        // command: Ctrl+S offered to a cell must not also save.
         if let Some(slot) = self.learning_slot {
             if self.knob_learn.is_none() && !ctx.text_edit_focused() && !self.key_modal_open() {
                 self.learn_key(ctx, slot);
@@ -5369,36 +5381,30 @@ impl App {
 
         // Save and command-palette shortcuts run before the TextEdit focus
         // guard. Ordinary bindings (copy, cut and paste too) yield to it.
-        // Ctrl/Cmd+Shift+S always asks for a filename.
-        let (save, shift) = ctx.input(|i| {
-            (
-                i.modifiers.command && i.key_pressed(egui::Key::S),
-                i.modifiers.shift,
-            )
-        });
-        if save {
-            self.request_save(shift);
+        // Save as always asks for a filename.
+        for a in [MidiAction::SaveProject, MidiAction::SaveProjectAs] {
+            if self.command_key(ctx, a) {
+                self.fire_midi_action(a);
+            }
         }
 
         // v47 R3: the command palette's key. Checked BEFORE the text-focus
         // guard like save, because the toggle must also CLOSE the palette
         // while its own query box holds the keyboard.
-        if self.palette_key(ctx) {
+        if self.command_key(ctx, MidiAction::CommandPalette) {
             self.toggle_palette();
         }
 
-        // v1370: Ctrl/Cmd+F — the rack search. Like the palette it runs before the
-        // text-focus guard; dialogs and learn modes keep their keys. The
-        // bare-binding scan below skips Ctrl presses (v210), so a slot bound
-        // to plain F never fires with it.
-        if ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::F))
+        // v1370: the rack search. Like the palette it runs before the
+        // text-focus guard; dialogs and learn modes keep their keys.
+        if self.command_key(ctx, MidiAction::SearchRack)
             && !self.key_modal_open()
             && self.learning_slot.is_none()
             && self.midi_learning_slot.is_none()
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
         {
-            self.open_rack_search(ctx);
+            self.open_rack_search();
             return;
         }
 
@@ -5684,34 +5690,14 @@ impl App {
         let fired: Vec<KeyBind> =
             presses.iter().map(|p| key_bind::effective(&self.short_keys, *p)).collect();
 
-        // v25: GUI zoom on the keyboard — Ctrl/Cmd +/− steps 10 %,
-        // Ctrl/Cmd+0 snaps back to 100 %. The Settings ▸ GUI slider's keys;
-        // same range, applied live, persisted.
-        let zoom = ctx.input(|i| {
-            if !i.modifiers.command {
-                return None;
+        // v25: interface zoom on a Ctrl combo, which repeats while held. A
+        // plain key goes through the slot loop.
+        for a in [MidiAction::ZoomIn, MidiAction::ZoomOut, MidiAction::ZoomReset] {
+            if self.edit_combo(ctx, a) {
+                self.fire_midi_action(a);
+                ctx.set_zoom_factor(self.gui_scale);
+                return; // swallow the key
             }
-            if i.key_pressed(egui::Key::Equals) {
-                Some(1.0f32)
-            } else if i.key_pressed(egui::Key::Minus) {
-                Some(-1.0)
-            } else if i.key_pressed(egui::Key::Num0) {
-                Some(0.0)
-            } else {
-                None
-            }
-        });
-        if let Some(z) = zoom {
-            self.gui_scale = if z == 0.0 {
-                1.0
-            } else {
-                (self.gui_scale + z * 0.1).clamp(0.7, 1.6)
-            };
-            self.gui_scale = (self.gui_scale * 100.0).round() / 100.0;
-            ctx.set_zoom_factor(self.gui_scale);
-            self.save_config();
-            self.status = format!("interface zoom {:.0}%", self.gui_scale * 100.0);
-            return; // swallow the key
         }
 
         // The fixed mixer key is reserved; ToggleMixPage can use another key.
@@ -5769,10 +5755,17 @@ impl App {
             // v363: the nudge quartet fires from its own scan below (it
             // needs Shift = coarse and auto-repeat, which this
             // press-edge list drops by design).
-            // v377: the history pair is handled above, as is the palette.
+            // v377: the history pair is handled above, as are the
+            // `command_key` actions.
             if NUDGE_SLOTS.contains(&i)
                 || HISTORY_SLOTS.contains(&i)
-                || MidiAction::ALL[i] == MidiAction::CommandPalette
+                || matches!(
+                    MidiAction::ALL[i],
+                    MidiAction::CommandPalette
+                        | MidiAction::SaveProject
+                        | MidiAction::SaveProjectAs
+                        | MidiAction::SearchRack
+                )
             {
                 continue;
             }
@@ -5862,12 +5855,24 @@ impl App {
     /// bound itself. Plain keys go through the slot loop.
     fn edit_combo(&self, ctx: &egui::Context, a: MidiAction) -> bool {
         let Some(k) = self.short_keys[MidiAction::idx(a)].filter(|k| k.ctrl) else { return false };
+        // Ctrl+Shift+S has always meant save as: once that has moved away or
+        // been cleared, it must not overwrite the project instead.
+        let shift_counts = a == MidiAction::SaveProject;
+        // `+` shares a key with `=` on many keyboards, so Ctrl++ zooms in too
+        // while no slot has it.
+        let plus = a == MidiAction::ZoomIn
+            && k.key == egui::Key::Equals
+            && !self.short_keys.iter().flatten().any(|b| b.ctrl && b.key == egui::Key::Plus);
         !self.widget_has_key(ctx, k.key)
             && ctx.input(|i| {
                 i.events.iter().any(|e| {
                     let Some((key, m, _)) = key_bind::press_event(e, i.modifiers) else { return false };
+                    if m.alt && a == MidiAction::SearchRack {
+                        return false;
+                    }
+                    let key = if plus && key == egui::Key::Plus { k.key } else { key };
                     let p = KeyBind { key, ctrl: m.command || m.ctrl, shift: m.shift };
-                    p == k || (p.unshifted() == k && !self.short_keys.contains(&Some(p)))
+                    p == k || (!shift_counts && p.unshifted() == k && !self.short_keys.contains(&Some(p)))
                 })
             })
     }
@@ -5882,11 +5887,11 @@ impl App {
         }
     }
 
-    /// Was the palette's key pressed? A key no text field reads works over
-    /// dialogs, text fields and the palette itself; any other, such as a
-    /// plain letter, only where the ordinary bindings do.
-    fn palette_key(&self, ctx: &egui::Context) -> bool {
-        let a = MidiAction::CommandPalette;
+    /// Was the key of the palette, save, save as or the rack search pressed?
+    /// A key no text field reads works over dialogs, text fields and the
+    /// palette itself; any other, such as a plain letter, only where the
+    /// ordinary bindings do.
+    fn command_key(&self, ctx: &egui::Context, a: MidiAction) -> bool {
         let Some(k) = self.short_keys[MidiAction::idx(a)] else { return false };
         let plain = |i: &egui::InputState| key_presses(i).any(|p| key_bind::effective(&self.short_keys, p) == k);
         (self.edit_combo(ctx, a) || (!k.ctrl && !self.widget_has_key(ctx, k.key) && ctx.input(plain)))
@@ -5980,7 +5985,7 @@ impl App {
         let name = bind.label();
         self.status = if !bind.ctrl && key == MIXER_LAYOUT_KEY {
             format!("{name} is reserved for mixer layout — try another key")
-        } else if bind.reserved() || !key_bind::bindable(key) {
+        } else if !key_bind::bindable(key) {
             format!("{name} is a fixed shortcut — try another key")
         } else if self.short_keys.iter().enumerate().any(|(s, b)| s != slot && *b == Some(bind)) {
             format!("{name} is already bound — try another key")
@@ -6053,21 +6058,18 @@ impl App {
         false
     }
 
-    /// v1370: the ONE opener of the rack search (Ctrl+F and the rack's own
+    /// v1370: the ONE opener of the rack search (its key and the rack's own
     /// button): show the rack, bring it forward, focus the box.
-    fn open_rack_search(&mut self, ctx: &egui::Context) {
+    fn open_rack_search(&mut self) {
         let was_hidden = !self.show_rack;
         set_visible(self, 0, true);
         if is_docked(self, 0) {
             self.dock_collapsed[0] = false;
             set_group_active(self, 0);
-        } else {
-            ctx.move_to_top(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new(("sidewin", 0u8)),
-            ));
         }
-        self.rack_search.get_or_insert_with(Default::default).focus = true;
+        let raise = !is_docked(self, 0);
+        let search = self.rack_search.get_or_insert_with(Default::default);
+        (search.focus, search.raise) = (true, raise);
         if was_hidden {
             self.save_config();
         }
@@ -27643,8 +27645,8 @@ impl App {
         }
     }
 
-    /// Ctrl+S: save under the current name, or open the name prompt for an
-    /// untitled project (Shift always re-asks).
+    /// Save under the current name, or open the name prompt for an untitled
+    /// project (`force_name`, save as, always asks).
     fn request_save(&mut self, force_name: bool) {
         if self.proj_name.is_empty() || force_name {
             self.save_draft = self.proj_name.clone();
@@ -28980,6 +28982,14 @@ impl App {
         self.show_export = false;
     }
 
+    /// The zoom keys' setter: the Settings ▸ GUI slider's value and range,
+    /// saved. `logic` applies it on the next frame.
+    fn set_gui_zoom(&mut self, zoom: f32) {
+        self.gui_scale = (zoom.clamp(0.7, 1.6) * 100.0).round() / 100.0;
+        self.save_config();
+        self.status = format!("interface zoom {:.0}%", self.gui_scale * 100.0);
+    }
+
     fn fire_midi_action(&mut self, a: MidiAction) {
         match a {
             MidiAction::Select(i) => {
@@ -29051,6 +29061,12 @@ impl App {
             // the Ctrl combo, which never reaches this slot loop.
             MidiAction::Undo => self.undo_project(),
             MidiAction::Redo => self.redo_project(),
+            MidiAction::SaveProject => self.request_save(false),
+            MidiAction::SaveProjectAs => self.request_save(true),
+            MidiAction::SearchRack => self.open_rack_search(),
+            MidiAction::ZoomIn => self.set_gui_zoom(self.gui_scale + 0.1),
+            MidiAction::ZoomOut => self.set_gui_zoom(self.gui_scale - 0.1),
+            MidiAction::ZoomReset => self.set_gui_zoom(1.0),
             MidiAction::Reserved => {}
         }
     }
@@ -31942,9 +31958,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     if !compact {
                         file_buttons(ui, app);
                     }
+                    let key = key_bind::tip_key(&app.short_keys, MidiAction::SaveProject);
                     let save_tip = match &app.proj_name {
-                        n if n.is_empty() => "Save — asks for a project name (Ctrl+S)".to_string(),
-                        n => format!("Save “{n}” (Ctrl+S)"),
+                        n if n.is_empty() => format!("Save — asks for a project name{key}"),
+                        n => format!("Save “{n}”{key}"),
                     };
                     if ui.button("Save").on_hover_text(save_tip).clicked() {
                         app.request_save(false);
@@ -32135,7 +32152,7 @@ fn loop_rec_button(ui: &mut egui::Ui, app: &mut App) {
 
 /// v182 (TS-026): the top bar's file row (Load / Save as) — ONE seam at the
 /// inline cluster or (compact tier) inside the More… popup. Save stays
-/// inline at every tier (the primary verb + Ctrl+S).
+/// inline at every tier (the primary verb).
 fn file_buttons(ui: &mut egui::Ui, app: &mut App) {
     if ui
         .button("Load")
@@ -32146,7 +32163,10 @@ fn file_buttons(ui: &mut egui::Ui, app: &mut App) {
     }
     if ui
         .button("Save as")
-        .on_hover_text("Save under a new name (Ctrl+Shift+S)")
+        .on_hover_text(format!(
+            "Save under a new name{}",
+            key_bind::tip_key(&app.short_keys, MidiAction::SaveProjectAs)
+        ))
         .clicked()
     {
         app.request_save(true);
@@ -37036,8 +37056,12 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // egui paints Window titles in the HEADING style.
     let title = fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Heading);
     let ms = win_min_size(app, idx);
+    let id = egui::Id::new(("sidewin", idx as u8));
+    if idx == 0 && app.rack_search.as_mut().is_some_and(|s| std::mem::take(&mut s.raise)) {
+        ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+    }
     let mut w = egui::Window::new(RichText::new(title).strong())
-        .id(egui::Id::new(("sidewin", idx as u8)))
+        .id(id)
         .open(&mut vis)
         .resizable(true)
         .collapsible(true)
@@ -38061,6 +38085,8 @@ struct RackSearch {
     query: String,
     /// Take the keyboard on the next paint.
     focus: bool,
+    /// Bring the floating rack to the front on the next paint.
+    raise: bool,
     /// The query changed this frame: echo the hit count once it is known.
     retyped: bool,
     /// The box painted last frame (its Escape claim).
@@ -38900,19 +38926,19 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     app.save_config();
                 }
                 // v1370: an icon, so the toolbar stays one row (v1041).
+                let key = key_bind::tip_key(&app.short_keys, MidiAction::SearchRack);
                 if crate::kit::square_icon_toggle(
                     ui,
                     "Search the rack",
                     app.rack_search.is_some(),
                     |ui| {
-                        ui.label("Search the rack by name or sub-folder (Ctrl+F)");
+                        ui.label(format!("Search the rack by name or sub-folder{key}"));
                     },
                     crate::kit::paint_search_glyph,
                 )
                 .clicked()
                 {
-                    let ctx = ui.ctx().clone();
-                    app.open_rack_search(&ctx);
+                    app.open_rack_search();
                 }
             });
     // v1041: the empty-rack hint is body prose, not header chrome — it
@@ -50132,7 +50158,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "MIDI + KEYBOARD BINDINGS",
-                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
+                "midi keyboard keys shortcut binding bindings reset defaults global track transport save search rack zoom mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -50179,8 +50205,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             ui.label(
                 crate::kit::dialog_note(
                     "F9 is reserved for flipping the mixer between strips and columns. \
-                     Use the mixer layout row below to bind another key. \
-                     The Ctrl +/- / Ctrl+0 zoom keys stay fixed, like Ctrl+S save.",
+                     Use the mixer layout row below to bind another key.",
                 ),
             );
 
@@ -50246,8 +50271,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             }
             // v210 (card t_7f56fc97): the edit commands finally joined the
             // list — every action that used to ship only as a hardcoded
-            // Ctrl/F9 key has a rebindable slot row here (the convention
-            // keys themselves stay, see SETTINGS_EDITING_ROWS doc).
+            // Ctrl/F9 key has a rebindable slot row here (what stays fixed:
+            // see SETTINGS_EDITING_ROWS doc).
             ui.label(crate::kit::dialog_note("editing"));
             for a in SETTINGS_EDITING_ROWS.iter().copied() {
                 bind_row(ui, app, a, bind_lab_w);
@@ -50846,12 +50871,14 @@ const SETTINGS_CHIPS: [(&str, &str); 9] = [
 /// per-track and editing families below. Track values bind in the project
 /// window; master volume remains app-global. See
 /// `v210_every_action_has_one_binding_home`.
-const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
+const SETTINGS_GLOBAL_ROWS: [MidiAction; 18] = [
     MidiAction::RecSelected,
     MidiAction::ClearSelected,
     MidiAction::PlaySelected,
     MidiAction::PlayAll,
     MidiAction::StopAll,
+    MidiAction::SaveProject,
+    MidiAction::SaveProjectAs,
     MidiAction::Export,
     MidiAction::Metronome,
     MidiAction::SelectNext,
@@ -50860,6 +50887,10 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
     // their keys) but no ROW — the user could never see or rebind them.
     MidiAction::GotoStart,
     MidiAction::GotoEnd,
+    MidiAction::SearchRack,
+    MidiAction::ZoomIn,
+    MidiAction::ZoomOut,
+    MidiAction::ZoomReset,
     // v32: master volume is THE standard global knob — bound
     // here it belongs to every project (the u8 value drives
     // the top-bar master slider directly, -inf .. its top).
@@ -51070,7 +51101,9 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
             let dir = app.projects_dir();
             let list = project::list_projects(&dir);
             if list.is_empty() {
-                ui.label("No projects here yet — Ctrl+S saves the first one.");
+                let how = app.short_keys[MidiAction::idx(MidiAction::SaveProject)]
+                    .map_or_else(|| "the Save button".to_owned(), KeyBind::label);
+                ui.label(format!("No projects here yet — {how} saves the first one."));
             }
             // Scroll long lists and wide rows. Leave 40 points for the
             // footer and cap the list viewport at 340 points (120 minimum).
@@ -51545,21 +51578,22 @@ mod tests {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
         // Persisted bindings index MidiAction::ALL. Check the current width
         // here; Config's migration translates the older table widths.
-        assert_eq!(N_ACTIONS, 110);
+        assert_eq!(N_ACTIONS, 116);
         // Space is the default global transport toggle.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
             Some(KeyBind::bare(egui::Key::Space))
         );
-        // In the tail, only the edge, split, nudge and history actions get
-        // factory keys. Earlier tables use different indices (see migration).
+        // In the tail, only MIDI record, master volume, mixer layout, loop
+        // and snap have no factory key. Earlier tables use different indices
+        // (see migration).
         let keyed: Vec<usize> = (73..N_ACTIONS)
             .filter(|i| SHORTCUT_DEFAULTS[*i].is_some())
             .collect();
         assert_eq!(
             keyed,
-            (90..=100).chain(104..=109).collect::<Vec<_>>(),
-            "only GotoStart/GotoEnd + the edit family up to the palette + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
+            (90..=100).chain(104..=115).collect::<Vec<_>>(),
+            "only GotoStart/GotoEnd + the edit family up to the palette + the v363 nudge arrows + the v377 Undo/Redo pair + save/search/zoom are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
         let mut seen: Vec<KeyBind> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
@@ -114875,7 +114909,7 @@ mod tests {
         }
         assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(KeyBind::bare(egui::Key::S)));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
-        assert_eq!(n, 26, "exactly the 11 + S + duplicate/merge/select all/delete + copy/cut/paste + palette + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
+        assert_eq!(n, 32, "exactly the 11 + S + duplicate/merge/select all/delete + copy/cut/paste + palette + 4 v363 arrow defaults + v377 Undo/Redo + save/save as/search/3 zoom, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
         // re-shuffle (not via a documented migration) goes red.
         assert_eq!(MidiAction::idx(MidiAction::GotoStart), 90);
@@ -124744,7 +124778,7 @@ mod tests {
 
     #[test]
     fn v377_undo_slots_appended_with_combo_defaults() {
-        assert_eq!(N_ACTIONS, 110);
+        assert_eq!(N_ACTIONS, 116);
         // the v363 nudge quartet keeps 104..=107; the history pair APPENDS after it
         assert_eq!(MidiAction::ALL[107], MidiAction::NudgeDown, "nothing moved");
         assert_eq!(MidiAction::ALL[108], MidiAction::Undo);
@@ -130845,6 +130879,7 @@ mod tests {
     include!("ui/v1108_toolbar_select_all_tests.rs");
     include!("ui/v2390_edit_keys_tests.rs");
     include!("ui/v2390_unchanged_keys_tests.rs");
+    include!("ui/v2400_save_search_zoom_keys_tests.rs");
     include!("ui/v1660_preview_follow_tests.rs");
     include!("ui/v1670_note_route_tests.rs");
 
