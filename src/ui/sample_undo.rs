@@ -24,6 +24,7 @@ impl App {
             self.hold_edit(ctx);
         }
         self.se_commit(key, ed, reset);
+        sample_header_tools::echo_fade_curves(self, ctx);
     }
 
     /// The user changed the settings of asset `k`. Unset settings are the

@@ -132,7 +132,7 @@ fn v1008_open_synth(app: &mut App, ctx: &egui::Context, stem: &str) {
     for _ in 0..3 {
         frame(app, ctx, vec![]);
     }
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     for _ in 0..3 {
         frame(app, ctx, vec![]);
     }

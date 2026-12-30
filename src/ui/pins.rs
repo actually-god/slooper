@@ -221,6 +221,8 @@
 #[path = "v2460_ninth_slot_tests.rs"] mod v2460_ninth_slot_pins;
 // v2520: editors of built-in effects stay open side by side.
 #[path = "v2520_many_fx_editors_tests.rs"] mod v2520_many_fx_editors_pins;
+// v2630: windows of built-in synths stay open side by side.
+#[path = "v2630_many_synth_windows_tests.rs"] mod v2630_many_synth_windows_pins;
 // v2620: they stay open through chain edits.
 #[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
 // v2500: windows of hosted plugins stay open side by side.

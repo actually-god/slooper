@@ -705,7 +705,8 @@ the plugin's OWN window — every hosted generation, VST2, VST3 and CLAP
 alike (requires an X11 display on Linux; XWayland counts). Plugins without
 a drawable editor say so in the status line (a CLAP without a GUI opens its
 automatic parameter window); script synths keep the **sliders**
-window. In **PARAMETERS**, the filter, result count and help text share
+window. You can keep the windows of any number of tracks open at once; one
+closes when you close it or its instrument goes. In **PARAMETERS**, the filter, result count and help text share
 one row above the parameter list and wrap if needed. On Windows, an embedded plugin editor can
 scroll if it is larger than its slot. On Linux, an X11 plugin editor is
 its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
@@ -784,6 +785,12 @@ A fade's **curve** menu has seven presets. For any shape in between, drag the
 dot on the curve in the waveform up or down: the curve follows the pointer, you
 hear it as drawn, and the menu reads **custom**. Pick a preset to go back to it.
 The small picture beside the menu shows the curve, here and in the clip row.
+
+To use a custom curve again, type a name at the bottom of the menu and press
+**save curve**. Saved curves are listed under the presets for fade in and fade
+out, on every sample and in every project. A name that is already in the menu is
+refused, never overwritten. Right-click a saved curve to delete it; samples that
+use it keep their shape.
 
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 

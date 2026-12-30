@@ -159,7 +159,7 @@ fn v600_delete_key_removes_selected_sampler_lane() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     frame(&mut app, &ctx, vec![]);
     let add = galley_at(&mut app, &ctx, "+ add sample")
         .expect("add button")
