@@ -89,6 +89,7 @@ mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
+mod auto_history;
 mod param_history;
 mod plugin_keys;
 mod roll_commands;
@@ -525,31 +526,11 @@ struct AutoEdit {
     /// pitch tool's `nb_live` idiom. Non-empty = a stroke owns the press
     /// (node arming / click-add stand down); committed or cleared on release.
     stroke: Vec<(f32, f32)>,
-    /// v406: this editor's own undo history over `(target, nodes)` — the
-    /// `App::history_observe` rule: snapshot-at-rest, ONE entry
-    /// per finished edit (a whole stroke = one step).
-    hist: crate::history::History<(String, Vec<crate::automation::Node>)>,
+    /// v2490: what the app's undo history knows about this curve.
+    hist: auto_history::AutoHist,
 }
 
 impl AutoEdit {
-    /// v406 (card t_cc79bf38): the editor's own undo watcher — twin of
-    /// `App::history_observe`. Seeds on first sight; afterwards commits ONE
-    /// entry per finished edit (state differs from the base AND no pointer
-    /// button is down; `force` commits a pending change right now).
-    fn hist_observe(&mut self, pointer_down: bool, force: bool) {
-        if self.hist.base().is_none() {
-            self.hist.seed((self.target.clone(), self.nodes.clone()));
-            return;
-        }
-        let dirty = self
-            .hist
-            .base()
-            .is_some_and(|b| b.0 != self.target || b.1 != self.nodes);
-        if dirty && (force || !pointer_down) {
-            self.hist.commit((self.target.clone(), self.nodes.clone()));
-        }
-    }
-
     /// v394: the window's snap grid as a whole-note denominator (`1/N`) —
     /// the custom pick when set, else the SUBDIVISIONS row's `4 * steps`
     /// (the `App::snap_denom` law).
@@ -3403,7 +3384,9 @@ pub struct App {
     /// docs/UNDO-DESIGN.md).
     hist: crate::history::History<ProjSnap, App>,
     /// v2240: which piano roll edits were saved, and to what.
-    roll_log: roll_history::RollLog,
+    roll_log: roll_history::SessionLog,
+    /// v2490: the same for automation curves.
+    auto_log: roll_history::SessionLog,
     assets: Vec<Asset>,
     // Only set by a rack drag. egui owns the payload and its lifetime;
     // keep its context so asset-table edits can remap the in-flight index.
@@ -4733,6 +4716,7 @@ impl App {
             arr: Arrangement::new(),
             hist: Default::default(),
             roll_log: Default::default(),
+            auto_log: Default::default(),
             assets: Vec::new(),
             rack_asset_drag_ctx: None,
             wave: WaveCache::default(),
@@ -5454,7 +5438,7 @@ impl App {
                 || self.value_learning.is_some();
             if self.show_tpl && !self.other_key_modal_open() && !learning {
                 if let Some(redo) = undo_combo(ctx, &self.short_keys) {
-                    self.undo_key(redo, ctx.pointer_hover_pos());
+                    self.history_step(redo);
                 }
             }
             return;
@@ -5471,7 +5455,7 @@ impl App {
                 && self.value_learning.is_none()
             {
                 if let Some(redo) = undo_combo(ctx, &self.short_keys) {
-                    self.undo_key(redo, ctx.pointer_hover_pos());
+                    self.history_step(redo);
                     return;
                 }
             }
@@ -5679,7 +5663,7 @@ impl App {
         // which return before here), so a dialog, a typing field or a
         // key-learn cell always wins. A focused roll took the same step above.
         if let Some(redo) = undo_combo(ctx, &self.short_keys) {
-            self.undo_key(redo, ctx.pointer_hover_pos());
+            self.history_step(redo);
             return; // swallow the key
         }
 
@@ -6682,6 +6666,7 @@ impl App {
             self.hist.seal();
         }
         self.roll_hist_tick(pointer_down, force);
+        self.auto_hist_tick(pointer_down, force);
         if self.hist.base().is_none() {
             let s = self.hist_snap();
             self.hist.seed(s);
@@ -6745,7 +6730,12 @@ impl App {
 
     /// Is there an edit the history has not filed yet?
     fn edit_unfiled(&self) -> bool {
-        self.hist.pending() || self.tempo_unfiled() || self.hosted_edits_waiting() || self.hist_dirty() || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
+        self.hist.pending()
+            || self.tempo_unfiled()
+            || self.hosted_edits_waiting()
+            || self.hist_dirty()
+            || self.piano_roll.as_deref().is_some_and(roll_history::roll_hist_dirty)
+            || self.auto_edit.as_deref().is_some_and(AutoEdit::hist_dirty)
     }
 
     pub(crate) fn redo_project(&mut self) {
@@ -9239,7 +9229,11 @@ impl App {
                 ChainRow::Vst { .. } => true,
             });
             self.rebuild_fx(i);
-            self.remap_fx_rows(i, &|r| map.get(r).copied().flatten());
+            let moved = |r: usize| map.get(r).copied().flatten();
+            self.remap_fx_rows(i, &moved);
+            if map.contains(&None) {
+                self.renumber_curve_steps(i, &moved);
+            }
         }
         // v272 (card t_caf1b643): master rows follow the same liveness
         // law (script rows only — the master bus carries no plugin rows;
@@ -16953,59 +16947,6 @@ impl App {
         }
     }
 
-    /// v2240: the undo and redo keys, whichever window has the keyboard.
-    fn undo_key(&mut self, redo: bool, hover: Option<egui::Pos2>) {
-        if !self.auto_undo_step(redo, hover) {
-            self.history_step(redo);
-        }
-    }
-
-    /// v406 (card t_cc79bf38): the automation manager still has a history of
-    /// its own, reached with the pointer over its canvas. v2240: only while
-    /// its entry is the newest; `false` = the global history steps.
-    fn auto_undo_step(&mut self, redo: bool, hover: Option<egui::Pos2>) -> bool {
-        let over = self.auto_edit.is_some()
-            && hover
-                .zip(self.auto_canvas_rect)
-                .is_some_and(|(h, r)| r.contains(h));
-        if !over {
-            return false;
-        }
-        let Some(ed) = self.auto_edit.as_mut() else {
-            return false;
-        };
-        ed.hist_observe(true, true);
-        let own = ed.hist.next_stamp(redo);
-        self.history_observe(false, true);
-        if self.hist.next_stamp(redo) > own {
-            return false;
-        }
-        let Some(ed) = self.auto_edit.as_mut() else {
-            return false;
-        };
-        let step = if redo { ed.hist.redo() } else { ed.hist.undo() }.cloned();
-        self.status = match step {
-            Some((target, nodes)) => {
-                ed.target = target;
-                ed.nodes = nodes;
-                ed.sel = ed.sel.min(ed.nodes.len().saturating_sub(1));
-                ed.drag = None;
-                ed.stroke.clear();
-                ed.changed = true;
-                format!(
-                    "automation {} \u{b7} {} step(s) left",
-                    if redo { "redo" } else { "undo" },
-                    ed.hist.undo_len()
-                )
-            }
-            None => format!(
-                "automation: nothing to {}",
-                if redo { "redo" } else { "undo" }
-            ),
-        };
-        true
-    }
-
     /// v365 (card t_7cc00c74): Delete/Backspace with the pointer over the
     /// automation manager's curve canvas — the node under the pointer
     /// (else the selected one) goes through the SAME body as RMB.
@@ -17116,6 +17057,10 @@ impl App {
         if action == 1 || action == 2 {
             self.auto_commit(&mut ed, track, action == 2);
         }
+        // v2490: typing in a value box and a run of the wheel are one step each.
+        if self.auto_hist_observe(&mut ed) {
+            self.hold_edit(ui.ctx());
+        }
         // Save keeps the editor open on the (now-saved) buffer; the window X
         // (or the dock header x) discards unsaved edits like the piano roll.
         self.auto_edit = if !open { None } else { Some(ed) };
@@ -17183,13 +17128,6 @@ impl App {
         use crate::automation::{Automation, Node};
         let (rmin, rmax) = crate::automation::target_range(&ed.target);
         let len = ed.len_samples.max(1);
-        // v406 (card t_cc79bf38): this editor's own undo history — ONE entry
-        // per finished edit (a whole freehand stroke = one step). REC draws
-        // nodes every frame, so recording is not observed (it would flood
-        // the stack); the take is one undo entry once REC stops.
-        if !ed.rec {
-            ed.hist_observe(ui.ctx().input(|i| i.pointer.any_down()), false);
-        }
         // v23: target list can be thousands deep (plugin params)
         // — search box drives the combo's contents.
         // v584 (card t_5c35b3de): header rows 4 -> 3 (the lone Select-value +
@@ -17405,6 +17343,9 @@ impl App {
                                 egui::DragValue::new(&mut bars)
                                     .speed(0.25)
                                     .range(0.25..=512.0)
+                                    // v2490: painting a box never edits the curve (all of
+                                    // them here), or undo would come undone.
+                                    .clamp_existing_to_range(false)
                                     .custom_formatter(|v, _| format!("{v:.2} bars")),
                             )
                             .on_hover_text(format!(
@@ -17440,7 +17381,8 @@ impl App {
                             .add(
                                 egui::DragValue::new(&mut secs)
                                     .speed(0.05)
-                                    .range(0.05..=600.0),
+                                    .range(0.05..=600.0)
+                                    .clamp_existing_to_range(false),
                             )
                             .on_hover_text("curve length in seconds \u{b7} switching to bars quantizes to whole bars");
                         if p_changed(&bs, before, &mut secs)
@@ -17923,7 +17865,8 @@ impl App {
                         egui::DragValue::new(&mut bt)
                             .speed(0.25)
                             .suffix(" beats")
-                            .range(0.0..=len as f64 / beat_s),
+                            .range(0.0..=len as f64 / beat_s)
+                            .clamp_existing_to_range(false),
                     )
                     .on_hover_text("node position in beats (1 beat = one metronome tick) \u{b7} drag or type to move it \u{b7} stays between its neighbours");
                     if p_changed(&bb, before, &mut bt) {
@@ -17938,7 +17881,8 @@ impl App {
                         egui::DragValue::new(&mut ts)
                             .speed(0.01)
                             .suffix(" s")
-                            .range(0.0..=len as f64 / sr),
+                            .range(0.0..=len as f64 / sr)
+                            .clamp_existing_to_range(false),
                     )
                     .on_hover_text("node position in seconds \u{b7} drag or type to move it \u{b7} stays between its neighbours");
                     if p_changed(&bts, before, &mut ts) {
@@ -17953,7 +17897,8 @@ impl App {
                     .add(
                         egui::DragValue::new(&mut vv)
                             .speed(0.002)
-                            .range(rmin..=rmax),
+                            .range(rmin..=rmax)
+                            .clamp_existing_to_range(false),
                     )
                     // v588 (law 6/7, v581 hover contract): the value cell was
                     // the row's only un-hovered control — its siblings (the
@@ -18190,12 +18135,7 @@ impl App {
     /// Persist the automation manager buffer: overwrite the source asset
     /// in place, or save a new `.slauto` + clip on `track` at the playhead.
     fn auto_commit(&mut self, ed: &mut AutoEdit, track: usize, overwrite: bool) {
-        use crate::automation::Automation;
-        let mut auto = Automation {
-            target: ed.target.clone(),
-            len_samples: ed.len_samples.max(1),
-            nodes: ed.nodes.clone(),
-        };
+        let mut auto = ed.curve();
         auto.normalize(0, f32::INFINITY);
         let json = match auto.to_json() {
             Ok(j) => j,
@@ -18223,28 +18163,26 @@ impl App {
                 });
             }
             let saved_name = target.and_then(|k| self.write_auto_asset_over(k, &auto, &json));
-            match saved_name {
-                Some(nm) => {
-                    ed.changed = false;
-                    self.push_project();
-                    self.status = format!("automation \u{201c}{nm}\u{201d} saved");
-                }
-                // File vanished (renamed rack?): save out a fresh one.
-                None => {
-                    self.create_auto_asset_named(&auto, &json, &ed.name, track);
-                    ed.changed = false;
-                }
+            if let (Some(k), Some(nm)) = (target, saved_name) {
+                ed.changed = false;
+                self.auto_hist_saved(ed, k as u32);
+                self.push_project();
+                self.status = format!("automation \u{201c}{nm}\u{201d} saved");
+                return;
             }
-            return;
+            // File vanished (renamed rack?): save out a fresh one.
         }
-        self.create_auto_asset_named(&auto, &json, &ed.name, track);
-        ed.changed = false;
+        // v2490: a curve that could not be written stays unsaved.
+        if let Some(id) = self.create_auto_asset_named(&auto, &json, &ed.name, track) {
+            ed.changed = false;
+            self.auto_hist_saved(ed, id);
+        }
     }
 
     /// v293: overwrite automation asset `k` in place (curve + its `.slauto`
     /// file) — the body of the manager's "Save (overwrite asset)" and of
     /// MCP `automation.write` with an `asset`. Returns the asset name when
-    /// the file write succeeded.
+    /// the file write succeeded, else nothing changed.
     pub(crate) fn write_auto_asset_over(
         &mut self,
         k: usize,
@@ -18252,8 +18190,8 @@ impl App {
         json: &str,
     ) -> Option<String> {
         let a = self.assets.get_mut(k)?;
-        a.automation = Some(std::sync::Arc::new(auto.clone()));
         if std::fs::write(&a.path, json).is_ok() {
+            a.automation = Some(std::sync::Arc::new(auto.clone()));
             a.dirty = false;
             let name = a.name.clone();
             self.last_auto_asset = Some(a.id);
@@ -18269,8 +18207,8 @@ impl App {
         json: &str,
         name: &str,
         track: usize,
-    ) {
-        self.create_auto_asset_at(auto, json, name, track, None);
+    ) -> Option<u32> {
+        self.create_auto_asset_at(auto, json, name, track, None).map(|(id, _)| id)
     }
 
     /// v293: the manager's "Save as new asset + clip" body with an optional
@@ -30662,6 +30600,7 @@ impl App {
                         d
                     });
                     if dy != 0.0 {
+                        let old = self.assets.get(asset).and_then(|a| a.automation.clone());
                         let bent = self
                             .assets
                             .get_mut(asset)
@@ -30676,6 +30615,8 @@ impl App {
                             })
                             .unwrap_or(false);
                         if bent {
+                            self.record_asset_curve(asset, old);
+                            self.hold_edit(ui.ctx());
                             self.push_project();
                             self.status = "automation: curvature bent (wheel)".into();
                         }
@@ -78250,6 +78191,8 @@ mod tests {
     include!("ui/v1860_wheel_strip_tests.rs");
     include!("ui/v1820_roll_toolbar_docs_tests.rs");
     include!("ui/v2240_roll_history_tests.rs");
+    // v2490: automation curve edits in the same history.
+    include!("ui/v2490_auto_undo_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
@@ -124571,7 +124514,7 @@ mod tests {
         let ed = app.auto_edit.as_ref().unwrap();
         assert_eq!(ed.nodes.len(), 2, "undo removed the stroke in one step: {:?}", ed.nodes);
         assert_eq!((ed.nodes[0].t, ed.nodes[1].t), (0, 48_000));
-        assert!(app.status.contains("automation undo"), "undo echo: {}", app.status);
+        assert!(app.status.starts_with("undo") && app.status.contains("automation curve"), "undo echo: {}", app.status);
         v377_combo(&mut app, &ctx, egui::Key::Z, true);
         let ed = app.auto_edit.as_ref().unwrap();
         assert_eq!(ed.nodes.len(), curve.len(), "redo restores the stroke");

@@ -34,21 +34,54 @@ impl RollHist {
     }
 }
 
-/// The app's side.
+/// The app's side, for one kind of editor (piano roll, automation).
 #[derive(Default)]
-pub(super) struct RollLog {
+pub(super) struct SessionLog {
     last_id: u64,
     /// Saved sessions and the asset each one was saved to. Asset removal and
     /// project load clear the history, so no edit ever looks up a stale one.
     saved: HashMap<u64, u32>,
     /// The session that was current at the last look.
     seen: Option<u64>,
+    /// The asset last edited without an editor, and the session of that.
+    direct: Option<(u32, u64)>,
 }
 
-impl RollLog {
-    fn new_session(&mut self) -> u64 {
+impl SessionLog {
+    pub(super) fn new_session(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
+    }
+
+    pub(super) fn save(&mut self, session: u64, asset: u32) {
+        self.saved.insert(session, asset);
+    }
+
+    pub(super) fn saved_to(&self, session: u64) -> Option<u32> {
+        self.saved.get(&session).copied()
+    }
+
+    /// The session for edits made straight on `asset`. It stays the same until
+    /// another asset is edited, so the steps of one gesture fold together.
+    pub(super) fn direct_session(&mut self, asset: u32) -> u64 {
+        if let Some((_, session)) = self.direct.filter(|d| d.0 == asset) {
+            return session;
+        }
+        let session = self.new_session();
+        self.save(session, asset);
+        self.direct = Some((asset, session));
+        session
+    }
+
+    /// Look at the current session. `true` = it is another one than before, so
+    /// some edits may be [`Self::lost`].
+    pub(super) fn moved_to(&mut self, current: Option<u64>) -> bool {
+        std::mem::replace(&mut self.seen, current) != current
+    }
+
+    /// Its editor is gone and nothing was saved.
+    pub(super) fn lost(&self, session: u64) -> bool {
+        self.seen != Some(session) && !self.saved.contains_key(&session)
     }
 }
 
@@ -94,7 +127,7 @@ fn apply_notes(app: &mut App, scope: Scope, pat: &Arc<Pattern>) -> Applied {
     };
     let mut pat = (**pat).clone();
     let mut show = app.piano_roll.as_ref().is_some_and(|r| r.hist.sessions.contains(&session));
-    if let Some(&id) = app.roll_log.saved.get(&session) {
+    if let Some(id) = app.roll_log.saved_to(session) {
         let Some(now) = app.assets.get(id as usize).and_then(|a| a.pattern.clone()) else {
             return Applied::Gone("the MIDI asset no longer exists".into());
         };
@@ -157,12 +190,9 @@ impl App {
             self.piano_roll = Some(roll);
         }
         let current = self.piano_roll.as_ref().and_then(|r| r.hist.session());
-        if self.roll_log.seen != current {
-            self.roll_log.seen = current;
-            let saved = &self.roll_log.saved;
-            self.hist.forget(|p| {
-                matches!(p, Place::Roll(s) if Some(s) != current && !saved.contains_key(&s))
-            });
+        if self.roll_log.moved_to(current) {
+            let log = &self.roll_log;
+            self.hist.forget(|p| matches!(p, Place::Roll(s) if log.lost(s)));
         }
     }
 
@@ -177,7 +207,7 @@ impl App {
     /// An edit written straight to a MIDI asset (MCP), past any open roll.
     pub(super) fn record_asset_notes(&mut self, id: u32, old: Arc<Pattern>, new: Arc<Pattern>) {
         let session = self.roll_log.new_session();
-        self.roll_log.saved.insert(session, id);
+        self.roll_log.save(session, id);
         self.record_notes(session, Some(id), old, new);
     }
 
@@ -203,7 +233,7 @@ impl App {
         let (Some(id), Some(session)) = (id, roll.hist.session()) else {
             return false;
         };
-        self.roll_log.saved.insert(session, id);
+        self.roll_log.save(session, id);
         roll.hist.sessions.push(self.roll_log.new_session());
         true
     }
