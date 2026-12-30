@@ -28,9 +28,8 @@ pub(super) struct SmapHold {
     note: u8,
     /// (preview voice, track it sounds on)
     voices: Vec<(u64, usize)>,
-    /// Its key is the one under the held mouse button.
-    pressed: bool,
-    /// When the tail ends; set once the button is up.
+    /// When the tail ends. A held key calls `smap_audition` with every frame,
+    /// which starts this over.
     until: Option<f64>,
 }
 
@@ -51,9 +50,6 @@ impl App {
     pub(super) fn smap_audition(&mut self, t: usize, note: u8) {
         if self.sample_rate == 0 {
             return;
-        }
-        for h in &mut self.smap_holds {
-            h.pressed = h.track == t;
         }
         if let Some(h) = self.smap_holds.iter_mut().find(|h| h.track == t && h.note == note) {
             h.until = None;
@@ -88,7 +84,7 @@ impl App {
             return;
         }
         self.status = format!("\u{266a} {} \u{b7} {}", note_name(note), self.preview_set_label(&route));
-        self.smap_holds.push(SmapHold { track: t, note, voices, pressed: true, until: None });
+        self.smap_holds.push(SmapHold { track: t, note, voices, until: None });
     }
 
     /// Once per frame, after the windows: end every previewed note whose tail
@@ -98,16 +94,14 @@ impl App {
         if self.smap_holds.is_empty() {
             return;
         }
-        let (down, now) = ctx.input(|i| (i.pointer.any_down(), i.time));
+        let now = ctx.input(|i| i.time);
         let mut next = f64::INFINITY;
         for mut h in std::mem::take(&mut self.smap_holds) {
-            if h.until.is_none() && !(h.pressed && down) {
-                h.until = Some(now + TAIL);
-            }
-            if h.until.is_some_and(|at| now >= at) || !self.is_sampler_window(h.track) {
+            let until = *h.until.get_or_insert(now + TAIL);
+            if now >= until || !self.is_sampler_window(h.track) {
                 self.stop_smap_hold(&h);
             } else {
-                next = next.min(h.until.unwrap_or(f64::INFINITY));
+                next = next.min(until);
                 self.smap_holds.push(h);
             }
         }
