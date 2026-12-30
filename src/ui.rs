@@ -1634,9 +1634,10 @@ struct ClipDrag {
     /// move re-indexes a lane); the last two are drag-start history.
     items: Vec<(usize, usize, usize, u64, usize)>,
     base0: u64,
-    /// Samples between the group's start and the grab point, so the group
-    /// does not jump when the drag begins.
-    grab: u64,
+    /// The group's start minus the grab point, in samples, so the group does
+    /// not jump when the drag begins. Negative when the grab point is right
+    /// of the start, as it is inside a single clip.
+    grab: i64,
     /// v83: pointer Y at press. Group drags convert the pointer's travel
     /// from here (in units of the grabbed lane's row height) into whole
     /// row shifts.
@@ -44624,6 +44625,23 @@ fn s_at(x0: f32, x: f32, sr: f64, px: f64) -> u64 {
     (((x - x0).max(0.0) as f64 / px) * sr) as u64
 }
 
+/// `s_at` that keeps going left of the timeline's start.
+fn s_at_signed(x0: f32, x: f32, sr: f64, px: f64) -> i64 {
+    ((x - x0) as f64 / px * sr) as i64
+}
+
+/// v2610: where a dragged group's start belongs with the pointer at timeline
+/// position `at`: moved by the pointer's travel, then snapped. Without any
+/// sideways travel a group that starts off the grid keeps its time, so
+/// dragging it straight up or down does not snap it.
+fn drag_base(app: &App, d: &ClipDrag, at: i64) -> u64 {
+    let to = at.saturating_add(d.grab).max(0) as u64;
+    if to == d.base0 {
+        return to;
+    }
+    app.snap_to(to)
+}
+
 /// Paint the metronome grid (bar lines bold, beat lines faint, sub-beat
 /// snap lines even fainter — drawn at the snap subdivision) plus the
 /// playhead across `rect`. `x0` is where timeline position 0 sits in point
@@ -46290,7 +46308,7 @@ fn lane_row(
                                     app.drag_clip = Some(ClipDrag {
                                         items,
                                         base0,
-                                        grab: base0.saturating_sub(pos),
+                                        grab: base0 as i64 - s_at_signed(x0, pt.x, sr, px),
                                         grab_y: pt.y,
                                         lane0,
                                     });
@@ -46415,13 +46433,12 @@ fn lane_row(
                     }
                 }
             } else if let Some(d) = app.drag_clip.clone() {
-                let new_base = app.snap_to(s_at(x0, pt.x, sr, px).saturating_add(d.grab));
+                let new_base = drag_base(app, &d, s_at_signed(x0, pt.x, sr, px));
                 let dx = new_base as i64 - d.base0 as i64;
-                if dx != 0 {
-                    for (tt, kk, cc, p0, _) in &d.items {
-                        let np = (*p0 as i64 + dx).max(0) as u64;
-                        app.arr.move_clip(*tt, *kk, *cc, np);
-                    }
+                // Also with dx 0: the pointer may have come back.
+                for (tt, kk, cc, p0, _) in &d.items {
+                    let np = (*p0 as i64 + dx).max(0) as u64;
+                    app.arr.move_clip(*tt, *kk, *cc, np);
                 }
                 // Single-clip drag: vertical pointer travel moves the clip
                 // between its track's lanes (groups row-shift instead —
