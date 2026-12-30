@@ -785,6 +785,12 @@ dot on the curve in the waveform up or down: the curve follows the pointer, you
 hear it as drawn, and the menu reads **custom**. Pick a preset to go back to it.
 The small picture beside the menu shows the curve, here and in the clip row.
 
+To use a custom curve again, type a name at the bottom of the menu and press
+**save curve**. Saved curves are listed under the presets for fade in and fade
+out, on every sample and in every project. A name that is already in the menu is
+refused, never overwritten. Right-click a saved curve to delete it; samples that
+use it keep their shape.
+
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 
 Sample edits are saved with the project. If two clips use the same asset,

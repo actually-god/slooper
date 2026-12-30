@@ -322,6 +322,9 @@ src/            application source (Rust 2021 edition)
   ui/sample_undo.rs
                   v2560: Ctrl+Z for sample-editor settings; `se_commit_now` and
                   apply-to-all record them (docs/UNDO-DESIGN.md "Sample settings")
+  ui/sample_header_tools/fade_curves.rs
+                  v2640: fade curves saved by name, one JSON file each in
+                  `<data>/fade curves/`, and their part of the curve menu
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
