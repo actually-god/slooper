@@ -129,7 +129,7 @@ fn v1225_limiter_history_shows_ceiling_attenuation() {
     near(db_at(&hot, points[1].y), -12.04);
     assert_eq!(trace(&rig.paint(), "Input").unwrap(), points, "a GUI repaint alone must not scroll history");
 
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     feed(&rig.inst, Some(&twin), 1.0, 0.0, 2);
     let reopened = rig.open();
     assert!(trace(&reopened, "Input").is_none(), "reopen must not replay previous or closed samples");

@@ -221,7 +221,7 @@ fn v1218_compressor_history_meters_the_selected_key_without_changing_audio() {
     rig.inst.set_param(7, 0.0);
     let disabled = rig.paint();
     assert!(label(&disabled, "SC key").is_none(), "ext sc off must immediately hide the key trace and label");
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.inst.set_param(0, 0.0);
     rig.inst.set_param(5, 1.0);
     feed(&rig.inst, Some(&twin), 0.5, 0.0, 2);
@@ -364,7 +364,7 @@ fn v1222_compressor_dot_tracks_the_smoothed_detector_on_the_curve() {
         assert!((dot.x - curve.x(detector_db)).abs() < 1.0, "detector marker at {dot:?}, expected x for {detector_db} dB");
         near(curve.db(dot.y), curve.output_db(detector_db));
     }
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     let reopened = rig.open();
     assert!(Transfer::painted(&reopened).dot(&reopened).is_none(), "no stale detector on reopen");
 }

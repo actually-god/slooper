@@ -299,6 +299,9 @@ src/            application source (Rust 2021 edition)
                   v2170: add / remove / move / mute of an effect slot and
                   their undo; reads a removed plugin's settings and reopens
                   it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
+  ui/fx_editors.rs
+                  v2520: the open built-in effect editors, one per chain
+                  slot: find, close, bring to front, place, follow a removal
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")

@@ -54,7 +54,7 @@ fn v1420_go(app: &mut App, ctx: &egui::Context, i: usize) -> V1314Frame {
 }
 
 fn v1420_params(app: &App) -> Vec<f32> {
-    let inst = &app.fx_editor.as_ref().unwrap().inst;
+    let inst = &app.fx_editors.last().unwrap().inst;
     (0..26).map(|k| inst.param(k)).collect()
 }
 
@@ -154,7 +154,7 @@ fn v1420_eq_drag_to_a_gridline_sets_that_gain_in_every_view() {
     let (mut app, ctx) = v1314_open("v1420drag");
     let band = 2;
     for (i, (name, top, low, step)) in V1420_VIEWS.into_iter().enumerate() {
-        app.fx_editor.as_ref().unwrap().inst.set_param(band * 4 + 2, 0.0);
+        app.fx_editors.last().unwrap().inst.set_param(band * 4 + 2, 0.0);
         v1420_go(&mut app, &ctx, i);
         let n = ((top - low) / step).round() as usize;
         for k in (0..=n).chain([1]) {
@@ -175,7 +175,7 @@ fn v1420_eq_drag_to_a_gridline_sets_that_gain_in_every_view() {
 #[test]
 fn v1420_eq_deepest_gain_sits_in_its_place_and_is_grabbable() {
     let (mut app, ctx) = v1314_open("v1420deep");
-    let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+    let inst = app.fx_editors.last().unwrap().inst.clone();
     inst.set_param(2, -120.0);
     inst.set_param(2 * 4 + 2, -90.0);
     let f = v1420_go(&mut app, &ctx, 4);
@@ -191,7 +191,7 @@ fn v1420_eq_deepest_gain_sits_in_its_place_and_is_grabbable() {
 #[test]
 fn v1420_eq_zooming_and_clicking_off_view_nodes_change_nothing() {
     let (mut app, ctx) = v1314_open("v1420keep");
-    let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+    let inst = app.fx_editors.last().unwrap().inst.clone();
     for (b, g) in [-120.0f32, -45.0, 30.0, -12.0, -31.0, 9.0].into_iter().enumerate() {
         inst.set_param(b * 4 + 2, g);
     }
