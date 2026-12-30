@@ -6,9 +6,9 @@ use super::*;
 use crate::mcp::testkit::{is_error, structured};
 use serde_json::{json, Value};
 
-type Slot = (usize, usize);
+pub(super) type Slot = (usize, usize);
 
-fn frames(app: &mut App, ctx: &egui::Context, n: usize) {
+pub(super) fn frames(app: &mut App, ctx: &egui::Context, n: usize) {
     for _ in 0..n {
         frame_keys(app, ctx, vec![]);
     }
@@ -37,7 +37,7 @@ fn drag(app: &mut App, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
 /// Two overdrives on track 1, one on track 2 and one on MASTER.
 const FOUR: [Slot; 4] = [(0, 0), (0, 1), (1, 0), (FX_MASTER, 0)];
 
-fn rig(tag: &str, slots: &[Slot], stem: &str) -> (App, egui::Context) {
+pub(super) fn rig(tag: &str, slots: &[Slot], stem: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     clear_canvas(&mut app);
     app.show_rack = false;
@@ -52,30 +52,30 @@ fn rig(tag: &str, slots: &[Slot], stem: &str) -> (App, egui::Context) {
     (app, ctx)
 }
 
-fn open_all(app: &mut App, ctx: &egui::Context, slots: &[Slot]) {
+pub(super) fn open_all(app: &mut App, ctx: &egui::Context, slots: &[Slot]) {
     for &(t, r) in slots {
         app.open_fx_editor(t, r);
         frames(app, ctx, 4);
     }
 }
 
-fn opened(app: &App) -> Vec<Slot> {
+pub(super) fn opened(app: &App) -> Vec<Slot> {
     let mut v: Vec<Slot> = app.fx_editors.iter().map(|e| (e.loop_i, e.slot)).collect();
     v.sort_unstable();
     v
 }
 
-fn index(app: &App, (t, r): Slot) -> usize {
+pub(super) fn index(app: &App, (t, r): Slot) -> usize {
     win_slot(app, &DynKind::Fx(t, r).key()).unwrap_or_else(|| panic!("no window for {t}:{r}"))
 }
 
-fn rect(app: &App, s: Slot) -> egui::Rect {
+pub(super) fn rect(app: &App, s: Slot) -> egui::Rect {
     let i = index(app, s);
     let [x, y, w, h] = if is_docked(app, i) { app.dock_rects[i] } else { win_rect(app, i) };
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
 }
 
-fn place(app: &mut App, ctx: &egui::Context, s: Slot, r: [f32; 4]) {
+pub(super) fn place(app: &mut App, ctx: &egui::Context, s: Slot, r: [f32; 4]) {
     let i = index(app, s);
     *win_rect_mut(app, i) = r;
     app.request_float_rect(i, r);
@@ -83,7 +83,7 @@ fn place(app: &mut App, ctx: &egui::Context, s: Slot, r: [f32; 4]) {
 }
 
 /// The slider rail in front of the caption `label` inside window `s`.
-fn rail(app: &mut App, ctx: &egui::Context, s: Slot, label: &str) -> egui::Rect {
+pub(super) fn rail(app: &mut App, ctx: &egui::Context, s: Slot, label: &str) -> egui::Rect {
     let window = rect(app, s);
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
@@ -117,7 +117,7 @@ fn rail(app: &mut App, ctx: &egui::Context, s: Slot, label: &str) -> egui::Rect 
 }
 
 /// (heard, saved) value of `label` in a slot.
-fn value(app: &App, (t, r): Slot, label: &str) -> (f32, f32) {
+pub(super) fn value(app: &App, (t, r): Slot, label: &str) -> (f32, f32) {
     let inst = app.fx_live[t][r].as_ref().unwrap();
     let k = inst.editor_desc().params.iter().position(|p| p.label == label).unwrap();
     let rows = if t == FX_MASTER { &app.master_fx_rows } else { &app.fx_rows[t] };
@@ -126,7 +126,7 @@ fn value(app: &App, (t, r): Slot, label: &str) -> (f32, f32) {
 }
 
 /// Turn "out" down in the window of `s`; no other slot may change.
-fn turn_down(app: &mut App, ctx: &egui::Context, s: Slot, all: &[Slot]) {
+pub(super) fn turn_down(app: &mut App, ctx: &egui::Context, s: Slot, all: &[Slot]) {
     let before: Vec<_> = all.iter().map(|&o| value(app, o, "out")).collect();
     let r = rail(app, ctx, s, "out");
     drag(app, ctx, r.center(), r.left_center() + egui::vec2(r.width() * 0.1, 0.0));
@@ -150,7 +150,7 @@ fn close_floating(app: &mut App, ctx: &egui::Context, s: Slot) {
     click(app, ctx, egui::pos2(x, r.min.y + (row + frame.sum().y) * 0.5));
 }
 
-fn dock(app: &mut App, ctx: &egui::Context, s: Slot) {
+pub(super) fn dock(app: &mut App, ctx: &egui::Context, s: Slot) {
     let i = index(app, s);
     dock_last(app, i);
     frames(app, ctx, 4);
@@ -158,7 +158,7 @@ fn dock(app: &mut App, ctx: &egui::Context, s: Slot) {
 }
 
 /// The four windows side by side, so each can be reached.
-fn tile(app: &mut App, ctx: &egui::Context, slots: &[Slot]) {
+pub(super) fn tile(app: &mut App, ctx: &egui::Context, slots: &[Slot]) {
     for (n, &s) in slots.iter().enumerate() {
         let at = [10.0 + (n % 3) as f32 * 475.0, 60.0 + (n / 3) as f32 * 395.0];
         place(app, ctx, s, [at[0], at[1], 460.0, 385.0]);
@@ -464,7 +464,7 @@ fn v2520_two_docked_editors_both_work() {
 }
 
 /// Counts the presses and releases its canvas is told about.
-const PROBE: &str = r#"include!("effect_api.rs");
+pub(super) const PROBE: &str = r#"include!("effect_api.rs");
 const fn p(label: &core::ffi::CStr) -> EffectParamV1 {
     EffectParamV1 { label: label.as_ptr(), min: 0.0, max: 100.0, default: 0.0 }
 }

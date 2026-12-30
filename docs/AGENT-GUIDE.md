@@ -301,7 +301,7 @@ src/            application source (Rust 2021 edition)
                   it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
   ui/fx_editors.rs
                   v2520: the open built-in effect editors, one per chain
-                  slot: find, close, bring to front, place, follow a removal
+                  slot: find, close, bring to front, place, follow chain edits
   ui/synth_windows.rs
                   v2630: the open windows of built-in synths, one per track:
                   open, close, preset names and lists, target of a dropped file
