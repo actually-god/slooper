@@ -405,7 +405,7 @@ fn v2180_canvas_knob_drag_is_one_step_and_animation_is_none() {
     assert_eq!(app.hist.undo_len(), 2, "the added slot and the drag");
 
     // the canvas moves the parameter in a frame without any input
-    app.fx_editor.as_mut().unwrap().pending.push((0, v1 * 0.5));
+    app.fx_editors.last_mut().unwrap().pending.push((0, v1 * 0.5));
     frame_keys(&mut app, &ctx, vec![]);
     frame_keys(&mut app, &ctx, vec![]);
     assert_eq!(app.hist.undo_len(), 2, "animation is not an edit");

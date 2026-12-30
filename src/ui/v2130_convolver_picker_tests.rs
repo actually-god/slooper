@@ -127,7 +127,7 @@ impl Rig {
 
     /// Where the tap of the impulse that plays sits, in samples; None for the hall.
     fn tap(&self) -> Option<usize> {
-        let inst = &self.app.fx_editor.as_ref().expect("editor open").inst;
+        let inst = &self.app.fx_editors.last().expect("editor open").inst;
         let mut top = (0, 0.0f32);
         for i in 0..40_000 {
             let x = if i == 12_000 { 1.0 } else { 0.0 };
@@ -210,7 +210,7 @@ fn v2130_convolver_saved_index_shows_what_plays() {
     rig.app.do_save("v2130");
     let path = crate::project::project_path(&rig.app.projects_dir(), "v2130");
     let reload = |rig: &mut Rig| {
-        rig.app.fx_editor = None;
+        rig.app.fx_editors.clear();
         rig.app.fx_rows[0].clear();
         rig.app.test_load_all(&path);
         rig.app.open_fx_editor(0, 0);

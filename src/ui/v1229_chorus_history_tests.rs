@@ -33,7 +33,7 @@ impl Rig {
 
     fn open(&mut self) -> Vec<ClippedShape> {
         self.app.open_fx_editor(0, 0);
-        assert!(!self.app.fx_editor.as_ref().expect("chorus editor").is_custom());
+        assert!(!self.app.fx_editors.last().expect("chorus editor").is_custom());
         for _ in 0..4 { frame(&mut self.app, &self.ctx, vec![]); }
         self.paint()
     }
@@ -199,7 +199,7 @@ fn v1229_chorus_close_and_reopen_discards_history_without_touching_audio() {
     assert!(traces(&rig.open(), "Voice 1").is_empty());
     rig.feed(3 * BUCKET - 1);
     assert_eq!(traces(&rig.paint(), "Voice 1").len(), 2);
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.feed(4 * BUCKET);
     assert!(traces(&rig.open(), "Voice 1").is_empty());
     rig.feed(BUCKET - 1);

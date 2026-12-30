@@ -77,7 +77,7 @@ fn v1510_noise_spectrum(tag: &str, win_w: f32, trim: f32) -> V1510Frame {
     for _ in 0..6 {
         v1510_probe(&mut app, &ctx);
     }
-    let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+    let inst = app.fx_editors.last().unwrap().inst.clone();
     let mut params = inst.frozen_params();
     params[25] = trim; // output gain; settle its slew before the first peak
     for _ in 0..4096 {

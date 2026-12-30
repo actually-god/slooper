@@ -172,7 +172,7 @@ fn v1246_waveshaper_markers_reset_and_show_measured_output_independently() {
     rig.feed(1, |_| 0.0);
     let scene = rig.paint();
     near(diamond(&scene).unwrap(), point(curve(&scene), 1.0, 1.0));
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.feed(WINDOW + 1, |_| 0.8);
     assert!(diamond(&rig.open()).is_none(), "reopen must not reuse old audio");
 

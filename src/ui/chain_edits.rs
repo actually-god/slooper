@@ -209,12 +209,16 @@ impl App {
                 curves.push((id, c.target.clone()));
             }
         }
+        // The editors of the other slots stay open.
+        let (kept, rest) = std::mem::take(&mut self.fx_editors).into_iter().partition(|e| e.loop_i == t && e.slot != k);
+        self.fx_editors = rest;
         self.chain_rebuild(t);
         let note = self.chain_remap(t, &|r| match r.cmp(&k) {
             std::cmp::Ordering::Less => Some(r),
             std::cmp::Ordering::Equal => None,
             std::cmp::Ordering::Greater => Some(r - 1),
         });
+        self.fx_editors_after_removal(t, k, kept);
         // Curves of other tracks were left alone.
         curves.retain(|(id, _)| self.curve_target(*id).starts_with("fx:gone:"));
         (Removed { row, settings, curves }, note)

@@ -28,6 +28,8 @@ fn v1980_eq_opens_and_reopens_on_the_widest_view() {
     v1980_assert_widest(&mut app, &ctx, "first open");
     // window state only: zooming in does not carry over to the next window
     v1420_go(&mut app, &ctx, 0);
+    app.fx_editors.clear(); // closed; opening an open window only raises it
+    frame(&mut app, &ctx, vec![]);
     app.open_fx_editor(0, 0);
     for _ in 0..5 {
         frame(&mut app, &ctx, vec![]);

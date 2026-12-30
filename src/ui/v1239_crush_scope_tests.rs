@@ -183,7 +183,7 @@ fn v1239_crush_scope_reopens_empty_without_changing_audio() {
     rig.feed(WINDOW, 0, Some(&twin));
     assert!(trace(&rig.paint(), "Output").is_some());
     rig.feed(WINDOW / 2, 0, Some(&twin));
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.feed(WINDOW, 0, Some(&twin));
     assert!(trace(&rig.open(), "Input").is_none(), "should not reuse the previous session");
     rig.feed(WINDOW - 1, 0, Some(&twin));

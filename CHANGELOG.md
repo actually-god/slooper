@@ -30,6 +30,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Several effect editors can stay open at once.** Opening one no longer closes
+  another. Clicking the row of an open editor brings its window to the front,
+  and a new window does not open on top of another one's title bar. Removing an
+  effect closes only its editor. Other chain changes, such as adding, moving or
+  muting an effect or picking a sidechain source, still close that chain's
+  editors.
 - **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
   Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
   actions. Existing shortcuts are kept.
@@ -62,6 +68,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **A click on a window no longer reaches the effect graph behind it.** A script
+  effect's own graph and knobs used to take clicks and drags through a window
+  stacked over them.
 - **No more hum from effects on a selected track while it plays.** With an audio
   input connected, slooper ran the track's effects twice, once for the clips
   and once for the input, which added a low buzz to many VST2, VST3 and CLAP

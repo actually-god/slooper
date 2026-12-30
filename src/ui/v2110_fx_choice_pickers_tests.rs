@@ -150,7 +150,7 @@ fn v2110_effect_choices_are_named_pickers() {
             let mut want = before.clone();
             want[c.k] = value_of(c, i);
             assert_eq!(row_params(&app), want, "{} {}: only this param changed", c.stem, c.label);
-            assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(c.k), want[c.k]);
+            assert_eq!(app.fx_editors.last().unwrap().inst.param(c.k), want[c.k]);
             assert!(app.status.ends_with(&format!(": {}: {}", c.label, c.names[i])), "{}", app.status);
             slot = shows(&mut app, &ctx, c, c.names[i]);
         }
@@ -192,7 +192,7 @@ fn v2110_effect_choices_are_named_pickers() {
     let c = &CASES[5];
     open_with(&mut app, &ctx, c, 2.7);
     app.do_save("v2110");
-    app.fx_editor = None;
+    app.fx_editors.clear();
     app.fx_rows[0].clear();
     app.test_load_all(&crate::project::project_path(&app.projects_dir(), "v2110"));
     assert_eq!(row_params(&app)[c.k], 2.7);

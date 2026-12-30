@@ -70,13 +70,13 @@ fn fx_app(tag: &str, fxs: &[(String, String)]) -> App {
 
 /// Open `stem`'s window as the only effect, in a new context.
 fn open(app: &mut App, stem: &str) -> egui::Context {
-    app.fx_editor = None;
+    app.fx_editors.clear();
     app.fx_rows[0].clear();
     let ctx = fresh_ctx(app);
     app.add_fx_script(0, stem);
     frame(app, &ctx, vec![]);
     app.open_fx_editor(0, 0);
-    assert!(app.fx_editor.is_some(), "{stem}: its window opens");
+    assert!(!app.fx_editors.is_empty(), "{stem}: its window opens");
     frame(app, &ctx, vec![]); // opens at 1440 wide; `settle` then sizes the screen
     ctx
 }
