@@ -48,9 +48,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Undo covers track templates and track colors.** One `Ctrl+Z` after loading a
   template brings back the instrument, effect chain, volume, pan, gain and color
   the track had. It also works while the template window is still open.
-- **Undo covers the tempo boxes.** `Ctrl+Z` takes back a change to the bpm or
-  beat box in the top bar. Tempo moves from a MIDI knob or a tempo curve are
-  not undo steps.
+- **Undo covers the project tempo.** `Ctrl+Z` takes back a change to bpm or beats,
+  made in the top bar, in the bar 1 marker on the ruler, with "Set value" or over
+  MCP. Tempo moves from a MIDI knob or a tempo curve are not undo steps.
+- **The ruler's tempo marker keeps what you typed.** Clicking a beat value button
+  right after typing a bpm no longer drops the bpm, and an open marker follows
+  the tempo when a MIDI knob moves it.
 - **Undo covers automation curves.** `Ctrl+Z` takes back the latest curve edit in
   order with your other changes. It used to work only with the pointer over the
   curve. A freehand stroke is one step. Saved edits can still be undone after you

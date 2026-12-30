@@ -317,8 +317,8 @@ src/            application source (Rust 2021 edition)
   ui/auto_history.rs
                   v2490: Ctrl+Z for automation curves, in the editor and after
                   saving (docs/UNDO-DESIGN.md "Automation curves")
-  ui/tempo_undo.rs v2450: Ctrl+Z for the bpm and beat boxes in the top bar
-                  (docs/UNDO-DESIGN.md "Tempo")
+  ui/tempo_undo.rs v2450: Ctrl+Z for the first section's tempo; user seams call
+                  `App::tempo_edit` (docs/UNDO-DESIGN.md "Tempo")
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
