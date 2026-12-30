@@ -392,9 +392,12 @@ fn v2660_other_previews_replace_the_key_maps_notes() {
         assert!(voices(&app).is_empty());
         assert_eq!((app.smap_note(0), app.smap_note(1)), (None, None));
     }
+    // And the other way round.
+    app.roll_key_hold_on(60, vec![1]);
+    app.smap_audition(0, 12);
+    assert_eq!((voices(&app), app.roll_hold), (vec![(0, 12)], None));
     // Two tracks selected: a key sounds on both, so it replaces the note the
     // other map holds there.
-    app.smap_audition(0, 12);
     app.select_track_plain(0);
     app.select_track_click(1, true, false);
     app.smap_audition(1, 14);

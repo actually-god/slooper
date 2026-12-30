@@ -59,6 +59,10 @@ impl App {
             h.until = None;
             return;
         }
+        // The roll's own held key ends here, as ours do when it starts one.
+        if self.roll_hold.take().is_some() {
+            self.backend.engine.stop_audition();
+        }
         // The key always sounds its own sampler, joined by the preview route
         // when several tracks are selected (v1307).
         let mut route = if self.track_sel.len() >= 2 { self.preview_route() } else { Vec::new() };
