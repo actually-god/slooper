@@ -1010,10 +1010,8 @@ struct ProjSnap {
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
     /// v424: the tempo-map sections AFTER section 0. Automation and MIDI move
-    /// section 0, so edits in its boxes are recorded one by one (`tempo_undo`).
+    /// section 0, so its user edits are recorded one by one (`tempo_undo`).
     tempo_rest: Vec<crate::tempo::TempoSection>,
-    /// v1380: section 0's beat value (no box holds it, so history must).
-    tempo_den: u32,
 }
 
 /// The two history slots. They hold Ctrl combos only: a saved table from
@@ -3346,6 +3344,8 @@ pub struct App {
     sec_num: String,
     /// v424: the ruler-marker popover's text state `(section, bpm, beats)`.
     sec_edit: (usize, String, String),
+    /// The one of its fields that holds typed, uncommitted text.
+    sec_typed: Option<tempo_undo::MarkerField>,
     /// Index into [`SUBDIVISIONS`] for content quantize / clip snap.
     snap_sub: usize,
     /// Index into [`SUBDIVISIONS`] for the quantize-button grid.
@@ -4700,6 +4700,7 @@ impl App {
             sec_bpm: String::new(),
             sec_num: String::new(),
             sec_edit: (0, String::new(), String::new()),
+            sec_typed: None,
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             snap_custom_presets: snap_presets.clone(),
@@ -6630,7 +6631,6 @@ impl App {
                     || b.short_keys != self.short_keys
                     || b.chain_on != self.chain_on_all()
                     || b.tempo_rest.as_slice() != &self.tempo.sections()[1..]
-                    || b.tempo_den != self.tempo.sections()[0].den
             }
         }
     }
@@ -6644,7 +6644,6 @@ impl App {
             short_keys: self.short_keys,
             chain_on: self.chain_on_all(),
             tempo_rest: self.tempo.sections()[1..].to_vec(),
-            tempo_den: self.tempo.sections()[0].den,
         }
     }
 
@@ -6704,11 +6703,8 @@ impl App {
         for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
             self.backend.engine.set_chain_enabled(t, *on);
         }
-        // v424: the snapshot carries sections 1.. and section 0's beat value
-        // (v1380); its bpm / beats stay whatever the boxes say right now.
-        let mut first = self.tempo_now().sections()[0];
-        first.den = s.tempo_den;
-        let mut secs = vec![first];
+        // v424: the snapshot carries sections 1..; section 0 stays as it is.
+        let mut secs = vec![self.tempo_now().sections()[0]];
         secs.extend(s.tempo_rest);
         self.tempo = crate::tempo::TempoMap::from_sections(secs, self.tempo.sections()[0]);
         self.publish_tempo();
@@ -11237,7 +11233,13 @@ impl App {
         let sub = m.sections().get(k).map_or(1, |s| s.sub);
         if m.set(k, bpm, num, den, sub).is_ok() {
             let s = m.sections()[k];
-            self.set_tempo_map(m);
+            // A field commits its text whenever it loses the focus, also when
+            // nothing changed. That must not split a drag that is under way.
+            if m == self.tempo_now() {
+                self.set_tempo_map(m);
+            } else {
+                self.tempo_edit(|app| app.set_tempo_map(m));
+            }
             if k == 0 {
                 // The boxes changed under their memo: let their next commit echo.
                 self.metro_grid_key.clear();
@@ -11768,8 +11770,14 @@ impl App {
                 self.trk_height =
                     (0..MAX_LOOPS).map(|i| cfg.trk_h.get(i).copied().unwrap_or(0.0)).collect();
             }
-            "metro_bpm" => self.metro_bpm = cfg.metro_bpm.to_string(),
-            "metro_num" => self.metro_num = cfg.metro_num.clamp(1, 16).to_string(),
+            "metro_bpm" => self.tempo_edit(|app| {
+                app.metro_bpm = cfg.metro_bpm.to_string();
+                app.commit_grid_tempo();
+            }),
+            "metro_num" => self.tempo_edit(|app| {
+                app.metro_num = cfg.metro_num.clamp(1, 16).to_string();
+                app.commit_grid_tempo();
+            }),
             "metro_sub" => self.metro_sub = sub_idx(cfg.metro_sub),
             // v920: a `*_sub` write must DROP the matching custom pick —
             // the effective denominator is `custom.unwrap_or(sub row)`, so
@@ -14492,6 +14500,9 @@ impl App {
         };
         // Typed by the user, so undoable (MIDI bindings are not). Each recorder
         // ignores the other's targets: v2180 parameters, v2200 mixer.
+        if target == crate::automation::TARGET_MASTER_TEMPO {
+            return self.tempo_edit(|app| app.apply_target_value(track, target, v));
+        }
         self.record_target(track, target, |app| {
             app.mix_edit_target(track, target, |app| app.apply_target_value(track, target, v))
         })
@@ -28143,6 +28154,7 @@ impl App {
         self.arr = arr;
         self.hist.reset(); // v377: a loaded project starts a fresh history
         self.tempo_typing = None;
+        self.sec_typed = None;
         // The saved project carries its own configured track count.
         self.n_tracks = pr.n_tracks.unwrap_or(16).clamp(1, MAX_LOOPS);
         // v94: a loaded project starts a fresh selection — the OLD set
@@ -30799,6 +30811,7 @@ impl App {
                 self.master_midi = m;
             }
         }
+        self.leave_marker_on_press(ui.ctx());
         // v424: the bpm / beat boxes follow the section under the playhead.
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         self.sync_section_boxes(typing);
@@ -32424,7 +32437,7 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
     let lost_num = num_rt.lost_focus();
     if lost_bpm || lost_num {
         if sec > 0 {
-            app.commit_section_edit();
+            app.commit_section_boxes();
         } else {
             app.commit_tempo_box();
         }
@@ -44975,7 +44988,7 @@ fn skip_button_pair(ui: &mut egui::Ui, app: &mut App) {
 /// literals); the markers are interactions allocated AFTER the ruler's own,
 /// so their clicks win the hit-test over the scrub (v50 trap (b), used on
 /// purpose). Every edit goes through `App::set_tempo_section` /
-/// `remove_tempo_section` (one status voice, history via `ProjSnap.tempo_rest`).
+/// `remove_tempo_section` (one status voice, one undo step each).
 fn tempo_markers(
     ui: &mut egui::Ui,
     app: &mut App,
@@ -45049,6 +45062,12 @@ fn tempo_markers(
         ));
         if resp.clicked() {
             app.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());
+            app.sec_typed = None;
+        }
+        // Undo, a MIDI knob or a tempo curve can change an open marker's
+        // section. A stale copy would be committed as the user's edit.
+        if app.sec_edit.0 == k && app.sec_typed.is_none() {
+            app.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());
         }
         let mut remove = false;
         let mut commit = false;
@@ -45081,6 +45100,11 @@ fn tempo_markers(
                         .on_hover_text(
                             "Beats per measure of this section, 1..16. Press Enter to apply.",
                         );
+                    for (field, part) in [(&b, tempo_undo::Part::Bpm), (&n, tempo_undo::Part::Beats)] {
+                        if field.changed() {
+                            app.sec_typed = Some(tempo_undo::MarkerField { part, id: field.id, rect: field.rect });
+                        }
+                    }
                     commit = b.lost_focus() || n.lost_focus();
                 });
                 ui.horizontal(|ui| {
@@ -45113,10 +45137,7 @@ fn tempo_markers(
                 }
             }));
         if commit && app.sec_edit.0 == k {
-            let bpm = app.sec_edit.1.trim().parse::<u32>().unwrap_or(sec.bpm);
-            let num = app.sec_edit.2.trim().parse::<u32>().unwrap_or(sec.num);
-            app.set_tempo_section(k, bpm, num, sec.den);
-            app.refresh_section_boxes();
+            app.commit_marker();
         }
         if let Some(d) = den_pick {
             app.set_tempo_section(k, sec.bpm, sec.num, d);

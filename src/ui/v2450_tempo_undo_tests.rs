@@ -1,5 +1,6 @@
-//! v2450 (card t_6e5891f6): Ctrl+Z over the bpm and beat boxes in the top bar.
-//! Every pin types into the painted boxes and presses the real undo keys.
+//! v2450 (cards t_6e5891f6, t_dd51db8c): Ctrl+Z over the first section's tempo.
+//! Every pin types into the painted boxes (or uses the real MIDI / MCP entry
+//! point) and presses the real undo keys.
 
 use super::tests::{
     frame_keys, headless_app, moved, v135_frame_texts, v197_mix, v377_combo, v377_rig,
@@ -40,11 +41,6 @@ fn type_over(app: &mut App, ctx: &egui::Context, at: egui::Pos2, text: &str) {
 fn enter(app: &mut App, ctx: &egui::Context) {
     frame_keys(app, ctx, vec![key(egui::Key::Enter, Default::default())]);
     frame_keys(app, ctx, vec![]);
-}
-
-/// Bpm and beats of the first section.
-fn tempo(app: &App) -> [u32; 2] {
-    [app.bpm(), app.beats()]
 }
 
 fn undo(app: &mut App, ctx: &egui::Context) {
@@ -95,6 +91,15 @@ fn text_at(app: &mut App, ctx: &egui::Context, want: &str) -> egui::Pos2 {
     all.into_iter().rev().find(|(t, _)| t == want).unwrap_or_else(|| panic!("{want:?} painted")).1
 }
 
+/// The open bar 1 marker's field that shows `want`.
+fn marker_field(app: &mut App, ctx: &egui::Context, want: &str) -> egui::Pos2 {
+    let top = text_at(app, ctx, "time section 1 \u{b7} bar 1").y;
+    let bottom = text_at(app, ctx, "beat =").y;
+    let mut all = v135_frame_texts(app, ctx, vec![]);
+    all.retain(|(t, p)| t == want && p.y > top && p.y < bottom);
+    all.last().unwrap_or_else(|| panic!("marker field {want:?}")).1
+}
+
 fn saved(field: &str) -> u64 {
     let text = std::fs::read_to_string(Config::path()).unwrap();
     serde_json::from_str::<serde_json::Value>(&text).unwrap()[field].as_u64().unwrap()
@@ -103,10 +108,10 @@ fn saved(field: &str) -> u64 {
 /// `act` is one step; undo and redo carry the boxes, the grid and the config.
 fn one_step(app: &mut App, ctx: &egui::Context, name: &str, act: impl FnOnce(&mut App, &egui::Context)) {
     let look = |app: &App| {
-        (tempo(app), app.bar_samples(), saved("metro_bpm"), saved("metro_num"))
+        (app.first_tempo(), app.bar_samples(), saved("metro_bpm"), saved("metro_num"))
     };
     let boxes_agree = |app: &App| {
-        let [bpm, beats] = tempo(app);
+        let [bpm, beats, _] = app.first_tempo();
         assert_eq!((&app.metro_bpm, &app.metro_num), (&bpm.to_string(), &beats.to_string()));
     };
     let (before, n) = (look(app), app.hist.undo_len());
@@ -147,9 +152,9 @@ fn v2450_a_box_edit_is_one_step() {
         enter(app, ctx);
         assert_eq!(app.bpm(), 20);
     });
-    for want in [[140, 7], [140, 4], [90, 4], [120, 4]] {
+    for want in [[140, 7, 4], [140, 4, 4], [90, 4, 4], [120, 4, 4]] {
         undo(&mut app, &ctx);
-        assert_eq!(tempo(&app), want, "{}", app.status);
+        assert_eq!(app.first_tempo(), want, "{}", app.status);
     }
     assert!(app.undo_unavailable());
 }
@@ -183,6 +188,14 @@ fn v2450_undo_while_typing_takes_the_typing_back() {
     assert_eq!((app.bpm(), app.hist.undo_len(), app.hist.redo_len()), (120, 0, 1));
     app.redo_project();
     assert_eq!(app.bpm(), 90);
+    // another client sets the tempo between two keys: both changes are steps
+    type_bpm(&mut app, &ctx, "15");
+    structured(&mut app, "transport.set", json!({"bpm": 200}));
+    enter(&mut app, &ctx);
+    for want in [20, 90, 120] {
+        undo(&mut app, &ctx);
+        assert_eq!(app.bpm(), want, "{}", app.status);
+    }
 }
 
 #[test]
@@ -255,23 +268,73 @@ fn v2450_midi_and_automation_tempo_add_nothing() {
     assert_eq!((app.bpm(), app.hist.undo_len()), (live, 0));
 }
 
-/// The marker keeps a copy of the numbers and commits it when it loses focus.
 #[test]
-fn v2450_an_open_bar_one_marker_does_not_bring_the_undone_tempo_back() {
-    let (mut app, ctx) = rig("v2450marker");
-    type_bpm(&mut app, &ctx, "90");
-    enter(&mut app, &ctx);
-    let at = text_at(&mut app, &ctx, "90 4/4");
+fn v2450_the_ruler_marker_set_value_and_mcp_undo() {
+    let (mut app, ctx) = rig("v2450seams");
+    let at = text_at(&mut app, &ctx, "120 4/4");
     click(&mut app, &ctx, at);
-    undo(&mut app, &ctx);
-    text_at(&mut app, &ctx, "time section 1 \u{b7} bar 1"); // still open
-    let below = app.ruler_rect.unwrap().max.y;
-    let texts = v135_frame_texts(&mut app, &ctx, vec![]);
-    let field = texts.into_iter().rev().find(|(t, p)| t == "120" && p.y > below);
-    click(&mut app, &ctx, field.expect("the marker's bpm field").1);
+    one_step(&mut app, &ctx, "marker bpm", |app, ctx| {
+        let at = text_at(app, ctx, "120");
+        type_over(app, ctx, at, "90");
+        enter(app, ctx);
+    });
+    one_step(&mut app, &ctx, "marker beats", |app, ctx| {
+        let at = marker_field(app, ctx, "4");
+        type_over(app, ctx, at, "7");
+        enter(app, ctx);
+        assert_eq!(app.first_tempo(), [90, 7, 4]);
+    });
+    one_step(&mut app, &ctx, "marker beat value", |app, ctx| {
+        let at = text_at(app, ctx, "1/8");
+        click(app, ctx, at);
+    });
+    // the open marker shows the undone tempo and does not bring the old one back
+    for want in [[90, 7, 4], [90, 4, 4], [120, 4, 4]] {
+        undo(&mut app, &ctx);
+        assert_eq!(app.first_tempo(), want, "{}", app.status);
+    }
+    let at = marker_field(&mut app, &ctx, "120"); // still open
+    click(&mut app, &ctx, at);
     assert!(ctx.text_edit_focused());
     enter(&mut app, &ctx);
-    assert_eq!((tempo(&app), app.hist.undo_len()), ([120, 4], 0), "{}", app.status);
+    assert_eq!((app.first_tempo(), app.hist.undo_len()), ([120, 4, 4], 0), "{}", app.status);
+
+    click(&mut app, &ctx, egui::pos2(720.0, 840.0)); // closes the marker
+
+    one_step(&mut app, &ctx, "set value", |app, ctx| {
+        let at = app.bpm_rect.unwrap().center();
+        let right = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame_keys(app, ctx, vec![moved(at), right(true)]);
+        frame_keys(app, ctx, vec![right(false)]);
+        let mut texts = v135_frame_texts(app, ctx, vec![]);
+        texts.retain(|(t, _)| t.starts_with("Set value"));
+        click(app, ctx, texts.last().expect("menu item").1);
+        assert!(app.value_dialog.is_some());
+        frame_keys(app, ctx, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+        frame_keys(app, ctx, vec![egui::Event::Text("77".into())]);
+        enter(app, ctx);
+        assert_eq!(app.bpm(), 77, "{}", app.status);
+    });
+    one_step(&mut app, &ctx, "transport.set", |app, _| {
+        structured(app, "transport.set", json!({"bpm": 100, "beats": 3}));
+    });
+    for (name, value) in [("metro_bpm", 110), ("metro_num", 5)] {
+        one_step(&mut app, &ctx, name, |app, _| {
+            structured(app, "settings.set", json!({"name": name, "value": value}));
+        });
+    }
+    one_step(&mut app, &ctx, "tempo.sections.set", |app, _| {
+        structured(app, "tempo.sections.set", json!({"index": 0, "bpm": 60, "beats": 6, "den": 8}));
+    });
+    let published = |app: &App| app.backend.engine.tempo_map().map(|m| m.meter_of(0));
+    assert_eq!(published(&app), Some((6, 8, 1)));
+    undo(&mut app, &ctx);
+    assert_eq!(published(&app), None, "the engine is back on the plain grid");
 }
 
 /// Tempo, clips and later sections share one order.
@@ -281,7 +344,7 @@ fn v2450_tempo_steps_keep_their_place_among_other_edits() {
     seed(&mut app, &ctx);
     let look = |app: &App| {
         let later = app.tempo.sections().get(1).map(|s| (s.start_bar, s.bpm, s.num));
-        (tempo(app), later, app.arr.tracks[0].lanes[0].clips[0].pos)
+        (app.first_tempo(), later, app.arr.tracks[0].lanes[0].clips[0].pos)
     };
     let mut seen = vec![look(&app)];
     type_bpm(&mut app, &ctx, "90");
@@ -302,7 +365,7 @@ fn v2450_tempo_steps_keep_their_place_among_other_edits() {
     type_bpm(&mut app, &ctx, "150");
     enter(&mut app, &ctx);
     seen.push(look(&app));
-    assert_eq!(seen[5], ([90, 3], Some((2, 150, 3)), seen[2].2));
+    assert_eq!(seen[5], ([90, 3, 4], Some((2, 150, 3)), seen[2].2));
 
     assert_eq!(app.hist.undo_len(), 5);
     for want in seen.iter().rev().skip(1) {
@@ -353,6 +416,81 @@ fn v2450_leaving_a_box_for_another_control_makes_two_steps() {
             assert_eq!((bpm(&app), app.trk_vol[0], app.hist.undo_len()), (120, vol, 0), "{at}");
         }
     }
+}
+
+/// Leaving a marker field commits it, before whatever was pressed.
+#[test]
+fn v2450_leaving_a_marker_field_keeps_the_steps_apart() {
+    let (mut app, ctx) = v197_mix("v2450mleave");
+    seed(&mut app, &ctx);
+    let at = text_at(&mut app, &ctx, "120 4/4");
+    click(&mut app, &ctx, at);
+    let at = marker_field(&mut app, &ctx, "120");
+    type_over(&mut app, &ctx, at, "90");
+    let at = text_at(&mut app, &ctx, "1/8");
+    click(&mut app, &ctx, at);
+    for want in [[90, 4, 8], [90, 4, 4], [120, 4, 4]] {
+        assert_eq!(app.first_tempo(), want, "{}", app.status);
+        undo(&mut app, &ctx);
+    }
+    assert!(app.undo_unavailable());
+
+    let vol = app.trk_vol[0];
+    let at = marker_field(&mut app, &ctx, "120");
+    type_over(&mut app, &ctx, at, "90");
+    let from = app.mix_geom.fader[0].center();
+    let to = from - egui::vec2(0.0, 40.0);
+    frame_keys(&mut app, &ctx, vec![moved(from), button(from, true)]);
+    frame_keys(&mut app, &ctx, vec![moved(from + (to - from) * 0.5)]);
+    frame_keys(&mut app, &ctx, vec![moved(to), button(to, false)]);
+    frame_keys(&mut app, &ctx, vec![]);
+    frame_keys(&mut app, &ctx, vec![]);
+    assert_ne!(app.trk_vol[0], vol);
+    assert_eq!((app.bpm(), app.hist.undo_len()), (90, 2), "{}", app.status);
+    undo(&mut app, &ctx);
+    assert_eq!((app.bpm(), app.trk_vol[0]), (90, vol), "{}", app.status);
+}
+
+/// An open marker shows the live tempo. Leaving its untouched field does not
+/// bring an older one back, and what was typed wins over what moved meanwhile.
+#[test]
+fn v2450_an_open_marker_follows_the_live_tempo() {
+    let (mut app, ctx) = rig("v2450live");
+    let knob = |app: &mut App, v: f32| {
+        app.apply_target_value(0, crate::automation::TARGET_MASTER_TEMPO, v);
+    };
+    let at = text_at(&mut app, &ctx, "120 4/4");
+    click(&mut app, &ctx, at);
+    knob(&mut app, 80.0);
+    let at = marker_field(&mut app, &ctx, "80");
+    click(&mut app, &ctx, at);
+    assert!(ctx.text_edit_focused());
+    knob(&mut app, 85.0);
+    enter(&mut app, &ctx);
+    assert_eq!((app.bpm(), app.hist.undo_len()), (85, 0), "{}", app.status);
+
+    // beats typed, and the knob moves the bpm before Enter
+    let at = marker_field(&mut app, &ctx, "4");
+    type_over(&mut app, &ctx, at, "7");
+    knob(&mut app, 95.0);
+    enter(&mut app, &ctx);
+    assert_eq!((app.first_tempo(), app.hist.undo_len()), ([95, 7, 4], 1), "{}", app.status);
+    undo(&mut app, &ctx);
+    assert_eq!(app.first_tempo(), [95, 4, 4], "{}", app.status);
+}
+
+/// A marker field commits its unchanged text while another control is held.
+#[test]
+fn v2450_an_unchanged_marker_field_does_not_split_a_drag() {
+    let (mut app, ctx) = rig("v2450split");
+    let vol = app.trk_vol[0];
+    app.mix_edit(Bus::Track(0), Ctl::Vol, |app| app.set_trk_vol(0, 40));
+    app.set_tempo_section(0, 120, 4, 4);
+    app.mix_edit(Bus::Track(0), Ctl::Vol, |app| app.set_trk_vol(0, 50));
+    frame_keys(&mut app, &ctx, vec![]);
+    assert_eq!(app.hist.undo_len(), 1);
+    undo(&mut app, &ctx);
+    assert_eq!(app.trk_vol[0], vol);
 }
 
 #[test]

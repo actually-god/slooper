@@ -10,7 +10,7 @@ outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
 (v2180) and of hosted plugins (v2270), the choice of instrument (v2430), track
-templates (v2440) and the tempo boxes (v2450) are in it today; other controls follow.
+templates (v2440) and the tempo (v2450) are in it today; other controls follow.
 The automation editor still
 keeps its own stack.
 
@@ -132,7 +132,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | Mixer control (built, v2200) | `Mixer(bus)`; item = which control (`Ctl`) | `Mix` | a user seam wraps its setter call in `App::mix_edit` | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
 | Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
 | Track instrument (built, v2430) | `Instrument(track)` | the instrument that is off the track | it is chosen, swapped or removed | exchange it with the one on the track, see "Track instruments" |
-| Tempo boxes (built, v2450) | `Tempo`; item = bpm or beats | `u32` | a box edit is committed, see "Tempo" | write the box and commit it |
+| First section's tempo (built, v2450) | `Tempo`; item = bpm, beats or beat value | `u32` | a tempo edit is committed, see "Tempo" | write the box and commit it |
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation editor | `Automation(session)` | `(target, nodes)` | `hist_observe` sees a finished edit | write the open editor |
 | Sample editor | `Sample(asset)` | the asset's edit settings | a setting changes | the normal settings path |
@@ -203,20 +203,25 @@ each thing it replaces: instrument, effect chain, volume, pan, gain and color.
 
 ### Tempo (v2450)
 
-`src/ui/tempo_undo.rs`. What the top bar boxes change in the first section is an
-edit; later sections and the first one's beat value are in the snapshot. A tempo
-curve and a MIDI knob move the first section all the time, and in a snapshot
-each move would be a step.
+`src/ui/tempo_undo.rs`. The first section's bpm, beats and beat value are edits;
+later sections are in the snapshot. A tempo curve and a MIDI knob move the first
+section all the time, and in a snapshot each move would be a step.
 
-* **A box is recorded when it is committed** (Enter or leaving it), not
+* User seams call `App::tempo_edit`: the bar 1 marker, "Set value" and the MCP
+  tools. Each call is one step, also when it sets all three numbers.
+* **A top bar box is recorded when it is committed** (Enter or leaving it), not
   per key: on the way to 90 the box reads 9. It writes its text straight into
   the app, so `tempo_typed` keeps the value from before the first key. Undo
   from a MIDI pad or MCP while typing commits first, then takes it back. A
   press elsewhere ends the edit at once (`leave_on_press`), so a drag that
   starts there is the next step.
 * If a knob or a curve replaces a half-typed value, nothing is recorded.
-* The bar 1 marker, "Set value" and the MCP tools change the same bpm and beats
-  without a step.
+* **An open marker holds a copy of the numbers.** It follows the live tempo until
+  the user types, and commits only the field that was typed in
+  (`commit_marker`). It loses the focus without a change too; that must not
+  split a drag, so an unchanged commit records nothing.
+* The first section's click subdivision (`sub`) is a metronome setting and not
+  undoable, also when `tempo.sections.set` writes it.
 * Slooper has no tap tempo and no external sync. When they come, they must call
   the plain setters (`commit_grid_tempo`), like MIDI binds do.
 
@@ -260,8 +265,8 @@ No idle frame requests a chunk.
 Project snapshot (`ProjSnap`): the **arrangement** (every clip: position,
 trim, fades, gain, color, lanes/child tracks) and the user-owned **binding
 tables** — MIDI value binds (per-project), action MIDI binds + calibrations,
-keyboard slot table. It also covers whole-chain enable flags, later tempo-map
-sections and the first section's beat denominator. So: clip delete / cut /
+keyboard slot table. It also covers whole-chain enable flags and later tempo-map
+sections. So: clip delete / cut /
 paste / split / merge / move,
 `C` clear-track, lane add/remove, binding clears and rebinds.
 
@@ -278,8 +283,8 @@ Instruments: choosing, swapping and removing a track's instrument.
 
 Track templates: loading one, as a single step.
 
-Tempo: the bpm and beat boxes in the top bar. MIDI bindings and tempo curves add
-nothing.
+Tempo: bpm, beats and beat value of every section, from the boxes, the ruler
+markers, Set value or MCP. MIDI bindings and tempo curves add nothing.
 
 Mixer (v2200): volume, gain, pan, mute, solo, color (v2440), sidechain keys and their levels,
 route, plugin-note route and master volume, from the mouse, a key, Set value or
@@ -289,8 +294,7 @@ automation playback add nothing.
 Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
-**Not undoable yet**, each has its own card: bpm and beats of the first section set
-in its ruler marker, by "Set value" or by MCP; sample-editor settings.
+**Not undoable yet**, each has its own card: sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
