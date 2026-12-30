@@ -1,7 +1,7 @@
 //! v2560 (card t_e3eac9b0): sample-editor settings in the app's one undo
-//! history (docs/UNDO-DESIGN.md, "Sample settings"). Only the settings are
-//! stored: the audio is rendered again from the untouched source, and nothing
-//! here writes a file.
+//! history (docs/UNDO-DESIGN.md, "Sample settings"). A setting step stores
+//! settings and renders again from the source; a trim or quantize step keeps
+//! the audio before and after. Nothing here writes a file.
 
 use super::*;
 use crate::history::{Applied, Place, Scope};

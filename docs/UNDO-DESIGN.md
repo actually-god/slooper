@@ -268,8 +268,8 @@ and nodes. Name and snap settings are not part of it.
 `src/ui/sample_undo.rs`. The editor, the clip row and the canvas all end in
 `se_commit_now`, which records the whole `SampleEdit` of one asset.
 
-* **Only settings are stored.** Undo renders again from the untouched source in
-  `se_source`, so no audio is kept per step and no file is written.
+* **A setting step stores only settings.** Undo renders again from the source
+  in `se_source`, so no audio is kept per step and no file is written.
 * A step that differs only in loop, trim or envelope settings renders nothing
   (`SampleEdit::same_audio`).
 * Apply to all is one step with a part for each recording it wrote.
