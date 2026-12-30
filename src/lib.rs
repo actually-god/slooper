@@ -194,6 +194,10 @@ mod readme;
 #[cfg(test)]
 mod testing_alloc;
 
+/// v2690: files dragged onto the native Wayland window (vendor/winit).
+#[cfg(all(test, target_os = "linux"))]
+mod v2690_wayland_file_drop_tests;
+
 /// Repo-hygiene pins (vNN series). These walk the checkout on disk — keep
 /// them cheap: bounded dirs, nothing inside `target/` or `.git/`.
 #[cfg(test)]

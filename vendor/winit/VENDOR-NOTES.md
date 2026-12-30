@@ -1,7 +1,7 @@
 # `vendor/winit` — provenance and patch
 
 Vendored from **winit 0.30.13** (crates-io, Apache-2.0/MIT, `LICENSE` ships
-next to this file). One deviation, both instances marked `SLOOPER PATCH`:
+next to this file). Two deviations, every site marked `SLOOPER PATCH`:
 
 * `src/platform_impl/linux/x11/event_processor.rs` — the `FocusIn`/`FocusOut`
   handlers `.expect()` that focusing/unfocusing the X input context succeeds.
@@ -16,6 +16,20 @@ next to this file). One deviation, both instances marked `SLOOPER PATCH`:
   `XVaCreateNestedList` expects on the IC-creation and `set_spot` event
   paths, and lossy (instead of panicking) UTF-8 handling of IME payloads.
 
+* `src/platform_impl/linux/wayland/` — upstream has no `wl_data_device` code,
+  so a native Wayland window got no file drops. `seat/file_drop.rs` (new) sends
+  `HoveredFile`, `HoveredFileCancelled` and `DroppedFile` for a dragged
+  `text/uri-list`, and `CursorMoved`/`CursorLeft` as the drag moves, because the
+  compositor sends no pointer motion then. It accepts a copy only, and reads the
+  list on the event loop without blocking. `seat/mod.rs` and `state.rs` make one
+  data device per seat, as soon as the seat is known: mutter only serves the
+  device a program made last, and the clipboard's must be that one. So mutter
+  (GNOME) sends this device no drags while a clipboard exists. KWin chooses the
+  action for each device when Shift or Ctrl changes, so `selected_action` asks
+  for the copy again. The
+  `wayland` feature in `Cargo.toml` adds `percent-encoding`.
+  Test: `src/v2690_wayland_file_drop_tests.rs`.
+
 `tests/` and `images/` trimmed from the vendored copy. Re-derive by copying
-a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the three
+a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the
 `SLOOPER PATCH` sites.
