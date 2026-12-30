@@ -9,7 +9,8 @@ the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
-(v2180) and of hosted plugins (v2270) are in it today; other controls follow. The automation editor still
+(v2180) and of hosted plugins (v2270), and the choice of instrument (v2430) are in it
+today; other controls follow. The automation editor still
 keeps its own stack.
 
 ## Snapshots: taken at rest
@@ -81,9 +82,8 @@ tools. One MCP call is one step, even when several run in one frame
 (`own_step`). A script canvas that moves its own parameters while it animates is not
 an edit, so an effect editor records only in frames with user input.
 
-Choosing an instrument is not recorded yet, so binding another one drops the
-parameter steps of the old one. The card that records it must remove that call
-(`set_track_synth_stem_opt`), or those steps are lost.
+Parameter steps of an instrument stay when another one is chosen: undo brings
+their instrument back first (see "Track instruments").
 
 Not covered: the sampler's sample pick and key map, and the drum kit. They are
 not script parameters.
@@ -130,7 +130,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | Hosted plugin preset / internal state | same, with an item number no parameter uses | `Arc` of state bytes + program | see "Plugin state" | queue the state on the control thread |
 | Mixer control (built, v2200) | `Mixer(bus)`; item = which control (`Ctl`) | `Mix` | a user seam wraps its setter call in `App::mix_edit` | the existing `set_trk_*` / engine setter, so engine and UI copies agree |
 | Effect chain (shipped, v2170) | `Chain(bus)` | the operation, done or not | a slot is added, removed, moved or muted | run it or its inverse, see "Effect chains" |
-| Track instrument | `Instrument(track)` | saved instrument + settings | it is chosen, swapped or removed | the normal assign path |
+| Track instrument (built, v2430) | `Instrument(track)` | the instrument that is off the track | it is chosen, swapped or removed | exchange it with the one on the track, see "Track instruments" |
 | Tempo boxes | `Tempo` | bpm + beats | a box edit or drag | the box setter |
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation editor | `Automation(session)` | `(target, nodes)` | `hist_observe` sees a finished edit | write the open editor |
@@ -160,6 +160,27 @@ focus/hover routing in `handle_shortcuts` and the pins that assert them.
 * A track template, or a script that vanished from the folder, changes the
   chain without an entry. Both call `chain_forget`.
 * The settings of removed plugins stay in memory while their entry does.
+
+### Track instruments (v2430)
+
+`src/ui/instrument_undo.rs`. Both the picker and the MCP tools end in
+`set_track_synth_stem_opt`, which records the step.
+
+* **The entry holds the instrument that is off the track**: binding, knobs,
+  sample, plugin state and program. Undo and redo exchange it with the one on
+  the track, so settings changed without a step (a MIDI knob) survive too.
+* **A replaced plugin is really unloaded**, with the two workers of the effect
+  chains. The UI waits for neither, and a swap never answers `Busy`. A knob step
+  of an instrument that is still loading does.
+* **Until the new plugin has loaded, the old one plays.** `synth_is_bound` tells
+  the two apart, so knobs and windows never act on the outgoing instance. Undo
+  in that time, or after a failed load, keeps that instance: no reload, no gap.
+* The plugin's window closes with it, and undo does not reopen it.
+* A sampler key map, a drum kit and the bend range belong to the track, not to
+  the instrument. A swap leaves them alone.
+* A script that left the synths folder cannot come back: undo says so and drops
+  that track's instrument steps. A track template replaces the instrument
+  without an entry and drops them as well.
 
 ### Piano roll
 
@@ -215,6 +236,8 @@ newer of its next entry and the global one (`History::next_stamp`, v2240).
 Effect chains: adding, removing, moving and muting a slot, on tracks and the
 master, also through the `chain.*` MCP tools.
 
+Instruments: choosing, swapping and removing a track's instrument.
+
 Mixer (v2200): volume, gain, pan, mute, solo, sidechain keys and their levels,
 route, plugin-note route and master volume, from the mouse, a key, Set value or
 MCP; also the sidechain sources picked for one effect. MIDI bindings and
@@ -223,7 +246,7 @@ automation playback add nothing.
 Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
-**Not undoable yet**, each has its own card: choosing an instrument, the tempo boxes, sample-editor settings.
+**Not undoable yet**, each has its own card: the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
@@ -264,9 +287,9 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
-`v2240_*` and `v2270_hosted_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`v2240_*`, `v2270_hosted_*` and `v2430_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
-`ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`,
+`ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`, `ui::v2430_instrument_undo_pins`,
 `vstedit::knobs::tests` and `history::tests`. `ui::v2270_real_editor_pins` turns
 knobs in real plugin windows on a display of its own (see the file header).
 

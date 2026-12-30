@@ -105,6 +105,7 @@ use crate::history::Bus;
 mod save_patches;
 mod chain_edits;
 use chain_edits::ChainOp;
+mod instrument_undo;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -4086,6 +4087,8 @@ pub struct App {
     /// instrument takes seconds and froze the whole app during picker/
     /// project restore.
     vst_synth_open: Vec<SynthOpenSlot>,
+    /// v2430: what the bound plugin is being opened with, until it has landed.
+    synth_opened_with: Vec<Option<chain_edits::Settings>>,
     fx_editor: Option<Box<crate::fxgui::FxEditor>>,
     fx_dir_edit: String,
     fx_note: String,
@@ -4963,6 +4966,7 @@ impl App {
             vst_pending_gui: Vec::new(),
             auto_miss_seen: false,
             vst_synth_open: (0..MAX_LOOPS).map(|_| None).collect(),
+            synth_opened_with: vec![None; MAX_LOOPS],
             vst_scanned: false,
             vst_dirs: cfg.vst_dirs.clone(),
             editor_probe: cfg
@@ -7689,7 +7693,7 @@ impl App {
     ) -> Option<std::sync::Arc<dyn crate::vsthost::StageEntry>> {
         match target {
             GuiTarget::Synth(t) => match self.track_synth_inst.get(t)?.as_ref()?.as_ref() {
-                SynthHandle::Vst(e) => Some(e.clone()),
+                SynthHandle::Vst(e) if self.synth_is_bound(t) => Some(e.clone()),
                 _ => None,
             },
             GuiTarget::Chain(t, r) => match self.fx_rows.get(t)?.get(r)? {
@@ -8034,7 +8038,10 @@ impl App {
             return;
         };
         let Some(entry) = self.target_entry(target) else {
-            self.params_win = None;
+            // It shows the next instrument once that has loaded.
+            if !matches!(target, GuiTarget::Synth(t) if self.vst_synth_open[t].is_some()) {
+                self.params_win = None;
+            }
             return;
         };
         // v35: PARAMETERS window joins the dock system — registry slot,
@@ -8812,7 +8819,11 @@ impl App {
             };
             match res {
                 Ok(entry) => {
+                    // v2430: an undone swap knows its settings only now.
+                    Self::refresh_landed_row(&*entry, &mut self.track_synth_params[t], &mut self.track_synth_state[t]);
+                    self.synth_opened_with[t] = None;
                     self.land_track_synth_vst(t, entry);
+                    self.save_config();
                     let mut msg = format!("{}: synth {label} loaded", self.trk_phrase(t));
                     // v41: an open landing after an explicit bind (♪ pick
                     // is the only path with open_gui=true) is user intent.
@@ -11351,14 +11362,9 @@ impl App {
     fn synth_programs_for_save(&self) -> Vec<i32> {
         (0..MAX_LOOPS)
             .map(|t| {
-                self.track_synth_inst
-                    .get(t)
-                    .and_then(|h| h.as_ref())
-                    .and_then(|h| match &**h {
-                        crate::audio::SynthHandle::Vst(e) => e.current_program().map(|p| p as i32),
-                        _ => None,
-                    })
-                    .unwrap_or(self.track_synth_program[t])
+                self.target_entry(GuiTarget::Synth(t))
+                    .and_then(|e| e.current_program())
+                    .map_or(self.track_synth_program[t], |p| p as i32)
             })
             .collect()
     }
@@ -13883,6 +13889,7 @@ impl App {
     /// bind opens the plugin's own window when the load lands).
     fn rebuild_track_synth_bind(&mut self, t: usize, open_gui_on_land: bool) -> bool {
         let stem = self.track_synth[t].clone().filter(|s| !s.is_empty());
+        self.synth_opened_with[t] = None;
         if let Some((kind, path, plugin_id)) = stem.as_deref().and_then(vst_synth_decode) {
             let (saved, patch) = self.synth_saved_and_patch(t);
             let rx = crate::vsthost::open_async_pid(
@@ -14134,19 +14141,14 @@ impl App {
     /// the MCP `instrument.bind` tool passes false (an agent call must never
     /// spawn a native editor window; `windows.*` owns window state).
     fn set_track_synth_stem_opt(&mut self, t: usize, stem: &str, open_gui_on_land: bool) {
-        self.track_synth[t] = if stem.is_empty() {
-            None
-        } else {
-            Some(stem.to_string())
-        };
-        // v2180: this swap is not recorded, so the old settings' steps go.
-        self.hist.forget(|p| p == crate::history::Place::Synth(t));
-        self.track_synth_params[t].clear();
-        self.track_synth_sample[t] = None;
-        self.track_synth_state[t] = None;
+        let old = self.instrument_out(t);
+        self.track_synth[t] = (!stem.is_empty()).then(|| stem.to_string());
         // The hosted editor opens on load only when the picker requested it.
         let is_vst = !stem.is_empty() && vst_synth_decode(stem).is_some();
         self.rebuild_track_synth_bind(t, is_vst && open_gui_on_land);
+        // A fresh plugin starts with its own defaults.
+        self.synth_opened_with[t] = is_vst.then(|| Arc::new(std::sync::OnceLock::from((Vec::new(), None))));
+        self.instrument_log(t, old);
         self.save_config();
         let bind_msg = format!(
             "{}: synth {}",
@@ -15176,10 +15178,9 @@ impl App {
                     }
                     SynthHandle::Vst(e) => e.set_param(k, v),
                 }
-                self.track_synth_params[track] = match h.as_ref() {
-                    SynthHandle::Script(i) => i.values(),
-                    SynthHandle::Vst(_) => self.track_synth_params[track].clone(),
-                };
+                if let (SynthHandle::Script(i), true) = (h.as_ref(), self.synth_is_bound(track)) {
+                    self.track_synth_params[track] = i.values();
+                }
                 self.save_config();
             }
             t if t.starts_with("fx:") => {
@@ -24338,7 +24339,7 @@ impl App {
                 // Synth: fields first, then the SAME rebuild path a project
                 // load uses (async VST land, script seed+create, per-track
                 // default piano for unbound MIDI tracks all live there).
-                self.hist.forget(|p| p == crate::history::Place::Synth(t));
+                self.hist.forget(|p| p == crate::history::Place::Synth(t) || p == crate::history::Place::Instrument(t));
                 self.track_synth[t] = tpl.synth.clone();
                 self.track_synth_params[t] = tpl.synth_params.clone();
                 self.track_synth_sample[t] = None;
@@ -26140,12 +26141,13 @@ impl App {
         if let Some(w) = self.vst_editors.get_mut(&t) {
             w.close();
         }
-        let Some(arc) = self.track_synth_inst[t].clone() else {
+        // Script synths keep their slider editor.
+        let Some(entry) = self.target_entry(GuiTarget::Synth(t)) else {
+            if let Some(stem) = self.track_synth[t].as_deref().filter(|s| vst_synth_decode(s).is_some()) {
+                let why = if self.vst_synth_open[t].is_some() { "is still loading" } else { "did not load" };
+                self.status = format!("{}: {} {why}", self.trk_phrase(t), self.instrument_name(stem));
+            }
             return false;
-        };
-        let entry = match arc.as_ref() {
-            crate::audio::SynthHandle::Vst(e) => e.clone(),
-            _ => return false, // script synths keep their slider editor
         };
         if !entry.has_editor() {
             // A hosted synth with no native editor uses the dockable host
@@ -26797,19 +26799,7 @@ impl App {
                     }
                 }
                 GuiTarget::Synth(t) => {
-                    let snap = match self
-                        .track_synth_inst
-                        .get(t)
-                        .and_then(|h| h.as_ref())
-                        .map(|a| &**a)
-                    {
-                        Some(SynthHandle::Vst(e)) => Some(
-                            (0..e.descs().len())
-                                .map(|k| e.params().get(k))
-                                .collect::<Vec<f32>>(),
-                        ),
-                        _ => None,
-                    };
+                    let snap = self.target_entry(target).map(|e| e.params().values());
                     if let (Some(vals), Some(slot)) = (snap, self.track_synth_params.get_mut(t)) {
                         let d = vals.as_slice() != slot.as_slice();
                         if d {
@@ -43338,21 +43328,10 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     // Per-track synthesizer for MIDI clips (default: bundled piano;
     // scanned VST instruments can be bound as "vst:<path>").
     let cur = app.bound_synth_stem(t);
-    let show = if cur.is_empty() {
-        "piano".to_string()
-    } else if let Some((_, p, id)) = vst_synth_decode(&cur) {
-        let name = scan_row(&app.vst_scan, p, id)
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| {
-                std::path::Path::new(p)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_string())
-            });
-        format!("{name} (VSTi)")
-    } else {
-        cur.clone()
-    };
+    let mut show = app.instrument_name(&cur);
+    if vst_synth_decode(&cur).is_some() {
+        show += " (VSTi)";
+    }
     // v174 (TS-020) -> v218: truncation is detected PRE-PAINT against the
     // RESERVED SLOT (the single pre-paint home, kit::label_clipped).
     let label_full = format!("\u{266a} {show}");
