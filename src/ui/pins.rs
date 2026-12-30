@@ -219,6 +219,8 @@
 #[path = "v2460_ninth_slot_tests.rs"] mod v2460_ninth_slot_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
+// v2450: tempo and time signature edits undo.
+#[path = "v2450_tempo_undo_tests.rs"] mod v2450_tempo_undo_pins;
 // v2270: parameter changes on hosted plugins undo.
 #[path = "v2270_hosted_undo_tests.rs"] mod v2270_hosted_undo_pins;
 #[cfg(unix)]

@@ -283,3 +283,21 @@ fn v2480_edits_by_hand_and_a_removed_curve_reach_the_export() {
     assert!(peak(left) > 0.0, "the volume on screen, not the fader from before");
     assert_eq!(left_len, r.app.total_len(), "the tempo on screen: {tempo}");
 }
+
+/// v2450 undoes a typed tempo: the export goes back with the box, also when a
+/// curve moved the box in between.
+#[test]
+fn v2480_an_undone_tempo_reaches_the_export() {
+    let mut r = rig("v2480-undo", &[(0, au::TARGET_MASTER_TEMPO)], None);
+    r.app.metro_bpm = "140".into();
+    r.app.tempo_typed(tempo_undo::Part::Bpm, 120);
+    r.app.commit_tempo_box();
+    assert_eq!(r.app.bpm_by_hand(), 140);
+    r.play(0, AT + 12_000);
+    r.stop();
+    assert_ne!(r.app.metro_bpm_parsed(), 140, "the curve moves the box");
+    assert_eq!(r.app.bpm_by_hand(), 140);
+    r.app.undo_project();
+    assert_eq!(r.app.metro_bpm, "120");
+    assert_eq!(r.app.bpm_by_hand(), 120, "the export takes the undone tempo");
+}

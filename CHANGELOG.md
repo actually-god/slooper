@@ -42,6 +42,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Undo covers track templates and track colors.** One `Ctrl+Z` after loading a
   template brings back the instrument, effect chain, volume, pan, gain and color
   the track had. It also works while the template window is still open.
+- **Undo covers the tempo boxes.** `Ctrl+Z` takes back a change to the bpm or
+  beat box in the top bar. Tempo moves from a MIDI knob or a tempo curve are
+  not undo steps.
 - **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
   turned in the plugin's own window or in slooper's parameter window. One drag
   is one step.
@@ -73,6 +76,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Effects and instruments survive a power cut.** If the computer went down
   just after slooper built one, it could stay unavailable ("invalid ELF
   header") or crash slooper at every start. slooper now builds it again.
+- **An export no longer depends on the playhead.** Playing a project with
+  automation moved faders, tempo and plugin knobs, and the next export started
+  from wherever they had stopped. It now uses the values you set, so the same
+  project gives the same file whether you export stopped, playing or after
+  moving the playhead.
 - **Exports use the preset a VST2 or CLAP plugin is playing.** After you picked
   a preset in the plugin's own window, an export could play the old sound,
   because it copied the knob positions but not the rest of the patch.

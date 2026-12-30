@@ -311,6 +311,8 @@ src/            application source (Rust 2021 edition)
                   vstedit/knobs.rs (docs/UNDO-DESIGN.md "Hosted plugins")
   ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
                   setter call in `App::mix_edit`, MIDI/automation do not
+  ui/tempo_undo.rs v2450: Ctrl+Z for the bpm and beat boxes in the top bar
+                  (docs/UNDO-DESIGN.md "Tempo")
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
@@ -603,7 +605,11 @@ so concurrent additions survive. Do not add new registrations or pin
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
    clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
-   sources, muted ones included.
+   sources, muted ones included. The playhead never matters (v2480): curves
+   write the live values only, and an export reads the value the user set, kept
+   beside each (`Engine::set_mix`, `set` in the param tables, `App::bpm_curve`).
+   User writes go through the plain setters, curve writes through `drive` /
+   `set_param_rt` / `set_param_norm`.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,
