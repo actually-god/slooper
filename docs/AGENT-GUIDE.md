@@ -301,7 +301,7 @@ src/            application source (Rust 2021 edition)
                   it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
   ui/fx_editors.rs
                   v2520: the open built-in effect editors, one per chain
-                  slot: find, close, bring to front, place, follow a removal
+                  slot: find, close, bring to front, place, follow chain edits
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")

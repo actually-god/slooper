@@ -1799,6 +1799,10 @@ Click a loaded effect in the chain to open its editor. The plot sits above
 the controls, or inside the editor's own custom layout. Timed histories start
 fresh when you reopen.
 
+Any number of effect editors can be open. Each stays with its effect while you
+change the chain; its plot starts fresh then too. It closes when the effect is
+removed or the whole chain is replaced.
+
 | Effect | What it shows |
 | --- | --- |
 | Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name, or `Ctrl`/`Cmd` + wheel over the graph, zoom the gain axis from ±6 dB to +30..−120 dB (opens zoomed all the way out) |

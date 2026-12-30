@@ -184,9 +184,12 @@ impl App {
         }
     }
 
-    /// Bindings, curves and windows follow their slot. They only exist on
-    /// tracks: the master chain has no automation and no plugins.
-    fn chain_remap(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) -> String {
+    /// Rebuild a chain whose rows changed places. Editors, bindings, curves and
+    /// plugin windows follow their slot; the last three only exist on tracks:
+    /// the master chain has no automation and no plugins.
+    fn chain_renumber(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) -> String {
+        self.renumber_fx_editors(t, map);
+        self.chain_rebuild(t);
         if t == FX_MASTER {
             return String::new();
         }
@@ -209,16 +212,11 @@ impl App {
                 curves.push((id, c.target.clone()));
             }
         }
-        // The editors of the other slots stay open.
-        let (kept, rest) = std::mem::take(&mut self.fx_editors).into_iter().partition(|e| e.loop_i == t && e.slot != k);
-        self.fx_editors = rest;
-        self.chain_rebuild(t);
-        let note = self.chain_remap(t, &|r| match r.cmp(&k) {
+        let note = self.chain_renumber(t, &|r| match r.cmp(&k) {
             std::cmp::Ordering::Less => Some(r),
             std::cmp::Ordering::Equal => None,
             std::cmp::Ordering::Greater => Some(r - 1),
         });
-        self.fx_editors_after_removal(t, k, kept);
         // Curves of other tracks were left alone.
         curves.retain(|(id, _)| self.curve_target(*id).starts_with("fx:gone:"));
         (Removed { row, settings, curves }, note)
@@ -234,8 +232,7 @@ impl App {
         reload_row(&mut row, settings, self.sample_rate);
         let k = k.min(self.chain_rows_mut(t).len());
         self.chain_rows_mut(t).insert(k, row);
-        self.chain_rebuild(t);
-        self.chain_remap(t, &|r| Some(if r < k { r } else { r + 1 }));
+        self.chain_renumber(t, &|r| Some(if r < k { r } else { r + 1 }));
         let mut touched = false;
         for (id, target) in curves {
             // One the user has pointed elsewhere since stays there.
@@ -253,8 +250,7 @@ impl App {
     pub(super) fn chain_shift(&mut self, t: usize, from: usize, to: usize) -> String {
         let row = self.chain_rows_mut(t).remove(from);
         self.chain_rows_mut(t).insert(to, row);
-        self.chain_rebuild(t);
-        self.chain_remap(t, &|r| Some(shifted(r, from, to)))
+        self.chain_renumber(t, &|r| Some(shifted(r, from, to)))
     }
 
     /// Mute or unmute slot `k`. Returns its name, or `None` without such a slot.
