@@ -213,6 +213,8 @@
 #[path = "v2180_param_undo_tests.rs"] mod v2180_param_undo_pins;
 #[path = "v2200_mixer_undo_tests.rs"] mod v2200_mixer_undo_pins;
 #[path = "v2420_preset_undo_tests.rs"] mod v2420_preset_undo_pins;
+// v2430: choosing, swapping and removing a track's instrument undoes.
+#[path = "v2430_instrument_undo_tests.rs"] mod v2430_instrument_undo_pins;
 // v2270: parameter changes on hosted plugins undo.
 #[path = "v2270_hosted_undo_tests.rs"] mod v2270_hosted_undo_pins;
 #[cfg(unix)]

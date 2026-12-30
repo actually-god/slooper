@@ -331,10 +331,16 @@ fn v2180_another_instrument_never_gets_the_old_ones_steps() {
     assert!(app.mcp05_synth_set_param(0, gain(), 0.1));
     frame_keys(&mut app, &ctx, vec![]);
     let steps = app.hist.undo_len();
+    let tuned = app.track_synth_params[0].clone();
     app.set_track_synth_stem(0, "pad");
-    assert_eq!(app.hist.undo_len(), steps - 1);
     let pad = app.track_synth_params[0].clone();
+    assert_eq!(app.hist.undo_len(), steps + 1, "the swap is a step of its own (v2430)");
     undo(&mut app, &ctx);
+    assert_eq!(app.track_synth_params[0], tuned, "it brings fm back first");
+    undo(&mut app, &ctx);
+    assert_ne!(at(&app, Place::Synth(0), gain()), both(0.1));
+    redo(&mut app, &ctx);
+    redo(&mut app, &ctx);
     assert_eq!(app.track_synth_params[0], pad);
 }
 

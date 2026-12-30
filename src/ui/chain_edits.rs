@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 /// What a hosted plugin is reopened with ([`crate::vsthost::open_pid`]'s
 /// `saved` and `patch`); empty until the worker has read it.
-type Settings = Arc<OnceLock<(Vec<f32>, Option<VstPatch>)>>;
+pub(super) type Settings = Arc<OnceLock<(Vec<f32>, Option<VstPatch>)>>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ChainOp {
@@ -92,9 +92,9 @@ fn shifted(r: usize, from: usize, to: usize) -> usize {
     }
 }
 
-/// Close the removed slot's window (this harvests a VST3 editor's last state
+/// Close the removed plugin's window (this harvests a VST3 editor's last state
 /// into the instance), then ask the instance what it holds.
-fn read_settings(
+pub(super) fn read_settings(
     window: Option<crate::vstedit::EditorWindow>,
     entry: impl FnOnce() -> Option<Arc<dyn StageEntry>> + Send + 'static,
     older: Option<Settings>,
@@ -111,6 +111,25 @@ fn read_settings(
         let _ = out.set(got);
     });
     cell
+}
+
+/// Load a plugin again once its settings have been read.
+pub(super) fn reopen(
+    path: &str,
+    kind: VstKind,
+    id: Option<&str>,
+    sr: u32,
+    settings: Settings,
+) -> std::sync::mpsc::Receiver<Result<Arc<dyn StageEntry>, String>> {
+    let (path, id) = (std::path::PathBuf::from(path), id.map(str::to_owned));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (params, patch) = settings.wait();
+        let r = crate::vsthost::open_pid(&path, kind, id.as_deref(), sr, Some(params), patch.as_ref());
+        let _ = tx.send(r.map(|l| l.entry));
+        crate::wake::ping();
+    });
+    rx
 }
 
 impl App {
@@ -196,16 +215,7 @@ impl App {
     fn chain_put(&mut self, t: usize, k: usize, r: Removed) {
         let Removed { mut row, settings, curves } = r;
         if let (ChainRow::Vst { path, kind, plugin_id, open_rx, .. }, Some(s)) = (&mut row, settings) {
-            let (path, kind, id) = (std::path::PathBuf::from(&*path), *kind, plugin_id.clone());
-            let sr = self.sample_rate.max(48_000);
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let (params, patch) = s.wait();
-                let r = crate::vsthost::open_pid(&path, kind, id.as_deref(), sr, Some(params), patch.as_ref());
-                let _ = tx.send(r.map(|l| l.entry));
-                crate::wake::ping();
-            });
-            *open_rx = Some(rx);
+            *open_rx = Some(reopen(path, *kind, plugin_id.as_deref(), self.sample_rate.max(48_000), s));
         }
         let k = k.min(self.chain_rows_mut(t).len());
         self.chain_rows_mut(t).insert(k, row);

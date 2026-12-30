@@ -53,7 +53,7 @@ fn apply_param(app: &mut App, s: Scope, v: &f32) -> Applied {
             };
             (ok, "effect")
         }
-        Place::Synth(t) => (app.apply_synth_script_native(t, k, *v), "instrument"),
+        Place::Synth(t) => (app.synth_is_bound(t) && app.apply_synth_script_native(t, k, *v), "instrument"),
         _ => (false, "control"),
     };
     if !ok {
@@ -77,6 +77,7 @@ impl App {
                 let saved = *params.get(k)?;
                 Some(self.fx_live[i].get(slot).and_then(|f| f.as_ref()).map_or(saved, |f| f.param(k)))
             }
+            Place::Synth(t) if !self.synth_is_bound(t) => None,
             Place::Synth(t) => match self.track_synth_inst.get(t)?.as_deref()? {
                 SynthHandle::Script(i) => i.values().get(k).copied(),
                 SynthHandle::Vst(_) => None,
@@ -194,7 +195,7 @@ impl App {
             })
         });
         let synths = self.track_synth_inst.iter().enumerate().filter_map(|(t, h)| match h.as_deref() {
-            Some(SynthHandle::Vst(e)) => Some((Place::Synth(t), e.as_ref())),
+            Some(SynthHandle::Vst(e)) if self.synth_is_bound(t) => Some((Place::Synth(t), e.as_ref())),
             _ => None,
         });
         fx.chain(synths)
