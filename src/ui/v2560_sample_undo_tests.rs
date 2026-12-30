@@ -17,6 +17,33 @@ fn v2560_rest(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// A drag with the app's undo tick running on every frame, as in the app.
+fn v2560_drag(app: &mut App, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
+    let primary = egui::PointerButton::Primary;
+    frame_keys(app, ctx, vec![moved(from)]);
+    frame_keys(app, ctx, vec![btn(from, primary, true)]);
+    for t in [0.3, 0.6, 1.0] {
+        frame_keys(app, ctx, vec![moved(from.lerp(to, t))]);
+    }
+    frame_keys(app, ctx, vec![btn(to, primary, false)]);
+    frame_keys(app, ctx, vec![moved(egui::pos2(1.0, 1.0))]);
+}
+
+/// Type into a value box one key per frame, then Enter.
+fn v2560_type(app: &mut App, ctx: &egui::Context, n: &V2010Number, typed: &str) {
+    let primary = egui::PointerButton::Primary;
+    let at = n.text.center();
+    frame_keys(app, ctx, vec![moved(at)]);
+    frame_keys(app, ctx, vec![btn(at, primary, true)]);
+    frame_keys(app, ctx, vec![btn(at, primary, false)]);
+    frame_keys(app, ctx, vec![]);
+    for c in typed.chars() {
+        frame_keys(app, ctx, vec![egui::Event::Text(c.to_string())]);
+    }
+    let none = egui::Modifiers::NONE;
+    frame_keys(app, ctx, vec![key_ev(egui::Key::Enter, none), key_up(egui::Key::Enter, none)]);
+}
+
 fn v2560_edit(app: &App, key: &str) -> SampleEdit {
     app.sample_edits.get(key).cloned().unwrap_or_default()
 }
@@ -45,15 +72,16 @@ fn v2560_every_slider_and_typed_value_is_one_step() {
             v2560_rest(&mut app, &ctx);
             let start = v2560_edit(&app, &key);
             let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
-            v2010_drag_rail(&mut app, &ctx, &n, 0.8, egui::PointerButton::Primary);
+            let rail = |t| egui::pos2(egui::lerp(n.rail.x_range(), t), n.rail.center().y);
+            v2560_drag(&mut app, &ctx, rail(0.5), rail(0.8));
             v2560_rest(&mut app, &ctx);
             let dragged = v2560_edit(&app, &key);
             assert_ne!(dragged, start, "{label}: the drag edits");
             assert_eq!(app.hist.undo_len(), 1, "{label}: one drag, one step");
 
-            // More than one character, so more than one change on the way.
+            // Several keys, so several changes on the way to the value.
             let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
-            v2010_type(&mut app, &ctx, &n, &typed.to_string());
+            v2560_type(&mut app, &ctx, &n, &typed.to_string());
             v2560_rest(&mut app, &ctx);
             let entered = v2560_edit(&app, &key);
             assert_eq!(app.hist.undo_len(), 2, "{label}: one typed value, one step");
@@ -91,7 +119,7 @@ fn v2560_a_canvas_drag_and_a_checkbox_undo_one_at_a_time() {
     // The stretch marker: its render waits for the release.
     let g = app.se_geom.expect("canvas");
     let from = egui::pos2(g.stretch_x.min(g.strip.max.x - 5.0), g.strip.center().y);
-    v63_drag(&mut app, &ctx, from, from - egui::vec2(120.0, 0.0));
+    v2560_drag(&mut app, &ctx, from, from - egui::vec2(120.0, 0.0));
     v2560_rest(&mut app, &ctx);
     let stretched = v2560_edit(&app, &key);
     assert!(stretched.stretch < 0.99, "{}", app.status);
