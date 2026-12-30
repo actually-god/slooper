@@ -4793,6 +4793,10 @@ fn spawn_entry_export(
     ev: &[MidiEv],
     curve_range: u8,
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
+    #[cfg(test)]
+    if let Some(copy) = tests::V2380_COPY.with_borrow(|open| open.as_ref().map(|f| f())) {
+        return Some(copy);
+    }
     let copy = spawn_entry_private(e, sr)?;
     let tuned = crate::tune::get().0 != 12 || crate::tune::ref_offset_st() != 0.0;
     let wheel = ev.iter().filter(|e| e.1 == 5);
