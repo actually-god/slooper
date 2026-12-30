@@ -1388,8 +1388,8 @@ vol × gain × chain × pan), **every track** (one file per track — pick a
 destination *folder*; each track with clips becomes `track-<N>` at the
 full project length, empty tracks skipped), the **whole project** (every
 track summed through its chain, then through the master channel's chain —
-the exact signal the speakers get; per-track and selection exports stay
-master-free), or the **current selection** — just the
+the exact signal the speakers get; per-track and selection exports skip
+that chain), or the **current selection** — just the
 selected clips, bounced **time-aligned** with the first clip at sample 0
 — as:
 
@@ -1398,6 +1398,13 @@ Rendering follows the live signal path exactly: a track's clips sum
 — delay/reverb tails ring through gaps and past the last clip, sidechain
 sends duck like in the preview — and the result is panned into the mix. A
 selection export cuts at the selection edges.
+
+Automation clips for track volume, gain, pan and mute, and for the master
+volume, play in every export as they do in playback: from the clip's start,
+repeating inside a longer clip, and holding the last value after it. Before the
+first clip of a control, the value you set by hand applies. A selection export
+uses only the automation clips you selected. The master fader itself is in the
+file only when an automation clip drives it.
 
 | Format | Notes |
 | --- | --- |
