@@ -472,13 +472,18 @@ fn v2670_a_window_closes_only_with_its_own_plugin() {
     assert_eq!(rig.app.params_targets(), effects[..2]);
     // A loaded project brings its own plugins, even if they look the same.
     let keys = rig.plugins[3].1.clone();
+    rig.app.set_track_synth_stem(0, "");
     rig.app.track_synth_inst[0] = Some(Arc::new(SynthHandle::Vst(keys)));
     rig.open(&[Synth(0)]);
     assert!(rig.app.params_open(Synth(0)));
     let pr = rig.app.build_project("v2670".into());
     rig.app.apply_load(Path::new("."), &pr, &LoadSel::all());
+    // Its instrument is still loading: that keeps no window of the old one.
+    let (_load, rx) = std::sync::mpsc::channel();
+    rig.app.vst_synth_open[0] = Some((String::new(), rx, false));
     rig.frames(2);
-    assert!(rig.app.params_wins.is_empty());
+    assert!(rig.app.vst_synth_open[0].is_some());
+    assert!(rig.app.params_wins.is_empty(), "{:?}", rig.app.params_targets());
 }
 
 /// The place saved by an older version, floating or docked, serves every
