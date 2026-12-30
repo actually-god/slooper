@@ -1,5 +1,5 @@
 //! v2200 (card t_99638d0b): Ctrl+Z for the mixer. Volume, gain, pan, mute,
-//! solo, sidechain keys and their levels, routing and the master volume are
+//! solo, sidechain keys and their levels, routing, color and the master volume are
 //! recorded as edits of the app history (docs/UNDO-DESIGN.md, "Edits").
 //!
 //! Only what the USER does is wrapped in [`App::mix_edit`]: mouse, keyboard,
@@ -21,6 +21,7 @@ pub(super) enum Ctl {
     Pan,
     Mute,
     Solo,
+    Color,
     /// Which tracks key this one's sidechain.
     Keys,
     /// Where the audio goes.
@@ -39,6 +40,7 @@ pub(super) enum Mix {
     Pan(u8),
     Mute(bool),
     Solo(bool),
+    Color(Option<u8>),
     Keys(u128),
     Route(u128, bool),
     Notes(Option<usize>),
@@ -58,6 +60,7 @@ impl Ctl {
             Ctl::Route => 6,
             Ctl::Notes => 7,
             Ctl::KeyLevel(s) => 8 + s as u32,
+            Ctl::Color => u32::MAX,
         }
     }
 
@@ -109,6 +112,7 @@ impl App {
             Ctl::Pan => Mix::Pan(self.trk_pan[t]),
             Ctl::Mute => Mix::Mute(!e.track_on(t)),
             Ctl::Solo => Mix::Solo(e.track_solo(t)),
+            Ctl::Color => Mix::Color(self.trk_color[t]),
             Ctl::Keys => Mix::Keys(self.sc_send[t]),
             Ctl::Route => Mix::Route(self.trk_route[t], self.trk_route_master[t]),
             Ctl::Notes => Mix::Notes(e.note_dest(t)),
@@ -124,6 +128,7 @@ impl App {
             Ctl::Pan => "pan",
             Ctl::Mute => "mute",
             Ctl::Solo => "solo",
+            Ctl::Color => "color",
             Ctl::Keys => "sidechain",
             Ctl::Route => "route",
             Ctl::Notes => "plugin notes",
@@ -174,6 +179,7 @@ fn put_back(app: &mut App, scope: Scope, v: &Mix) -> Applied {
             app.set_mute(t, m);
         }
         Mix::Solo(on) => app.backend.engine.set_track_solo(t, on),
+        Mix::Color(c) => app.set_trk_color(t, c),
         Mix::Keys(m) => app.set_sc_send_mask(t, m),
         Mix::Route(m, master) => app.set_track_route(t, m, master),
         Mix::KeyLevel(s, g) => app.set_sc_level(t, s, g),

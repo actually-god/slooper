@@ -39,6 +39,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Undo covers instruments.** `Ctrl+Z` reverts choosing, swapping or removing a
   track's instrument. The previous one comes back with its settings, also when
   it is a plugin.
+- **Undo covers track templates and track colors.** One `Ctrl+Z` after loading a
+  template brings back the instrument, effect chain, volume, pan, gain and color
+  the track had. It also works while the template window is still open.
 - **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
   turned in the plugin's own window or in slooper's parameter window. One drag
   is one step.

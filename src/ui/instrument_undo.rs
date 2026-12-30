@@ -78,7 +78,8 @@ impl App {
         self.instrument_take(t)
     }
 
-    fn instrument_take(&mut self, t: usize) -> Held {
+    /// [`Self::instrument_out`] inside a gesture its caller began.
+    pub(super) fn instrument_take(&mut self, t: usize) -> Held {
         let live = self.target_entry(GuiTarget::Synth(t));
         let inst = self.track_synth_inst[t].as_ref().filter(|_| self.synth_is_bound(t)).map(Arc::downgrade);
         let window = self.vst_editors.remove(&t);
@@ -143,7 +144,12 @@ impl App {
             return;
         }
         self.rebuild_track_synth(t);
-        // The piano of an unbound track is built with its defaults.
+        self.tune_default_piano(t);
+    }
+
+    /// The piano of an unbound track is built with its defaults; give it the
+    /// track's own settings.
+    pub(super) fn tune_default_piano(&mut self, t: usize) {
         if self.track_synth[t].is_none() {
             if let Some(SynthHandle::Script(s)) = self.track_synth_inst[t].as_deref() {
                 for (k, v) in self.track_synth_params[t].iter().enumerate() {
@@ -169,13 +175,18 @@ impl App {
             self.hist.forget(|p| p == Place::Synth(t));
             return;
         }
+        self.instrument_record(t, old);
+        self.hist.seal();
+    }
+
+    /// [`Self::instrument_log`] as one part of a larger gesture.
+    pub(super) fn instrument_record(&mut self, t: usize, old: Held) {
         let was = self.instrument_name(old.stem.as_deref().unwrap_or(""));
         let now = self.instrument_name(self.track_synth[t].as_deref().unwrap_or(""));
         let label = format!("{} instrument {was} to {now}", self.trk_phrase(t));
         let away = Rc::new(Cell::new(Some(old)));
         let side = |after| Side { away: away.clone(), after };
         self.hist.record(Scope { place: Place::Instrument(t), item: 0 }, label, side(false), side(true), apply);
-        self.hist.seal();
     }
 }
 
