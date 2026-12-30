@@ -118,6 +118,29 @@ pub(super) fn tip_key(keys: &[Option<KeyBind>], a: MidiAction) -> String {
     keys[MidiAction::idx(a)].map_or_else(String::new, |k| format!(" ({})", k.label()))
 }
 
+/// A status echo's next step: ` · Ctrl+Z undoes the stroke`, or nothing when
+/// the action is unbound.
+pub(super) fn echo_key(keys: &[Option<KeyBind>], a: MidiAction, does: &str) -> String {
+    keys[MidiAction::idx(a)].map_or_else(String::new, |k| format!(" \u{b7} {} {does}", k.label()))
+}
+
+/// The bound key inside a sentence, or `unbound` in its place.
+pub(super) fn key_or(keys: &[Option<KeyBind>], a: MidiAction, unbound: &str) -> String {
+    keys[MidiAction::idx(a)].map_or_else(|| unbound.to_owned(), KeyBind::label)
+}
+
+/// ` · Ctrl+Y or Ctrl+Shift+Z redoes`: the redo row's key, and Shift with the
+/// undo key unless that combo runs something else (see `undo_combo`).
+pub(super) fn redo_echo(keys: &[Option<KeyBind>]) -> String {
+    let shifted = keys[MidiAction::idx(MidiAction::Undo)]
+        .filter(|k| !k.shift)
+        .map(|k| KeyBind { shift: true, ..k })
+        .filter(|k| !keys.contains(&Some(*k)));
+    let redo = keys[MidiAction::idx(MidiAction::Redo)];
+    let names: Vec<String> = redo.into_iter().chain(shifted).map(KeyBind::label).collect();
+    if names.is_empty() { String::new() } else { format!(" \u{b7} {} redoes", names.join(" or ")) }
+}
+
 /// The binding a press stands for: Shift is ignored on a plain key unless
 /// some slot is bound to exactly that Shift combo.
 pub(super) fn effective(keys: &[Option<KeyBind>], press: KeyBind) -> KeyBind {
