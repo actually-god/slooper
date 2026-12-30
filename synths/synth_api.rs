@@ -48,6 +48,9 @@
 //     meaning. Apply to the live voice (ch, note) only — leave the
 //     others alone. val = 0 means released pressure, not silence.
 //
+// Named choices (see SynthMetaV1 below - optional, add-only): a param with a
+// few fixed settings can be a dropdown of names instead of a slider.
+//
 // Notes arrive with sample-accurate batching: slooper calls note_on /
 // note_off / cc / press immediately BEFORE the process call that covers
 // that audio block segment, so you may start a voice directly in note_on.
@@ -58,8 +61,10 @@
 // `SynthHostV1::load_asset(host, id, out)` copies the current description
 // of audio asset `id` from the rack into `out` (data pointer, length,
 // sample rate) and returns 1, or 0 when the id is unknown. The pointer is
-// ONLY valid until the next load_asset call on the same thread — copy what
-// you need into your own state (that is what the bundled sampler does).
+// ONLY valid until the next load_asset call on the same thread. To keep the
+// sample longer, take a hold on it with `hold_asset` (that is what the
+// bundled sampler does). Do not copy it: copying a long sample takes longer
+// than an audio block lasts.
 //
 // REQUIRED pieces (mirrors the effect ABI):
 //   1. `pub static DESC: SynthInfoV1`
@@ -98,7 +103,8 @@ pub struct SynthAssetV1 {
 pub struct SynthHostV1 {
     pub abi: u32,
     /// Fill `out` with asset `id`; 1 = filled, 0 = unknown id. The pointer
-    /// stays valid only until the next load_asset on this thread.
+    /// stays valid only until the next load_asset on this thread, unless
+    /// you take a hold on it (`hold_asset`).
     pub load_asset: extern "C" fn(id: u32, out: *mut SynthAssetV1) -> u8,
     /// v51: the multi-sample key map of the track whose synth is calling
     /// (valid synchronously while the host is inside your `process()` or
@@ -228,6 +234,15 @@ pub struct SynthHostV1 {
     /// stays 1 — the `SynthInfoV1` descriptor is untouched. Valid
     /// synchronously inside any callback, like `load_asset`.
     pub a4_hz: extern "C" fn() -> f64,
+    /// v2310: keep the sample `*asset` describes readable until you call
+    /// `release_asset` with the same description, even after the user edits
+    /// or deletes it. `*asset` must be what `load_asset` last filled in on
+    /// this thread, or a sample you already hold; holds stack, one release
+    /// each. No copy, lock or allocation, so both are safe on the audio
+    /// thread. Release every hold in `destroy` at the latest. APPEND-ONLY:
+    /// these two were added after `a4_hz`; the ABI number stays 1.
+    pub hold_asset: extern "C" fn(asset: *const SynthAssetV1),
+    pub release_asset: extern "C" fn(asset: *const SynthAssetV1),
 }
 
 /// v442: per-asset envelope record served by [`SynthHostV1::load_env`].
@@ -393,6 +408,52 @@ pub struct SynthInfoV3 {
     pub poly_at: extern "C" fn(s: *mut core::ffi::c_void, ch: u8, note: u8, val: u8),
 }
 
+/// Marker of [`SynthMetaV1`].
+pub const SLOOPER_SYNTH_META_ABI: u32 = 1;
+
+/// One entry of a dropdown: the name shown, and the param value it sets.
+#[repr(C)]
+pub struct SynthChoiceV1 {
+    pub label: *const core::ffi::c_char,
+    pub value: f32,
+}
+
+/// The named settings of one param.
+#[repr(C)]
+pub struct SynthParamChoicesV1 {
+    /// Index into the [`SynthInfoV1`] params.
+    pub param: u32,
+    /// 2..=32.
+    pub n_choices: u32,
+    pub choices: *const SynthChoiceV1,
+    /// Which choice a value plays. Automation and older projects can hold any
+    /// value in the param's range, so share this function with `process`: the
+    /// dropdown then always names what is heard. `None` = the nearest value.
+    /// Called from the GUI thread.
+    pub index_of: Option<extern "C" fn(v: f32) -> u32>,
+}
+
+/// Optional table of the params that are a choice instead of an amount. List
+/// only those; every other param stays a slider. Export it with
+///
+/// ```ignore
+/// #[no_mangle]
+/// pub extern "C" fn slooper_synth_meta() -> *const SynthMetaV1 { &META }
+/// ```
+///
+/// An older slooper ignores it and shows sliders. An entry with a bad index,
+/// count, name or value (outside the param's range) is ignored too.
+#[repr(C)]
+pub struct SynthMetaV1 {
+    /// Must be [`SLOOPER_SYNTH_META_ABI`].
+    pub abi: u32,
+    pub n_params: u32,
+    pub params: *const SynthParamChoicesV1,
+}
+
+unsafe impl Sync for SynthChoiceV1 {}
+unsafe impl Sync for SynthParamChoicesV1 {}
+unsafe impl Sync for SynthMetaV1 {}
 unsafe impl Sync for SynthParamV1 {}
 unsafe impl Sync for SynthInfoV1 {}
 unsafe impl Sync for SynthInfoV2 {}

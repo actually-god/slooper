@@ -108,7 +108,7 @@ fn v1314_open(tag: &str) -> (App, egui::Context) {
 }
 
 fn v1314_gain(app: &App, band: usize) -> f32 {
-    app.fx_editor.as_ref().unwrap().inst.param(band * 4 + 2)
+    app.fx_editors.last().unwrap().inst.param(band * 4 + 2)
 }
 
 /// Press at `from`, move to `to` and release there.
@@ -139,7 +139,7 @@ fn v1314_eq_analyser_scale_is_its_own() {
 #[test]
 fn v1314_eq_off_graph_nodes_clamp_and_stay_grabbable() {
     let (mut app, ctx) = v1314_open("v1314clamp");
-    let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+    let inst = app.fx_editors.last().unwrap().inst.clone();
     let stored = [-120.0f32, -45.0, 30.0, -30.0, -31.0, -90.0];
     for (b, g) in stored.iter().enumerate() {
         inst.set_param(b * 4 + 2, *g);

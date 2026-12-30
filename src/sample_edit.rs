@@ -93,6 +93,41 @@ impl Curve {
     }
 }
 
+/// v2600 (card t_47d2e5d7): the shape of one fade, for the render, the
+/// editor's drawing and the curve menus alike.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FadeShape {
+    Preset(Curve),
+    /// Bent by hand: a curvature on the automation manager's curve law.
+    Custom(f32),
+}
+
+impl FadeShape {
+    fn new(preset: Curve, curvature: Option<f32>) -> Self {
+        curvature.map_or(Self::Preset(preset), Self::Custom)
+    }
+    /// Gain at t in [0,1]: 0 = silent, 1 = full.
+    pub fn gain(self, t: f32) -> f32 {
+        match self {
+            Self::Preset(curve) => curve.gain(t),
+            Self::Custom(c) => crate::automation::warp_wide(c, t),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Preset(curve) => curve.name(),
+            Self::Custom(_) => "custom",
+        }
+    }
+    /// The name, with the amount of a custom shape.
+    pub fn label(self) -> String {
+        match self {
+            Self::Preset(curve) => curve.name().to_owned(),
+            Self::Custom(c) => format!("custom {c:+.2}"),
+        }
+    }
+}
+
 /// Per-asset sample settings; stored in the project keyed by asset path.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct SampleEdit {
@@ -115,8 +150,15 @@ pub struct SampleEdit {
     pub preserve_pitch: bool,
     pub fade_in_ms: f32,
     pub fade_in: Curve,
+    /// v2600: curvature of a fade bent by hand (`automation::warp_wide`,
+    /// -2..=2). It replaces the preset above until a preset is picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in_curvature: Option<f32>,
     pub fade_out_ms: f32,
     pub fade_out: Curve,
+    /// v2600: see `fade_in_curvature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out_curvature: Option<f32>,
     /// v187 (SAMP-LP-1): loop the sample while a sampler voice lives.
     /// This is a RUNTIME region — `render` deliberately never touches the
     /// loop fields, so offline sample-editing (clips, `se_save_as`) keeps
@@ -229,8 +271,10 @@ impl Default for SampleEdit {
             preserve_pitch: true,
             fade_in_ms: 0.0,
             fade_in: Curve::Sin,
+            fade_in_curvature: None,
             fade_out_ms: 0.0,
             fade_out: Curve::Sin,
+            fade_out_curvature: None,
             loop_on: false,
             loop_start_ms: 0.0,
             loop_end_ms: 0.0,
@@ -248,12 +292,65 @@ impl Default for SampleEdit {
 }
 
 impl SampleEdit {
+    pub fn fade_in_shape(&self) -> FadeShape {
+        FadeShape::new(self.fade_in, self.fade_in_curvature)
+    }
+
+    pub fn fade_out_shape(&self) -> FadeShape {
+        FadeShape::new(self.fade_out, self.fade_out_curvature)
+    }
+
     /// True when the edit would return the buffer untouched. Loop fields
     /// participate: a loop-only edit is NOT an identity edit (the
     /// runtime region must survive save/load and the pristine-buffer
     /// reset path), even though `render` leaves the buffer unchanged.
     pub fn is_identity(&self) -> bool {
         *self == SampleEdit::default()
+    }
+
+    /// True when [`render`] returns the same buffer for both: the sampler's
+    /// loop, trim and envelope settings only act at playback.
+    pub(crate) fn same_audio(&self, other: &Self) -> bool {
+        let rendered = |e: &Self| {
+            let d = Self::default();
+            Self {
+                loop_on: d.loop_on,
+                loop_start_ms: d.loop_start_ms,
+                loop_end_ms: d.loop_end_ms,
+                attack_offset_ms: d.attack_offset_ms,
+                tail_cut_ms: d.tail_cut_ms,
+                loop_xf_curve: d.loop_xf_curve,
+                loop_xf_name: d.loop_xf_name,
+                env_attack_ms: None,
+                env_decay_ms: None,
+                env_sustain: None,
+                env_release_ms: None,
+                env_curve: None,
+                ..e.clone()
+            }
+        };
+        rendered(self) == rendered(other)
+    }
+
+    /// What is left once the audio itself holds what [`render`] did: the
+    /// settings that only act at playback, and the stretch mode.
+    pub(crate) fn baked(&self) -> Self {
+        Self {
+            preserve_pitch: self.preserve_pitch,
+            loop_on: self.loop_on,
+            loop_start_ms: self.loop_start_ms,
+            loop_end_ms: self.loop_end_ms,
+            attack_offset_ms: self.attack_offset_ms,
+            tail_cut_ms: self.tail_cut_ms,
+            loop_xf_curve: self.loop_xf_curve,
+            loop_xf_name: self.loop_xf_name.clone(),
+            env_attack_ms: self.env_attack_ms,
+            env_decay_ms: self.env_decay_ms,
+            env_sustain: self.env_sustain,
+            env_release_ms: self.env_release_ms,
+            env_curve: self.env_curve,
+            ..Self::default()
+        }
     }
 
     /// Includes saved loop settings even with looping off and explicit
@@ -573,15 +670,16 @@ pub fn render(src: &[f32], sr: u32, e: &SampleEdit) -> Vec<f32> {
             0
         }
     };
+    let (fade_in, fade_out) = (e.fade_in_shape(), e.fade_out_shape());
     let n_in = ms2n(e.fade_in_ms, buf.len());
     for (k, v) in buf.iter_mut().enumerate().take(n_in) {
-        *v *= e.fade_in.gain(k as f32 / n_in.max(1) as f32);
+        *v *= fade_in.gain(k as f32 / n_in.max(1) as f32);
     }
     let n_out = ms2n(e.fade_out_ms, buf.len());
     let ntot = buf.len();
     for k in 0..n_out {
         let idx = ntot - 1 - k;
-        buf[idx] *= e.fade_out.gain(k as f32 / n_out.max(1) as f32);
+        buf[idx] *= fade_out.gain(k as f32 / n_out.max(1) as f32);
     }
     buf
 }
@@ -1275,5 +1373,29 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render(&s, 48000, &seam), render(&s, 48000, &base), "seam fields perturbed render");
+    }
+
+    /// v2600: a project from before custom shapes renders as it did, and
+    /// saving one adds nothing an older version would not know.
+    #[test]
+    fn v2600_projects_with_preset_fades_are_unchanged() {
+        let s: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.13).sin()).collect();
+        for c in Curve::ALL {
+            let saved = format!(
+                r#"{{"reverse":false,"pingpong":false,"pitch_cents":0.0,"bend_start_cents":0.0,
+                "bend_end_cents":0.0,"stretch":1.0,"preserve_pitch":true,"fade_in_ms":40.0,
+                "fade_in":"{c:?}","fade_out_ms":25.0,"fade_out":"{c:?}"}}"#
+            );
+            let e: SampleEdit = serde_json::from_str(&saved).unwrap();
+            let mut want = s.clone();
+            for (k, v) in want.iter_mut().take(1920).enumerate() {
+                *v *= c.gain(k as f32 / 1920.0);
+            }
+            for (k, v) in want.iter_mut().rev().take(1200).enumerate() {
+                *v *= c.gain(k as f32 / 1200.0);
+            }
+            assert_eq!(render(&s, 48_000, &e), want, "{c:?}");
+            assert!(!serde_json::to_string(&e).unwrap().contains("curvature"), "{c:?}");
+        }
     }
 }

@@ -79,11 +79,12 @@ fn v1123_toolbar_palette_visibility_is_independent_of_the_command() {
     // Showing and hiding the icon never runs the command.
     v1123_pick_palette(&mut app, &ctx);
     assert!(app.palette.is_none(), "show does not open the palette");
-    app.short_keys[MidiAction::idx(MidiAction::CommandPalette)] = Some(egui::Key::F6);
+    app.short_keys[MidiAction::idx(MidiAction::CommandPalette)] = Some(KeyBind::bare(egui::Key::F6));
     let (icon, _, _, key) = v1123_palette_icon(&mut app, &ctx).expect("palette icon");
-    assert_eq!(key.as_deref(), Some("Ctrl+K / F6"), "fixed and bound keys are both announced");
-    let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["key: Ctrl+K"]);
-    assert!(tips.iter().any(|s| s.contains("Ctrl+K / F6")), "rebound key in hover: {tips:?}");
+    assert_eq!(key.as_deref(), Some("F6"), "only the bound key is announced");
+    let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["key: F6"]);
+    assert!(tips.iter().any(|s| s.contains("key: F6")), "rebound key in hover: {tips:?}");
+    app.short_keys[MidiAction::idx(MidiAction::CommandPalette)] = Some(KeyBind::ctrl(egui::Key::K));
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Split visibility is independent");
     v1123_pick_palette(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Command palette hidden");
@@ -95,7 +96,7 @@ fn v1123_toolbar_palette_visibility_is_independent_of_the_command() {
     assert!(app.palette.is_none());
 
     v930_open_windows_menu(&mut app, &ctx);
-    let search = painted_text_rect(&ctx, &mut app, "search commands (Ctrl+K)\u{2026}")
+    let search = painted_text_rect(&ctx, &mut app, "search commands  (Ctrl+K)\u{2026}")
         .expect("Windows menu has a command search button");
     click_pt(&mut app, &ctx, search.center());
     assert!(app.palette.is_some(), "Windows menu opens the palette with the icon hidden");

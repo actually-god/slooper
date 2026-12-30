@@ -120,6 +120,7 @@ fn v500_param_desc_norm_roundtrip() {
         unit: 0,
         step: 0.0,
         labels: vec![],
+        floor: false,
     };
     let d = mk(-24.0, 24.0);
     assert_eq!(d.denorm(0.5), 0.0);

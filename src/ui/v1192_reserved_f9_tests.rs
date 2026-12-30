@@ -16,20 +16,20 @@ fn v1192_key_learn_rejects_reserved_f9() {
     frame_keys(&mut app, &ctx, vec![]);
     app.arm_key_slot(slot);
     tap(&mut app, &ctx, Key::F7);
-    assert_eq!(app.short_keys[slot], Some(Key::F7));
+    assert_eq!(app.short_keys[slot], Some(KeyBind::bare(Key::F7)));
     let before = effective_view(mixer_edge_class(&app), &app.mixer_view);
 
     app.arm_key_slot(slot);
     tap(&mut app, &ctx, Key::F9);
     assert!(app.status.contains("F9 is reserved for mixer layout"), "{}", app.status);
     assert_eq!(app.learning_slot, Some(slot), "leave the slot listening");
-    assert_eq!(app.short_keys[slot], Some(Key::F7), "keep the previous shortcut");
+    assert_eq!(app.short_keys[slot], Some(KeyBind::bare(Key::F7)), "keep the previous shortcut");
     assert_eq!(Config::load().shortcuts[slot].as_deref(), Some("F7"));
     assert_eq!(effective_view(mixer_edge_class(&app), &app.mixer_view), before);
 
     tap(&mut app, &ctx, Key::F8);
     assert_eq!(app.learning_slot, None);
-    assert_eq!(app.short_keys[slot], Some(Key::F8));
+    assert_eq!(app.short_keys[slot], Some(KeyBind::bare(Key::F8)));
 }
 
 #[test]
@@ -45,8 +45,8 @@ fn v1192_legacy_f9_loads_unbound_after_slot_migration() {
     let start = MidiAction::idx(MidiAction::GotoStart);
     let end = MidiAction::idx(MidiAction::GotoEnd);
     assert_eq!(app.short_keys[start], None, "an old F9 is unbound, not reset to Home");
-    assert_eq!(app.short_keys[end], Some(Key::F8), "valid neighbor survives the remap");
-    assert_eq!(app.short_keys[MidiAction::idx(MidiAction::RecSelected)], Some(Key::R));
+    assert_eq!(app.short_keys[end], Some(KeyBind::bare(Key::F8)), "valid neighbor survives the remap");
+    assert_eq!(app.short_keys[MidiAction::idx(MidiAction::RecSelected)], Some(KeyBind::bare(Key::R)));
 
     app.save_config();
     assert_eq!(Config::load().shortcuts[start].as_deref(), Some(SHORTCUT_UNBOUND));
@@ -60,7 +60,7 @@ fn v1192_fixed_f9_coexists_with_rebindable_mixer_action() {
     let slot = MidiAction::idx(MidiAction::ToggleMixPage);
     app.arm_key_slot(slot);
     tap(&mut app, &ctx, Key::F8);
-    assert_eq!(app.short_keys[slot], Some(Key::F8));
+    assert_eq!(app.short_keys[slot], Some(KeyBind::bare(Key::F8)));
 
     let before = effective_view(mixer_edge_class(&app), &app.mixer_view);
     tap(&mut app, &ctx, Key::F9);

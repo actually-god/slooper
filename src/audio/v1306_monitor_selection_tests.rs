@@ -262,8 +262,8 @@ fn v1306_monitor_runs_each_selected_tracks_plugin_chain() {
     for (i, probe) in probes.iter().enumerate() {
         assert_eq!(
             probe.got.lock().unwrap().len(),
-            2,
-            "plugin {i}: one playback pass and one monitor pass"
+            1,
+            "plugin {i}: one pass carries playback and live input"
         );
     }
     v1306_assert_level(&io, v1306_expect(&e, &[0, 2]), "both plugin chains heard");

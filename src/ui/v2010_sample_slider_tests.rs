@@ -16,6 +16,8 @@ struct V2010Number {
     knob_x: f32,
     value: f32,
     text: egui::Rect,
+    /// The whole box, wider than the number: it also holds the unit.
+    field: egui::Rect,
     clip: egui::Rect,
 }
 
@@ -47,9 +49,15 @@ fn v2010_frame(app: &mut App, ctx: &egui::Context, size: egui::Vec2, events: Vec
 /// editor paints after the strip).
 fn v2010_number(app: &mut App, ctx: &egui::Context, size: egui::Vec2, label: &str) -> V2010Number {
     let f = v2010_frame(app, ctx, size, vec![]);
-    let (_, cap, clip) = f.texts.iter().rev()
-        .find(|(s, r, c)| s == label && r.height() <= 11.0 && c.expand(0.5).contains_rect(*r))
-        .unwrap_or_else(|| panic!("missing caption {label:?} at {size:?}"));
+    v2010_find(&f, ctx, egui::Rect::EVERYTHING, label).unwrap_or_else(|| panic!("missing caption {label:?} at {size:?}"))
+}
+
+/// The same from one painted frame, for a caption clipped to `within`. The
+/// window's own clip keeps the strip's same-named captions out.
+fn v2010_find(f: &V2010Frame, ctx: &egui::Context, within: egui::Rect, label: &str) -> Option<V2010Number> {
+    let (_, cap, clip) = f.texts.iter().rev().find(|(s, r, c)| {
+        s == label && r.height() <= 11.0 && c.expand(0.5).contains_rect(*r) && within.expand(4.0).contains_rect(*c)
+    })?;
     let on_row = |r: egui::Rect, c: egui::Rect| {
         c == *clip && r.min.x >= cap.max.x - 0.5 && (r.center().y - cap.center().y).abs() <= 4.0
     };
@@ -64,13 +72,55 @@ fn v2010_number(app: &mut App, ctx: &egui::Context, size: egui::Vec2, label: &st
         .filter(|(_, r, c)| on_row(*r, *c) && r.min.x > rail.max.x)
         .min_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x))
         .unwrap_or_else(|| panic!("{label:?} has no box"));
-    V2010Number {
+    // The box is the smallest painted rect around its number.
+    let (field, _) = f.rects.iter()
+        .filter(|(r, c)| c == clip && r.contains_rect(*text))
+        .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
+        .unwrap_or_else(|| panic!("{label:?} box has no frame"));
+    Some(V2010Number {
         rail: *rail,
         knob_x,
         value: value.parse().unwrap_or_else(|_| panic!("{label:?} box reads {value:?}")),
         text: *text,
+        field: *field,
         clip: *clip,
+    })
+}
+
+#[track_caller]
+fn v2010_apart(a: &V2010Number, b: &V2010Number, label: &str) {
+    assert!(!a.rail.union(a.field).intersects(b.rail.union(b.field)), "{label} overlaps another input: {a:?} {b:?}");
+}
+
+#[track_caller]
+fn v2010_fits(n: &V2010Number, label: &str) {
+    let clip = n.clip.expand(0.5);
+    assert!(clip.contains_rect(n.rail) && clip.contains_rect(n.field), "{label} is cut off: {n:?}");
+    assert!(n.rail.max.x < n.field.min.x, "{label}: slider and box overlap: {n:?}");
+}
+
+/// Wheel the window `win` until the row of `label` is above the fold.
+fn v2010_scroll_to(app: &mut App, ctx: &egui::Context, win: egui::Rect, label: &str) -> (V2010Frame, V2010Number) {
+    let over = win.left_bottom() + egui::vec2(20.0, -20.0);
+    // All the way up first, then down a step at a time.
+    for delta in std::iter::once(100.0).chain(std::iter::repeat_n(-1.0, 40)) {
+        v2010_frame(app, ctx, V2010_SCREEN, vec![moved(over), egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..30 {
+            v2010_frame(app, ctx, V2010_SCREEN, vec![]);
+        }
+        let f = v2010_frame(app, ctx, V2010_SCREEN, vec![]);
+        if let Some(n) = v2010_find(&f, ctx, win, label)
+            .filter(|n| n.field.min.y >= n.clip.min.y && n.field.max.y <= n.clip.max.y)
+        {
+            return (f, n);
+        }
     }
+    panic!("{label:?} never scrolls into view in {win:?}");
 }
 
 fn v2010_drag_rail(app: &mut App, ctx: &egui::Context, n: &V2010Number, to: f32, button: egui::PointerButton) {
@@ -101,8 +151,8 @@ const V2010_NUMBERS: [(&str, Option<&str>, V2010Get, f32); 11] = [
     ("pitch", Some("pitch"), |e| Some(e.pitch_cents), -350.0),
     ("start", None, |e| Some(e.bend_start_cents), 700.0),
     ("end", None, |e| Some(e.bend_end_cents), -1200.0),
-    ("fade in", Some("sample fade in"), |e| Some(e.fade_in_ms), 12.0),
-    ("fade out", Some("sample fade out"), |e| Some(e.fade_out_ms), 34.0),
+    ("fade in", Some("fade in"), |e| Some(e.fade_in_ms), 12.0),
+    ("fade out", Some("fade out"), |e| Some(e.fade_out_ms), 34.0),
     ("attack skip", Some("attack skip"), |e| Some(e.attack_offset_ms), 7.0),
     ("tail cut", Some("tail cut"), |e| Some(e.tail_cut_ms), 9.0),
     ("attack", None, |e| e.env_attack_ms, 3.0),
@@ -115,7 +165,7 @@ fn v2010_rig(tag: &str, frames: usize) -> (App, egui::Context, String) {
     let (mut app, ctx, asset, key) = v1105_selected_sample(tag);
     app.sample_rate = 48_000;
     app.assets[asset as usize].data = vec![0.25; frames].into();
-    app.sample_header_tools.extend(["pitch", "fade-in", "fade-out", "attack-skip", "tail-cut"].map(str::to_owned));
+    app.sample_header_tools.extend(["pitch", "attack-skip", "tail-cut"].map(str::to_owned));
     (app, ctx, key)
 }
 
@@ -241,16 +291,11 @@ fn v2010_rows_wrap_without_clipping() {
         fade_in_ms: 60_000.0, fade_out_ms: 60_000.0, attack_offset_ms: 60_000.0, tail_cut_ms: 60_000.0,
         ..Default::default()
     });
-    let fits = |n: &V2010Number, label: &str| {
-        let clip = n.clip.expand(0.5);
-        assert!(clip.contains_rect(n.rail) && clip.contains_rect(n.text.expand(2.0)), "{label} is cut off: {n:?}");
-        assert!(n.rail.max.x < n.text.min.x, "{label}: slider and box overlap: {n:?}");
-    };
     for _ in 0..4 {
         v2010_frame(&mut app, &ctx, small, vec![]);
     }
     for label in V2010_NUMBERS.iter().filter_map(|n| n.1) {
-        fits(&v2010_number(&mut app, &ctx, small, label), label);
+        v2010_fits(&v2010_number(&mut app, &ctx, small, label), label);
     }
 
     // Drag the editor's right edge in until its rows no longer fit on one line.
@@ -267,7 +312,46 @@ fn v2010_rows_wrap_without_clipping() {
     let start = v2010_number(&mut app, &ctx, V2010_SCREEN, "start");
     let end = v2010_number(&mut app, &ctx, V2010_SCREEN, "end");
     assert!(end.rail.min.y > start.rail.max.y, "the bend row wraps");
-    for (label, ..) in &V2010_NUMBERS[..5] {
-        fits(&v2010_number(&mut app, &ctx, V2010_SCREEN, label), label);
+    for (label, ..) in &V2010_NUMBERS {
+        let (f, n) = v2010_scroll_to(&mut app, &ctx, narrow, label);
+        v2010_fits(&n, label);
+        // Nor does it run into another input painted beside it.
+        for (other, ..) in V2010_NUMBERS.iter().filter(|o| o.0 != *label) {
+            if let Some(o) = v2010_find(&f, &ctx, narrow, other) {
+                v2010_apart(&n, &o, label);
+            }
+        }
+    }
+
+    // The clip strip's ADSR pop-up holds the envelope sliders there.
+    let (mut app, ctx, _) = v2010_rig("v2010-wrap-adsr", 48_000);
+    app.sample_header_tools.insert("envelope_adsr".to_owned());
+    for _ in 0..4 {
+        v2010_frame(&mut app, &ctx, small, vec![]);
+    }
+    let f = v2010_frame(&mut app, &ctx, small, vec![]);
+    let (_, button, _) = f.texts.iter()
+        .find(|(s, r, c)| s == "ADSR" && c.expand(0.5).contains_rect(*r))
+        .expect("the strip shows the ADSR button");
+    let at = button.center();
+    for events in [
+        vec![moved(at)],
+        vec![btn(at, egui::PointerButton::Primary, true)],
+        vec![btn(at, egui::PointerButton::Primary, false)],
+        vec![],
+        vec![],
+    ] {
+        v2010_frame(&mut app, &ctx, small, events);
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, small);
+    let mut seen: Vec<V2010Number> = Vec::new();
+    for (label, ..) in &V2010_NUMBERS[7..] {
+        let mut n = v2010_number(&mut app, &ctx, small, label);
+        n.clip = n.clip.intersect(screen);
+        v2010_fits(&n, label);
+        for o in &seen {
+            v2010_apart(&n, o, label);
+        }
+        seen.push(n);
     }
 }

@@ -214,6 +214,7 @@ pub const RESTART: &[&str] = &[
     "track_synth_params",
     "track_synth_states",
     "track_synth_programs",
+    "track_synth_samples",
     "drum_kits",
     "sampler_maps",
     "side_wins",

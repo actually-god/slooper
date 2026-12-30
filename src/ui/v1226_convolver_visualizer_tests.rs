@@ -64,27 +64,10 @@ impl Rig {
         out.textures_delta.clear();
         out.shapes
     }
-
-    fn drag_ir_to_last_index(&mut self) {
-        crate::fxgui::KIT_PROBE.lock().unwrap().borrow_mut().clear();
-        self.paint();
-        let row = crate::fxgui::KIT_PROBE.lock().unwrap().borrow().iter()
-            .find(|(name, _)| name == "ir (index)").expect("unchanged IR slider").1;
-        let start = Pos2::new(row.left() + 32.0, row.center().y);
-        let end = Pos2::new(row.left() + 176.0, row.center().y);
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
-        };
-        frame(&mut self.app, &self.ctx, vec![egui::Event::PointerMoved(start)]);
-        frame(&mut self.app, &self.ctx, vec![button(start, true)]);
-        frame(&mut self.app, &self.ctx, vec![egui::Event::PointerMoved(end)]);
-        frame(&mut self.app, &self.ctx, vec![button(end, false)]);
-        assert_eq!(self.inst.param(0), 7.0, "IR slider must retain its full index range");
-    }
 }
 
 const HALL: &str = "Built-in hall - IR peak (dBFS)";
-const LOADED: &str = "IR 2 - peak (dBFS)";
+const LOADED: &str = "b-delayed.wav - IR peak (dBFS)";
 const WET: &str = "Wet level (peak dBFS)";
 
 fn label(shapes: &[ClippedShape], name: &str) -> (Rect, Color32) {
@@ -118,7 +101,7 @@ fn v1226_convolver_plots_the_selected_ir_at_default_size() {
     assert!(hall.iter().any(|p| p.y < floor - 20.0), "hall must have a raised early envelope");
     assert!(hall.last().unwrap().y > floor - 1.0, "hall must decay to the displayed floor");
     assert!(label(&shapes, "Save").0.bottom() < label(&shapes, HALL).0.top());
-    assert!(label(&shapes, "Now").0.bottom() < label(&shapes, "ir (index)").0.top());
+    assert!(label(&shapes, "Now").0.bottom() < label(&shapes, "mix").0.top());
     for name in ["mix", "gain", "damp Hz"] { label(&shapes, name); }
     let dark = egui::Visuals::dark();
     let light = egui::Visuals::light();
@@ -130,9 +113,9 @@ fn v1226_convolver_plots_the_selected_ir_at_default_size() {
         }
     }
 
-    // No audio processing between frames. Index 7 must display IR 2, the
-    // same fallback the DSP uses when only two external files are loaded.
-    rig.drag_ir_to_last_index();
+    // No audio processing between frames. A saved index of 7 must display the
+    // last loaded file, as the DSP plays it when only two files are loaded.
+    rig.inst.set_param(0, 7.0);
     let changed = rig.paint();
     label(&changed, "200 ms");
     let delayed = trace(&changed, LOADED).expect("loaded IR envelope");
@@ -188,7 +171,7 @@ fn v1226_convolver_wet_history_excludes_dry_and_resets_on_close() {
     assert!((wet_db(&wet, points[1].y) - peak_db).abs() < 0.55);
     assert_eq!(trace(&rig.paint(), WET).unwrap(), points, "repainting must not scroll time");
 
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.inst.set_param(1, 0.0);
     for _ in 0..40 { feed(&rig.inst, &twin, |_| 0.0); }
     assert!(trace(&rig.open(), WET).is_none(), "stale or closed history survived reopening");

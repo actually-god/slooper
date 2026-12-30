@@ -921,6 +921,7 @@ const EXEMPTIONS: &[Ex] = &[
     // classes follow v72/v76/v80/v86 skip rules. A `gap:` row (none today)
     // is OPEN work: the owning lane fixes the surface AND deletes the row in
     // the same PR (the pin goes RED on a stale row).
+    Ex { kind: "fn", site: "ui.rs\tset_bpm_box\tset_bpm_box", n: 1, why: "skip:helper-owned — its callers echo the tempo they commit; the bpm box shows it" },
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -938,7 +939,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 3, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = true;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfx_buttons\tapp.fx_window = Some(i);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v218 card t_53082dbc: strip FX chip shares the mix-column chain button's exact action + hover)" },
-    Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(key);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(a.edit_key(k));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     // v340 (t_7915a9b0): the grid's horizontal scrollbar drag — the same
@@ -960,9 +961,9 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\track_body\tapp.rack_collapsed.insert(key.clone());", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\track_body\tapp.rack_group_by_dir = !app.rack_group_by_dir;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.rack_rename = Some((fp_disp.clone(), name.to_string(), true));", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(fp_disp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(app.se_file_key(&fp_disp));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.rack_rename =", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = Some(apdisp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = app.assets.get(k).map(|a| a.edit_key(k));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\t{", n: 1, why: "skip:window-open — the Routing Graph button toggles a window through the ONE set_igraph_open seam (which status-echoes opened/closed, pinned by v301_igraph_open_close_seam_echoes); the window appearing is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.mcp_token_shown = !shown;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.project_dir = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },

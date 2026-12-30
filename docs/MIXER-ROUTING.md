@@ -181,7 +181,12 @@ Laws:
    tap; pre-amendment the cascade forwarded post-chain post-pan pairs.)*
 4. **Master is a pure sink.** `play_l/play_r` receive the contributions of
    tracks routed to MASTER. The metronome and input monitoring keep today's
-   law: output-mix-only, never routed, never recorded.
+   law: output-mix-only, never routed, never recorded. *(Amended 2026-12-30,
+   v2470:)* a chain is advanced by ONE pass per block, so the monitored input
+   of a playing track is added to that track's chain input, after the sends
+   and sidechain taps have read it. A track not routed to MASTER runs its
+   chain on the input alone, and during a preview take the input bypasses the
+   chain.
 5. **No added latency.** Routes must be sample-aligned (this is an audio
    path, unlike the SC bus whose one-block lag is pinned acceptable).
    Implementation shape (v253): the receive accumulators are summed from
@@ -517,6 +522,9 @@ its wording — the master chain is strictly additive downstream of them.*
   selection exports (`render_tracks(Some(t))`) do NOT run it — stems are
   per-track/clip contributions and the master bus is not part of a stem
   (consistent with the v215 stem law).
+* Master volume (v2510): the fader is not in any export, unless an automation
+  clip drives it. Then every scope follows the curve, stems and selections
+  included, with the fader set by hand before the first clip.
 * With an empty chain the tap is bit-identical to pre-v272, so every
   existing meter pin stands (§ 13.4).
 

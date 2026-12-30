@@ -147,7 +147,7 @@ fn v1247_spread_field_tracks_the_audio_and_the_existing_mix_slider() {
 fn v1247_spread_field_and_existing_controls_are_readable_at_default_size() {
     let mut rig = Rig::new("v1247-spread-layout");
     assert!(!rig.open().is_empty());
-    assert!(rig.app.fx_editor.as_ref().unwrap().is_custom());
+    assert!(rig.app.fx_editors.last().unwrap().is_custom());
     rig.play(WINDOW, 1.0);
     let shapes = rig.paint();
     let (title, _) = label(&shapes, TITLE);
@@ -182,7 +182,7 @@ fn v1247_spread_field_reopens_empty_until_a_new_complete_audio_window() {
     let field = trace(&rig.paint()).expect("completed window");
     assert_eq!(trace(&rig.paint()).unwrap(), field, "paint alone cannot move the scope");
     rig.play(WINDOW - 1, 1.0);
-    rig.app.fx_editor = None; // Drop the real custom GUI; audio instance stays live.
+    rig.app.fx_editors.clear(); // Drop the real custom GUI; audio instance stays live.
     rig.play(WINDOW * 2, -1.0);
     assert!(trace(&rig.open()).is_none(), "no old-session samples");
     rig.play(WINDOW - 1, -1.0);

@@ -79,6 +79,12 @@ pub struct FxEditor {
     pub wheel_claimed: bool,
     /// Named choice to echo in the status bar this frame.
     pub(crate) picker_echo: Option<String>,
+    /// Bring the window to the front in its next frame.
+    pub(crate) raise: bool,
+    /// Not drawn yet.
+    pub(crate) fresh: bool,
+    /// The button that is down was pressed on this canvas.
+    held: bool,
     // --- user presets (files in `<fx_dir>/user presets/`, see fx.rs) ---
     fx_dir: PathBuf,
     /// Preset names owned by this stem, refreshed on open/save/delete.
@@ -107,10 +113,7 @@ impl FxEditor {
         fx_dir: PathBuf,
     ) -> Self {
         let name = desc.name.clone();
-        let custom = gui.and_then(|g| {
-            let gs = g.create(sample_rate);
-            (!gs.is_null()).then(|| Custom { gui: g, gs })
-        });
+        let custom = Custom::create(gui, sample_rate);
         let preset_list = fx::list_user_presets(&fx_dir, &stem);
         Self {
             loop_i,
@@ -128,12 +131,27 @@ impl FxEditor {
             dbl_set: None,
             wheel_claimed: false,
             picker_echo: None,
+            raise: true,
+            fresh: true,
+            held: false,
             fx_dir,
             preset_list,
             preset_sel: None,
             preset_name: String::new(),
             preset_msg: String::new(),
         }
+    }
+
+    /// Go on editing the same effect after its chain was rebuilt: `slot` and
+    /// `inst` are its new place and instance.
+    pub(crate) fn rebind(&mut self, slot: usize, inst: Arc<fx::Instance>, sample_rate: f64) {
+        // A script's canvas may touch the instance it drew for while it is
+        // destroyed, so it goes first.
+        self.custom = None;
+        self.custom = Custom::create(inst.editor_gui(), sample_rate);
+        self.desc = inst.editor_desc().clone();
+        self.inst = inst;
+        self.slot = slot;
     }
 
     pub fn is_custom(&self) -> bool {
@@ -164,6 +182,14 @@ impl FxEditor {
 
     fn visualizer_height(canvas: &Custom) -> f32 {
         canvas.gui.size_hint().1.min(520.0)
+    }
+}
+
+impl Custom {
+    fn create(gui: Option<fx::EffectGuiRef>, sample_rate: f64) -> Option<Self> {
+        let gui = gui?;
+        let gs = gui.create(sample_rate);
+        (!gs.is_null()).then_some(Self { gui, gs })
     }
 }
 
@@ -201,6 +227,8 @@ struct Bridge<'a> {
     /// v1430: set by `use_wheel` during this draw call.
     wheel_used: bool,
     picker_echo: &'a mut Option<String>,
+    /// Bit k: this draw call drew a picker for param k.
+    picker_params: u32,
 }
 
 /// Label -> param index (see `Bridge::param_by_label`). v550: the decorated
@@ -368,6 +396,9 @@ pub struct ParamRowSpec<'a> {
     pub step: f32,
     /// Plugin/script-declared choices: non-empty renders a picker.
     pub labels: &'a [String],
+    /// Picker: a value between two choices shows the lower one (the script
+    /// drops the fraction). See `fx::choice_index`.
+    pub floor: bool,
     /// Stock editors: double-click = set value, right-click = automation.
     /// Hosted windows pass false (their menus live elsewhere).
     pub gestures: bool,
@@ -398,15 +429,40 @@ pub struct ParamRowOut {
     pub norm: f32,
 }
 
-/// Hover text of a stock picker (auto grid and script canvas).
-const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automation for this param";
+/// Hover text of a stock picker (auto grid, script canvas, synth window).
+pub(crate) const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automation for this param";
 
 /// The dropdown for named choices: the auto grid, the hosted PARAMETERS
-/// window and the script canvas all draw this one.
+/// window, the script canvas and the synth window all draw this one.
 fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) -> egui::Response {
     ComboBox::from_id_salt(id)
         .width(width)
         .show_index(ui, idx, names.len(), |i| names[i].clone())
+}
+
+/// [`picker`] with the param's name after it, as on a slider. `ui` lays out
+/// left to right. The response covers both, so the name answers a right-click.
+pub(crate) fn captioned_picker(
+    ui: &mut Ui,
+    id: Id,
+    width: f32,
+    caption: egui::RichText,
+    names: &[String],
+    idx: &mut usize,
+) -> egui::Response {
+    let mut slot = ui.available_rect_before_wrap();
+    slot.set_width(width);
+    let r = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+            // A long name is cut short instead of covering the caption.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            picker(ui, id, width, names, idx)
+        })
+        .inner;
+    if caption.is_empty() {
+        return r;
+    }
+    r | ui.add(egui::Label::new(caption).extend().selectable(false).sense(Sense::click()))
 }
 
 /// The single param-row renderer. Callers own persistence: detect a
@@ -421,12 +477,13 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
     };
     let n = spec.labels.len();
     if n > 0 {
-        let pos = (*v - spec.v_min) / span;
-        let cur = (pos * (n - 1) as f32)
-            .round()
-            .clamp(0.0, (n - 1) as f32) as usize;
+        let cur = crate::fx::choice_index(*v, spec.v_min, spec.v_max, n, spec.floor);
         let mut idx = cur;
-        let rc = picker(ui, row_id, 150.0, spec.labels, &mut idx);
+        // As wide as a slider with its value box: the captions line up.
+        let width = ui.spacing().slider_width + ui.spacing().item_spacing.x + crate::kit::FX_VALUE_BOX_W;
+        let rc = ui
+            .horizontal(|ui| captioned_picker(ui, row_id, width, spec.label.into(), spec.labels, &mut idx))
+            .inner;
         probe_record(spec.label, rc.rect);
         // `secondary_clicked` FIRST — `on_hover_text` MOVES the Response
         // (egui 0.36: Response is not Copy; the v53 original kept this
@@ -892,13 +949,7 @@ extern "C" fn tr_knob(
     let br = unsafe { &mut *(ctx as *mut Bridge) };
     let d = size.clamp(20.0, 256.0);
     let rect = Rect::from_min_size(br.pos(x, y), Vec2::new(d, d));
-    let id = Id::new((
-        "fxknob",
-        x as i32,
-        y as i32,
-        br.base.x as i32,
-        br.base.y as i32,
-    ));
+    let id = br.ui.id().with(("fxknob", x as i32, y as i32));
     let resp = br.ui.interact(
         rect,
         id,
@@ -1123,29 +1174,39 @@ extern "C" fn tr_picker(
                 .max_rect(slot)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                let width = ui.spacing().slider_width.min(slot.width());
-                let mut combo_slot = slot;
-                combo_slot.set_width(width);
-                let r = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(combo_slot), |ui| {
-                        // A long name is cut short instead of covering the caption.
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        picker(ui, id, width, &names, &mut idx)
-                    })
-                    .inner;
-                if label.is_empty() {
-                    return r;
-                }
-                // The caption answers a right-click too, as a slider's does.
-                r | ui.add(egui::Label::new(label.as_str()).extend().selectable(false).sense(Sense::click()))
+                // As wide as a slider; longer names get the room the caption leaves.
+                // In a narrow slot the dropdown gives way to its caption, which
+                // would otherwise run into the next column. It stays at least
+                // as wide as a value box.
+                let sp = ui.spacing();
+                let (slider_w, gap) = (sp.slider_width, sp.item_spacing.x);
+                let chrome = 2.0 * sp.button_padding.x + sp.icon_spacing + sp.icon_width;
+                let text_w = |s: &str, style: egui::TextStyle| {
+                    let font = style.resolve(ui.style());
+                    ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, Color32::WHITE)).size().x.ceil()
+                };
+                let widest = names.iter().map(|s| text_w(s, egui::TextStyle::Button)).fold(0.0, f32::max);
+                let room = slot.width() - gap - text_w(&label, egui::TextStyle::Body);
+                let width = (widest + chrome)
+                    .max(slider_w)
+                    .min(room.max(crate::kit::FX_VALUE_BOX_W))
+                    .min(slot.width());
+                // The canvas is dark in both themes, so the caption is light in both.
+                let tone = if ui.visuals().dark_mode {
+                    ui.visuals().text_color()
+                } else {
+                    egui::Visuals::dark().text_color()
+                };
+                let caption = egui::RichText::new(label.as_str()).color(tone);
+                captioned_picker(ui, id, width, caption, &names, &mut idx)
             },
         )
         .inner;
     probe_record(&label, r.rect);
+    let param = br.param_by_label(&label);
+    br.picker_params |= param.and_then(|k| 1u32.checked_shl(k as u32)).unwrap_or(0);
     if r.secondary_clicked() {
-        if let (Some(k), Some(at)) =
-            (br.param_by_label(&label), br.ui.input(|i| i.pointer.interact_pos()))
-        {
+        if let (Some(k), Some(at)) = (param, br.ui.input(|i| i.pointer.interact_pos())) {
             br.note_ctx(&label, br.inst.param(k), at);
         }
     }
@@ -1352,13 +1413,14 @@ pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>)
                 let w = (ui.available_width() - 8.0).max(floor.x);
                 canvas_ui(ui, ed, Vec2::new(w, h));
             } else {
+                let mut drawn = 0;
                 if let Some(canvas) = &ed.custom {
                     // Use the viewport budget, not the ScrollArea content
                     // width: a wide preset row must not stretch the graph.
                     let size = Vec2::new(body_w - 8.0, FxEditor::visualizer_height(canvas));
-                    canvas_ui(ui, ed, size);
+                    drawn = canvas_ui(ui, ed, size);
                 }
-                auto_ui(ui, ed);
+                auto_ui(ui, ed, drawn);
             }
         },
     );
@@ -1551,8 +1613,9 @@ impl FxEditor {
     }
 }
 
-/// Draw either script canvas through the same frame and ABI bridge.
-fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
+/// Draw either script canvas through the same frame and ABI bridge. Returns
+/// the params it drew a picker for, one bit each.
+fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
     let custom = ed.custom.as_ref().expect("canvas_ui requires a script canvas");
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 3.0, KIT_BG);
@@ -1582,11 +1645,12 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         // the host rows or window behind it.
         response.contains_pointer()
     } else {
-        // A click in an open dropdown list is not a click on the canvas below.
+        // A click in an open dropdown list or in a window stacked over this
+        // one is not a click on the canvas below. A held button belongs to
+        // whatever it went down on.
+        let origin = ui.input(|i| i.pointer.press_origin());
         ptr.0.is_some_and(|p| {
-            rect.contains(p)
-                && (!egui::Popup::is_any_open(ui.ctx())
-                    || ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+            rect.contains(p) && ui.ctx().layer_id_at(origin.unwrap_or(p)) == Some(ui.layer_id())
         })
     };
     let (mx, my) = ptr
@@ -1600,6 +1664,11 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
             && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
     });
     let (wheel, ctrl) = if wheel_here { wheel_input(ui) } else { (0.0, false) };
+    // The canvas hears the release of its own presses only, also when
+    // another window is under the pointer by then.
+    ed.held |= inside && ptr.3;
+    let released = ed.held && ptr.4 && ptr.0.is_some_and(|p| rect.contains(p));
+    ed.held &= ptr.2;
     let frame = GuiFrameV1 {
         width: rect.width(),
         height: rect.height(),
@@ -1608,7 +1677,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         mouse_inside: inside as u32,
         mouse_down: (inside && ptr.2) as u32,
         mouse_pressed: (inside && ptr.3) as u32,
-        mouse_released: (inside && ptr.4) as u32,
+        mouse_released: released as u32,
         time: now,
         dt,
         frame: ed.frame_no,
@@ -1639,6 +1708,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         dbl_out: &mut ed.dbl_set,
         wheel_used: false,
         picker_echo: &mut ed.picker_echo,
+        picker_params: 0,
     };
     let mut api = API_FNS;
     api.n_params = ed.inst.n_params() as u32;
@@ -1648,6 +1718,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
             .gui
             .draw(custom.gs, ed.inst.state_ptr(), &frame, &api)
     };
+    let drawn = bridge.picker_params;
     // A used wheel stops here: the enclosing scroll body reads it after this.
     if bridge.wheel_used && wheel != 0.0 {
         ui.input_mut(|i| {
@@ -1656,10 +1727,12 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         });
         ed.wheel_claimed = true;
     }
+    drawn
 }
 
-/// The default editor: label | slider | value, one row per param.
-fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
+/// The default editor: label | slider | value, one row per param. `drawn`
+/// has a bit for each param the canvas above already shows as a picker.
+fn auto_ui(ui: &mut Ui, ed: &mut FxEditor, drawn: u32) {
     // v1034 (card t_11da752f, UI sweep native-fx-header): the header was
     // FOUR stacked bands above the first slider — preset strip, separator,
     // description caption, SECOND separator. The caption stays under the
@@ -1684,6 +1757,9 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
     // readout; v1..v3 scripts declare neither and render as plain
     // sliders.
     for (k, p) in ed.desc.params.iter().enumerate() {
+        if 1u32.checked_shl(k as u32).is_some_and(|bit| drawn & bit != 0) {
+            continue;
+        }
         let mut v = ed.inst.param(k);
         let before = v;
         let spec = ParamRowSpec {
@@ -1698,6 +1774,7 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
             log_scale: p.min > 0.0 && p.max / p.min > 50.0,
             step: p.step,
             labels: &p.labels,
+            floor: p.floor,
             gestures: true,
             echo_hint: "",
             gesture_note: "",
@@ -1717,6 +1794,9 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
         if crate::ui::p_changed(&out.r, before, &mut v) {
             ed.inst.set_param(k, v);
             ed.pending.push((k, v));
+            if !p.labels.is_empty() {
+                ed.picker_echo = Some(format!("{}: {}", p.label, out.readout));
+            }
         }
     }
 }
@@ -1890,7 +1970,7 @@ mod convolver_tests {
         frame(&mut ed, vec![]);
         let rows = KIT_PROBE.lock().unwrap().borrow().clone();
         let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
-        assert_eq!(labels, ["ir (index)", "mix", "gain", "damp Hz"]);
+        assert_eq!(labels, ["impulse", "mix", "gain", "damp Hz"]);
         assert!(ed.pending.is_empty(), "opening the editor must not rewrite saved values");
         for (k, value) in saved.into_iter().enumerate() {
             assert_eq!(ed.inst.param(k), value);
@@ -2022,6 +2102,7 @@ mod v550_tests {
             unit: 0,
             step: 0.0,
             labels: vec![],
+            floor: false,
         }
     }
 

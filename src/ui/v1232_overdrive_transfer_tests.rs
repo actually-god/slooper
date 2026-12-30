@@ -241,7 +241,7 @@ fn v1232_overdrive_live_peaks_reset_on_reopen_without_changing_audio() {
         assert!((actual_db - nominal_db).abs() > 3.0, "measured peak is not the nominal one");
     }
 
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     feed(&rig, Some(&twin), 0.9, BUCKET * 2);
     let reopened = rig.open();
     assert!(marker(&reopened, "Input peak", true).is_none(), "reopen hid neither old nor closed audio");

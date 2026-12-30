@@ -26,20 +26,20 @@ fn v1790_rig(tag: &str) -> (App, egui::Context) {
 }
 
 /// From `notes` with `sel` selected, `label`'s button does what its key does,
-/// in one roll undo step, and the project stays as it was. Returns the notes
+/// in one undo step, and the project stays as it was. Returns the notes
 /// and the selection it leaves.
 fn v1790_parity(
     app: &mut App, ctx: &egui::Context, label: &str, notes: &[(u8, u32)], sel: &[usize],
 ) -> (Vec<(u8, u32)>, Vec<usize>) {
     let key = V1790_TOOLS.iter().find(|t| t.0 == label).unwrap().1;
-    let project = (v1780_hist(app)[2..].to_vec(), *v1780_clip(app));
+    let project = *v1780_clip(app);
     let (pat, sel, ..) = v1770_same_as_key(app, ctx, label, v1770_key(key, Default::default()), |app| {
         let r = app.piano_roll.as_mut().unwrap();
         r.pat.notes = notes.iter().map(|&(note, start)| v386_note(note, start, 100)).collect();
         r.sel_notes = sel.to_vec();
-        r.hist.reset();
+        app.roll_rebase();
     });
-    assert!((v1780_hist(app)[2..].to_vec(), *v1780_clip(app)) == project, "{label}: the project is untouched");
+    assert!(*v1780_clip(app) == project, "{label}: the project is untouched");
     (v1770_starts(&pat), sel)
 }
 
@@ -128,11 +128,12 @@ fn v1790_buttons_say_so_at_the_edge_and_add_no_undo_step() {
         let r = app.piano_roll.as_mut().unwrap();
         r.pat.notes = vec![v386_note(note, start, 100)];
         r.sel_notes = vec![0];
-        r.hist.reset();
+        app.roll_rebase();
         frame(&mut app, &ctx, vec![]);
+        let undo = app.hist.undo_len();
         assert_eq!(v1770_click(&mut app, &ctx, label), echo);
         let r = v1780_roll(&app);
-        assert_eq!((v1770_starts(&r.pat), r.hist.undo_len()), (vec![(note, start)], 0), "{label}");
+        assert_eq!((v1770_starts(&r.pat), app.hist.undo_len()), (vec![(note, start)], undo), "{label}");
     }
 }
 
@@ -141,7 +142,7 @@ fn v1790_buttons_are_disabled_with_a_reason_when_nothing_is_selected() {
     let (mut app, ctx) = v1790_rig("v1790-empty");
     app.piano_roll.as_mut().unwrap().sel_notes.clear();
     // The tooltip follows a rebound nudge key.
-    app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)] = Some(egui::Key::F8);
+    app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)] = Some(KeyBind::bare(egui::Key::F8));
     frame(&mut app, &ctx, vec![]);
     let before = (v1770_state(&app), v1780_hist(&app));
     for (label, key) in V1790_TOOLS {

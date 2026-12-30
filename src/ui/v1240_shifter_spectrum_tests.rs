@@ -194,7 +194,7 @@ fn v1240_shifter_spectrum_reopens_empty_without_touching_audio() {
     shifter_feed(&rig.inst, Some(&twin), 0.0);
     assert!(empty(&rig.paint()), "processed silence must clear the spectrum");
     shifter_feed(&rig.inst, Some(&twin), 0.25);
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     shifter_feed(&rig.inst, Some(&twin), 0.25);
     assert!(empty(&rig.open()), "a new editor cannot display old or closed-session data");
     shifter_feed(&rig.inst, Some(&twin), 0.25);

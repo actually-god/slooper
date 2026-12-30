@@ -63,7 +63,7 @@ fn open_with(app: &mut App, ctx: &egui::Context, stem: &str, k: usize, v: f32) {
 
 /// Level of (output - input) for a sine, in dBFS.
 fn wet_db(app: &App) -> f32 {
-    let inst = &app.fx_editor.as_ref().expect("editor open").inst;
+    let inst = &app.fx_editors.last().expect("editor open").inst;
     let mut sum = 0.0f64;
     for i in 0..24_000 {
         let x = (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
@@ -109,7 +109,7 @@ fn v2020_pitch_mode_is_a_named_picker() {
     assert_eq!(app.status, "pitch shifter: mode: tune");
     let after = row_params(&app);
     assert_eq!((after[0], &after[1..]), (2.0, &before[1..]), "only the mode changed");
-    assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(0), 2.0);
+    assert_eq!(app.fx_editors.last().unwrap().inst.param(0), 2.0);
     let tuned = wet_db(&app);
     assert!(shifted > -20.0 && tuned < -60.0, "shift {shifted} dB, tune {tuned} dB");
 
@@ -124,7 +124,7 @@ fn v2020_pitch_mode_is_a_named_picker() {
 
     // The choice is saved with the project.
     app.do_save("v2020");
-    app.fx_editor = None;
+    app.fx_editors.clear();
     app.fx_rows[0].clear();
     app.test_load_all(&crate::project::project_path(&app.projects_dir(), "v2020"));
     assert_eq!(row_params(&app), after);

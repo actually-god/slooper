@@ -14,13 +14,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::scriptbuild::rustc_command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
-    SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
+    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthMetaV1, SynthParamV1, XfNodeV1,
+    SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3, SLOOPER_SYNTH_META_ABI,
 };
 
 pub const MAX_PARAMS: usize = SLOOPER_MAX_SYNTH_PARAMS;
@@ -246,8 +246,32 @@ pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
     // buffers; freeing them while the write guard is held blocks the
     // audio thread's `host_load_asset` read (measured 18 ms vs 0.18 ms
     // for a 256 MiB table), so take it out and drop after the guard.
+    let kept: std::collections::HashSet<_> = assets.iter().map(|d| d.as_ptr()).collect();
     let old = HOST_TABLE.write().ok().and_then(|mut t| t.replace((assets, rate)));
+    if let (Some((table, _)), Ok(mut gone)) = (&old, RETIRED.lock()) {
+        for d in table.iter().filter(|d| !kept.contains(&d.as_ptr())) {
+            // One entry per buffer, or its count could never drop to one.
+            if !gone.iter().any(|g| Arc::ptr_eq(g, d)) {
+                gone.push(d.clone());
+            }
+        }
+    }
     drop(old);
+    free_retired();
+}
+
+/// v2310: samples that left the rack. The audio thread can still have them
+/// (a synth's hold, [`HOST_KEEP`]), and whoever lets go last pays for the
+/// free: milliseconds for a long sample. Keeping one reference here makes
+/// that [`free_retired`], never the audio thread, which takes no lock.
+static RETIRED: Mutex<Vec<crate::assets::AssetData>> = Mutex::new(Vec::new());
+
+/// Free the retired samples nobody else has any more. Not for the audio
+/// thread. Runs on every rack publish and on the audio manager's idle tick.
+pub fn free_retired() {
+    if let Ok(mut gone) = RETIRED.lock() {
+        gone.retain(|d| Arc::strong_count(d) > 1);
+    }
 }
 
 /// v187 (card t_d1583352, SAMP-LP-1): per-asset loop region as stored in
@@ -459,12 +483,41 @@ extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
         };
         HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
         unsafe {
-            (*out).data = data.as_ptr();
+            (*out).data = Arc::as_ptr(data).cast(); // `held_ptr` turns it back
             (*out).len = data.len() as u32;
             (*out).sample_rate = rate;
         }
         1
     }).unwrap_or(0)
+}
+
+/// The rack buffer a script's asset description points at.
+///
+/// # Safety
+/// `asset` must be null or describe a buffer [`host_load_asset`] served that
+/// is still alive.
+unsafe fn held_ptr(asset: *const SynthAssetV1) -> Option<*const [f32]> {
+    let a = asset.as_ref().filter(|a| !a.data.is_null())?;
+    Some(std::ptr::slice_from_raw_parts(a.data, a.len as usize))
+}
+
+/// [`SynthHostV1::hold_asset`]: one more reference, nothing else.
+extern "C" fn host_hold_asset(asset: *const SynthAssetV1) {
+    unsafe {
+        if let Some(p) = held_ptr(asset) {
+            Arc::increment_strong_count(p);
+        }
+    }
+}
+
+/// [`SynthHostV1::release_asset`]: never the last reference to a sample from
+/// the live rack, see [`RETIRED`].
+extern "C" fn host_release_asset(asset: *const SynthAssetV1) {
+    unsafe {
+        if let Some(p) = held_ptr(asset) {
+            Arc::decrement_strong_count(p);
+        }
+    }
 }
 
 /// v164 (card t_0c73850c): host trampoline for the live N-EDO tuning —
@@ -561,6 +614,8 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_loop_xf: host_load_loop_xf,
     load_env: host_load_env,
     a4_hz: host_a4_hz,
+    hold_asset: host_hold_asset,
+    release_asset: host_release_asset,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -604,25 +659,92 @@ extern "C" fn host_load_xf(nodes: *mut XfNodeV1, max: u32) -> u32 {
 // Descriptors & instances
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+/// The named settings of a param that is a choice, not an amount.
+#[derive(Clone, Debug)]
+pub struct SynthChoices {
+    pub names: Vec<String>,
+    /// The param value each name sets.
+    pub values: Vec<f32>,
+    /// The script's own rule; the library stays loaded (see [`LibHandle`]).
+    index_of: Option<extern "C" fn(f32) -> u32>,
+}
+
+impl SynthChoices {
+    /// The choice that plays at param value `v`.
+    pub fn index(&self, v: f32) -> usize {
+        let last = self.values.len() - 1;
+        if let Some(f) = self.index_of {
+            return (f(v) as usize).min(last);
+        }
+        let far = |i: &usize| (self.values[*i] - v).abs();
+        (0..=last).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SynthParamDesc {
     pub label: String,
     pub min: f32,
     pub max: f32,
     pub default: f32,
+    /// v2250: set when the range is wider than in older versions.
+    pub widened: Option<Widened>,
+    /// `None` = a slider.
+    pub choices: Option<SynthChoices>,
+}
+
+/// v2250: a setting whose range grew. Curves and MIDI binds saved before that
+/// (`synth:<k>`) hold 0..=1 of the OLD range and must keep playing it, so new
+/// ones use their own target, `synth:<k>:full`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Widened {
+    pub old: (f32, f32),
+    /// `Some(smallest step above 0)`: the slider and the `:full` domain are
+    /// logarithmic, so small values stay easy to set.
+    pub log: Option<f32>,
+}
+
+/// Label, range now, and what changed, for `granular.rs`. An edited copy that
+/// declares other ranges is left alone.
+const GRANULAR_WIDENED: [(&str, (f32, f32), Widened); 6] = [
+    ("grain ms", (1.0, 2000.0), Widened { old: (2.0, 200.0), log: Some(1.0) }),
+    ("density Hz", (0.1, 500.0), Widened { old: (1.0, 120.0), log: Some(0.1) }),
+    ("spray ms", (0.0, 2000.0), Widened { old: (0.0, 100.0), log: Some(0.1) }),
+    ("pitch st", (-48.0, 48.0), Widened { old: (-24.0, 24.0), log: None }),
+    ("scatter st", (0.0, 48.0), Widened { old: (0.0, 12.0), log: None }),
+    ("scan speed", (-4.0, 4.0), Widened { old: (0.0, 2.0), log: None }),
+];
+
+fn widened(synth: &str, label: &str, min: f32, max: f32) -> Option<Widened> {
+    let found = GRANULAR_WIDENED.iter().find(|(l, now, _)| *l == label && *now == (min, max))?;
+    (synth == "granular").then_some(found.2)
 }
 
 impl SynthParamDesc {
-    /// v507: automation / value-bind domain (NORMALIZED 0..=1) -> the
-    /// param's declared native units. Twin of `fx::ParamDesc::denorm`
-    /// (clamped; non-finite or degenerate range collapses to `min`).
-    pub fn denorm(&self, n: f32) -> f32 {
-        denorm_range(self.min, self.max, n)
+    /// v2250: the id new curves and binds of parameter `k` use.
+    pub fn target(&self, k: usize) -> String {
+        format!("synth:{k}{}", if self.widened.is_some() { ":full" } else { "" })
     }
 
-    /// v507: inverse of [`SynthParamDesc::denorm`] (native -> 0..=1).
+    /// Position 0..=1 of a native value in the domain of
+    /// [`SynthParamDesc::target`] (v507; the slider position for a widened
+    /// setting). Inverse of [`Instance::set_param_full`].
     pub fn norm(&self, v: f32) -> f32 {
-        norm_range(self.min, self.max, v)
+        full_norm(self.min, self.max, self.widened, v)
+    }
+}
+
+fn full_denorm(min: f32, max: f32, widened: Option<Widened>, n: f32) -> f32 {
+    match widened.and_then(|w| w.log) {
+        Some(low) if n.is_finite() && n > 0.0 => (low * (max / low).powf(n.min(1.0))).clamp(min, max),
+        _ => denorm_range(min, max, n),
+    }
+}
+
+fn full_norm(min: f32, max: f32, widened: Option<Widened>, v: f32) -> f32 {
+    match widened.and_then(|w| w.log) {
+        Some(low) if v.is_finite() => ((v.max(low) / low).ln() / (max / low).ln()).clamp(0.0, 1.0),
+        _ => norm_range(min, max, v),
     }
 }
 
@@ -646,6 +768,21 @@ pub struct SynthDesc {
     pub author: Option<String>,
     pub description: Option<String>,
     pub params: Vec<SynthParamDesc>,
+}
+
+impl SynthDesc {
+    /// The first setting is a rack sample picked by table index (sampler,
+    /// granular).
+    pub fn plays_sample(&self) -> bool {
+        self.params.first().is_some_and(|p| p.label == "asset")
+    }
+
+    /// v1990: a sampler, whose sound is the track's key map. "asset" and
+    /// "root note" seed the map's first slot; a script with only "asset"
+    /// (granular) never reads a map.
+    pub fn has_key_map(&self) -> bool {
+        self.plays_sample() && self.params.get(1).is_some_and(|p| p.label == "root note")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -693,7 +830,12 @@ pub struct Instance {
     /// (which has no `SynthDesc`) can map the normalized 0..=1 curve domain
     /// onto native units (`set_param_norm`). Immutable after `new`.
     ranges: Box<[(f32, f32)]>,
+    /// v2250: what changed for the settings whose range grew.
+    widened: Box<[Option<Widened>]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
+    /// v2480: the values the user set. A playing curve writes only `params`;
+    /// exports read these.
+    set: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
     /// `map[0..map_n]` holds packed `(asset_id << 16) | (velocity << 8) |
@@ -735,16 +877,21 @@ impl Instance {
         if state.is_null() {
             return None;
         }
+        let cells = || {
+            Box::new(core::array::from_fn(|k| {
+                let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
+                AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
+            }))
+        };
         let inst = Arc::new(Instance {
             fns,
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
             ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
-            params: Box::new(core::array::from_fn(|k| {
-                let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
-                AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
-            })),
+            widened: desc.params.iter().take(MAX_PARAMS).map(|p| p.widened).collect(),
+            params: cells(),
+            set: cells(),
             param_gen: AtomicU64::new(1),
             map: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             map_n: AtomicU32::new(0),
@@ -759,7 +906,16 @@ impl Instance {
     /// — offline bounces use one per clip so live state never leaks into a
     /// render (mirrors `fx::Instance::spawn_fresh`).
     pub fn spawn_fresh(&self) -> Option<Arc<Self>> {
-        let vals = self.values();
+        self.spawn_with(self.values())
+    }
+
+    /// v2480: [`Self::spawn_fresh`] for an export: the values the user set,
+    /// not what a playing curve made of them.
+    pub(crate) fn spawn_as_set(&self) -> Option<Arc<Self>> {
+        self.spawn_with(self.set[..self.n_params].iter().map(|p| f32::from_bits(p.load(Ordering::Relaxed))).collect())
+    }
+
+    fn spawn_with(&self, vals: Vec<f32>) -> Option<Arc<Self>> {
         let desc = SynthDesc {
             name: String::new(),
             author: None,
@@ -775,6 +931,8 @@ impl Instance {
                     min: self.ranges.get(k).map_or(*v, |r| r.0),
                     max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
+                    widened: self.widened.get(k).copied().flatten(),
+                    choices: None,
                 })
                 .collect(),
         };
@@ -800,6 +958,33 @@ impl Instance {
 
     pub fn set_param(&self, k: usize, v: f32) {
         if k < self.n_params {
+            self.set[k].store(v.to_bits(), Ordering::Relaxed);
+            self.drive(k, v);
+        }
+    }
+
+    /// v2570: rewrite a setting that names something by position, after the
+    /// positions moved. The user's value and the playing one both follow.
+    pub(crate) fn remap_param(&self, k: usize, to: impl Fn(f32) -> f32) {
+        if k < self.n_params {
+            for cell in [&self.set[k], &self.params[k]] {
+                cell.store(to(f32::from_bits(cell.load(Ordering::Relaxed))).to_bits(), Ordering::Relaxed);
+            }
+            self.param_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a parameter no curve is on (`driven` says no) keeps what the
+    /// last one left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        for k in (0..self.n_params).filter(|&k| !driven(k)) {
+            self.set[k].store(self.params[k].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a curve's write. What the user set stays beside it.
+    fn drive(&self, k: usize, v: f32) {
+        if k < self.n_params {
             self.params[k].store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
@@ -810,10 +995,21 @@ impl Instance {
     /// param `k` first. The ONE seam the RT route and the GUI apply share
     /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
     /// native value written (None = param not declared, nothing written).
+    /// v2250: a widened setting keeps its OLD range here (`synth:<k>`).
+    /// v2480: counts as a curve's write; the GUI confirms with `set_param`.
     pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
-        let &(min, max) = self.ranges.get(k)?;
+        let &range = self.ranges.get(k)?;
+        let (min, max) = self.widened.get(k).copied().flatten().map_or(range, |w| w.old);
         let v = denorm_range(min, max, n);
-        self.set_param(k, v);
+        self.drive(k, v);
+        Some(v)
+    }
+
+    /// v2250: the same over the whole declared range (`synth:<k>:full`).
+    pub fn set_param_full(&self, k: usize, n: f32) -> Option<f32> {
+        let &(min, max) = self.ranges.get(k)?;
+        let v = full_denorm(min, max, self.widened.get(k).copied().flatten(), n);
+        self.drive(k, v);
         Some(v)
     }
 
@@ -1139,7 +1335,7 @@ impl Registry {
         }
         files.sort();
         // v248 (OPT-R2 #7): plan the stamped artifacts first, compile every
-        // MISSING one on the bounded scriptbuild pool, then load sequentially.
+        // MISSING or damaged one on the bounded scriptbuild pool, then load sequentially.
         // Content-stamping (W14) makes the compile jobs independent; the one
         // shared resource (an artifact's `.tmp` sidecar) is guarded per
         // artifact inside compile_synth, so the pool needs no global lock.
@@ -1156,7 +1352,7 @@ impl Registry {
         }
         let mut jobs: Vec<usize> = Vec::new();
         for (i, (_, _, lib)) in planned.iter().enumerate() {
-            if !lib.is_file() {
+            if !lib.is_file() || crate::scriptbuild::damaged(lib) {
                 jobs.push(i);
             }
         }
@@ -1176,18 +1372,18 @@ impl Registry {
                 Some(r) => match r {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
-                        unsafe { load_one(&stem, &lib) }
+                        unsafe { load_one(&stem, &lib, None) }
                     }
                     Err(e) => rejected_synth(&stem, e),
                 },
                 // Artifact was current at plan time — reuse it, or (it
                 // vanished mid-scan, e.g. an external cache prune) compile
                 // it solo on this thread.
-                None if lib.is_file() => unsafe { load_one(&stem, &lib) },
+                None if lib.is_file() => unsafe { load_one(&stem, &lib, Some(&src)) },
                 None => match compile_synth(&src, &lib) {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
-                        unsafe { load_one(&stem, &lib) }
+                        unsafe { load_one(&stem, &lib, None) }
                     }
                     Err(e) => rejected_synth(&stem, e),
                 },
@@ -1307,7 +1503,7 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
         s
     };
     let tmp = crate::paths::build_sidecar(out, "tmp");
-    let output = Command::new("rustc")
+    let output = rustc_command()
         .args([
             "--edition",
             "2021",
@@ -1345,9 +1541,10 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
     // content stamp concurrently — on Windows renaming onto a dll THAT
     // PROCESS has mapped fails (the reverse also holds for our own earlier
     // registries, hence content-stamped names). Either way, if the artifact
-    // exists now, we have exactly the file we were trying to produce.
+    // exists now and is whole, it is the file we were trying to produce.
+    crate::scriptbuild::flush(&tmp);
     if let Err(e) = std::fs::rename(&tmp, out) {
-        if !out.is_file() {
+        if !out.is_file() || crate::scriptbuild::damaged(out) {
             return Err(format!("could not store {}: {e}", out.display()));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -1355,7 +1552,9 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
+/// `cached`: the script, when the build at `lib_path` is from an earlier scan
+/// (see [`crate::scriptbuild::open_build`]).
+unsafe fn load_one(stem: &str, lib_path: &Path, cached: Option<&Path>) -> SynthEntry {
     let reject = |e: String| SynthEntry {
         stem: stem.to_string(),
         desc: None,
@@ -1363,7 +1562,7 @@ unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
         error: Some(e),
         _lib: None,
     };
-    let lib = match libloading::Library::new(lib_path) {
+    let lib = match crate::scriptbuild::open_build(lib_path, cached, compile_synth) {
         Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
         Err(e) => return reject(format!("load failed: {e}")),
     };
@@ -1449,16 +1648,40 @@ unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
             }
         }
     }
-    let params = (0..d.n_params as usize)
+    let mut params: Vec<SynthParamDesc> = (0..d.n_params as usize)
         .filter(|_| !d.params.is_null())
         .map(|k| unsafe { &*d.params.add(k) })
-        .map(|p| SynthParamDesc {
-            label: cstr(p.label).unwrap_or_else(|| "p?".to_string()),
-            min: p.min,
-            max: p.max,
-            default: p.default,
+        .map(|p| {
+            let label = cstr(p.label).unwrap_or_else(|| "p?".to_string());
+            SynthParamDesc {
+                widened: widened(&name, &label, p.min, p.max),
+                label,
+                min: p.min,
+                max: p.max,
+                default: p.default,
+                choices: None,
+            }
         })
         .collect();
+    // OPTIONAL named choices. A missing or mis-stamped table, or a bad entry,
+    // leaves the slider in place.
+    if let Ok(sym) = lib.get::<extern "C" fn() -> *const SynthMetaV1>(b"slooper_synth_meta\0") {
+        let m = sym();
+        if !m.is_null() && (*m).abi == SLOOPER_SYNTH_META_ABI && !(*m).params.is_null() {
+            for e in std::slice::from_raw_parts((*m).params, ((*m).n_params as usize).min(MAX_PARAMS)) {
+                let Some(p) = params.get_mut(e.param as usize) else { continue };
+                if e.choices.is_null() || !(2..=32).contains(&e.n_choices) {
+                    continue;
+                }
+                let list = std::slice::from_raw_parts(e.choices, e.n_choices as usize);
+                let names: Vec<String> = list.iter().filter_map(|c| cstr(c.label)).collect();
+                let values: Vec<f32> = list.iter().map(|c| c.value).collect();
+                if names.len() == list.len() && values.iter().all(|v| (p.min..=p.max).contains(v)) {
+                    p.choices = Some(SynthChoices { names, values, index_of: e.index_of });
+                }
+            }
+        }
+    }
     let desc = SynthDesc {
         name,
         author: cstr(d.author),
@@ -2857,6 +3080,78 @@ mod tests {
                 "{start}: exists-fallback gone (W14 concurrent-build)"
             );
         }
+    }
+
+    // ===================== v2350: damaged builds =====================
+
+    /// The bundled tri_osc under new names, compiled but not loaded: a build
+    /// that is already mapped would hide the damage (and Windows would refuse
+    /// to overwrite it).
+    fn v2350_built(tag: &str, names: &[String], text: &str) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("sp-synth-v2350-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let libs = names
+            .iter()
+            .map(|n| {
+                let src = dir.join(format!("{n}.rs"));
+                std::fs::write(&src, text).unwrap();
+                let lib = stamped_artifact(&cache_dir(), n, &src).unwrap();
+                let _ = std::fs::remove_file(crate::paths::build_sidecar(&lib, "failed"));
+                let _ = std::fs::remove_file(&lib);
+                lib
+            })
+            .collect();
+        Registry::prepare(&dir);
+        (dir, libs)
+    }
+
+    #[test]
+    fn v2350_synth_with_a_damaged_build_is_rebuilt_and_loads() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let tri = BUNDLED.iter().find(|(n, _)| *n == "tri_osc.rs").unwrap().1;
+        let kinds = crate::scriptbuild::test_damage(&[1; 8192]).map(|(k, _)| k);
+        let names = kinds.map(|k| format!("v2350{k}"));
+        let (dir, libs) = v2350_built("damage", &names, tri);
+        for (i, lib) in libs.iter().enumerate() {
+            let good = std::fs::read(lib).expect("prepare() builds every script");
+            std::fs::write(lib, &crate::scriptbuild::test_damage(&good)[i].1).unwrap();
+        }
+        let reg = Registry::open(dir.clone());
+        for (name, lib) in names.iter().zip(&libs) {
+            let inst = reg.create_instance(name, 48_000.0, &[]);
+            assert!(inst.is_some(), "{name} must load: errors {:?}", reg.errors());
+            assert!(!crate::scriptbuild::damaged(lib), "{name}: the file itself is replaced");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The script compiles, but its library needs a function nobody has, so
+    /// the system refuses every build of it. (Windows refuses to link it.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2350_unloadable_synth_keeps_its_error_and_is_built_once() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let text = "extern \"C\" { fn v2350_nobody_has_this(); }\n#[no_mangle]\npub extern \"C\" fn slooper_synth_info() { unsafe { v2350_nobody_has_this() } }\n";
+        let (dir, libs) = v2350_built("broken", &["v2350broken".into()], text);
+        let built = || std::fs::metadata(&libs[0]).unwrap().modified().unwrap();
+        let error = |reg: &Registry| {
+            let e = reg.errors().into_iter().find(|(s, _)| s == "v2350broken").expect("listed").1;
+            assert!(e.contains("v2350_nobody_has_this"), "{e}");
+        };
+        let mut reg = Registry::open(dir.clone());
+        error(&reg);
+        let once = built();
+        for _ in 0..2 {
+            reg.rescan();
+            error(&reg);
+            assert_eq!(built(), once, "an unloadable script is not rebuilt on every scan");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ===================== v248 acceptance pins (scriptbuild pool) =====================

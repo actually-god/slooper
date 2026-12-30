@@ -64,6 +64,11 @@ use super::ClapEditorReq;
 mod cursor;
 use cursor::CursorGuard;
 
+/// v2380: slooper's edit keys, taken from the plugin (see the module docs).
+#[path = "x11_keys.rs"]
+mod keys;
+use keys::KeyGrab;
+
 // ------------------------------------------------------------------ xlib FFI
 #[repr(C)]
 struct Display {
@@ -472,6 +477,7 @@ unsafe fn drain_events(
     wm_protocols: Atom,
     wm_delete: Atom,
     resized: &mut Option<(u32, u32)>,
+    keys: &mut KeyGrab,
 ) -> bool {
     let mut drained = 0;
     while XPending(d) > 0 && drained < 256 {
@@ -479,6 +485,12 @@ unsafe fn drain_events(
         XNextEvent(d, &mut ev);
         drained += 1;
         match (ev[0] as u32) as i32 {
+            EVENT_KEY_PRESS if keys.take(d, win, &ev) => {}
+            // XFocusChangeEvent: mode@40, detail@44. The key grab taking the
+            // keyboard from the plugin's child and giving it back is no
+            // focus change (NotifyGrab / NotifyUngrab, NotifyInferior).
+            EVENT_FOCUS_IN | EVENT_FOCUS_OUT if matches!(ev[5] as u32, 1 | 2) && ev[5] >> 32 == 2 => {}
+            keys::MAPPING_NOTIFY => keys.keymap_changed(&mut ev),
             EVENT_KEY_PRESS | EVENT_KEY_RELEASE | EVENT_FOCUS_IN | EVENT_FOCUS_OUT => {
                 // Relay to the plugin's own top window (XKeyEvent window
                 // field lives at byte 32 -> ev[4]; send_event at byte 16).
@@ -979,6 +991,8 @@ struct Editor {
     /// [`super::PullBudget`]). Stays parked at 0 for any plugin with
     /// <= BUDGET params — only huge param dumps ever move it.
     pull: super::PullBudget,
+    /// v2270: finds the user's edits for the undo history.
+    watch: super::knobs::KnobWatch,
     d: *mut Display,
     win: XWindow,
     title: String,
@@ -991,6 +1005,7 @@ struct Editor {
     house: Instant,
     dead_ticks: u32,
     cursor: CursorGuard,
+    keys: KeyGrab,
 }
 
 /// Create the container, map it, and dispatch `effEditOpen` — all on the
@@ -1059,6 +1074,7 @@ unsafe fn make_editor(
     Some(Editor {
         handle,
         fixed: None,
+        watch: super::knobs::KnobWatch::new(cells.clone(), true),
         cells,
         ncell,
         pull: super::PullBudget::new(),
@@ -1074,6 +1090,7 @@ unsafe fn make_editor(
         house: Instant::now(),
         dead_ticks: 0,
         cursor: CursorGuard::new(),
+        keys: KeyGrab::new(),
     })
 }
 
@@ -1094,6 +1111,7 @@ impl Editor {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut _resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
@@ -1149,11 +1167,13 @@ impl Editor {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
                     }
                     self.cursor.tick(self.d, self.win);
+                    self.keys.tick(self.d, self.win);
                     // v0.11 R1b: the user dragged the editor frame (or the
                     // WM auto-maximised it). Route that through the plugin:
                     // VST2.4 editors with effEditCanSizeWindow take it as
@@ -1221,6 +1241,34 @@ impl Editor {
                     // ~1/EDITOR_TICK_MS instead of the old 33 Hz.
                     self.handle
                         .dispatch(EFF_EDIT_IDLE, 0, 0, ptr::null_mut(), 0.0);
+                    // v2270: find the user's edits, show host writes, and
+                    // read the parameters back.
+                    // v22: the pull keeps the cell mirror on the plugin's live
+                    // values. v238: BUDGETED, one capped window per beat behind
+                    // a rotating cursor. Each `get_param` is a socket RPC on a
+                    // yabridge-bridged VST2; the old full-range loop was ~1000
+                    // serial round-trips per beat on a pathological param dump
+                    // (sweep finding #4). Plugins with <= BUDGET params still
+                    // pull the full set every beat, and teardown `sync_cells`
+                    // stays full, so persistence is exact.
+                    let now = Instant::now();
+                    self.watch.step(
+                        now,
+                        || self.cells.reports().pop_vst2(self.ncell, |k| self.handle.get_param(k as i32)),
+                        || cursor::mouse(self.d, self.win),
+                        |k| Some(self.handle.get_param(k as i32)),
+                    );
+                    self.watch.deliver(now, |k, v| {
+                        self.handle.set_param(k as i32, v);
+                        true
+                    });
+                    if self.watch.pull_due(now) {
+                        let n = self.pull.beat(self.ncell, |k| {
+                            self.watch.saw(now, k, self.handle.get_param(k as i32));
+                        });
+                        self.watch.pulled(n);
+                    }
+                    self.watch.send_keys(self.win);
                     // v36: audioMasterSizeWindow — the plugin asked to
                     // resize its own window (FLTK editors and friends do
                     // this from idle). Grow the container to exactly what
@@ -1243,23 +1291,6 @@ impl Editor {
                     // need four X round-trips per pump step.
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
-                        // v22: pull the plugin's live parameter values into
-                        // the cell mirror (inlined: a method call would
-                        // fight the arm's `ref mut last_size` borrow).
-                        // v238: the pull is BUDGETED — one capped window
-                        // per beat behind a rotating cursor. Each
-                        // `get_param` is a socket RPC on a yabridge-bridged
-                        // VST2; the old full-range loop was ~1000 serial
-                        // round-trips per beat on a pathological param dump
-                        // (sweep finding #4). Plugins with <= BUDGET params
-                        // still pull the full set every beat, and teardown
-                        // `sync_cells` stays full, so persistence is exact.
-                        self.pull.beat(self.ncell, |k| {
-                            let v = self.handle.get_param(k as i32);
-                            if v.is_finite() {
-                                self.cells.set(k, v);
-                            }
-                        });
                         let kids = count_children_local(self.d, self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         // Dead-editor watchdog: nothing viewable for
@@ -1304,12 +1335,13 @@ impl Editor {
     /// report). `VstParams::set` bumps the generation only on change, and
     /// the audio-side relay then re-sends the identical value (last-value
     /// filter), so the loop is stable and cheap.
-    fn sync_cells(&self) {
+    fn sync_cells(&mut self) {
+        let now = Instant::now();
+        let mouse = || unsafe { cursor::mouse(self.d, self.win) };
+        let read = |k: usize| Some(self.handle.get_param(k as i32));
+        self.watch.step(now, || self.cells.reports().pop_vst2(self.ncell, |k| self.handle.get_param(k as i32)), mouse, read);
         for k in 0..self.ncell {
-            let v = self.handle.get_param(k as i32);
-            if v.is_finite() {
-                self.cells.set(k, v);
-            }
+            self.watch.saw(now, k, self.handle.get_param(k as i32));
         }
     }
 
@@ -1406,6 +1438,7 @@ impl Editor {
                 }
                 XDestroySubwindows(self.d, self.win);
                 XDestroyWindow(self.d, self.win);
+                super::edit_keys::forget(self.win);
                 XFlush(self.d);
                 XCloseDisplay(self.d);
                 self.d = ptr::null_mut();
@@ -1466,6 +1499,7 @@ struct Editor3 {
     house: Instant,
     dead_ticks: u32,
     cursor: CursorGuard,
+    keys: KeyGrab,
     /// v20/v221: harvest gate — sticky "the user demonstrably edited
     /// through this window" verdict (performEdit reached us, the plugin
     /// raised restartComponent, a model-sync diff, host injection) gating
@@ -1686,6 +1720,7 @@ unsafe fn make_editor3(
         house: Instant::now(),
         dead_ticks: 0,
         cursor: CursorGuard::new(),
+        keys: KeyGrab::new(),
         harvest: super::HarvestGate::new(),
         sync: Instant::now(),
     })
@@ -1719,6 +1754,7 @@ impl Editor3 {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut _resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
@@ -1794,16 +1830,19 @@ impl Editor3 {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
                     }
                     self.cursor.tick(self.d, self.win);
+                    self.keys.tick(self.d, self.win);
                     // The VST3 message pump: this IS the editor's idle
                     // service (timers + registered X fds), and the edit
                     // drain is the slider path back into the cells.
                     plugin.service_run_loop();
-                    if self.live.drain_edits(plugin) {
+                    let named = self.live.watch_edits(plugin, || cursor::mouse(self.d, self.win));
+                    if self.live.drain_edits(plugin) || named {
                         self.harvest.mark_edit();
                     }
                     self.live.push_host(plugin);
@@ -1816,6 +1855,7 @@ impl Editor3 {
                             self.harvest.mark_edit();
                         }
                     }
+                    self.live.send_keys(self.win);
                     // The plugin may request a size change (e.g. the
                     // view only commits its real rect once mapped).
                     if let Some((w, h)) = plugin.take_resize_request() {
@@ -1956,7 +1996,8 @@ impl Editor3 {
         }
         if let Some(p) = self.plugin.as_mut() {
             // Gestures made since the last pump.
-            let edited = self.live.drain_edits(p);
+            let named = self.live.watch_edits(p, || unsafe { cursor::mouse(self.d, self.win) });
+            let edited = self.live.drain_edits(p) || named;
             if self.live.pull_model(p) || edited {
                 self.harvest.mark_edit();
             }
@@ -2019,6 +2060,7 @@ impl Editor3 {
                 EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
                 XDestroySubwindows(self.d, self.win);
                 XDestroyWindow(self.d, self.win);
+                super::edit_keys::forget(self.win);
                 XFlush(self.d);
                 XCloseDisplay(self.d);
                 self.d = ptr::null_mut();
@@ -2064,6 +2106,8 @@ struct EditorClap {
     fixed: Option<(i32, i32)>,
     cells: Arc<crate::vsthost::VstParams>,
     pull: super::PullBudget,
+    /// v2270: finds the user's edits for the undo history.
+    watch: super::knobs::KnobWatch,
     ncell: usize,
     d: *mut Display,
     win: XWindow,
@@ -2077,6 +2121,7 @@ struct EditorClap {
     house: Instant,
     dead_ticks: u32,
     cursor: CursorGuard,
+    keys: KeyGrab,
 }
 
 /// Size a BARE container, then run the CLAP gui handshake ON the live
@@ -2145,6 +2190,7 @@ unsafe fn make_editor_clap(req: ClapEditorReq, shared: Shared) -> Option<EditorC
         gui: req.gui,
         slot: req.host_slot,
         fixed: None,
+        watch: super::knobs::KnobWatch::new(req.cells.clone(), true),
         cells: req.cells,
         pull: super::PullBudget::new(),
         ncell: req.ncell,
@@ -2160,6 +2206,7 @@ unsafe fn make_editor_clap(req: ClapEditorReq, shared: Shared) -> Option<EditorC
         house: Instant::now(),
         dead_ticks: 0,
         cursor: CursorGuard::new(),
+        keys: KeyGrab::new(),
     };
     let (parented, shown, can) = {
         let _loader = crate::vsthost::vst_loader_lock();
@@ -2221,6 +2268,7 @@ impl EditorClap {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut _resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
@@ -2274,11 +2322,13 @@ impl EditorClap {
                         self.wm_protocols,
                         self.wm_delete,
                         &mut resized,
+                        &mut self.keys,
                     ) {
                         self.teardown(false);
                         return;
                     }
                     self.cursor.tick(self.d, self.win);
+                    self.keys.tick(self.d, self.win);
                     // clap_host_gui requests (thread-safe sink, drained
                     // here on the GUI thread — see claphost::GuiSlot).
                     let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
@@ -2354,18 +2404,31 @@ impl EditorClap {
                             }
                         }
                     }
-                    if self.house.elapsed() >= HOUSEKEEPING {
-                        self.house = Instant::now();
-                        // Plugin-side param edits → cell mirror (budgeted,
-                        // v238 PullBudget — a CLAP gui may hold hundreds of
-                        // params; get_value per cell is a cheap in-process
-                        // call here, still keep the cap for pathological
-                        // vendor models).
-                        self.pull.beat(self.ncell, |k| {
+                    // v2270: find the user's edits, show host writes.
+                    let now = Instant::now();
+                    self.watch.step(
+                        now,
+                        || self.gui.next_report(self.cells.reports()),
+                        || cursor::mouse(self.d, self.win),
+                        |k| self.gui.poll_cell(k),
+                    );
+                    self.watch.deliver(now, |k, v| self.gui.send_cell(&self.slot, k, v));
+                    // Plugin-side param edits → cell mirror (budgeted,
+                    // v238 PullBudget — a CLAP gui may hold hundreds of
+                    // params; get_value per cell is a cheap in-process
+                    // call here, still keep the cap for pathological
+                    // vendor models).
+                    if self.watch.pull_due(now) {
+                        let n = self.pull.beat(self.ncell, |k| {
                             if let Some(v) = self.gui.poll_cell(k) {
-                                self.cells.set(k, v);
+                                self.watch.saw(now, k, v);
                             }
                         });
+                        self.watch.pulled(n);
+                    }
+                    self.watch.send_keys(self.win);
+                    if self.house.elapsed() >= HOUSEKEEPING {
+                        self.house = Instant::now();
                         let kids = count_children_local(self.d, self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         let alive = first_sized_child(self.d, self.win)
@@ -2400,10 +2463,14 @@ impl EditorClap {
         }
     }
 
-    fn sync_cells(&self) {
+    fn sync_cells(&mut self) {
+        let now = Instant::now();
+        let mouse = || unsafe { cursor::mouse(self.d, self.win) };
+        let next = || self.gui.next_report(self.cells.reports());
+        self.watch.step(now, next, mouse, |k| self.gui.poll_cell(k));
         for k in 0..self.ncell {
             if let Some(v) = self.gui.poll_cell(k) {
-                self.cells.set(k, v);
+                self.watch.saw(now, k, v);
             }
         }
     }
@@ -2506,6 +2573,7 @@ impl EditorClap {
                 }
                 XDestroySubwindows(self.d, self.win);
                 XDestroyWindow(self.d, self.win);
+                super::edit_keys::forget(self.win);
                 XFlush(self.d);
                 XCloseDisplay(self.d);
                 self.d = ptr::null_mut();
@@ -2880,6 +2948,35 @@ pub fn container_is_detached(_handle: u64) -> bool {
 }
 
 // ---------------------------------------------------------------- tests
+#[cfg(test)]
+impl EditorWindow {
+    /// v2500: a window for tests without a display. It counts as painted and
+    /// closes at once; the flag turns true when it does. `width` tells one
+    /// stand-in from another.
+    pub(crate) fn stand_in(path: &str, title: &str, width: i32) -> (Self, Arc<AtomicBool>) {
+        let shared = Shared::new();
+        shared.painted.store(true, Ordering::SeqCst);
+        shared.width.store(width, Ordering::SeqCst);
+        let closed = shared.closed;
+        let window = Self {
+            path: path.to_string(),
+            plugin_id: None,
+            identity: title.to_string(),
+            stop: closed.clone(),
+            closed: closed.clone(),
+            open_failed: shared.open_failed,
+            painted: shared.painted,
+            children: shared.children,
+            width: shared.width,
+            height: shared.height,
+            xid: shared.xid,
+            state: shared.state,
+            params: shared.params,
+        };
+        (window, closed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

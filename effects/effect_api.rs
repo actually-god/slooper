@@ -334,12 +334,17 @@ pub const SLOOPER_UNIT_TIMES: u32 = 7; // multiplier, rendered "1.50x"
 pub const SLOOPER_UNIT_SAMPLES: u32 = 8;
 pub const SLOOPER_UNIT_SECONDS: u32 = 9;
 
+/// `ParamMetaV1::flags`: `process` drops the fraction of this enum param
+/// (`v as i32`) instead of rounding it. The host then shows the choice that
+/// is playing for a value between two of them. Older hosts ignore the flag.
+pub const SLOOPER_PARAM_FLOOR: u32 = 1;
+
 /// Display metadata for ONE slider (the auto window only).
 #[repr(C)]
 pub struct ParamMetaV1 {
     /// One of the `SLOOPER_UNIT_*` constants (0 = plain number).
     pub unit: u32,
-    /// Reserved, write 0.
+    /// 0, or [`SLOOPER_PARAM_FLOOR`]. Leave the other bits 0.
     pub flags: u32,
     /// Non-zero: the auto window snaps the slider to `min + k*step` and
     /// scripts MUST quantize identically inside `process`, since an auto
@@ -455,6 +460,7 @@ pub struct EffectInfoV4 {
 // Named choices: `gui_picker(api, [x, y, w, h], label, names, index)` draws a
 // dropdown and returns the new index when the user picks another entry. Use it
 // for a param with a few fixed settings; sliders are for continuous values.
+// In an inline visualizer it takes the place of the host's row for that param.
 //
 // GUI-thread rules (relaxed vs. process, but real):
 //   * Allocation, format!, Vec are OK here (60 fps UI code).

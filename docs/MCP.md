@@ -161,6 +161,8 @@ No arguments.
 
 `ui_theme` (v302, LIVE): the active custom-theme id. `settings.list` shows its `choices` — `builtin` plus every theme discovered in the themes folder; an unknown id is refused (`out_of_range`). `theme` (`dark`/`light`) keeps meaning "built-in variant" and is unchanged.
 
+`shortcuts`: the whole keyboard table, one entry per action (read it, change entries, write it back). An entry is a key name (`"J"`), a combo (`"Ctrl+J"`, `"Shift+J"`, `"Ctrl+Shift+J"`), `"!"` for unbound or null for the default. A write that gives two actions the same combo is refused. `"F9"` is always the mixer layout key, so it is stored as unbound.
+
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `name` | string | yes | setting name from settings.list |
@@ -179,7 +181,7 @@ No arguments.
 No arguments.
 
 #### `windows.open`
-*write.* Open a window by id. Primaries (rack/binds/monitor/mixer) and drums/master/chain:<track>/synths:<track> always; synth:<track> opens the slider window ONLY for a bound script synth (unbound = not_found naming the ♪ picker — instruments bind outside chain.*; hosted-plugin = wrong_kind — its own editor is the surface); roll with optional {asset} (MIDI asset id — absent = fresh pattern); auto with optional {asset} (automation asset); params ONLY by target id (params:synth:<track> or params:chain:<track>:<row>, needs a live plugin instance); fx:<track>:<row> needs a script FX on that row. Native plugin EDITOR windows (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI action) — an already-open editor id returns its state. Ack echoes the window through the windows.list getter.
+*write.* Open a window by id. Primaries (rack/binds/monitor/mixer) and drums/master/chain:<track>/synths:<track> always; synth:<track> opens the slider window ONLY for a bound script synth (unbound = not_found naming the ♪ picker — instruments bind outside chain.*; hosted-plugin = wrong_kind — its own editor is the surface); roll with optional {asset} (MIDI asset id — absent = fresh pattern); auto with optional {asset} (automation asset); params ONLY by target id (params:synth:<track> or params:chain:<track>:<row>, needs a live plugin instance); fx:<track>:<row> needs a script FX on that row (track 128 = MASTER). Native plugin EDITOR windows (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI action) — an already-open editor id returns its state. Ack echoes the window through the windows.list getter.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -767,7 +769,7 @@ No arguments.
 | `asset` | integer | yes | automation asset id (automation.list) |
 
 #### `automation.write`
-*write.* Write an automation curve through the manager's own save bodies. With `asset`: OVERWRITE that automation asset in place (curve + its .slauto file; `target` optional, defaults to the asset's own). Without: create a NEW asset (`name`, `target` and `track` required) and place it as a clip on `track` at `position` | `seconds` | `bar` (default: the playhead, snapped). `nodes`: [{t samples, v native unit, c curvature -1..1 optional}] (>= 2, strictly increasing t within 0..length). `target`: track.vol | track.gain | track.pan | track.mute | master.vol | master.tempo | synth:<param> | fx:<row>:<param>; node values must sit inside the target's range (vol 0..2, gain 0..3.162, pan -1..1, mute 0..1, tempo 20..300, plugin params 0..1). Length: `len_samples` | `len_seconds` | `len_bars`. Everything is validated BEFORE anything is written; the ack is the asset re-read from the table.
+*write.* Write an automation curve through the manager's own save bodies. With `asset`: OVERWRITE that automation asset in place (curve + its .slauto file; `target` optional, defaults to the asset's own). Without: create a NEW asset (`name`, `target` and `track` required) and place it as a clip on `track` at `position` | `seconds` | `bar` (default: the playhead, snapped). `nodes`: [{t samples, v native unit, c curvature -1..1 optional}] (>= 2, strictly increasing t within 0..length). `target`: track.vol | track.gain | track.pan | track.mute | master.vol | master.tempo | synth:<param> | fx:<row>:<param>. On Granular's grain, density, spray, pitch, scatter and scan, synth:<param> spans the older, smaller range; add `:full` (synth:<param>:full) for all of it (logarithmic for grain, density and spray). Node values must sit inside the target's range (vol 0..2, gain 0..3.162, pan -1..1, mute 0..1, tempo 20..300, plugin params 0..1). Length: `len_samples` | `len_seconds` | `len_bars`. Everything is validated BEFORE anything is written; the ack is the asset re-read from the table.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |

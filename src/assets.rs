@@ -147,6 +147,17 @@ impl Asset {
         }
     }
 
+    /// The name this asset's sample edits are stored under: its file, or its
+    /// table slot while no file holds exactly this audio (unsaved merges,
+    /// takes and trims), so two of them never share one set of edits.
+    pub fn edit_key(&self, index: usize) -> String {
+        if self.dirty || self.path.as_os_str().is_empty() {
+            format!("unsaved:{index}")
+        } else {
+            self.path.to_string_lossy().into_owned()
+        }
+    }
+
     pub fn is_midi(&self) -> bool {
         self.pattern.is_some()
     }

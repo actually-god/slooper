@@ -1,0 +1,295 @@
+// granular.rs as it was before v2250 widened its ranges, without comments:
+// the reference for "existing projects sound the same".
+include!("synth_api.rs");
+const VOICES: usize = 8;
+const GRAINS: usize = 32;
+struct Grain {
+    on: bool,
+    pre: f64,
+    pos: f64,
+    rate: f64,
+    age: f64,
+    len: f64,
+    amp: f64,
+    prev: f64,
+    bright: f64,
+}
+#[derive(Clone, Copy)]
+struct Voice {
+    held: bool,
+    note: u8,
+    pos: f64,
+    timer: f64,
+    vel: f64,
+    at: f64,
+}
+struct Granular {
+    sr: f64,
+    host: *const SynthHostV1,
+    voices: [Voice; VOICES],
+    grains: Vec<Grain>,
+    rng: u32,
+    bend_st: f64,
+}
+fn lcg(s: &mut u32) -> f64 {
+    *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    (*s >> 8) as f64 / 16_777_216.0
+}
+extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_void {
+    unsafe { SLOOPER_HOST = host; }
+    let s = Box::new(Granular {
+        sr: if sr > 1.0 { sr } else { 48000.0 },
+        host,
+        voices: [Voice { held: false, note: 0, pos: 0.0, timer: 0.0, vel: 1.0, at: 0.0 }; VOICES],
+        grains: (0..GRAINS)
+            .map(|_| Grain { on: false, pre: 0.0, pos: 0.0, rate: 1.0, age: 0.0, len: 0.0, amp: 0.0, prev: 0.0, bright: 0.0 })
+            .collect(),
+        rng: 0x5bd1_e995,
+        bend_st: 0.0,
+    });
+    Box::into_raw(s) as *mut core::ffi::c_void
+}
+extern "C" fn destroy(s: *mut core::ffi::c_void) {
+    if !s.is_null() {
+        drop(unsafe { Box::from_raw(s as *mut Granular) });
+    }
+}
+fn borrow_asset<'a>(host: *const SynthHostV1, want: i32, sr: f64) -> (&'a [f32], f64) {
+    if host.is_null() {
+        return (&[], sr);
+    }
+    let mut info = SynthAssetV1::default();
+    let ok = (unsafe { &*host }.load_asset)(want.max(0) as u32, &mut info) == 1;
+    if !ok || info.len == 0 || info.data.is_null() {
+        return (&[], sr);
+    }
+    let rate = if info.sample_rate > 1 { info.sample_rate as f64 } else { sr };
+    (unsafe { core::slice::from_raw_parts(info.data, info.len as usize) }, rate)
+}
+extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
+    if s.is_null() || vel == 0 {
+        return;
+    }
+    let p = unsafe { &mut *(s as *mut Granular) };
+    for v in &mut p.voices {
+        if !v.held {
+            v.held = true;
+            v.note = note;
+            v.pos = 0.0;
+            v.timer = 0.0;
+            v.vel = (vel as f64 / 127.0).powf(1.3);
+            v.at = 0.0;
+            break;
+        }
+    }
+}
+extern "C" fn note_off(s: *mut core::ffi::c_void, _ch: u8, note: u8) {
+    if s.is_null() {
+        return;
+    }
+    let p = unsafe { &mut *(s as *mut Granular) };
+    for v in &mut p.voices {
+        if v.held && v.note == note {
+            v.held = false;
+        }
+    }
+}
+extern "C" fn all_off(s: *mut core::ffi::c_void) {
+    if s.is_null() {
+        return;
+    }
+    let p = unsafe { &mut *(s as *mut Granular) };
+    for v in &mut p.voices {
+        v.held = false;
+    }
+    for g in &mut p.grains {
+        g.on = false;
+    }
+}
+extern "C" fn cc(_s: *mut core::ffi::c_void, _ch: u8, _num: u8, _val: u8) {}
+extern "C" fn press(_s: *mut core::ffi::c_void, _ch: u8, _val: u8) {}
+#[no_mangle]
+pub extern "C" fn bend(s: *mut core::ffi::c_void, _ch: u8, st: f32) {
+    if s.is_null() {
+        return;
+    }
+    unsafe { &mut *(s as *mut Granular) }.bend_st = st as f64;
+}
+#[no_mangle]
+pub extern "C" fn poly_at(s: *mut core::ffi::c_void, _ch: u8, note: u8, val: u8) {
+    if s.is_null() {
+        return;
+    }
+    let p = unsafe { &mut *(s as *mut Granular) };
+    for v in p.voices.iter_mut() {
+        if v.held && v.note == note {
+            v.at = val as f64 / 127.0;
+        }
+    }
+}
+#[inline]
+fn read(buf: &[f32], pos: f64) -> f64 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let len = buf.len();
+    let mut p = pos;
+    while p >= len as f64 {
+        p -= len as f64;
+    }
+    while p < 0.0 {
+        p += len as f64;
+    }
+    let i = p as usize;
+    let f = p - i as f64;
+    let a = buf[i] as f64;
+    let b = buf[(i + 1).min(len - 1)] as f64;
+    a + (b - a) * f
+}
+const MAX_SPAN: usize = 256;
+extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *const f32) {
+    if s.is_null() {
+        return;
+    }
+    let mut done = 0usize;
+    loop {
+        let span = (n - done).min(MAX_SPAN);
+        process_span(s, unsafe { out.add(done) }, span, params);
+        done += span;
+        if done >= n {
+            break;
+        }
+    }
+}
+fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *const f32) {
+    let p = unsafe { &mut *(s as *mut Granular) };
+    let sr = p.sr;
+    let asset = unsafe { *params.add(0) }.clamp(0.0, 999.0) as i32;
+    let gain = unsafe { *params.add(1) }.clamp(0.0, 1.0) as f64;
+    let size = unsafe { *params.add(2) }.clamp(2.0, 200.0) as f64 / 1000.0;
+    let density = unsafe { *params.add(3) }.clamp(1.0, 120.0) as f64;
+    let spray = unsafe { *params.add(4) }.clamp(0.0, 100.0) as f64 / 1000.0;
+    let pitch = unsafe { *params.add(5) }.clamp(-24.0, 24.0) as f64;
+    let scatter = unsafe { *params.add(6) }.clamp(0.0, 12.0) as f64;
+    let scan = unsafe { *params.add(7) }.clamp(0.0, 2.0) as f64;
+    let shape = unsafe { *params.add(8) }.clamp(0.0, 1.0) as f64;
+    let start = unsafe { *params.add(9) }.clamp(-100.0, 100.0) as f64 / 100.0;
+    let (buf, buf_sr) = borrow_asset(p.host, asset, sr);
+    let blen = buf.len() as f64;
+    let offset = start * blen;
+    let ratio = buf_sr / sr;
+    let spawn_every = 1.0 / density;
+    let base_rate = ratio * 2.0f64.powf(pitch / 12.0);
+    let bend_ratio = (p.bend_st * (1.0 / 12.0)).exp2();
+    let dt = n as f64 / sr;
+    for v in &mut p.voices {
+        if !v.held {
+            continue;
+        }
+        if v.pos == 0.0 && blen > 0.0 {
+            let slot = slooper_vnote(v.note).clamp(0.0, 127.0);
+            v.pos = (slot / 127.0) * blen * 0.999;
+        }
+        let every = spawn_every / (1.0 + v.at);
+        while v.timer <= dt {
+            v.timer += every;
+            if let Some(g) = p.grains.iter_mut().find(|g| !g.on) {
+                let spr = (lcg(&mut p.rng) * 2.0 - 1.0) * spray * sr;
+                let sc = (lcg(&mut p.rng) * 2.0 - 1.0) * scatter;
+                g.on = true;
+                let elapsed = (v.timer - every).max(0.0);
+                g.pre = elapsed * sr;
+                g.pos = (v.pos + offset + scan * sr * elapsed + spr).rem_euclid(blen.max(1.0));
+                g.rate = base_rate * 2.0f64.powf(sc / 12.0);
+                g.age = 0.0;
+                g.len = size * (0.7 + 0.6 * lcg(&mut p.rng));
+                g.amp = (0.5 + 0.5 * lcg(&mut p.rng)) * v.vel;
+                g.bright = v.at;
+                g.prev = 0.0;
+            }
+        }
+        v.timer -= dt;
+        v.pos += scan * sr * dt;
+        if blen > 0.0 {
+            v.pos %= blen;
+        }
+    }
+    for k in 0..n {
+        let mut acc = 0.0f64;
+        for g in p.grains.iter_mut() {
+            if !g.on {
+                continue;
+            }
+            if g.pre > 0.0 {
+                g.pre -= 1.0;
+                continue;
+            }
+            let t = g.age / g.len;
+            if t >= 1.0 {
+                g.on = false;
+                continue;
+            }
+            let win = 0.5 * (1.0 - (2.0 * core::f64::consts::PI * t).cos());
+            let ramp = 0.001 / g.len;
+            let sq = if t < ramp || t > 1.0 - ramp {
+                t.min(1.0 - t) / ramp
+            } else {
+                1.0
+            };
+            let env = shape * win + (1.0 - shape) * sq;
+            let raw = read(buf, g.pos);
+            let gsmp = if g.bright > 0.0 {
+                let e = raw + 1.5 * g.bright * (raw - g.prev);
+                g.prev = raw;
+                e
+            } else {
+                raw
+            };
+            acc += gsmp * env * g.amp;
+            g.pos += g.rate * bend_ratio;
+            g.age += 1.0 / sr;
+        }
+        let smp = acc * gain * 0.45;
+        if smp.is_finite() {
+            unsafe { *out.add(k) += smp as f32 };
+        }
+    }
+}
+static PARAMS: [SynthParamV1; 10] = [
+    SynthParamV1 { label: c"asset".as_ptr(), min: 0.0, max: 999.0, default: 0.0 },
+    SynthParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 1.0, default: 0.8 },
+    SynthParamV1 { label: c"grain ms".as_ptr(), min: 2.0, max: 200.0, default: 40.0 },
+    SynthParamV1 { label: c"density Hz".as_ptr(), min: 1.0, max: 120.0, default: 30.0 },
+    SynthParamV1 { label: c"spray ms".as_ptr(), min: 0.0, max: 100.0, default: 5.0 },
+    SynthParamV1 { label: c"pitch st".as_ptr(), min: -24.0, max: 24.0, default: 0.0 },
+    SynthParamV1 { label: c"scatter st".as_ptr(), min: 0.0, max: 12.0, default: 1.0 },
+    SynthParamV1 { label: c"scan speed".as_ptr(), min: 0.0, max: 2.0, default: 0.1 },
+    SynthParamV1 { label: c"window shape".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
+    SynthParamV1 { label: c"start %".as_ptr(), min: -100.0, max: 100.0, default: 0.0 },
+];
+pub static DESC: SynthInfoV1 = SynthInfoV1 {
+    abi: SLOOPER_SYNTH_ABI,
+    name: c"granular".as_ptr(),
+    author: c"slooper".as_ptr(),
+    description:
+        c"Granular clouds over a rack sample: notes are playheads, chords are clusters; spray, scatter, scan, window shape.".as_ptr(),
+    n_params: 10,
+    params: PARAMS.as_ptr(),
+    create,
+    destroy,
+    note_on,
+    note_off,
+    all_off,
+    cc,
+    press,
+    process,
+};
+#[no_mangle]
+pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 {
+    &DESC
+}
+static DESC_V3: SynthInfoV3 = SynthInfoV3 { abi: SLOOPER_SYNTH_ABI_V3, bend, poly_at };
+#[no_mangle]
+pub extern "C" fn slooper_synth_info_v3() -> *const SynthInfoV3 {
+    &DESC_V3
+}

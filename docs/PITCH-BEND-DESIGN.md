@@ -1,7 +1,7 @@
 # Pitch curves that work on every instrument: design
 
-Status: steps 1 to 4 are built, but nothing uses the renderer yet: curves still
-go out as pitch bend. Card t_12d994b1, 2026-12-28.
+Status: steps 1 to 5 are built. Exports use the renderer. Playback and preview
+still send curves as pitch bend. Card t_12d994b1, 2026-12-28.
 Probe: `examples/bent_note_probe.rs`.
 
 User report: *"The piano roll pitch bends don't work properly for some
@@ -215,6 +215,141 @@ apply to the places. With vibrato straightened no point is above 2.7 dB.
 Cost: 31 to 187 ms per second of note. The largest sample step at a jump is 1.0x its surroundings (2.9x in the
 `harmonic` prototype). Nobody has listened to it yet.
 
+### Step 4 follow-up: the replacement check (v2051)
+
+**Ruling, 2026-12-29** (pipeline decision on card t_492f8f04): step 4 is judged by
+the replacement check below on its six required setups. The limits stay the same
+and the vibrato test is separate. The original readings are still reported, and
+they still fail. Key 63 is a known limitation. Nobody has listened to the result.
+
+Result on the built shifter, same day: 81 points per set, seven sets per setup.
+Every set passes in all six setups.
+
+| Key | Echo | Joint misses | Worst colour (dB) | Smoother than grain at -24 st by at least (dB) | Vibrato slope at 0 / +12 / -12 st |
+|---|---|---:|---:|---:|---|
+| 48 | on  | 0 | 4.19 | 17.8 | 0.96 / 0.95 / 1.20 |
+| 48 | off | 0 | 1.50 | 29.5 | 0.96 / 1.00 / 1.70 |
+| 60 | on  | 0 | 4.13 | 20.0 | 0.99 / 1.08 / 0.93 |
+| 60 | off | 0 | 0.66 | 16.3 | 0.98 / 1.01 / 0.98 |
+| 72 | on  | 0 | 2.63 | 6.5 | 0.96 / 1.03 / 0.97 |
+| 72 | off | 0 | 0.22 | 3.1 | 0.99 / 1.00 / 0.97 |
+
+The exact voice passes every set and the five deliberate defects fail in every
+setup. **Keep the vibrato test:** at keys 60 and 72 with echo on, it is the only
+part that catches the flattened voice. At key 48 and -12 st the slope is only a
+rough figure: the exact voice reads 1.29 / 1.70 there instead of 1.
+
+### Why the original readings disagree
+
+The follow-up changes only the time over which harmonic **levels** are averaged.
+At -24 st the radius grows from three to eight source periods, but the extra
+smoothing stops at a 46 ms radius. The original radius still applies where it
+is already longer. The pitch clock, patch choice and probe are unchanged.
+
+We saved the first unbent 48 kHz WAV from the probe per key and echo setting,
+then ran both shifters and the probe calculations on that same input. We counted
+repeated identical captures once. Below, misses and halfway levels are for the
+original 81 points. Colour is the worst individual window over seven offsets
+(`PROBE_NUDGE` = 0 through 1200 samples in steps of 200). The offsets overlap;
+they test sensitivity to timing, not independent takes.
+
+| Key | Echo | Joint misses | Colour (dB) | Halfway at -24 st (dB), grain / follow-up |
+|---|---|---:|---:|---:|
+| 48 | on  | 3 | 11.93 | -5.65 / -2.14 |
+| 48 | off | 3 | 12.25 | -8.40 / +0.18 |
+| 60 | on  | 0 | 11.05 | -1.71 / -5.71 |
+| 60 | off | 0 | 11.73 | +0.03 / -1.58 |
+| 72 | on  | 0 | 9.93 | -26.02 / -28.84 |
+| 72 | off | 0 | 9.28 | -23.37 / -28.50 |
+
+This fixes the roughness regression at key 72 with echo on at all seven offsets.
+**It does not pass the original gate.** Colour fails by place in the curve too, not
+only in single windows: over the seven offsets the worst place reaches 7.4 dB at
+key 48 (exact voice 6.9), and stays below 5.8 at keys 60 and 72. The 5.9 dB given
+above holds for the original points only. Three controls help explain the failures:
+
+- **Clock.** Grain uses the period at a pitch mark until the next grain. At
+  key 48 its clock follows little of the vibrato on the downward glide and
+  -24 st hold, even with echo off (regression slopes 0.32 and 0.23). Giving
+  that clock to an otherwise exact synthetic voice reduced joint glide misses
+  from 2/3 to 0/0 (echo on/off, real dry take as reference). Giving grain the
+  continuous clock raised them from 0/0 to 5/4. The original halfway reading
+  also favours the less faithful clock. The unmodified replay reproduced
+  grain sample for sample.
+- **Levels and phases.** The textbook vowel still passes the key-48 glide
+  when given Delay Lama's weak harmonics below 400 Hz. Boosting those in
+  Delay Lama alone does not fix the glide. For a synthetic dry/bent pair
+  with the same vibrato and Hz envelope, try levels from 1, 3 and 5.92 s,
+  with aligned phases, quadratic phases and ten pseudorandom phase sets.
+  At the original points, 3/36 pairs with echo on and 0/36 off have no joint
+  misses. All 72 exceed 6 dB in some window. One phase set tried in the
+  shifter gives zero misses both ways, but fails both just 200 samples later.
+  This is sensitivity to the waveform, not proof that zero is impossible.
+- **Window length.** At key 48, echo off, sample 289968, the original colour
+  check uses 8192 samples on each side of the comparison *after* unbending.
+  At a constant -24 st this covers 683 ms of output versus 171 ms of input;
+  here it also reaches the jump. Matching just the durations took the previous
+  shifter's 12.25 dB to 0.96. A synthetic pair with one pitch law and envelope,
+  neither signal passed through the shifter, went from 12.23 to 1.07. Even
+  extending the low hold instead of jumping gave 9.28 before matching.
+
+**The replacement check.** Keep both original
+readings in the report. For each of the six setups and each offset, require all
+81 readings, no joint misses at 50 cents, every colour window below 6 dB and
+median halfway level on the -24 st hold below grain on the same take. Use the
+probe's `steady` readings: remove the dry take's vibrato as well as the curve
+*in analysis only*, and match elapsed time for colour. Independently require
+vibrato in the actual output: slope at least 0.8 on **each** of the 0, +12 and
+-12 st holds. Measure cents by normalized autocorrelation every 10 ms around
+the sounded pitch, remove the constant transposition and regress against the
+same dry take. This slope is not reliable at -24 st, even for a known clock.
+
+We fixed these limits before recording keys 51, 57 and 66. All six required
+setups and five of six additional setups passed. The exception was 6.76 dB
+at key 51 with echo, sample 111392. The dry period estimate momentarily dropped
+from 621 to 497 samples; independent correlation found about 618 dry and 309
+bent (+12 st). Taking the median of three successive 5 ms dry period estimates
+before interpolation gave 617 and 1.14 dB at that point on unchanged audio.
+
+With that **post-hoc** reference correction, all 12 setups had zero joint misses,
+maximum colour 4.19 dB, at least 3.08 dB less halfway energy than grain and
+minimum slope 0.93. The exact synthetic pairs passed too (worst colour 4.62 dB).
+All five deliberate defects failed on every setup: a different vowel (at least
+10.78 dB worst colour), flattened vibrato (zero slope), alternating periods 4%
+shorter, 60 cents sharp or an octave low (at least 47, 81 and 74 joint misses
+respectively per set). The six required setups pass without the
+correction. Nothing here connects the renderer to the app.
+
+**Second holdout (2026-12-29).** Keys 54, 63 and 69, echo on and off, recorded
+after the shifter, limits and correction were fixed. Five of six setups pass,
+with or without the median correction. Key 63 with echo off fails on roughness
+at all seven offsets: -32.5 to -34.4 dB against grain's -34.5 to -36.2, so up to
+2.1 dB rougher. An exact voice reads -36.2 to -38.0 there. Elsewhere there are no
+joint misses, colour is at most 4.0 dB and vibrato slope at least 0.94. The
+exact voice passes all six setups. The five defects fail all six, but at key 69
+with echo on the flattened voice is caught only by the vibrato limit.
+
+Reading the period every 5 ms instead of 11 brings key 63 level with grain (0.1
+dB better at worst). That was tried after seeing the failure, changes nothing in
+the original readings, and is not in the branch.
+
+**Two changed clocks in the shifter itself**, same takes, seven offsets. *Held*
+keeps the period from the start of each output cycle, as grain does. *Even*
+keeps every cycle's start and end on the continuous clock and only makes the
+speed within the cycle constant.
+
+| Key 48 | Joint misses, echo on | echo off | Halfway at -24 st, original points | Vibrato slope at -12 st |
+|---|---|---|---|---|
+| continuous (built) | 3 to 6 | 2 to 4 | -2.1 / +0.2 | 1.20 / 1.70 |
+| held | 1 to 2 | 1 to 3 | -2.6 / -3.0 | 0.52 / 1.32 |
+| even | 3 to 5 | 2 to 4 | -2.1 / +0.8 | 1.18 / 1.63 |
+| grain | 0 | 0 | -5.7 / -8.4 | 0.24 / 2.06 |
+
+Held misses fewer points but not none, loses half the vibrato at -12 st with echo
+on, and at key 48 also fails the proposed readings. Even keeps the vibrato and
+gains nothing. So neither is used. At keys 60 and 72 neither misses a point. In
+all six setups both still have single colour windows above 6 dB.
+
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
 "Distance" is how far each shifter's octave up and down is from the plugin's own
@@ -336,8 +471,7 @@ rendered again when needed.
   plays the rest of it.
 - **Limit:** a bent note does not follow a plugin knob or hardware controller
   moved while it sounds. It catches up on the next start. Automation of a plugin
-  parameter is replayed into the copy for playback; export ignores automation
-  today and that stays so.
+  parameter is replayed into the copy, for playback and (v2540) in an export.
 - Threads: one worker per project. Only that worker calls `process` on a copy.
   Copies open through the existing plugin-thread path and are reused between
   notes. Finished buffers are freed off the audio thread.
@@ -408,8 +542,7 @@ In order. Each is one card.
    varying-speed read. Offline function, not connected yet. *Check: within 5
    cents on the fixture synth at holds and glides across +/-24 st.*
    **Built in v1930**: `src/audio/bent_note.rs`, worst error 0.8 cents. The
-   caller opens the copy and makes the choice of shifter. What the note cannot
-   see: a pedal or glide that an earlier clip left in force.
+   caller opens the copy and makes the choice of shifter.
 4. **Add the formant-preserving shifter selection.** Use harmonic resynthesis as the reference for a voiced instrument; keep the existing tape baseline. *Check: on Delay Lama
    at keys 48, 60 and 72, echo on and off, no point is missed by both readers and
    colour stays under 6 dB; roughness at -24 st is lower than in section 2; the
@@ -417,14 +550,34 @@ In order. Each is one card.
    Compare early in the note: at 1 s Dexed's patch has faded and the figures are
    poor.*
    **Built in v1950**: `src/audio/voice_shift.rs`, `Shifter::pick`. Not met as
-   written: at key 48 the old readers miss 3 points, and in 3 of 6 setups the old
-   roughness reading is higher than for `grain`. A voice at
+   written: at key 48 the old readers miss 3 points, and in 2 of 6 setups (3
+   before v2051) the old roughness reading is higher than for `grain`, and single colour windows reach
+   12.3 dB. Accepted on 2026-12-29 by the replacement check in section 2 (v2051),
+   which all six setups pass. A voice at
    exactly the right pitch with Delay Lama's levels fails both too, but one with
    other levels passes the first, see "The built shifter" in section 2. The caller
    has to keep the choice per patch.
 5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message
    from a curve in an export; a bent note over a held note leaves the held note's
    pitch alone.*
+   **Built in v2380**: `src/audio/bent_track.rs` splits a track into what the
+   plugin plays and the bent notes; `OfflineRender::render_instrument` adds the
+   two together. For step 6:
+   - Controllers and glides carry over from earlier clips. A recorded wheel
+     message ends a glide's hold.
+   - A copy is only used again for a note that starts after the last message it
+     has heard, so no controller value from later in the song leaks into a note.
+   - Drawing or playing a curve still raises the live track's bend range to the
+     curve's depth, and the range from before is not kept. An export then takes
+     the range its recorded wheel needs (at least the default), so the wheel moves
+     the pitch as far as without the curve. **Left for step 7:** stop raising it.
+     Until then a plugin that ignores RPN 0 can bend a recorded wheel too far or
+     too little there, a wheel recorded deeper than the picked range is no longer
+     cut off at it, and a range raised by a curve that was later made shallower
+     or deleted looks picked.
+   - If a copy cannot be opened, the notes play unbent and only the log says so.
+     The status line (D5) is not wired up for exports.
+   - The limit of 32 voices (section 4) does not apply to exports.
 6. **Play bent notes live:** cache, worker, voice list, D5. *Check: same as step
    5 in playback; the audio thread allocates nothing; the bent note lines up with
    an unbent one at 256, 512 and 1024 frames.*

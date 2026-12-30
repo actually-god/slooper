@@ -295,6 +295,33 @@ src/            application source (Rust 2021 edition)
                   picker), group selection + clipboard, piano-roll window,
                   settings, project prompt/browser, export, MIDI monitor)
   ui/             child modules of the `ui` mod (ui.rs + ui/ dir):
+  ui/chain_edits.rs
+                  v2170: add / remove / move / mute of an effect slot and
+                  their undo; reads a removed plugin's settings and reopens
+                  it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
+  ui/fx_editors.rs
+                  v2520: the open built-in effect editors, one per chain
+                  slot: find, close, bring to front, place, follow a removal
+  ui/instrument_undo.rs
+                  v2430: Ctrl+Z for choosing, swapping and removing a track's
+                  instrument (docs/UNDO-DESIGN.md "Track instruments")
+  ui/template_undo.rs
+                  v2440: loading a track template and its undo
+                  (docs/UNDO-DESIGN.md "Track templates")
+  ui/param_history.rs
+                  v2180/v2270: Ctrl+Z for plugin parameters, built-in and
+                  hosted; edits made in a plugin's own window are found by
+                  vstedit/knobs.rs (docs/UNDO-DESIGN.md "Hosted plugins")
+  ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
+                  setter call in `App::mix_edit`, MIDI/automation do not
+  ui/auto_history.rs
+                  v2490: Ctrl+Z for automation curves, in the editor and after
+                  saving (docs/UNDO-DESIGN.md "Automation curves")
+  ui/tempo_undo.rs v2450: Ctrl+Z for the first section's tempo; user seams call
+                  `App::tempo_edit` (docs/UNDO-DESIGN.md "Tempo")
+  ui/sample_undo.rs
+                  v2560: Ctrl+Z for sample-editor settings; `se_commit_now` and
+                  apply-to-all record them (docs/UNDO-DESIGN.md "Sample settings")
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
@@ -384,7 +411,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
-                UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                UNDO-DESIGN.md (undo/redo: one history of snapshots + edits,
+                how to make a control undoable, scope, bound),
                 PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
                 wheel: design, probe results and what is built so far),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
@@ -406,6 +434,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 | `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~26 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
+| `python3 scripts/changelog-fold.py --check` | validates `changelog.d/`. A user-facing PR adds one `changelog.d/<branch>.md` and does not edit `CHANGELOG.md`; release prep folds them with `python3 scripts/changelog-fold.py X.Y.Z` before the tag. Format and steps: [changelog.d/README.md](../changelog.d/README.md) |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
 | `cargo test --release` | the release suite is the clean reference — the DEBUG lib suite has a known intermittent glibc `corrupted size vs. prev_size` abort inside dlopen (~15–30 % of runs) unrelated to correctness; verify with `--release` before chasing |
 | `cargo clippy --all-targets` | repo standard: zero warnings (check with `... 2>&1 | grep -cE "^warning: \|^error"` = 0 — grepping just `^error` false-passes) |
@@ -487,7 +516,7 @@ so concurrent additions survive. Do not add new registrations or pin
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 110). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 116). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s
@@ -586,7 +615,21 @@ so concurrent additions survive. Do not add new registrations or pin
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
    clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
-   sources, muted ones included.
+   sources, muted ones included. The playhead never matters (v2480): curves
+   write the live values only, and an export reads the value the user set, kept
+   beside each (`Engine::set_mix`, `set` in the param tables, `App::bpm_curve`).
+   User writes go through the plain setters, curve writes through `drive` /
+   `set_param_rt` / `set_param_norm`. Volume, gain, pan, mute and master curves
+   are in the file (v2510): `src/audio/export_curves.rs` reads the clips at
+   timeline positions, `Automation::in_clip` is the one clip rule for playback
+   and export. Instrument and effect parameter curves (v2540) go on the private
+   copies only: `ExportCurves::instrument` / `chain`, applied by `drive` every
+   `CURVE_STEP` samples for scripts and every `VST_BLOCK` for hosted plugins.
+   Tempo, signature and beat position (v2550) come from
+   `src/audio/export_clock.rs` by timeline position, on the same steps: it is
+   the export's twin of `Proc::sync_for` / `host_tp_for`; change them together.
+   A tempo curve never moves clips or notes. Playback reads it
+   (`Proc::curve_tempo`) before the instruments render.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,

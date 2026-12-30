@@ -1,10 +1,17 @@
-// v2120 (card t_e4d2c860): a project whose asset file is gone still saves,
-// keeps its clips and the file's name, and plays again once the file is back.
+//! v2120 (card t_e4d2c860): a project whose asset file is gone still saves,
+//! keeps its clips and the file's name, and plays again once the file is back.
+use super::v1093_native_synth_scroll_pins::run;
+use super::*;
 
 fn v2120_app(tag: &str) -> (App, PathBuf) {
     let mut app = headless_app(tag);
-    clear_canvas(&mut app);
+    super::tests::clear_canvas(&mut app);
     app.sample_rate = 48_000;
+    // The default folder is shared between test apps on Windows, where a
+    // reused name would stop at the overwrite prompt.
+    let own = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("projects");
+    let _ = std::fs::remove_dir_all(&own);
+    app.project_dir = own.to_string_lossy().into_owned();
     let dir = app.projects_dir().join("samples");
     std::fs::create_dir_all(&dir).unwrap();
     (app, dir)
@@ -33,6 +40,8 @@ fn v2120_project_with_a_missing_sample_saves_and_finds_it_again() {
     v2120_wav(&kept, 4_800);
     v2120_add(&mut app, "gone kick", &gone, 0);
     v2120_add(&mut app, "kept", &kept, 9_600);
+    let key = app.assets[0].edit_key(0);
+    app.sample_edits.insert(key.clone(), SampleEdit { reverse: true, ..Default::default() });
     app.do_save("old");
     assert!(app.status.starts_with("saved project") && !app.status.contains("missing"), "{}", app.status);
     std::fs::remove_file(&gone).unwrap();
@@ -44,7 +53,7 @@ fn v2120_project_with_a_missing_sample_saves_and_finds_it_again() {
         app.test_load_all(&project::project_path(&app.projects_dir(), from));
         assert!(app.status.contains("1 file missing or unreadable, silent: gone kick"), "{}", app.status);
         assert!(app.assets[0].path.as_os_str().is_empty(), "no slot may match the placeholder by path");
-        frame(&mut app, &ctx, vec![]);
+        run(&mut app, &ctx, vec![]);
 
         let pos = 48_000 * (round as u64 + 1);
         app.arr.insert(0, 0, Clip::new(1, pos));
@@ -56,6 +65,7 @@ fn v2120_project_with_a_missing_sample_saves_and_finds_it_again() {
         assert_eq!(saved.assets[0].name, "gone kick");
         assert_eq!(Path::new(&saved.assets[0].file), gone, "the file's name is kept");
         assert_eq!(Path::new(&saved.assets[1].file), kept);
+        assert!(saved.sample_edits.contains_key(&key), "its sample edit is kept");
         from = to;
     }
 
@@ -64,6 +74,7 @@ fn v2120_project_with_a_missing_sample_saves_and_finds_it_again() {
     assert!(!app.status.contains("missing"), "{}", app.status);
     assert_eq!(app.assets[0].path, gone);
     assert_eq!(app.assets[0].data.len(), 4_800, "the sample is back");
+    assert!(app.se_source.contains_key(&key), "with its edit");
     assert_eq!(v2120_clips(&app), [(0, 0), (1, 9_600), (1, 48_000), (1, 96_000)]);
 }
 
@@ -74,9 +85,10 @@ fn v2120_an_edit_on_a_missing_sample_does_not_block_the_save() {
     v2120_add(&mut app, "gone", &dir.join("gone.wav"), 0);
     app.do_save("old");
     app.test_load_all(&project::project_path(&app.projects_dir(), "old"));
-    app.sample_edits.insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
-    app.se_apply("");
-    assert!(app.se_source.contains_key(""), "the edit took");
+    let key = app.assets[0].edit_key(0);
+    app.sample_edits.insert(key.clone(), SampleEdit { reverse: true, ..Default::default() });
+    app.se_apply(&key);
+    assert!(app.se_source.contains_key(&key), "the edit took");
     app.do_save("new");
     assert!(app.status.starts_with("saved project"), "{}", app.status);
     assert!(project::project_path(&app.projects_dir(), "new").exists());

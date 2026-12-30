@@ -16,7 +16,7 @@ fn v1690_rig(tag: &str, pts: &[(f32, f32)]) -> (App, egui::Context, egui::Pos2) 
     } else {
         r.pat.note_bends[0] = crate::midipat::NoteBend::new(pts.iter().copied());
     }
-    r.hist = Default::default();
+    app.roll_rebase();
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
@@ -76,14 +76,14 @@ fn v1690_double_click_adds_a_selected_draggable_point_on_the_curve() {
 fn v1690_double_click_gives_a_plain_note_a_flat_curve_and_one_undo_removes_it() {
     let (mut app, ctx, o) = v1690_rig("v1690-plain", &[]);
     let before = v1690_roll(&app).pat.clone();
-    let steps = v1690_roll(&app).hist.undo_len();
+    let steps = app.hist.undo_len();
     v1690_double(&mut app, &ctx, o + egui::vec2(80.0, 0.0));
     let pts = v1690_pts(&app);
     assert_eq!(pts.len(), 3, "end points plus the new one: {pts:?} ({})", app.status);
     assert!(pts.iter().all(|p| p.1 == 0.0), "flat: {pts:?}");
     assert!((pts[1].0 - 0.5).abs() < 0.01, "{pts:?}");
     frame(&mut app, &ctx, vec![]);
-    assert_eq!(v1690_roll(&app).hist.undo_len(), steps + 1, "one history step");
+    assert_eq!(app.hist.undo_len(), steps + 1, "one history step");
     v377_combo(&mut app, &ctx, egui::Key::Z, false);
     let r = v1690_roll(&app);
     assert_eq!(r.pat.notes, before.notes, "{}", app.status);

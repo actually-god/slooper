@@ -37,7 +37,7 @@ fn v1710_right_click_removes_only_that_point_and_one_undo_restores_it() {
             app.piano_roll.as_mut().unwrap().sel_notes = vec![0];
         }
         let before = v1690_roll(&app).pat.clone();
-        let steps = v1690_roll(&app).hist.undo_len();
+        let steps = app.hist.undo_len();
         let p = v1710_dot(o, V1710_PTS[i]) + egui::vec2(off, 0.0);
         rmb(&mut app, &ctx, p);
         // The roll records its undo step on the next frame.
@@ -46,7 +46,7 @@ fn v1710_right_click_removes_only_that_point_and_one_undo_restores_it() {
         assert_eq!(v1690_roll(&app).pat.notes, before.notes, "{tag}: the note stays");
         assert!(app.status.contains("removed a curve point from C4"), "{tag}: {}", app.status);
         assert!(!egui::Popup::is_any_open(&ctx), "{tag}: no menu");
-        assert_eq!(v1690_roll(&app).hist.undo_len(), steps + 1, "{tag}: one history step");
+        assert_eq!(app.hist.undo_len(), steps + 1, "{tag}: one history step");
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(v1690_roll(&app).pat.note_bends, before.note_bends, "{tag}: undo");
     }
@@ -60,7 +60,7 @@ fn v1710_delete_and_backspace_remove_the_selected_point_not_the_note() {
         v1710_click(&mut app, &ctx, v1710_dot(o, V1710_PTS[1]));
         assert_eq!(v1690_roll(&app).sel_nb_pt, Some((0, 1)), "{tag}");
         assert!(app.status.contains("Delete removes it"), "{tag}: {}", app.status);
-        let steps = v1690_roll(&app).hist.undo_len();
+        let steps = app.hist.undo_len();
         // A held key repeats: it removes the point once and never the note.
         for _ in 0..3 {
             frame_keys(&mut app, &ctx, vec![key_ev(key, Default::default())]);
@@ -69,7 +69,7 @@ fn v1710_delete_and_backspace_remove_the_selected_point_not_the_note() {
         assert_eq!(v1690_pts(&app), v1710_without(1), "{tag}: {}", app.status);
         assert_eq!(v1690_roll(&app).pat.notes, before.notes, "{tag}: the note stays");
         assert_eq!(v1690_roll(&app).sel_nb_pt, None, "{tag}");
-        assert_eq!(v1690_roll(&app).hist.undo_len(), steps + 1, "{tag}: one history step");
+        assert_eq!(app.hist.undo_len(), steps + 1, "{tag}: one history step");
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(v1690_roll(&app).pat.note_bends, before.note_bends, "{tag}: undo");
     }
@@ -80,12 +80,12 @@ fn v1710_end_points_stay_and_say_how_to_clear_the_curve() {
     for i in [0, 3] {
         let (mut app, ctx, o) = v1690_rig(&format!("v1710-end{i}"), &V1710_PTS);
         let before = v1690_roll(&app).pat.clone();
-        let steps = v1690_roll(&app).hist.undo_len();
+        let steps = app.hist.undo_len();
         let p = v1710_dot(o, V1710_PTS[i]);
         let same = |app: &App, how: &str| {
             let r = v1690_roll(app);
             assert_eq!((&r.pat.notes, &r.pat.note_bends), (&before.notes, &before.note_bends), "{how} {i}");
-            assert_eq!(r.hist.undo_len(), steps, "{how} {i}: no history step");
+            assert_eq!(app.hist.undo_len(), steps, "{how} {i}: no history step");
             assert!(app.status.contains("Shift+right-click the note clears the curve"), "{how} {i}: {}", app.status);
         };
         rmb(&mut app, &ctx, p);

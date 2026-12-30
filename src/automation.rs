@@ -101,7 +101,7 @@ impl<'de> Deserialize<'de> for Node {
 
 /// A saved automation asset: target + curve. Stored as one `.slauto` JSON
 /// file in a rack folder, listed in the rack's AUTOMATION section.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Automation {
     /// Target id, e.g. `"track.vol"` (see `describe_target`).
     pub target: String,
@@ -182,6 +182,13 @@ impl Automation {
         a.v + (b.v - a.v) * k
     }
 
+    /// The value this curve gives its target at timeline position `pos` when it
+    /// plays in `clip`; `None` before the clip. The one rule for playback and
+    /// export ([`clip_source_pos`]: window, repeat, hold after the end).
+    pub fn in_clip(&self, clip: &crate::arrange::Clip, pos: i64) -> Option<f32> {
+        clip_source_pos(self.len_samples, clip.cut, clip.play_len, pos - clip.pos as i64).map(|t| self.eval(t))
+    }
+
     /// Value the target would hold at timeline position `pos` for a clip at
     /// `clip_pos` covering `play_len` source samples from `cut`, looping
     /// the curve with period `len_samples` (R4 semantics: the clip window
@@ -231,6 +238,16 @@ pub fn warp_wide(c: f32, u: f32) -> f32 {
         // ease-in family: creeping away, rushing into the node.
         u.powf(e)
     }
+}
+
+/// v2600: the curvature whose [`warp_wide`] curve passes through `mid`
+/// (0..=1) at its halfway point, so a dot on the curve can follow the
+/// pointer. The ends of the range give the widest curvature, ±2.
+pub fn curvature_through(mid: f32) -> f32 {
+    // `warp_wide` at u = 0.5 is 0.5^e, or 1 - 0.5^e when it leads.
+    let e = -(mid.min(1.0 - mid).max(0.0)).log2();
+    let m = if e <= 3.0 { (e - 1.0) * 0.5 } else { 1.0 + (e / 3.0).log2() / 7.0 };
+    m.clamp(0.0, 2.0).copysign(mid - 0.5)
 }
 
 /// v264 (card t_0dc36e26): the named curve TYPE law for per-node
@@ -384,6 +401,11 @@ pub const TARGET_TRACK_SOLO: &str = "track.solo";
 pub const TARGET_MASTER_VOL: &str = "master.vol";
 pub const TARGET_MASTER_TEMPO: &str = "master.tempo";
 
+/// The tempo a [`TARGET_MASTER_TEMPO`] curve sets where its value is `v`: whole BPM.
+pub fn curve_bpm(v: f32) -> u32 {
+    (v.round() as i64).clamp(20, 300) as u32
+}
+
 /// Human-readable target name for windows and status lines. Plugin
 /// v34 R11: where inside the CURVE a timeline position lands for one
 /// automation clip. `off` is samples from the clip's first frame.
@@ -417,7 +439,8 @@ pub fn describe_target(t: &str) -> String {
         TARGET_MASTER_VOL => "master volume".into(),
         TARGET_MASTER_TEMPO => "tempo (bpm)".into(),
         _ if t.starts_with("synth:") => {
-            format!("synth param {}", &t["synth:".len()..])
+            let k = &t["synth:".len()..];
+            format!("synth param {}", k.strip_suffix(":full").unwrap_or(k))
         }
         _ if t.starts_with("fx:") => {
             let rest = &t["fx:".len()..];
@@ -602,6 +625,16 @@ mod tests {
         assert!((a.eval(500) - 0.95).abs() < 1e-4, "mid {}", a.eval(500));
         assert!((a.eval(1000) - 1.7).abs() < 1e-6);
         assert!((a.eval(9999) - 1.7).abs() < 1e-6, "clamped past the end");
+    }
+
+    #[test]
+    fn v2600_curvature_goes_through_the_halfway_point() {
+        for i in 0..=1000 {
+            let mid = i as f32 / 1000.0;
+            let c = curvature_through(mid);
+            assert!((warp_wide(c, 0.5) - mid).abs() < 1e-4, "{mid}: c {c}");
+        }
+        assert_eq!(curvature_through(0.5), 0.0, "straight");
     }
 
     #[test]

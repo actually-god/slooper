@@ -920,8 +920,9 @@ impl Default for MixerViewMemory {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)] // partial / hand-edited files keep the rest at defaults
 pub struct Config {
-    /// Keyboard shortcuts as key names (e.g. `"R"`, `"Space"`), one per entry
-    /// of `MidiAction::ALL` (same order); null = unbound. Tables from older
+    /// Keyboard shortcuts as key names (e.g. `"R"`, `"Space"`, `"Ctrl+Shift+J"`),
+    /// one per entry of `MidiAction::ALL` (same order); null = the default,
+    /// `"!"` = unbound. Tables from older
     /// layouts are remapped on load (`midi::migrate_shortcuts`).
     #[serde(default)]
     pub shortcuts: Vec<Option<String>>,
@@ -1294,6 +1295,11 @@ pub struct Config {
     /// track; re-applied when the synth (re)opens.
     #[serde(default)]
     pub track_synth_programs: Vec<i32>,
+    /// v1990: per-track file of the sample a script synth without a key map
+    /// plays (granular). Its "asset" value is an index into this session's
+    /// asset table, which starts empty at the next launch.
+    #[serde(default)]
+    pub track_synth_samples: Vec<Option<String>>,
     /// v103 (card t_62c5a14e): per-track PITCH-BEND RANGE in semitones
     /// (index = track; absent/default = `vsthost::DEFAULT_BEND_RANGE` =
     /// ±2 st, 0 = bend off). Hosted plugins get it as RPN0; the raw roll
@@ -1601,6 +1607,7 @@ impl Default for Config {
             track_synth_params: Vec::new(),
             track_synth_states: Vec::new(),
             track_synth_programs: Vec::new(),
+            track_synth_samples: Vec::new(),
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
@@ -2675,6 +2682,7 @@ mod tests {
             track_synth_params: vec![vec![], vec![0.2]],
             track_synth_states: vec![],
             track_synth_programs: vec![],
+            track_synth_samples: vec![],
             track_bend_ranges: vec![],
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,

@@ -450,21 +450,21 @@ pub enum MidiAction {
     /// The bare `S` shipped hardcoded for ages — this slot makes it the
     /// default, so the key is rebindable (and honestly unbindable).
     SplitSelection,
-    /// v210: duplicate the selection at the playhead (Ctrl+D stays fixed).
+    /// v210: duplicate the selection at the playhead (default Ctrl+D).
     DuplicateSelection,
-    /// v210: merge the selected same-kind clips into one asset (Ctrl+M stays).
+    /// v210: merge the selected same-kind clips into one asset (default Ctrl+M).
     MergeSelection,
-    /// v210: select every clip (Ctrl+A stays fixed).
+    /// v210: select every clip (default Ctrl+A).
     SelectAllClips,
-    /// v210: remove the selected clips (Delete/Backspace vocabulary stays).
+    /// v210: remove the selected clips (default Delete; Backspace always).
     DeleteSelection,
-    /// v210: copy the selection (Ctrl+C stays fixed).
+    /// v210: copy the selection (default Ctrl+C).
     CopyClips,
-    /// v210: cut the selection (Ctrl+X stays fixed).
+    /// v210: cut the selection (default Ctrl+X).
     CutClips,
-    /// v210: paste the clipboard at the playhead (Ctrl+V stays fixed).
+    /// v210: paste the clipboard at the playhead (default Ctrl+V).
     PasteClips,
-    /// v210: open/close the command palette (Ctrl+K stays fixed).
+    /// v210: open/close the command palette (default Ctrl+K).
     CommandPalette,
     /// v210: flip the grid ↔ full-page mix view (F9 stays fixed).
     ToggleMixPage,
@@ -492,6 +492,18 @@ pub enum MidiAction {
     /// v377: step the project history forward again (default key Y;
     /// Ctrl+Shift+<undo key> is the fixed alias).
     Redo,
+    /// v2400 (card t_6190fb02): save the project (default Ctrl+S).
+    SaveProject,
+    /// v2400: save under a new name (default Ctrl+Shift+S).
+    SaveProjectAs,
+    /// v2400: open the asset rack's search box (default Ctrl+F).
+    SearchRack,
+    /// v2400: interface zoom, 10 % per step (default Ctrl+=; Ctrl++ too).
+    ZoomIn,
+    /// v2400: the other way (default Ctrl+-).
+    ZoomOut,
+    /// v2400: interface zoom back to 100 % (default Ctrl+0).
+    ZoomReset,
     /// Catch-all for action names this build no longer knows (see the enum
     /// doc); never bindable, never fired.
     #[serde(other)]
@@ -510,7 +522,7 @@ impl MidiAction {
     ///
     /// v0.2 reshaped this table when overdub/import/dependent/undo/redo were
     /// removed; the old positional tables (widths 25 / 137 / 138 / 140 / 152
-    /// and the v255..v377 widths 104 / 108) are remapped on load by
+    /// and the later widths 104 / 108 / 110) are remapped on load by
     /// [`migrate_shortcuts`] below; any other width (e.g. the first
     /// release's 9-slot table) is unrecognized and the caller starts from
     /// the defaults. New actions must be APPENDED.
@@ -522,9 +534,9 @@ impl MidiAction {
     /// (`migrate_shortcuts` widths 152/140/138/137 → drop 73..=120, shift
     /// ≥121 by −48). The append law holds for everything still in the table:
     /// new actions APPEND at the end; nothing in 0..104 ever moves again.
-    pub const ALL: [MidiAction; 110] = {
+    pub const ALL: [MidiAction; 116] = {
         // const-friendly construction: the layout is fully arithmetic.
-        let mut a = [MidiAction::Reserved; 110];
+        let mut a = [MidiAction::Reserved; 116];
         a[0] = MidiAction::RecSelected;
         a[1] = MidiAction::ClearSelected;
         a[2] = MidiAction::PlaySelected;
@@ -569,6 +581,13 @@ impl MidiAction {
         // v377 (card t_ab112cd0): the history pair APPENDS after the v363 nudge quartet.
         a[108] = MidiAction::Undo;
         a[109] = MidiAction::Redo;
+        // v2400 (card t_6190fb02): save, rack search and interface zoom.
+        a[110] = MidiAction::SaveProject;
+        a[111] = MidiAction::SaveProjectAs;
+        a[112] = MidiAction::SearchRack;
+        a[113] = MidiAction::ZoomIn;
+        a[114] = MidiAction::ZoomOut;
+        a[115] = MidiAction::ZoomReset;
         a
     };
 
@@ -629,6 +648,12 @@ impl MidiAction {
             MidiAction::NudgeDown => "nudge selection down (pitch / value)".into(),
             MidiAction::Undo => "undo".into(),
             MidiAction::Redo => "redo".into(),
+            MidiAction::SaveProject => "save project".into(),
+            MidiAction::SaveProjectAs => "save project as".into(),
+            MidiAction::SearchRack => "search the asset rack".into(),
+            MidiAction::ZoomIn => "interface zoom in".into(),
+            MidiAction::ZoomOut => "interface zoom out".into(),
+            MidiAction::ZoomReset => "interface zoom 100%".into(),
             MidiAction::Reserved => String::new(),
         }
     }
@@ -685,28 +710,24 @@ pub fn migrate_axis_slot(slot: usize, shortcuts_len: usize) -> Option<usize> {
 /// keyless).
 /// Width **152** is the v210..v254 layout, **140** the v35..v209 layout,
 /// **137** (v32) and **138** (v34) map forward the same way. Widths
-/// **104** (v255..v362) and **108** (v363..v376) are prefixes of the current
-/// table (identical slots, the new tail starts unbound). Width **25**
+/// **104** (v255..v362), **108** (v363..v376) and **110** (v377..v2399) are
+/// prefixes of the current table (identical slots, the new tail starts
+/// unbound). Width **25**
 /// (early v0.0.x, the 1-4-loop era) predates the knob region entirely — its
 /// few globals all live below 73, so its remap table is unchanged. Any other
 /// width cannot be trusted — the caller starts from the new defaults
 /// instead.
 ///
 /// Returns exactly `N_ACTIONS` entries.
-pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
+pub fn migrate_shortcuts<T: Clone>(old: &[Option<T>]) -> Vec<Option<T>> {
     let mut out = vec![None; N_ACTIONS];
     match old.len() {
         n if n == N_ACTIONS => return old.to_vec(),
-        // v363: width 104 = the v255..v362 layout — every slot is the SAME
-        // action in the 108-slot table (the nudge quartet appends at
-        // 104..=107, v377's undo/redo pair at 108/109; they start
-        // unbound-then-defaulted by the loader).
-        // v377: width 108 = the v363 layout (nudge quartet shipped on the dev
-        // desktop) — identical slots 0..108; the undo/redo pair appends at
-        // 108/109. WITHOUT this arm those tables hit the unknown-width
-        // default and every user key silently reset.
-        108 => out[..108].clone_from_slice(old),
-        104 => out[..104].clone_from_slice(old),
+        // The widths since v255, each a prefix of the current table: later
+        // actions only append, and the loader gives their slots the default
+        // keys. WITHOUT this arm those tables hit the unknown-width default
+        // and every user key silently reset.
+        104 | 108 | 110 => out[..old.len()].clone_from_slice(old),
         137 | 138 | 140 | 152 => {
             // The only difference between these widths is how far the tail
             // reaches; below the knob region every slot is the SAME action
@@ -714,18 +735,18 @@ pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
             // demands the tail keep byte-identity on its NEW slot.
             for (i, k) in old.iter().enumerate() {
                 if let Some(ni) = drop_shift_slot(i) {
-                    out[ni] = *k;
+                    out[ni] = k.clone();
                 }
             }
         }
         25 => {
             for (o, n) in [(0, 4), (1, 5), (2, 6), (3, 7), (4, 0), (6, 1), (7, 2)] {
-                out[n] = old[o];
+                out[n] = old[o].clone();
             }
             for i in 0..4 {
-                out[20 + i * 3] = old[8 + i * 4]; // record
-                out[21 + i * 3] = old[10 + i * 4]; // clear
-                out[22 + i * 3] = old[11 + i * 4]; // play
+                out[20 + i * 3] = old[8 + i * 4].clone(); // record
+                out[21 + i * 3] = old[10 + i * 4].clone(); // clear
+                out[22 + i * 3] = old[11 + i * 4].clone(); // play
             }
         }
         _ => return vec![None; N_ACTIONS], // unknown layout: caller applies defaults
@@ -1003,7 +1024,7 @@ mod tests {
         old[139] = Some(egui::Key::End);
         let m = migrate_shortcuts(&old);
         assert_eq!(m.len(), N_ACTIONS);
-        assert_eq!(m.len(), 110);
+        assert_eq!(m.len(), 116);
         // v255 retarget of this pin: the width-140 trust law (no dead
         // remap; live region byte-identity) survives the shrink ON the new
         // slots — below 73 positions are UNCHANGED, the tail shifts −48.
@@ -1028,13 +1049,13 @@ mod tests {
             .map(|i| if i == 3 { Some(egui::Key::E) } else { None })
             .collect();
         let m = migrate_shortcuts(&w137);
-        assert_eq!(m.len(), 110);
+        assert_eq!(m.len(), 116);
         assert_eq!(m[3], Some(egui::Key::E));
         let w138: Vec<Option<egui::Key>> = (0..138)
             .map(|i| if i == 71 { Some(egui::Key::Space) } else { None })
             .collect();
         let m = migrate_shortcuts(&w138);
-        assert_eq!(m.len(), 110);
+        assert_eq!(m.len(), 116);
         assert_eq!(m[71], Some(egui::Key::Space));
         assert!(m[89..].iter().all(|k| k.is_none()));
         let cur = migrate_shortcuts(&[Some(egui::Key::T); N_ACTIONS]);
@@ -1046,13 +1067,13 @@ mod tests {
         w108[104] = Some(egui::Key::ArrowLeft);
         w108[107] = Some(egui::Key::ArrowDown);
         let m = migrate_shortcuts(&w108);
-        assert_eq!(m.len(), 110);
+        assert_eq!(m.len(), 116);
         assert_eq!(m[0], Some(egui::Key::Q));
         assert_eq!(m[104], Some(egui::Key::ArrowLeft));
         assert_eq!(m[107], Some(egui::Key::ArrowDown));
         assert!(m[108..].iter().all(|k| k.is_none()), "the pair starts unbound");
         let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
-        assert_eq!(junk.len(), 110, "unknown width defaults at the NEW width");
+        assert_eq!(junk.len(), 116, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
     }
 
@@ -1063,7 +1084,7 @@ mod tests {
     /// master-volume knob is the ONLY continuous action left.
     #[test]
     fn v255_knob_slots_retired_from_table() {
-        assert_eq!(MidiAction::ALL.len(), 110);
+        assert_eq!(MidiAction::ALL.len(), 116);
         // Spot positions across every relocated block.
         assert_eq!(MidiAction::ALL[72], MidiAction::StopAll);
         assert_eq!(MidiAction::ALL[73], MidiAction::MidiRec(0));
@@ -1118,7 +1139,7 @@ mod tests {
         old[137] = Some(egui::Key::V); // VolMaster's rebound key
         old[151] = Some(egui::Key::Z); // last
         let m = migrate_shortcuts(&old);
-        assert_eq!(m.len(), 110);
+        assert_eq!(m.len(), 116);
         assert_eq!(&m[..73], &old[..73], "live region byte-identical");
         assert!(m[73..89].iter().all(|k| *k == Some(egui::Key::K) || k.is_none()));
         assert_eq!(m[73], Some(egui::Key::K), "old 121 lands on 73");

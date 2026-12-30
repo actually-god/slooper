@@ -74,7 +74,7 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
     }
 
     fn v1430_seen(app: &App) -> (f32, f32, f32) {
-        let i = &app.fx_editor.as_ref().expect("editor open").inst;
+        let i = &app.fx_editors.last().expect("editor open").inst;
         (i.param(0), i.param(1), i.param(2))
     }
 
@@ -138,7 +138,7 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
         };
         let at = v1430_canvas(&mut app, &ctx);
         let start = top(&mut app, &ctx).unwrap();
-        app.fx_editor.as_ref().unwrap().inst.set_param(3, 1.0);
+        app.fx_editors.last().unwrap().inst.set_param(3, 1.0);
         v1430_wheel(&mut app, &ctx, at, -1.0, false);
         for _ in 0..30 {
             frame(&mut app, &ctx, vec![]);
@@ -147,7 +147,7 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
         assert_eq!(top(&mut app, &ctx), Some(start), "a used wheel never scrolls the body");
         // Control, and the unchanged path for every script that ignores the
         // wheel: an unused notch still scrolls the window.
-        app.fx_editor.as_ref().unwrap().inst.set_param(3, 0.0);
+        app.fx_editors.last().unwrap().inst.set_param(3, 0.0);
         v1430_wheel(&mut app, &ctx, at, -1.0, false);
         for _ in 0..30 {
             frame(&mut app, &ctx, vec![]);

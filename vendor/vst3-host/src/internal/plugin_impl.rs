@@ -450,7 +450,77 @@ pub struct LiveEditor {
     raw_seen: usize,
 }
 
+// SLOOPER PATCH (v2420): the stream half of load_state_with_context, also
+// used on the controller thread while the processor keeps running.
+fn apply_snapshot(
+    component: &ComPtr<IComponent>,
+    controller: Option<&ComPtr<IEditController>>,
+    single_component: bool,
+    snapshot: &StateSnapshot,
+    context: &StateContext,
+) -> Result<()> {
+    unsafe {
+        let comp_stream = create_state_restore_stream(snapshot.component.clone(), context);
+        let comp_ptr = comp_stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+            Error::InterfaceError("Failed to create component state stream".into())
+        })?;
+        let result = component.setState(comp_ptr.as_ptr());
+        if result != kResultOk && result != kNotImplemented {
+            return Err(Error::Other(format!(
+                "Failed to restore component state (setState: {result:#x})"
+            )));
+        }
+
+        if !single_component {
+            if let Some(controller) = controller {
+                let stream =
+                    create_state_restore_stream(snapshot.component.clone(), context);
+                let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+                    Error::InterfaceError(
+                        "Failed to create controller component-state stream".into(),
+                    )
+                })?;
+                let result = controller.setComponentState(stream_ptr.as_ptr());
+                if result != kResultOk && result != kNotImplemented {
+                    return Err(Error::Other(format!(
+                        "Failed to sync component state to controller \
+                         (setComponentState: {result:#x})"
+                    )));
+                }
+            }
+        }
+
+        if let (Some(controller), Some(controller_state)) =
+            (controller, snapshot.controller.as_ref())
+        {
+            let stream = create_state_restore_stream(controller_state.clone(), context);
+            let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+                Error::InterfaceError("Failed to create controller state stream".into())
+            })?;
+            let result = controller.setState(stream_ptr.as_ptr());
+            if result != kResultOk && result != kNotImplemented {
+                return Err(Error::Other(format!(
+                    "Failed to restore controller state (setState: {result:#x})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl LiveEditor {
+    /// Show a factory selection before capturing the live state (v2420).
+    pub fn show_program(&self, id: u32, value: f64) {
+        // SAFETY: same controller-thread contract as set_controller_value.
+        unsafe { self.controller.setParamNormalized(id, value) };
+    }
+
+    /// Restore this instance on its control thread, without borrowing the RT runner.
+    pub fn restore_snapshot(&self, data: &[u8]) -> Result<()> {
+        apply_snapshot(&self.component, Some(&self.controller), self.single_component,
+            &decode_state_snapshot(data)?, &StateContext::Project)
+    }
+
     /// Create the view and attach it to `parent`.
     pub fn open_editor(&mut self, parent: crate::plugin::WindowHandle) -> Result<()> {
         if self.view.is_some() {
@@ -588,6 +658,24 @@ impl LiveEditor {
     /// Forget edits queued before this window opened.
     pub fn discard_stale_edits(&mut self) {
         let _ = self.take_edits(|_, _| {});
+        let _ = self.take_gestures();
+    }
+
+    /// SLOOPER PATCH (v2270): the editor's `beginEdit`/`performEdit`/`endEdit` calls in
+    /// order, since the last call.
+    pub fn take_gestures(&mut self) -> Vec<crate::plugin::ParameterEdit> {
+        self.component_handler.take_parameter_edits()
+    }
+
+    /// SLOOPER PATCH (v2270): the host just set `id`. An editor edit of it that no
+    /// `process()` has fetched is older, and must not overwrite it later.
+    pub fn forget_queued_edits(&mut self, id: u32) {
+        if let Ok(mut raw) = self.component_handler.parameter_changes.lock() {
+            let seen = self.raw_seen.min(raw.len());
+            let gone = raw[..seen].iter().filter(|e| e.0 == id).count();
+            self.raw_seen = seen - gone;
+            raw.retain(|e| e.0 != id);
+        }
     }
 
     /// The controller's current normalized value for `id`.
@@ -4819,50 +4907,7 @@ impl PluginInternal for PluginImpl {
             }
 
             let apply_result = (|| -> Result<()> {
-                let comp_stream = create_state_restore_stream(snapshot.component.clone(), context);
-                let comp_ptr = comp_stream.to_com_ptr::<IBStream>().ok_or_else(|| {
-                    Error::InterfaceError("Failed to create component state stream".into())
-                })?;
-                let result = self.component.setState(comp_ptr.as_ptr());
-                if result != kResultOk && result != kNotImplemented {
-                    return Err(Error::Other(format!(
-                        "Failed to restore component state (setState: {result:#x})"
-                    )));
-                }
-
-                if !self.single_component {
-                    if let Some(controller) = self.controller.as_ref() {
-                        let stream =
-                            create_state_restore_stream(snapshot.component.clone(), context);
-                        let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
-                            Error::InterfaceError(
-                                "Failed to create controller component-state stream".into(),
-                            )
-                        })?;
-                        let result = controller.setComponentState(stream_ptr.as_ptr());
-                        if result != kResultOk && result != kNotImplemented {
-                            return Err(Error::Other(format!(
-                                "Failed to sync component state to controller \
-                                 (setComponentState: {result:#x})"
-                            )));
-                        }
-                    }
-                }
-
-                if let (Some(controller), Some(controller_state)) =
-                    (self.controller.as_ref(), snapshot.controller.as_ref())
-                {
-                    let stream = create_state_restore_stream(controller_state.clone(), context);
-                    let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
-                        Error::InterfaceError("Failed to create controller state stream".into())
-                    })?;
-                    let result = controller.setState(stream_ptr.as_ptr());
-                    if result != kResultOk && result != kNotImplemented {
-                        return Err(Error::Other(format!(
-                            "Failed to restore controller state (setState: {result:#x})"
-                        )));
-                    }
-                }
+                apply_snapshot(&self.component, self.controller.as_ref(), self.single_component, &snapshot, context)?;
 
                 self.pending_param_changes.clear();
                 if let Some(process_data) = self.process_data.as_ref() {
