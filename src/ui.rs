@@ -51593,6 +51593,10 @@ mod tests {
             .clone()
     }
 
+    /// Factor on the paint-time limits. They were measured on optimised code
+    /// (CI's `citest` profile), so only an unoptimised build gets more time.
+    const UNOPT_SLACK: f64 = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
+
     pub(in crate::ui) fn clear_canvas(app: &mut App) {
         app.show_rack = false;
         app.show_midi = false;
@@ -95944,7 +95948,7 @@ mod tests {
         /// catches a >=6x blow-up of the paint path with margin for host
         /// variance (CI runners are slower; v162's 6000 us precedent is
         /// the same philosophy: generous ceiling, regression alarm).
-        const CEILING_US: f64 = 3000.0;
+        const CEILING_US: f64 = 3000.0 * UNOPT_SLACK;
         let npts = crate::meter::DISPLAY_POINTS;
         let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1200.0, 240.0));
         let mm = v163_two_tone_meter();
@@ -120965,7 +120969,7 @@ mod tests {
         // Smoke guard on the mean of ten select-all frames, not a
         // per-frame latency ceiling. The structural cap is checked by
         // `v319_roll_selection_caps_capped_on_dense_select_all_kept_for_few`.
-        assert!(sel <= 250.0, "select-all 10k frame {sel:.1} ms (plain {plain:.1}) exceeds the budget");
+        assert!(sel <= 250.0 * UNOPT_SLACK, "select-all 10k frame {sel:.1} ms (plain {plain:.1}) exceeds the budget");
     }
 
     /// v319 AC2/AC3: selection decoration is capped on a dense select-all
@@ -127154,7 +127158,7 @@ mod tests {
                 let mut best = f32::MAX;
                 for _ in 0..5 {
                     let mut ms = 0.0;
-                    let _ = ctx.run_ui(
+                    ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
                             time: Some(test_time()),
@@ -127174,7 +127178,9 @@ mod tests {
                             }
                             ms = t0.elapsed().as_secs_f32() * 1000.0;
                         },
-                    );
+                    )
+                    .textures_delta
+                    .clear();
                     best = best.min(ms);
                 }
                 best
@@ -127183,7 +127189,8 @@ mod tests {
             let best = measure(130.0);
             eprintln!("DIAG v392 all-visible synthetic: {synthetic:.3} ms/frame (informational)");
             eprintln!("DIAG v392 budget: {best:.3} ms/frame ({n} tracks x 6 skins x {SKIN_PRIM_CAP} prims) vs {FRAME_BUDGET_MS} ms");
-            assert!(best < FRAME_BUDGET_MS, "skin paint {best:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget");
+            let budget = FRAME_BUDGET_MS * UNOPT_SLACK as f32;
+            assert!(best < budget, "skin paint {best:.3} ms/frame exceeds the {budget} ms budget");
         });
     }
 
@@ -127195,7 +127202,7 @@ mod tests {
     fn v392_skin_scope_noop_without_skin() {
         fn probe(ctx: &egui::Context, kind: &'static str) -> (bool, bool, bool) {
             let mut res = (false, false, false);
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
                     time: Some(test_time()),
@@ -127212,7 +127219,9 @@ mod tests {
                     });
                     res = (inner_same, inner_clear, std::sync::Arc::ptr_eq(&outer, ui.style()));
                 },
-            );
+            )
+            .textures_delta
+            .clear();
             res
         }
         let ctx = egui::Context::default();
@@ -128435,7 +128444,7 @@ mod tests {
             let mut best = f32::MAX;
             for _ in 0..7 {
                 let mut ms = 0.0;
-                let _ = ctx.run_ui(
+                ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
                         time: Some(test_time()),
@@ -128453,7 +128462,9 @@ mod tests {
                         }
                         ms = t0.elapsed().as_secs_f32() * 1000.0 / 4.0;
                     },
-                );
+                )
+                .textures_delta
+                .clear();
                 best = best.min(ms);
             }
             best
@@ -128470,8 +128481,9 @@ mod tests {
             "DIAG v397 budget: POINTS {points:.3} ms · LINE+phosphor {line:.3} ms (plain LINE {line_plain:.3} ms; phosphor delta {:.3} ms) vs {FRAME_BUDGET_MS} ms",
             line - line_plain
         );
-        assert!(points < FRAME_BUDGET_MS, "POINTS+ladder master pass {points:.3} ms exceeds {FRAME_BUDGET_MS} ms");
-        assert!(line < FRAME_BUDGET_MS, "LINE+phosphor master pass {line:.3} ms exceeds {FRAME_BUDGET_MS} ms");
+        let budget = FRAME_BUDGET_MS * UNOPT_SLACK as f32;
+        assert!(points < budget, "POINTS+ladder master pass {points:.3} ms exceeds {budget} ms");
+        assert!(line < budget, "LINE+phosphor master pass {line:.3} ms exceeds {budget} ms");
     }
 
     /// AC (law 8, "labels unobstructed"): the spectrum housing bezel is a 1 px
