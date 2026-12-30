@@ -106,6 +106,7 @@ use crate::history::Bus;
 mod save_patches;
 mod chain_edits;
 mod fx_editors;
+mod synth_windows;
 use chain_edits::ChainOp;
 mod instrument_undo;
 mod template_undo;
@@ -3720,8 +3721,8 @@ pub struct App {
     /// Live handles (mirrors `track_synth`; also pushed into the engine).
     /// VST instruments are first-class synths, so this holds both kinds.
     track_synth_inst: Vec<Option<Arc<crate::audio::SynthHandle>>>,
-    /// Track whose synth sliders window is open.
-    synth_win: Option<usize>,
+    /// The open synth windows (`ui/synth_windows.rs`).
+    synth_wins: Vec<synth_windows::SynthWin>,
     synth_output: instrument_output::InstrumentOutput,
     /// v1279: the drum machine window's output plots (preview voice).
     drum_output: instrument_output::InstrumentOutput,
@@ -3998,16 +3999,10 @@ pub struct App {
     params_preset_name: String,
     params_presets: Vec<String>,
     params_presets_for: String,
-    /// v65: synth-window preset bar — name buffer + cached preset list
-    /// keyed by synth STEM (same refresh pattern as `params_presets`).
-    synth_preset_name: String,
-    synth_presets: Vec<String>,
-    /// v69: drum kit preset bar — name box + cached folder list (refreshed
-    /// on save/delete and on first paint of the kit page).
-    kit_preset_name: String,
+    /// v69: drum kit preset bar: cached folder list, the same for every synth
+    /// window (refreshed on save/delete and on first paint of the kit page).
     kit_presets: Vec<String>,
     kit_presets_ready: bool,
-    synth_presets_for: String,
     /// The live entry that supplied both factory preset snapshots. A weak
     /// reference distinguishes replacements without keeping the plugin alive.
     params_factory_for: Option<std::sync::Weak<dyn crate::vsthost::StageEntry>>,
@@ -4842,7 +4837,7 @@ impl App {
             track_synth,
             track_synth_params,
             track_synth_inst,
-            synth_win: None,
+            synth_wins: Vec::new(),
             synth_output: Default::default(),
             drum_output: Default::default(),
             os_drops: Vec::new(),
@@ -5006,12 +5001,8 @@ impl App {
             params_preset_name: String::new(),
             params_presets: Vec::new(),
             params_presets_for: String::new(),
-            synth_preset_name: String::new(),
-            synth_presets: Vec::new(),
-            kit_preset_name: String::new(),
             kit_presets: Vec::new(),
             kit_presets_ready: false,
-            synth_presets_for: String::new(),
             params_factory_for: None,
             params_programs: Vec::new(),
             params_prog_sync_at: 0.0,
@@ -23742,8 +23733,8 @@ impl App {
     /// cannot act on (kept in ONE string so pins can assert it verbatim).
     const NO_SCRIPT_SYNTH: &'static str = "synth preset: this track has no script synth";
 
-    fn synth_preset_save(&mut self, t: usize) {
-        let name = Self::sampler_preset_sanitize(&self.synth_preset_name.clone());
+    fn synth_preset_save(&mut self, t: usize, raw: &str) {
+        let name = Self::sampler_preset_sanitize(raw);
         if name.is_empty() {
             self.status = "synth preset: type a name first".into();
             return;
@@ -23770,8 +23761,7 @@ impl App {
         let res = Self::synth_preset_store(&stem).write_json(&name, &rec);
         match res {
             Ok(_) => {
-                self.synth_presets = Self::list_synth_presets(&stem);
-                self.synth_presets_for = stem;
+                self.synth_presets_changed(&stem);
                 self.status = format!("synth preset saved: {name} ({} params)", vals.len());
             }
             Err(e) => self.status = format!("synth preset save failed: {e}"),
@@ -23807,8 +23797,8 @@ impl App {
             Err(e) => self.status = format!("synth preset load failed: {e}"),
         }
     }
-    fn synth_preset_delete(&mut self, t: usize) {
-        let name = Self::sampler_preset_sanitize(&self.synth_preset_name.clone());
+    fn synth_preset_delete(&mut self, t: usize, raw: &str) {
+        let name = Self::sampler_preset_sanitize(raw);
         if name.is_empty() {
             self.status = "synth preset: type the preset name to delete first".into();
             return;
@@ -23820,8 +23810,7 @@ impl App {
         let p = Self::synth_preset_store(&stem).delete(&name).map(|_| ());
         match p {
             Ok(()) => {
-                self.synth_presets = Self::list_synth_presets(&stem);
-                self.synth_presets_for = stem;
+                self.synth_presets_changed(&stem);
                 self.status = format!("synth preset deleted: {name}");
             }
             Err(e) => self.status = format!("synth preset delete failed: {e}"),
@@ -23882,8 +23871,8 @@ impl App {
         self.kit_presets = Self::list_kit_presets();
         self.kit_presets_ready = true;
     }
-    fn kit_preset_save(&mut self, t: usize) {
-        let name = Self::sampler_preset_sanitize(&self.kit_preset_name.clone());
+    fn kit_preset_save(&mut self, t: usize, raw: &str) {
+        let name = Self::sampler_preset_sanitize(raw);
         if name.is_empty() {
             self.status = "drum kit preset: type a name first".into();
             return;
@@ -23920,8 +23909,8 @@ impl App {
             Err(e) => self.status = format!("drum kit preset load failed: {e}"),
         }
     }
-    fn kit_preset_delete(&mut self) {
-        let name = Self::sampler_preset_sanitize(&self.kit_preset_name.clone());
+    fn kit_preset_delete(&mut self, raw: &str) {
+        let name = Self::sampler_preset_sanitize(raw);
         if name.is_empty() {
             self.status = "drum kit preset: type the kit name to delete first".into();
             return;
@@ -24143,8 +24132,7 @@ impl App {
         Self::list_synth_presets(stem)
     }
     pub(crate) fn mcp05_synth_preset_save(&mut self, t: usize, raw: &str) {
-        self.synth_preset_name = raw.to_string();
-        self.synth_preset_save(t);
+        self.synth_preset_save(t, raw);
     }
     pub(crate) fn mcp05_synth_preset_load(&mut self, t: usize, name: &str) {
         self.own_step(|app| app.synth_preset_apply(t, name));
@@ -24169,8 +24157,7 @@ impl App {
         Self::list_kit_presets()
     }
     pub(crate) fn mcp05_kit_preset_save(&mut self, t: usize, raw: &str) {
-        self.kit_preset_name = raw.to_string();
-        self.kit_preset_save(t);
+        self.kit_preset_save(t, raw);
     }
     pub(crate) fn mcp05_kit_preset_load(&mut self, t: usize, name: &str) {
         self.kit_preset_apply(t, name);
@@ -25354,17 +25341,13 @@ impl App {
     }
 
     /// The synth slider window doubles as a SAMPLER editor when the
-    /// bound script plays the track's key map.
+    /// bound script plays the track's key map. The last opened one counts.
     fn sampler_editor_open(&self) -> Option<usize> {
-        let t = self.synth_win?;
-        let stem = self.track_synth.get(t)?.clone()?;
-        if !matches!(
-            self.track_synth_inst.get(t)?.as_ref()?.as_ref(),
-            SynthHandle::Script(_)
-        ) {
-            return None;
-        }
-        self.synth_registry.desc(&stem)?.has_key_map().then_some(t)
+        self.synth_wins.iter().rev().map(|w| w.track).find(|&t| self.is_sampler_window(t))
+    }
+
+    fn is_sampler_window(&self, t: usize) -> bool {
+        self.synth_window(t).is_some() && self.synth_preset_ctx(t).is_some_and(|(_, d)| d.has_key_map())
     }
 
     /// Auto sliders for a track's live synth instance (values ride the
@@ -25373,11 +25356,23 @@ impl App {
         // v35: the synth slider window joins the dock system — registry
         // slot, shared body, floating chrome (with carry) owned here.
         let Some(stem) = self.track_synth[t].clone() else {
-            self.synth_win = None;
+            self.close_synth_window(t);
             return;
         };
+        let Some(w) = self.synth_wins.iter_mut().find(|w| w.track == t) else {
+            return;
+        };
+        let (raise, fresh) = (std::mem::take(&mut w.raise), std::mem::take(&mut w.fresh));
         let title = synth_title(&self.arr, t, &stem);
         let idx = self.dyn_reg(DynKind::Synth(t), title.clone());
+        let id = egui::Id::new(("synthwin", t));
+        if raise {
+            self.reveal_window(ui.ctx(), idx, id);
+        }
+        let known = self.dyn_rect(idx).is_some();
+        if fresh && known {
+            self.place_clear(idx);
+        }
         // Give new sampler windows a wider default for the inline key map;
         // the body scrollbar keeps the full map within reach.
         let is_sampler = self
@@ -25391,7 +25386,7 @@ impl App {
             idx,
             true,
             title,
-            egui::Id::new(("synthwin", t)),
+            id,
             |w| {
                 w.default_size(if is_sampler {
                     egui::Vec2::from([SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]) + egui::vec2(0.0, view_h)
@@ -25403,8 +25398,13 @@ impl App {
             true,
             |app, ui| app.synth_sliders_scrolled(ui, t),
         );
+        // Never placed before: egui just chose the spot, in a frame it does
+        // not show yet.
+        if fresh && !known {
+            self.place_clear(idx);
+        }
         if !open {
-            self.synth_win = None;
+            self.close_synth_window(t);
         }
     }
 
@@ -25442,7 +25442,7 @@ impl App {
     /// plugin replaced the script synth).
     fn synth_sliders_body(&mut self, ui: &mut egui::Ui, t: usize) {
         let Some(stem) = self.track_synth[t].clone() else {
-            self.synth_win = None;
+            self.close_synth_window(t);
             return;
         };
         // Hosted instruments use their own editor or the host parameter
@@ -25451,23 +25451,26 @@ impl App {
             self.track_synth_inst[t].as_ref().map(|h| h.as_ref()),
             Some(SynthHandle::Vst(_))
         ) {
-            self.synth_win = None;
+            self.close_synth_window(t);
             return;
         }
         let Some(desc) = self.synth_registry.desc(&stem).cloned() else {
-            self.synth_win = None;
+            self.close_synth_window(t);
             return;
         };
         let Some(handle) = self.track_synth_inst[t].clone() else {
-            self.synth_win = None;
+            self.close_synth_window(t);
             return;
         };
         let inst = match handle.as_ref() {
             SynthHandle::Script(i) => i.clone(),
             SynthHandle::Vst(_) => {
-                self.synth_win = None;
+                self.close_synth_window(t);
                 return;
             }
+        };
+        let Some(win) = self.synth_wins.iter().position(|w| w.track == t) else {
+            return;
         };
         // Snapshot of the AUDIO assets a sampler can play (MIDI assets are
         // patterns, never samples). Taken outside the window closure — the
@@ -25513,9 +25516,10 @@ impl App {
             // and shapes as the v34 plugin bar; delete lives inside the
             // picker exactly like there. Values are positional and load
             // through the desc, so stale presets can never brick the synth.
-            if self.synth_presets_for != stem {
-                self.synth_presets_for = stem.clone();
-                self.synth_presets = Self::list_synth_presets(&stem);
+            let w = &mut self.synth_wins[win];
+            if w.presets_for != stem {
+                w.presets_for = stem.clone();
+                w.presets = Self::list_synth_presets(&stem);
             }
             // v87 (TS-013): clipped picker rows hover their preset file.
             let sdir = Self::synth_preset_dir(&stem);
@@ -25546,16 +25550,17 @@ impl App {
                 ui,
                 egui::Id::new(("synth_preset_pick", t)),
                 &spec,
-                &mut self.synth_preset_name,
-                &self.synth_presets,
+                &mut w.preset_name,
+                &w.presets,
                 |_| {},
             ) {
+                let name = w.preset_name.clone();
                 match act {
-                    crate::presetbar::PresetBarAction::Save => self.synth_preset_save(t),
+                    crate::presetbar::PresetBarAction::Save => self.synth_preset_save(t, &name),
                     crate::presetbar::PresetBarAction::Load(p) => {
                         self.synth_preset_apply(t, &p)
                     }
-                    crate::presetbar::PresetBarAction::Delete => self.synth_preset_delete(t),
+                    crate::presetbar::PresetBarAction::Delete => self.synth_preset_delete(t, &name),
                     crate::presetbar::PresetBarAction::Reset => self.synth_preset_defaults(t),
                 }
             }
@@ -25799,7 +25804,7 @@ impl App {
             ui,
             egui::Id::new(("kit_preset_pick", t)),
             &spec,
-            &mut self.kit_preset_name,
+            &mut self.synth_wins[win].kit_name,
             &self.kit_presets,
             |ui| {
                 // v1086: keep the action outside the clipped pad list,
@@ -25811,10 +25816,11 @@ impl App {
                     .clicked();
             },
         ) {
+            let name = self.synth_wins[win].kit_name.clone();
             match act {
-                crate::presetbar::PresetBarAction::Save => self.kit_preset_save(t),
+                crate::presetbar::PresetBarAction::Save => self.kit_preset_save(t, &name),
                 crate::presetbar::PresetBarAction::Load(k) => self.kit_preset_apply(t, &k),
-                crate::presetbar::PresetBarAction::Delete => self.kit_preset_delete(),
+                crate::presetbar::PresetBarAction::Delete => self.kit_preset_delete(&name),
                 crate::presetbar::PresetBarAction::Reset => self.kit_preset_stock(t),
             }
         }
@@ -28118,6 +28124,9 @@ impl App {
         // v94: a loaded project starts a fresh selection — the OLD set
         // refers to the previous project's tracks (single-select reset).
         self.select_track_plain(self.selected.min(self.n_tracks - 1));
+        if sel.instruments {
+            self.synth_wins.clear(); // other synths now, even of the same name
+        }
         // Per-track synths (missing slots fall back to the default piano).
         for t in 0..MAX_LOOPS {
             if sel.instruments {
@@ -30418,14 +30427,16 @@ impl App {
                 self.os_drops.push(path);
             }
         }
+        self.prune_synth_windows();
         if !self.os_drops.is_empty() {
-            if let Some(t) = self.sampler_editor_open() {
+            let target = self.synth_window_for_drop(ui.ctx());
+            if let Some(t) = target.filter(|&t| self.is_sampler_window(t)) {
                 // v52 R2: the open SAMPLER window (now the one sampler
                 // GUI) owns drops: every audio file becomes a mapped
                 // slot (rack-dedup).
                 let paths = std::mem::take(&mut self.os_drops);
                 self.sampler_map_files_dropped(t, &paths);
-            } else if let Some(t) = self.synth_win.filter(|&t| self.track_plays_one_sample(t)) {
+            } else if let Some(t) = target.filter(|&t| self.track_plays_one_sample(t)) {
                 // v1990: the first audio file becomes the sample; any
                 // others are handled below as usual.
                 if let Some(i) = self.os_drops.iter().position(|p| crate::assets::is_audio_file(p)) {
@@ -30436,7 +30447,7 @@ impl App {
                         self.status = format!("{} {stem}: {}", self.trk_phrase(t), self.assets[k].name);
                     }
                 }
-            } else if let Some(t) = self.synth_win {
+            } else if let Some(t) = target {
                 // v34 R5: the open SYNTHS window's drum kit pad rows are
                 // OS-drop targets too — the pad under the pointer adopts
                 // every audio file; anything else falls through to the
@@ -30937,8 +30948,8 @@ impl App {
         if self.show_master {
             self.master_out_window(ui);
         }
-        let sw = self.synth_win;
-        if let Some(t) = sw {
+        let open: Vec<_> = self.synth_wins.iter().map(|w| w.track).collect();
+        for t in open {
             self.synth_sliders_window(ui, t);
         }
         // v52 R2: the key map lives in the sampler window now — when no
@@ -31007,8 +31018,9 @@ impl App {
         Self::modifier_cursor_pass(self, ui.ctx());
         self.tool_cursor_pass(ui.ctx());
         // The native instrument owner is now settled for both docked and
-        // floating windows, including any close action in this frame.
-        let synth_output_owner = self.synth_win.and_then(|t| {
+        // floating windows, including any close action in this frame. There is
+        // one output tap: the last opened window has it.
+        let synth_output_owner = self.synth_wins.last().map(|w| w.track).and_then(|t| {
             match self.track_synth_inst.get(t).and_then(|h| h.as_deref()) {
                 Some(SynthHandle::Script(inst)) => Some((t, inst)),
                 _ => None,
@@ -33550,7 +33562,7 @@ fn dyn_open(app: &App, k: DynKind) -> bool {
     match k {
         DynKind::Params => app.params_win.is_some(),
         DynKind::Chain(t) => app.fx_window == Some(t),
-        DynKind::Synth(t) => app.synth_win == Some(t),
+        DynKind::Synth(t) => app.synth_window(t).is_some(),
         DynKind::Fx(t, r) => app.fx_editor(t, r).is_some(),
         DynKind::Drums => app.show_drums,
         DynKind::Master => app.show_master,
@@ -33575,7 +33587,13 @@ fn dyn_set(app: &mut App, k: DynKind, v: bool) {
     match k {
         DynKind::Params => app.params_win = if v { app.params_win } else { None },
         DynKind::Chain(_) => app.fx_window = if v { app.fx_window } else { None },
-        DynKind::Synth(_) => app.synth_win = if v { app.synth_win } else { None },
+        DynKind::Synth(t) => {
+            if !v {
+                app.close_synth_window(t);
+            } else if app.synth_window(t).is_none() {
+                app.open_synth_window(t);
+            }
+        }
         // v36: dropping the editor IS closing the window (opening needs
         // the row's live instance + desc, so `true` is a no-op here).
         DynKind::Fx(t, r) => {
@@ -35313,7 +35331,7 @@ fn reopen_dyn(app: &mut App, k: DynKind, on: bool) {
         DynKind::Drums => app.show_drums = on,
         DynKind::Master => app.show_master = on,
         DynKind::Chain(t) => app.fx_window = if on { Some(t) } else { None },
-        DynKind::Synth(t) => app.synth_win = if on { Some(t) } else { None },
+        DynKind::Synth(t) => app.restore_synth_window(t, on),
         DynKind::Synths(t) => app.synth_pick = if on { Some(t) } else { None },
         _ => {}
     }
@@ -43397,7 +43415,7 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
             if is_vst {
                 app.toggle_synth_gui(t);
             } else {
-                app.synth_win = Some(t);
+                app.open_synth_window(t);
             }
         }
         // v34 R2: right-click reaches the host-side parameter window +
@@ -57819,7 +57837,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame_keys(&mut app, &ctx, vec![]);
         app.set_track_synth_stem(0, "sampler");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         fn is_note(s: &str) -> bool {
             let t = s.trim();
@@ -57895,11 +57913,11 @@ mod tests {
         // The click is what loads the rack file, so the asset exists only now.
         loop_pump(&mut app, &ctx, |a| a.assets.iter().position(|x| x.name == "kick"))
             .expect("the rack click loads the kick asset");
-        app.synth_win = None;
+        app.synth_wins.clear();
         frame(&mut app, &ctx, vec![]);
         // No map yet (never opened) — the engine still runs legacy params.
         assert!(app.sampler_maps[0].is_none(), "unopened track has no map");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         let seeded = app.sampler_maps[0].clone().expect("open seeds a map");
         assert_eq!(seeded.mode, 0, "default mode is hard cutoff");
@@ -57984,7 +58002,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.sampler_maps[0].as_ref().unwrap().slots.len(), 1);
         let add = galley_at(&mut app, &ctx, "+ add sample")
@@ -58065,7 +58083,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         let seeded = app.sampler_maps[0].clone().expect("open seeds");
         assert_eq!((seeded.slots.len(), seeded.slots[0].root), (1, 48));
@@ -58622,7 +58640,7 @@ mod tests {
         // own window when its editor is available, the slider window as
         // the fallback when it is not. Never both, never neither.
         let editor = app.vst_editors.contains_key(&0);
-        let sliders = app.synth_win == Some(0);
+        let sliders = app.synth_window(0).is_some();
         assert!(
             editor ^ sliders,
             "binding must pick exactly one surface (editor {editor}, sliders {sliders}); status: {}",
@@ -58889,12 +58907,12 @@ mod tests {
             app.vst_editors.is_empty(),
             "a script synth opened an editor"
         );
-        assert_ne!(app.synth_win, Some(0), "slider window for a script synth");
+        assert!(app.synth_window(0).is_none(), "slider window for a script synth");
         assert!(app.track_synth_inst[0].is_some(), "script instance bound");
         // The sampler is a script synth too: no editor of either kind.
         app.set_track_synth_stem(1, "sampler");
         assert!(
-            app.vst_editors.is_empty() && app.fx_vst_editors.is_empty() && app.synth_win.is_none(),
+            app.vst_editors.is_empty() && app.fx_vst_editors.is_empty() && app.synth_wins.is_empty(),
             "a script synth opened a plugin window somehow: {}",
             app.status
         );
@@ -58925,9 +58943,8 @@ mod tests {
             "editor did not open at bind time: status {:?}",
             app.status
         );
-        assert_ne!(
-            app.synth_win,
-            Some(0),
+        assert!(
+            app.synth_window(0).is_none(),
             "slider window opened beside the editor"
         );
         // The window must still be alive after frames (watchdog keeps it).
@@ -59213,7 +59230,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         app.set_track_synth_stem(0, "sampler");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         park_window(
             &mut app,
@@ -59299,7 +59316,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         app.set_track_synth_stem(0, "sampler");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         park_window(
             &mut app,
@@ -59574,7 +59591,7 @@ mod tests {
         assert_eq!(app.backend.engine.synth_output_track(), None);
         let gui = *galleys_all(&mut app, &ctx, "GUI").first().expect("mixer instrument GUI button");
         click_pt(&mut app, &ctx, gui);
-        assert_eq!(app.synth_win, Some(0), "real mixer button opened the native window");
+        assert_eq!(app.synth_tracks(), [0], "real mixer button opened the native window");
         assert_eq!(app.backend.engine.synth_output_track(), Some(0));
 
         // Close via the docked header to exercise the second window path;
@@ -59591,7 +59608,7 @@ mod tests {
             .find(|p| p.x > x + w - 90.0 && p.x < x + w && p.y >= y && p.y < y + 40.0)
             .expect("docked instrument close button");
         click_pt(&mut app, &ctx, close);
-        assert_eq!(app.synth_win, None, "real dock close cleared the instrument window");
+        assert!(app.synth_wins.is_empty(), "real dock close cleared the instrument window");
         assert_eq!(app.backend.engine.synth_output_track(), None);
     }
 
@@ -60170,7 +60187,7 @@ mod tests {
 
         // ---- Script-synth sliders (slot 8) ----
         app.set_track_synth_stem(0, "sampler");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(win_count(&app), 9, "sliders slot registered");
         assert!(!is_docked(&app, 8), "starts floating");
@@ -60179,7 +60196,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(app.dock_rects[8][2] > 8.0, "docked sliders painted");
         set_visible(&mut app, 8, false);
-        assert_eq!(app.synth_win, None, "dock close clears synth_win");
+        assert!(app.synth_wins.is_empty(), "dock close clears the synth window");
         frame(&mut app, &ctx, vec![]); // and frames cleanly
         drop(app);
         settle_plugin_drop();
@@ -71314,7 +71331,7 @@ mod tests {
             .or_else(|| app.assets.iter().position(|a| !a.is_midi() && !a.is_auto()))
             .expect("one audio asset available");
         app.set_track_synth_stem(0, "piano");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         assert!(
             !v25_hits(&mut app, &ctx, "DRUM KIT").is_empty(),
@@ -71387,7 +71404,7 @@ mod tests {
         // v30-batch-2: the kit editor lives in the plugin's GUI (the
         // script-synth slider window), NOT in the synth picker.
         app.set_track_synth_stem(0, "piano");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         assert!(
             !v25_hits(&mut app, &ctx, "DRUM KIT").is_empty(),
@@ -76845,9 +76862,9 @@ mod tests {
             .expect("the rack click loads the kick asset");
         loop_pump(&mut app, &ctx, |a| a.synth_registry.desc("sampler").map(|_| ()))
             .expect("the sampler script loads");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
-        app.synth_win.expect("window open");
+        assert_eq!(app.synth_tracks(), [0], "window open");
         let galleys = |app: &mut App, ctx: &egui::Context| -> Vec<String> {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -76945,7 +76962,7 @@ mod tests {
         // A NON-sampler plugin keeps its drum kit.
         app.set_track_synth_stem(1, "piano");
         frame(&mut app, &ctx, vec![]);
-        app.synth_win = Some(1);
+        app.open_synth_window(1);
         frame(&mut app, &ctx, vec![]);
         let g = galleys(&mut app, &ctx);
         assert!(
@@ -80580,7 +80597,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         app.smap_probe.expect("key map painted");
         (app, ctx)
@@ -83982,7 +83999,7 @@ mod tests {
             "piano script instance bound: {}",
             app.status
         );
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         assert!(
             galley_at(&mut app, &ctx, "user preset").is_some(),
@@ -84050,7 +84067,7 @@ mod tests {
         // before the popup — clear them first (v56 shadowing lesson).
         inst.set_param(0, 0.01);
         app.status = String::new();
-        app.synth_preset_name.clear();
+        app.synth_wins[0].preset_name.clear();
         frame(&mut app, &ctx, vec![]);
         click_last_exact(&mut app, &ctx, "load");
         frame(&mut app, &ctx, vec![]); // popup paints
@@ -84178,17 +84195,17 @@ mod tests {
             }
         }
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.synth_presets_for, "fm", "cache follows the stem");
+        assert_eq!(app.synth_wins[0].presets_for, "fm", "cache follows the stem");
         assert!(
-            app.synth_presets.is_empty(),
+            app.synth_wins[0].presets.is_empty(),
             "fm must not see piano presets: {:?}",
-            app.synth_presets
+            app.synth_wins[0].presets
         );
         // Back to piano: the list comes right back.
         app.set_track_synth_stem(0, "piano");
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.synth_presets, vec!["warm".to_string()]);
+        assert_eq!(app.synth_wins[0].presets, vec!["warm".to_string()]);
     }
 
     /// v67 (goal 1, UI half): a CLAP plugin's own preset load must ECHO
@@ -85142,7 +85159,7 @@ mod tests {
         *app.kit_mut(0) = default_drum_kit();
         app.drum.ensure_rows(8);
         app.status = String::new();
-        app.kit_preset_name.clear();
+        app.synth_wins[0].kit_name.clear();
         frame(&mut app, &ctx, vec![]);
         click_last_exact(&mut app, &ctx, "load kit");
         frame(&mut app, &ctx, vec![]); // popup paints
@@ -86954,8 +86971,8 @@ mod tests {
         v69_type_and_save(&mut app, &ctx, "doomed");
         // Delete acts on the name in the box, so a kit that was just saved
         // can be deleted without typing it again.
-        assert_eq!(app.kit_preset_name, "doomed", "the save keeps the name in the box");
-        app.kit_preset_name.clear();
+        assert_eq!(app.synth_wins[0].kit_name, "doomed", "the save keeps the name in the box");
+        app.synth_wins[0].kit_name.clear();
         frame(&mut app, &ctx, vec![]);
         v69_type_and_save(&mut app, &ctx, "keeper");
         let dir = crate::paths::data_dir().join("drum-kits");
@@ -86964,7 +86981,7 @@ mod tests {
             "setup saves landed"
         );
         // Retype the doomed name into the box, then delete via the picker.
-        app.kit_preset_name.clear();
+        app.synth_wins[0].kit_name.clear();
         frame(&mut app, &ctx, vec![]);
         let ed = galley_at(&mut app, &ctx, "kit name").expect("kit box (hint visible)").center();
         click_pt(&mut app, &ctx, ed);
@@ -89167,7 +89184,7 @@ mod tests {
 
     /// v90 harness: open the key-map window; requires >= 1 slot mapped.
     fn v90_open(app: &mut App, ctx: &egui::Context) {
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(app, ctx, vec![]);
         app.smap_probe.expect("key map painted");
     }
@@ -89518,7 +89535,7 @@ mod tests {
         let z = app.ensure_asset(&zap).expect("zap imports");
         // First open with no explicit map: the legacy seed materializes
         // param 0 (asset 0 = zap) as slot 0, so rows + probe exist.
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         app.smap_probe.expect("key map painted");
         // The auto-sized key-map window cascades over the rack dock:
@@ -89783,7 +89800,7 @@ mod tests {
         app.sampler_maps[0] =
             Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
         app.push_sampler_map(0);
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let lbl = v56_texts(&mut app, &ctx)
@@ -90412,7 +90429,7 @@ mod tests {
             exists && slots.len() == 2,
             "after restart the engine map must hold BOTH slots, got {slots:?} exists={exists}"
         );
-        app2.synth_win = Some(0);
+        app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
         app2.smap_probe.expect("key map painted");
         assert!(
@@ -90455,7 +90472,7 @@ mod tests {
             .expect("kick rack row")
             .center();
         click(&mut app2, &ctx, kick);
-        app2.synth_win = Some(0);
+        app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
         app2.smap_probe.expect("key map painted");
         // v56 lesson: the name box ECHOES shadow popup rows — clear first.
@@ -90511,7 +90528,7 @@ mod tests {
         ] {
             frame(&mut app2, &ctx, ev);
         }
-        app2.synth_win = Some(0);
+        app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
         app2.smap_probe.expect("key map painted");
         // The widget flow of Load is pinned by pin 2; the degraded-path
@@ -90556,7 +90573,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&mut app2, &ctx, vec![]);
         v93_pump_bound(&mut app2, &ctx);
-        app2.synth_win = Some(0);
+        app2.open_synth_window(0);
         frame(&mut app2, &ctx, vec![]);
         app2.smap_probe.expect("key map painted");
         assert!(
@@ -104762,9 +104779,9 @@ mod tests {
             Some(1),
             "xf_curve lands in the saved project config (JSON round-trip is pinned by v188)"
         );
-        app.synth_win = None;
+        app.synth_wins.clear();
         frame(&mut app, &ctx, vec![]);
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         app.smap_probe.expect("key map re-painted");
         assert_eq!(
@@ -105132,9 +105149,9 @@ mod tests {
         let chip = v196_xf_chip(&mut app, &ctx, "soft dip");
         click_pt(&mut app, &ctx, chip);
         frame(&mut app, &ctx, vec![]);
-        app.synth_win = None;
+        app.synth_wins.clear();
         frame(&mut app, &ctx, vec![]);
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         app.smap_probe.expect("key map re-painted");
         let m = app.sampler_maps[0].as_ref().expect("map persists");
@@ -108744,7 +108761,7 @@ mod tests {
             app.ensure_asset(&kick).expect("sandbox kick.wav imports");
         }
         app.set_track_synth_stem(0, "piano");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         frame(&mut app, &ctx, vec![]);
         assert!(
             !v25_hits(&mut app, &ctx, "DRUM KIT").is_empty(),

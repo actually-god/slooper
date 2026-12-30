@@ -6,6 +6,8 @@
 //! uses. Edits commit through `App::se_commit`; audition uses the existing
 //! preview action, and export shares the editor's per-asset draft and save action.
 
+mod fade_curves;
+
 use super::App;
 use crate::sample_edit::{Curve, FadeShape, SampleEdit};
 use egui::{Popup, PopupCloseBehavior, Response, SetOpenCommand, Ui};
@@ -532,28 +534,44 @@ pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) ->
             app.se_user_commit(ui.ctx(), key, ed, false);
         }
     }
+    echo_fade_curves(app, ui.ctx());
     right
+}
+
+/// Put what the fades' curve menus had to say on the status line.
+pub(super) fn echo_fade_curves(app: &mut App, ctx: &egui::Context) {
+    if let Some(text) = fade_curves::take_echo(ctx) {
+        app.status = text;
+    }
 }
 
 const FADE_HELP: &str = "Sample fade length \u{b7} affects every clip that uses this sample \u{b7} \
     the ring in the sample editor is the same fade";
 const FADE_CURVE_HELP: &str = "fade curve shape: how the gain ramps \u{b7} affects every clip that uses this sample \u{b7} \
-    drag the dot on the curve in the sample editor for a custom shape";
+    drag the dot on the curve in the sample editor for a custom shape, then save it here by name";
 
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
     let shape = ed.fade_in_shape();
-    fade(ui, label, true, len_ms, &mut ed.fade_in_ms, shape, |k| (ed.fade_in, ed.fade_in_curvature) = (k, None))
+    fade(ui, label, true, len_ms, &mut ed.fade_in_ms, shape, |s| store(s, &mut ed.fade_in, &mut ed.fade_in_curvature))
 }
 
 pub(super) fn fade_out(ui: &mut Ui, ed: &mut SampleEdit, label: &str, len_ms: f32) -> Response {
     let shape = ed.fade_out_shape();
-    fade(ui, label, false, len_ms, &mut ed.fade_out_ms, shape, |k| (ed.fade_out, ed.fade_out_curvature) = (k, None))
+    fade(ui, label, false, len_ms, &mut ed.fade_out_ms, shape, |s| store(s, &mut ed.fade_out, &mut ed.fade_out_curvature))
+}
+
+/// A picked preset ends a custom shape; a saved curve is one.
+fn store(shape: FadeShape, preset: &mut Curve, curvature: &mut Option<f32>) {
+    match shape {
+        FadeShape::Preset(curve) => (*preset, *curvature) = (curve, None),
+        FadeShape::Custom(c) => *curvature = Some(c),
+    }
 }
 
 /// One sample fade renderer for the editor and the header. The number and its
 /// curve picker share a line whenever the row has room for both.
-/// `pick` stores a chosen preset, which also ends a custom shape.
-fn fade(ui: &mut Ui, label: &str, is_in: bool, len_ms: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(Curve)) -> Response {
+/// `pick` stores the shape chosen in the menu.
+fn fade(ui: &mut Ui, label: &str, is_in: bool, len_ms: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(FadeShape)) -> Response {
     let number = Number::within_sample(len_ms);
     let caption_w = text_width(ui, label, egui::TextStyle::Small).max(crate::kit::SE_CAPTION_COL_W);
     let width = number.width(ui, caption_w) + ui.spacing().item_spacing.x + picker_width(ui);
@@ -582,7 +600,7 @@ fn fade_picture(ui: &mut Ui, shape: FadeShape, is_in: bool) -> Response {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(Curve)) -> Response {
+fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(FadeShape)) -> Response {
     let time = number.cell(ui, caption_w, |ui| {
         let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
             .interact(egui::Sense::click())
@@ -596,18 +614,24 @@ fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w:
         // text so the closed readout fits even in the docked header.
         .selected_text(egui::RichText::new(format!("curve: {}", shape.name())).small())
         .wrap_mode(egui::TextWrapMode::Extend)
+        // Room for the presets, some saved curves and the save row.
+        .height(2.0 * ui.spacing().combo_height)
+        // Typing a name must not close the menu; a pick closes it itself.
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
-            for k in Curve::ALL {
-                if ui.selectable_label(shape == FadeShape::Preset(k), k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
+            for k in Curve::ALL.map(FadeShape::Preset) {
+                if ui.selectable_label(shape == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
                     picked = Some(k);
+                    ui.close();
                 }
             }
+            picked = picked.or(fade_curves::menu(ui, label, shape));
         })
         .response | fade_picture(ui, shape, is_in))
         .on_hover_text(format!("{} \u{b7} {FADE_CURVE_HELP}", shape.label()));
     let mut response = time | picker;
     // ComboBox does not mark its button changed for a menu selection.
-    if let Some(k) = picked.filter(|k| shape != FadeShape::Preset(*k)) {
+    if let Some(k) = picked.filter(|k| shape != *k) {
         pick(k);
         response.mark_changed();
     }

@@ -73,7 +73,7 @@ fn v1086_add_pad_fits_and_works_in_kit_toolbar() {
         app.show_master = false;
         app.set_track_synth_stem(0, "fm");
         assert!(app.track_synth_inst[0].is_some(), "FM fixture must be bound");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         for _ in 0..3 { frame(&mut app, &ctx, screen, vec![]); }
         let idx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Synth(0)).expect("synth slot");
         let expected = if fitted {

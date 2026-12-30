@@ -302,6 +302,9 @@ src/            application source (Rust 2021 edition)
   ui/fx_editors.rs
                   v2520: the open built-in effect editors, one per chain
                   slot: find, close, bring to front, place, follow chain edits
+  ui/synth_windows.rs
+                  v2630: the open windows of built-in synths, one per track:
+                  open, close, preset names and lists, target of a dropped file
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")
@@ -322,6 +325,9 @@ src/            application source (Rust 2021 edition)
   ui/sample_undo.rs
                   v2560: Ctrl+Z for sample-editor settings; `se_commit_now` and
                   apply-to-all record them (docs/UNDO-DESIGN.md "Sample settings")
+  ui/sample_header_tools/fade_curves.rs
+                  v2640: fade curves saved by name, one JSON file each in
+                  `<data>/fade curves/`, and their part of the curve menu
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/

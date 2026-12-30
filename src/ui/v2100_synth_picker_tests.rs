@@ -53,7 +53,7 @@ fn open(tag: &str, stem: &str) -> (App, egui::Context) {
 fn show(app: &mut App, ctx: &egui::Context, stem: &str) {
     app.set_track_synth_stem(0, stem);
     assert!(app.track_synth_inst[0].is_some(), "{stem} must bind: {}", app.status);
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     settle(app, ctx);
     let pos = app.dyn_wins.iter().position(|w| w.kind == DynKind::Synth(0)).expect("synth window");
     app.dyn_wins[pos].dock = [0, 1, 0];
@@ -199,8 +199,7 @@ fn v2100_tri_osc_choices_are_named_and_change_the_sound() {
 
     // Two octaves down survives a named preset and a saved project.
     pick(&mut app, &ctx, "octave", &OCT.1, "-2");
-    app.synth_preset_name = "low".into();
-    app.synth_preset_save(0);
+    app.synth_preset_save(0, "low");
     app.do_save("v2100");
     let pick_other = |app: &mut App| {
         pick(app, &ctx, "octave", &OCT.1, "+1");
@@ -211,7 +210,7 @@ fn v2100_tri_osc_choices_are_named_and_change_the_sound() {
     assert_eq!(shown(&mut app, &ctx, "octave").0, "-2");
     pick_other(&mut app);
     app.test_load_all(&crate::project::project_path(&app.projects_dir(), "v2100"));
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     settle(&mut app, &ctx);
     assert_eq!(shown(&mut app, &ctx, "octave").0, "-2");
     assert_eq!(heard(&app, inst(&app).values()[OCT.0]), -2);

@@ -103,7 +103,7 @@ pub(super) fn open(tag: &str, stem: &str) -> (App, egui::Context) {
     engine.set_project(Arc::new(vec![ramp]), Arc::new(Arrangement::new()), 0);
     app.set_track_synth_stem(0, stem);
     assert!(app.track_synth_inst[0].is_some(), "{stem} must bind: {}", app.status);
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     for _ in 0..4 {
         run(&mut app, &ctx, vec![]);
     }
