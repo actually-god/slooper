@@ -56,8 +56,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   the tempo when a MIDI knob moves it.
 - **Undo covers the sample editor.** `Ctrl+Z` takes back a change to a sample's
   fades, pitch, stretch, loop, trims or envelope, a sample reset and **apply to
-  all**. One drag is one step. The source file is never changed. Quantizing or
-  trimming the silence of an asset drops its earlier sample steps.
+  all**, and to **Trim** and **Quantize** on a rack asset. One drag is one step.
+  The source file is never changed. Trimming or quantizing an edited sample now
+  keeps the result when you change a setting afterwards.
 - **Undo covers automation curves.** `Ctrl+Z` takes back the latest curve edit in
   order with your other changes. It used to work only with the pointer over the
   curve. A freehand stroke is one step. Saved edits can still be undone after you

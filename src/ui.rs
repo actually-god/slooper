@@ -27424,6 +27424,7 @@ impl App {
         };
         match res {
             Some(v) => {
+                let before = self.sample_audio(k);
                 let old = self.assets[k].edit_key(k);
                 let a = &mut self.assets[k];
                 a.data = Arc::from(v);
@@ -27431,14 +27432,15 @@ impl App {
                 let nm = a.name.clone();
                 let new = a.edit_key(k);
                 self.rekey_path_state(|p| (p == old).then(|| new.clone()));
-                // Rendering an older setting again would drop this change.
-                self.hist.forget(|p| p == crate::history::Place::Sample(k));
+                self.se_bake(&new);
                 self.wave.remove_asset(k as u32);
                 self.status = if mode == 0 {
                     format!("asset “{nm}”: quantized to the grid")
                 } else {
                     format!("asset “{nm}”: silence trimmed")
                 };
+                let what = if mode == 0 { "quantize" } else { "trim silence" };
+                self.record_sample_rewrite(k, what, before);
                 self.push_project();
             }
             None => self.status = "nothing to do (pure silence under the floor)".into(),

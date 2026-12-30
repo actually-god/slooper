@@ -238,16 +238,114 @@ fn v2560_steps_follow_a_rename_and_end_with_the_asset() {
     v2560_redo(&mut app, &ctx);
     assert!(v2560_edit(&app, &new).reverse, "{}", app.status);
 
-    // Trimming silence rewrites the audio: older steps would render over it.
-    app.sample_rate = 48_000;
-    app.transform_asset(k, 1);
-    v2560_rest(&mut app, &ctx);
-    assert_eq!(app.hist.undo_len(), 0, "{}", app.status);
-
-    let reverse = v170_click_target(&mut app, &ctx, "reverse");
-    click_pt(&mut app, &ctx, reverse);
-    v2560_rest(&mut app, &ctx);
-    assert_eq!(app.hist.undo_len(), 1);
     app.remove_asset_at(k);
     assert_eq!(app.hist.undo_len(), 0);
+}
+
+/// A recording with silence at both ends, its editor open. Returns the asset,
+/// its key, and the file's bytes.
+fn v2560_silent_rig(tag: &str) -> (App, egui::Context, usize, String, Vec<u8>) {
+    let mut app = headless_app(tag);
+    let samples = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("samples");
+    let _ = std::fs::remove_dir_all(&samples);
+    std::fs::create_dir_all(&samples).unwrap();
+    let mut buf = vec![0.0f32; 4_800];
+    buf.extend((0..9_600).map(|i| 0.5 * (i as f32 * 0.05).sin() * (i as f32 / 9_600.0)));
+    buf.extend(vec![0.0f32; 4_800]);
+    let wav = samples.join("gap.wav");
+    crate::audio_io::export(&wav, 48_000, &buf, crate::audio_io::ExportFormat::Wav).unwrap();
+    app.rack[0].path = samples.display().to_string();
+    app.rack_rescan(0);
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, vec![]);
+    let k = app.ensure_asset(&wav).unwrap();
+    app.sample_rate = 48_000;
+    let key = wav.to_string_lossy().into_owned();
+    app.sample_edit_win = Some(key.clone());
+    v2560_rest(&mut app, &ctx);
+    app.hist.reset();
+    v2560_rest(&mut app, &ctx);
+    let bytes = std::fs::read(&wav).unwrap();
+    (app, ctx, k, key, bytes)
+}
+
+fn v2560_click_text(app: &mut App, ctx: &egui::Context, text: &str) {
+    let at = v170_click_target(app, ctx, text);
+    click_pt(app, ctx, at);
+    v2560_rest(app, ctx);
+}
+
+/// Settings, audio and unsaved mark of one asset.
+fn v2560_sound(app: &App, k: usize) -> (SampleEdit, Vec<f32>, bool) {
+    let edit = v2560_edit(app, &app.assets[k].edit_key(k));
+    (edit, app.assets[k].data.to_vec(), app.assets[k].dirty)
+}
+
+#[test]
+fn v2560_trim_and_quantize_undo_and_keep_the_earlier_steps() {
+    for button in ["Trim", "Quantize"] {
+        let (mut app, ctx, k, key, bytes) = v2560_silent_rig(&format!("v2560-{button}"));
+        let mut seen = vec![v2560_sound(&app, k)];
+        for setting in ["reverse", "loop"] {
+            v2560_click_text(&mut app, &ctx, setting);
+            seen.push(v2560_sound(&app, k));
+        }
+        assert!(seen[2].0.reverse && seen[2].0.loop_on, "{:?}", seen[2].0);
+
+        app.sample_edit_win = None;
+        app.sel_asset = Some(k);
+        v2560_rest(&mut app, &ctx);
+        v2560_click_text(&mut app, &ctx, button);
+        let rewritten = v2560_sound(&app, k);
+        assert_ne!(rewritten.1, seen[2].1, "{button} rewrites: {}", app.status);
+        assert!(!rewritten.0.reverse && rewritten.0.loop_on, "reverse is in the audio now");
+        assert_eq!(app.hist.undo_len(), 3, "{button} is a step and drops none");
+        seen.push(rewritten);
+
+        // A later setting renders from the rewritten audio.
+        app.sample_edit_win = Some(app.assets[k].edit_key(k));
+        v2560_rest(&mut app, &ctx);
+        v2560_click_text(&mut app, &ctx, "reverse");
+        let want = crate::sample_edit::render(&seen[3].1, 48_000, &v2560_sound(&app, k).0);
+        assert_eq!(app.assets[k].data.as_ref(), want.as_slice(), "{button} is kept");
+        seen.push(v2560_sound(&app, k));
+
+        for want in seen.iter().rev().skip(1) {
+            v2560_undo(&mut app, &ctx);
+            assert!(v2560_sound(&app, k) == *want, "{button}: {:?} {}", v2560_sound(&app, k).0, app.status);
+        }
+        assert_eq!(app.assets[k].edit_key(k), key);
+        for want in seen.iter().skip(1) {
+            v2560_redo(&mut app, &ctx);
+            assert!(v2560_sound(&app, k) == *want, "{button}: {:?} {}", v2560_sound(&app, k).0, app.status);
+        }
+        assert_eq!(std::fs::read(&key).unwrap(), bytes, "the source file is never written");
+    }
+}
+
+/// A save between the trim and the undo must not leave the trimmed file in
+/// place of the restored audio.
+#[test]
+fn v2560_an_undone_trim_is_saved_and_reloads() {
+    let (mut app, ctx, k, key, bytes) = v2560_silent_rig("v2560-save");
+    v2560_click_text(&mut app, &ctx, "reverse");
+    let edited = v2560_sound(&app, k);
+    app.sample_edit_win = None;
+    app.sel_asset = Some(k);
+    v2560_rest(&mut app, &ctx);
+    v2560_click_text(&mut app, &ctx, "Trim");
+    let trimmed = app.assets[k].data.len();
+    app.do_save_now("v2560-save");
+    assert!(!app.assets[k].dirty, "{}", app.status);
+
+    v2560_undo(&mut app, &ctx);
+    assert!(app.assets[k].dirty, "the saved file holds the trimmed audio");
+    assert_eq!(app.assets[k].data.as_ref(), edited.1.as_slice(), "{}", app.status);
+    app.do_save_now("v2560-save");
+    let path = crate::project::project_path(&app.projects_dir(), "v2560-save");
+    app.test_load_all(&path);
+    let back = app.assets.iter().position(|a| a.name == "gap").expect("reloaded");
+    assert_eq!(app.assets[back].data.len(), edited.1.len(), "not the {trimmed} of the trim");
+    assert!(v2560_edit(&app, &app.assets[back].edit_key(back)).reverse);
+    assert_eq!(std::fs::read(&key).unwrap(), bytes);
 }

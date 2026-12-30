@@ -280,6 +280,27 @@ impl SampleEdit {
         rendered(self) == rendered(other)
     }
 
+    /// What is left once the audio itself holds what [`render`] did: the
+    /// settings that only act at playback, and the stretch mode.
+    pub(crate) fn baked(&self) -> Self {
+        Self {
+            preserve_pitch: self.preserve_pitch,
+            loop_on: self.loop_on,
+            loop_start_ms: self.loop_start_ms,
+            loop_end_ms: self.loop_end_ms,
+            attack_offset_ms: self.attack_offset_ms,
+            tail_cut_ms: self.tail_cut_ms,
+            loop_xf_curve: self.loop_xf_curve,
+            loop_xf_name: self.loop_xf_name.clone(),
+            env_attack_ms: self.env_attack_ms,
+            env_decay_ms: self.env_decay_ms,
+            env_sustain: self.env_sustain,
+            env_release_ms: self.env_release_ms,
+            env_curve: self.env_curve,
+            ..Self::default()
+        }
+    }
+
     /// Includes saved loop settings even with looping off and explicit
     /// envelope overrides even if they currently sound the same as auto.
     pub(crate) fn has_sampler_settings(&self) -> bool {

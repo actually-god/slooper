@@ -1303,7 +1303,9 @@ the surrounding grid: the cut snaps to the nearest subdivision multiple,
 refined to the nearest zero crossing (±5 ms) with a short seam crossfade so
 it stays click-free. **Trim** finds the first/last sample above a small
 threshold and cuts the silence off both ends (with tiny fades). Both edit
-the asset in place, so every clip referencing it follows. (Per-*placement*
+the asset in place, so every clip referencing it follows, and `Ctrl+Z` takes
+either one back. The settings already heard in the result (reverse, pitch,
+stretch, fades) go back to their defaults; loop, trims and envelope stay. (Per-*placement*
 windowing lives on the clip — see [Clip trimming](#clip-trimming).)
 
 ## Projects: save & load

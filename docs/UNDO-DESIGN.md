@@ -274,8 +274,11 @@ and nodes. Name and snap settings are not part of it.
   (`SampleEdit::same_audio`).
 * Apply to all is one step with a part for each recording it wrote.
 * A canvas, slider or box gesture is one step (`se_user_commit`).
-* Quantize and trim silence rewrite the audio itself, which an older setting
-  would render over, so they `forget` that asset's sample steps.
+* Trim silence and quantize rewrite the audio itself. Their result is the new
+  source and the settings it already contains go back to default (`se_bake`);
+  sampler settings stay. The step holds the audio before and after, so earlier
+  setting steps stay valid. After a save in between, undo leaves the asset
+  unsaved.
 
 ### Plugin state
 
@@ -329,10 +332,11 @@ Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
 Sample settings: fades, pitch, bend, stretch, reverse, ping-pong, loop, seam
-curve, attack skip, tail cut, envelope, reset and apply to all.
+curve, attack skip, tail cut, envelope, reset, apply to all, and Trim and
+Quantize on a rack asset.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
-leaves the disk), quantize-asset and trim silence, takes being recorded, transport position,
+leaves the disk), takes being recorded, transport position,
 window layout.
 
 ## Bound and clearing
