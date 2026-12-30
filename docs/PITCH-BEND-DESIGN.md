@@ -471,8 +471,7 @@ rendered again when needed.
   plays the rest of it.
 - **Limit:** a bent note does not follow a plugin knob or hardware controller
   moved while it sounds. It catches up on the next start. Automation of a plugin
-  parameter is replayed into the copy for playback; export ignores automation
-  today and that stays so.
+  parameter is replayed into the copy, for playback and (v2540) in an export.
 - Threads: one worker per project. Only that worker calls `process` on a copy.
   Copies open through the existing plugin-thread path and are reused between
   notes. Finished buffers are freed off the audio thread.

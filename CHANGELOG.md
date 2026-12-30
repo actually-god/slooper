@@ -97,6 +97,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   exported file. They now sound as in playback, for the whole project, single
   tracks, every track and a selection. A selection uses only the automation
   clips you selected.
+- **Exports play your plugin automation too.** Automation clips for instrument
+  and effect parameters, built in or VST/CLAP, were missing from every exported
+  file. The export plays them on its own copies, so your open plugins keep their
+  settings. Tempo automation is still not exported.
 - **An export no longer depends on the playhead.** Playing a project with
   automation moved faders, tempo and plugin knobs, and the next export started
   from wherever they had stopped. It now uses the values you set, so the same

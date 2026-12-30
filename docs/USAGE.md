@@ -1402,12 +1402,12 @@ Rendering follows the live signal path exactly: a track's clips sum
 sends duck like in the preview — and the result is panned into the mix. A
 selection export cuts at the selection edges.
 
-Automation clips for track volume, gain, pan and mute, and for the master
-volume, play in every export as they do in playback: from the clip's start,
+Automation clips for track volume, gain, pan and mute, for the master volume,
+and for instrument and effect parameters play in every export as they do in playback: from the clip's start,
 repeating inside a longer clip, and holding the last value after it. Before the
 first clip of a control, the value you set by hand applies. A selection export
 uses only the automation clips you selected. The master fader itself is in the
-file only when an automation clip drives it.
+file only when an automation clip drives it. Tempo automation is not exported.
 
 | Format | Notes |
 | --- | --- |
