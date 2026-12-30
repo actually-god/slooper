@@ -282,6 +282,120 @@ fn v2380_pedal_and_glide_carry_over_from_an_earlier_clip() {
     assert_eq!(heard, [[0xB0, 64, 127], [0xB0, 7, 64]], "before the note, and no wheel");
 }
 
+type V2380Open = Box<dyn Fn() -> Arc<dyn crate::vsthost::StageEntry>>;
+thread_local! {
+    /// Opens the copies of an export on this thread, so a pin can see what each
+    /// one is sent.
+    pub(super) static V2380_COPY: std::cell::RefCell<Option<V2380Open>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `export` on [`V1930Synth`]s. Returns what each copy was sent, in the
+/// order they were opened; the last one plays the track.
+fn v2380_heard<R>(export: impl FnOnce() -> R) -> (R, Vec<Vec<[u8; 3]>>) {
+    let copies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = copies.clone();
+    V2380_COPY.set(Some(Box::new(move || {
+        let copy = Arc::new(V1930Synth::new(0, 4_800));
+        kept.lock().unwrap().push(copy.clone());
+        copy
+    })));
+    let got = export();
+    V2380_COPY.set(None);
+    let copies = copies.lock().unwrap();
+    let heard = copies.iter().map(|c| c.state.lock().unwrap().msgs.iter().map(|m| m.1).collect());
+    (got, heard.collect())
+}
+
+/// A real selection export. The first clip leaves a glide at +5 st, a pedal and
+/// a level on, the second has the note, the third changes the controllers again.
+/// What is selected counts, and nothing else: a selection never plays clips that
+/// are not in it.
+#[test]
+fn v2380_a_selection_carries_glide_and_pedal_between_its_clips() {
+    const KEY: u8 = 70; // not one that `Shifter::pick` plays
+    let mut first = v2380_pattern(&[]);
+    first.bend_segs = vec![BendSeg { t0: 0, v0: 0.0, t1: 480, v1: 5.0, curve: 0.0 }];
+    first.ccs = vec![v2380_cc(0, 64, 127), v2380_cc(0, 7, 64)];
+    first.bake_bends();
+    let second = v2380_pattern(&[(KEY, 480, 960, &[])]);
+    let mut third = v2380_pattern(&[]);
+    third.ccs = vec![v2380_cc(0, 64, 0), v2380_cc(0, 7, 32)];
+    let bar = first.len_samples(48_000);
+
+    let engine = v2380_song(Arc::new(V1930Synth::new(0, 4_800)), first.clone(), 0);
+    let mut arr = crate::arrange::Arrangement::new();
+    (0..3).for_each(|i| arr.insert(0, 0, Clip::new(i, i as u64 * bar)));
+    engine.set_project(Arc::new(vec![Arc::from([]); 3]), Arc::new(arr), 3 * bar);
+    engine.set_midi_assets(Arc::new([first, second, third].map(|p| Some(Arc::new(p))).to_vec()));
+
+    let on = [0x90, KEY, 100];
+    let controls = |msgs: &[[u8; 3]]| -> Vec<[u8; 3]> {
+        msgs.iter().filter(|m| !matches!(m[0] & 0xF0, 0x80 | 0x90)).copied().collect()
+    };
+    let (pedal, level) = ([0xB0, 64, 127], [0xB0, 7, 64]);
+    for picked in [&[0, 1, 2][..], &[0, 1], &[1, 2], &[1]] {
+        let items: Vec<_> = picked.iter().map(|c| (0, 0, *c)).collect();
+        let ((from, y), heard) = v2380_heard(|| engine.render_selection(&items).expect("content"));
+        assert_eq!(from, picked[0] as u64 * bar);
+        let at = (bar - from) as usize + 24_000;
+        let (st, peak) = (v1930_st(&y, at + 24_000, KEY), v1890_peak(&y[at + 10_000..at + 40_000]));
+        let track = heard.last().unwrap();
+        eprintln!("v2380 clips {picked:?}: {st:.3} st, level {peak:.3}, {} copies, track hears {track:?}", heard.len());
+        assert!(v1890_peak(&y[..at]) == 0.0 && v1890_peak(&y[at..at + 200]) > 0.1, "it starts on its sample");
+        assert!(heard.iter().flatten().all(|m| m[0] & 0xF0 != 0xE0), "no wheel, and so no glide as MIDI");
+
+        let mut all = Vec::new();
+        if picked.contains(&0) {
+            all.extend([level, pedal]);
+        }
+        if picked.contains(&2) {
+            all.extend([[0xB0, 7, 32], [0xB0, 64, 0]]);
+        }
+        assert_eq!(controls(track), all, "the track's copy hears each selected controller once");
+        if picked.contains(&0) {
+            assert!((st - 5.0).abs() < 0.05, "the glide is held: {st:.3} st");
+            assert!((peak - 64.0 / 127.0).abs() < 0.01, "and so is the level: {peak}");
+            assert_eq!(heard.len(), 2, "one copy for the bent note, one for the track");
+            assert!(!track.contains(&on), "the track's copy does not play it as well");
+            // One take, or a second one if the note goes to tape.
+            for take in heard[0].split_inclusive(|m| *m == on).filter(|t| t.contains(&on)) {
+                let mut before = controls(take);
+                before.sort_unstable();
+                assert_eq!(before, [level, pedal], "before the note, and nothing from the third clip");
+            }
+            let probes = heard.iter().flatten().filter(|m| **m == [0x90, 36, 100]).count();
+            assert_eq!(probes, 1, "the shifter is picked once");
+        } else {
+            assert!(st.abs() < 0.05 && (peak - 1.0).abs() < 0.01, "nothing from outside: {st:.3} st, {peak}");
+            assert_eq!(heard.len(), 1, "no note is bent");
+        }
+    }
+}
+
+/// One job asks each instrument once, whatever it exports and however many
+/// tracks play it.
+#[test]
+fn v2380_a_job_picks_the_shifter_once_per_instrument() {
+    let p = v2380_pattern(&[(70, 480, 960, &[(0.0, 0.0), (1.0, 700.0)]), (71, 1920, 960, &[(0.0, 0.0), (1.0, -700.0)])]);
+    let shared: Arc<SynthHandle> = Arc::new(SynthHandle::Vst(Arc::new(V1930Synth::new(0, 4_800))));
+    let engine = v2380_song(Arc::new(V1930Synth::new(0, 4_800)), p.clone(), 0);
+    let mut arr = crate::arrange::Arrangement::new();
+    (0..3).for_each(|t| arr.insert(t, 0, Clip::new(0, 0)));
+    engine.set_project(Arc::new(vec![Arc::from([])]), Arc::new(arr), p.len_samples(48_000));
+    engine.set_track_synth(1, Some(shared.clone()));
+    engine.set_track_synth(2, Some(shared));
+    let (_, heard) = v2380_heard(|| {
+        let job = engine.offline_render(engine.published_offline_project()).prepare();
+        job.render_project().expect("content");
+        (0..3).for_each(|t| assert!(job.render_track(t).is_some()));
+        job.render_selection(&[(0, 0, 0), (1, 0, 0), (2, 0, 0)]).expect("content");
+    });
+    let count = |key| heard.iter().flatten().filter(|m| **m == [0x90, key, 100]).count();
+    eprintln!("v2380 job: {} copies, {} picks, {} takes of one note", heard.len(), count(36), count(70));
+    assert_eq!(count(36), 2, "two instruments on three tracks");
+    assert!(count(70) >= 9, "three tracks, three exports");
+}
+
 #[test]
 fn v2380_a_later_controller_never_reaches_an_earlier_note() {
     let up: &[(f32, f32)] = &[(0.0, 200.0), (1.0, 200.0)];
