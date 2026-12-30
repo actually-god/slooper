@@ -217,6 +217,8 @@
 #[path = "v2430_instrument_undo_tests.rs"] mod v2430_instrument_undo_pins;
 // v2460: the ninth slot of a chain plays and opens like the eighth.
 #[path = "v2460_ninth_slot_tests.rs"] mod v2460_ninth_slot_pins;
+// v2500: windows of hosted plugins stay open side by side.
+#[path = "v2500_hosted_editors_tests.rs"] mod v2500_hosted_editors_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
 // v2450: tempo and time signature edits undo.

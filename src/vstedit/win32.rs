@@ -3289,3 +3289,32 @@ mod embed_tests {
         assert!(unsafe { GetDpiForWindow(win) } >= 96, "container reports a real DPI");
     }
 }
+
+#[cfg(test)]
+impl EditorWindow {
+    /// v2500: a window for tests without a display. It counts as painted and
+    /// closes at once; the flag turns true when it does. `width` tells one
+    /// stand-in from another.
+    pub(crate) fn stand_in(path: &str, title: &str, width: i32) -> (Self, Arc<AtomicBool>) {
+        let shared = Shared::new();
+        shared.painted.store(true, Ordering::SeqCst);
+        shared.width.store(width, Ordering::SeqCst);
+        let closed = shared.closed;
+        let window = Self {
+            path: path.to_string(),
+            plugin_id: None,
+            identity: title.to_string(),
+            stop: closed.clone(),
+            closed: closed.clone(),
+            open_failed: shared.open_failed,
+            painted: shared.painted,
+            children: shared.children,
+            width: shared.width,
+            height: shared.height,
+            hwnd: shared.hwnd,
+            state: shared.state,
+            params: shared.params,
+        };
+        (window, closed)
+    }
+}
