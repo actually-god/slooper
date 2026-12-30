@@ -42,6 +42,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Undo covers track templates and track colors.** One `Ctrl+Z` after loading a
   template brings back the instrument, effect chain, volume, pan, gain and color
   the track had. It also works while the template window is still open.
+- **Undo covers the tempo boxes.** `Ctrl+Z` takes back a change to the bpm or
+  beat box in the top bar. Tempo moves from a MIDI knob or a tempo curve are
+  not undo steps.
 - **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
   turned in the plugin's own window or in slooper's parameter window. One drag
   is one step.

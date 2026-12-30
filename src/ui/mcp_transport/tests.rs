@@ -312,9 +312,10 @@ fn v290_transport_event_arm_shares_the_mirror_body() {
         "the Evt::Transport arm must delegate to the ONE mirror body"
     );
     assert_eq!(
-        active(concat!("app.", "commit_grid_tempo();")),
+        active(concat!("app.", "commit_tempo_box();")),
         1,
-        "the topbar boxes must commit through the ONE grid-tempo home"
+        "the topbar boxes must commit through the ONE undoable home (v2450), \
+         which ends in `commit_grid_tempo`"
     );
     let me = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
