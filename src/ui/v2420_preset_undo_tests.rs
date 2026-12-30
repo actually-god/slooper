@@ -8,7 +8,7 @@ type Plugin = Arc<dyn StageEntry>;
 fn rig(tag: &str, entry: &Plugin, synth: bool) -> (App, egui::Context) {
     let (mut a, c, _) = v377_rig(tag);
     a.show_master = false;
-    a.params_win = Some(if synth {
+    let target = if synth {
         a.track_synth_inst[0] = Some(Arc::new(SynthHandle::Vst(entry.clone())));
         GuiTarget::Synth(0)
     } else {
@@ -18,7 +18,8 @@ fn rig(tag: &str, entry: &Plugin, synth: bool) -> (App, egui::Context) {
             state: None, open_rx: None, program: None,
         });
         GuiTarget::Chain(0, 0)
-    });
+    };
+    a.open_params_window(target);
     for _ in 0..3 { frame_keys(&mut a, &c, vec![]); }
     (a, c)
 }
@@ -101,7 +102,7 @@ fn v2420_clap_factory_and_reported_preset_restore_the_live_state() {
     assert_eq!(e.chunk().unwrap(), old);
     step(&mut a, &c, true);
     assert_eq!(e.chunk().unwrap(), new);
-    a.params_win = None;
+    a.params_wins.clear();
     // The plugin loads from its own browser and notifies clap.preset-load.
     e.params().set(2, 1.0);
     e.process(&[0.; 1536], &mut [0.; 1536]);
@@ -140,7 +141,7 @@ fn v2420_vst3_program_reaches_the_processor_both_ways() {
 fn v2420_user_preset_is_one_step() {
     let e: Plugin = tests::v74_host_entry();
     let (mut a, c) = rig("v2420user", &e, false);
-    a.params_preset_name = "User2420".into();
+    a.params_wins[0].preset_name = "User2420".into();
     let saved = e.params().values();
     click(&mut a, &c, "Save");
     e.set_param(0, 0.875);
@@ -164,7 +165,7 @@ fn editor_click(keep_level: bool) {
     use std::time::{Duration, Instant};
     let e = plugin("v1890", "v1890-chunk", VstKind::V2);
     let (mut a, c) = rig("v2420own", &e, false);
-    a.params_win = None;
+    a.params_wins.clear();
     let before = note(&e);
     let copy = e.clone();
     vsthost::on_gui_thread(move || {
@@ -245,7 +246,7 @@ fn v2420_refused_file_does_not_create_an_undo_step() {
     let (mut a, c) = rig("v2420refusal", &e, false);
     let old = e.chunk();
     let path = std::env::temp_dir().join("not-a-preset-2420.fxp");
-    a.clap_preset_file_action(&e, &path);
+    a.clap_preset_file_action(GuiTarget::Chain(0, 0), &e, &path);
     drain(&mut a, &c);
     assert!(a.status.contains("FAILED"));
     assert_eq!(e.chunk(), old);

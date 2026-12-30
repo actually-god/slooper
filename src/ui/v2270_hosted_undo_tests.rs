@@ -61,7 +61,7 @@ fn turned(e: &V74Host, k: usize, new: f32, notch: bool, at: Instant) {
 #[test]
 fn v2270_hosted_parameter_window_drag_is_one_step() {
     let (mut app, ctx, e) = rig("v2270win");
-    app.params_win = Some(GuiTarget::Chain(0, 0));
+    app.open_params_window(GuiTarget::Chain(0, 0));
     for _ in 0..4 {
         frame_keys(&mut app, &ctx, vec![]);
     }
@@ -132,7 +132,7 @@ fn v2270_hosted_a_wheel_run_waits_until_it_rests_or_undo_is_pressed() {
 #[test]
 fn v2270_hosted_automation_and_midi_make_no_step() {
     let (mut app, ctx, e) = rig("v2270auto");
-    app.params_win = Some(GuiTarget::Chain(0, 0));
+    app.open_params_window(GuiTarget::Chain(0, 0));
     for i in 0..20 {
         e.set_param_rt(0, i as f32 / 20.0);
         assert!(app.apply_target_value(0, "fx:0:1", (i % 2) as f32));

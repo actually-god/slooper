@@ -84,6 +84,7 @@ impl App {
         let inst = self.track_synth_inst[t].as_ref().filter(|_| self.synth_is_bound(t)).map(Arc::downgrade);
         let window = self.vst_editors.remove(&t);
         self.vst_synth_open[t] = None;
+        self.close_params_window(GuiTarget::Synth(t));
         self.synth_patch_params[t].clear();
         // A window check still running finishes but opens nothing.
         for (target, ..) in self.editor_probes.iter_mut().filter(|p| p.0 == GuiTarget::Synth(t)) {

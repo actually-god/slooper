@@ -268,11 +268,11 @@ fn slots_play_and_open(rig: &mut Rig, t: usize, slots: [(String, usize); 2]) {
     for (name, slot) in slots {
         let at = format!("{} slot {}", if t == FX_MASTER { "master" } else { "track" }, slot + 1);
         rig.app.fx_editors.clear();
-        rig.app.params_win = None;
+        rig.app.params_wins.clear();
         rig.click_row(&name);
         let hosted = t != FX_MASTER && matches!(rig.app.fx_rows[t][slot], ChainRow::Vst { .. });
         let label = if hosted {
-            assert_eq!(rig.app.params_win, Some(GuiTarget::Chain(t, slot)), "{at}: {}", rig.app.status);
+            assert_eq!(rig.app.params_targets(), [GuiTarget::Chain(t, slot)], "{at}: {}", rig.app.status);
             "Host gain"
         } else {
             let ed = rig.app.fx_editors.last().unwrap_or_else(|| panic!("{at}: the click opened no editor"));

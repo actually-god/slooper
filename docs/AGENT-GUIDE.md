@@ -305,6 +305,9 @@ src/            application source (Rust 2021 edition)
   ui/synth_windows.rs
                   v2630: the open windows of built-in synths, one per track:
                   open, close, preset names and lists, target of a dropped file
+  ui/params_windows.rs
+                  v2670: the open PARAMETERS windows of hosted plugins, one
+                  per plugin: open, close, typed text, preset and program lists
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")
