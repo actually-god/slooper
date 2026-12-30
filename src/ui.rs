@@ -106,6 +106,7 @@ mod save_patches;
 mod chain_edits;
 use chain_edits::ChainOp;
 mod instrument_undo;
+mod template_undo;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -2258,7 +2259,7 @@ fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
         }
     }));
     if let Some(col) = pick {
-        app.set_trk_color(t, col);
+        app.mix_edit(Bus::Track(t), Ctl::Color, |app| app.set_trk_color(t, col));
         app.status = match col {
             Some(i) => format!("{} color: {}", app.trk_phrase(t), CLIP_PALETTE_NAMES[i as usize]),
             None => format!("{} color reset \u{b7} built-in clip colors", app.trk_phrase(t)),
@@ -5436,6 +5437,16 @@ impl App {
         // (the save prompt never grabs focus at all). Same swallow-all
         // idiom as the confirm gate; save and the palette already ran above.
         if self.key_modal_open() {
+            // v2440: loading a template leaves its window open, and the step
+            // to take back is the one just made in it.
+            let learning = self.midi_learning_slot.is_some()
+                || self.knob_learn.is_some()
+                || self.value_learning.is_some();
+            if self.show_tpl && !self.other_key_modal_open() && !learning {
+                if let Some(redo) = undo_combo(ctx, &self.short_keys) {
+                    self.undo_key(redo, ctx.pointer_hover_pos());
+                }
+            }
             return;
         }
         // The piano roll owns the keyboard while it has focus: no
@@ -6105,11 +6116,15 @@ impl App {
     /// While true the global shortcut router, the arrow nudge and the
     /// focused roll's key block all stand down — see `handle_shortcuts`.
     fn key_modal_open(&self) -> bool {
+        self.show_tpl || self.other_key_modal_open()
+    }
+
+    /// [`Self::key_modal_open`] for every dialog but the track templates.
+    fn other_key_modal_open(&self) -> bool {
         self.palette.is_some()
             || self.show_save_prompt
             || self.show_load
             || self.show_load_opts
-            || self.show_tpl
             || self.show_export
             || self.rack_rename.is_some()
             || self.track_rename.is_some()
@@ -6746,9 +6761,10 @@ impl App {
             Some(Step::Edits(mut e)) => {
                 let label = e.label();
                 let applied = e.apply(self, redo);
+                let lost = e.take_lost().map(|why| format!(" ({why})")).unwrap_or_default();
                 self.hist.settle(e, redo, &applied);
                 match applied {
-                    Applied::Done => format!("{label} \u{b7} "),
+                    Applied::Done => format!("{label}{lost} \u{b7} "),
                     Applied::Busy(why) | Applied::Gone(why) => {
                         self.status = format!("cannot {verb} {label}: {why}");
                         return;
@@ -24327,43 +24343,6 @@ impl App {
             Err(e) => format!("track template save failed: {e}"),
         };
     }
-    fn track_template_apply(&mut self, t: usize, name: &str) {
-        let name = Self::sampler_preset_sanitize(name);
-        let parsed = Self::track_template_store().load_json::<crate::config::TrackTemplateSave>(&name);
-        match parsed {
-            Ok(tpl) => {
-                // Synth: fields first, then the SAME rebuild path a project
-                // load uses (async VST land, script seed+create, per-track
-                // default piano for unbound MIDI tracks all live there).
-                self.hist.forget(|p| p == crate::history::Place::Synth(t) || p == crate::history::Place::Instrument(t));
-                self.track_synth[t] = tpl.synth.clone();
-                self.track_synth_params[t] = tpl.synth_params.clone();
-                self.track_synth_sample[t] = None;
-                self.track_synth_state[t] = tpl
-                    .synth_state
-                    .as_deref()
-                    .and_then(crate::config::b64_decode);
-                self.rebuild_track_synth(t);
-                self.fx_rows[t] = tpl.chain.iter().filter_map(chain_row_from_save).collect();
-                self.chain_forget(t);
-                self.rebuild_fx(t);
-                // Mixer writes go through the setters (they push to the
-                // engine + automation note — a direct array poke would be
-                // stomped by the per-frame mirror).
-                self.set_trk_vol(t, tpl.vol);
-                self.set_trk_pan(t, tpl.pan);
-                self.set_trk_gain(t, tpl.gain);
-                self.set_trk_color(t, tpl.color);
-                self.save_config();
-                self.status = format!(
-                    "template \"{name}\" loaded onto {}: synth + {} fx",
-                    self.trk_phrase(t),
-                    self.fx_rows[t].len()
-                );
-            }
-            Err(e) => self.status = format!("track template load failed: {e}"),
-        }
-    }
     fn track_template_delete(&mut self, name: &str) {
         let name = Self::sampler_preset_sanitize(name);
         self.status = match Self::track_template_store().delete(&name) {
@@ -28512,8 +28491,13 @@ impl App {
         if touched {
             self.publish_auto_assets();
         }
-        // (3) live views + pending loads that hold a ROW INDEX (same trap
-        // class v110 fixed for MCP relocation; now every mutator shares it).
+        self.remap_fx_views(t, map);
+        out
+    }
+
+    /// Live views + pending loads that hold a ROW INDEX (same trap class v110
+    /// fixed for MCP relocation; now every mutator shares it).
+    fn remap_fx_views(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) {
         // The script editor is defensively remapped here, but every current
         // mutator calls rebuild_fx first, which RETIRES editors of the track
         // anyway (v33 instance-swap rule) — so a script editor can never
@@ -28574,7 +28558,6 @@ impl App {
         if self.backend.engine.auto_miss() && self.dead_auto_targets().is_empty() {
             self.backend.engine.clear_auto_miss();
         }
-        out
     }
 
     /// v115: live automation clips whose well-formed plugin target cannot
@@ -81488,6 +81471,10 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.trk_color[0], Some(4), "track default set from the strip");
         assert_eq!(app.status, "track 1 color: teal", "status echoes");
+        app.undo_project();
+        assert_eq!(app.trk_color[0], None, "v2440: the pick is an undo step");
+        app.redo_project();
+        assert_eq!(app.trk_color[0], Some(4));
         // Chips paint in BOTH panels: lane tag (grid side) + strip header.
         // v475 RETARGET: the strip chip is now a 3 px edge tab, below
         // `painted_rects`' 4 px floor — read it through the palette-fill

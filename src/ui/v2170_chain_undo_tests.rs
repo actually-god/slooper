@@ -14,7 +14,7 @@ fn rig(tag: &str) -> (App, egui::Context) {
     (app, ctx)
 }
 
-fn click(app: &mut App, ctx: &egui::Context, at: egui::Pos2) {
+pub(super) fn click(app: &mut App, ctx: &egui::Context, at: egui::Pos2) {
     let button = |pressed| egui::Event::PointerButton {
         pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
     };
@@ -25,7 +25,7 @@ fn click(app: &mut App, ctx: &egui::Context, at: egui::Pos2) {
 }
 
 /// Every slot of a chain: name, muted, parameters.
-fn slots(app: &App, t: usize) -> Vec<(String, bool, Vec<f32>)> {
+pub(super) fn slots(app: &App, t: usize) -> Vec<(String, bool, Vec<f32>)> {
     let rows = if t == FX_MASTER { &app.master_fx_rows } else { &app.fx_rows[t] };
     rows.iter()
         .map(|r| {
@@ -35,7 +35,7 @@ fn slots(app: &App, t: usize) -> Vec<(String, bool, Vec<f32>)> {
         .collect()
 }
 
-fn names(app: &App, t: usize) -> Vec<String> {
+pub(super) fn names(app: &App, t: usize) -> Vec<String> {
     slots(app, t).into_iter().map(|s| s.0).collect()
 }
 
@@ -252,11 +252,11 @@ fn plugin(dir: &str, unix: &str, windows: &str, kind: VstKind) -> VstEntry {
     }
 }
 
-fn entry(app: &App, r: usize) -> Option<Arc<dyn StageEntry>> {
+pub(super) fn entry(app: &App, r: usize) -> Option<Arc<dyn StageEntry>> {
     app.target_entry(GuiTarget::Chain(0, r))
 }
 
-fn land(app: &mut App) {
+pub(super) fn land(app: &mut App) {
     let loading = |r: &ChainRow| matches!(r, ChainRow::Vst { open_rx: Some(_), .. });
     let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while app.fx_rows[0].iter().any(loading) {

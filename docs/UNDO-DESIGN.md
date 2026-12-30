@@ -9,8 +9,8 @@ the order they happened: **snapshots** of the project and **edits** to anything
 outside that snapshot (v2060, "Edits" below). Undo and redo walk both, newest
 first. Project state, piano roll notes (v2240), effect chains, the mixer (v2200,
 `src/ui/mixer_undo.rs`) and the parameters of built-in effects and instruments
-(v2180) and of hosted plugins (v2270), and the choice of instrument (v2430) are in it
-today; other controls follow. The automation editor still
+(v2180) and of hosted plugins (v2270), the choice of instrument (v2430) and track
+templates (v2440) are in it today; other controls follow. The automation editor still
 keeps its own stack.
 
 ## Snapshots: taken at rest
@@ -157,8 +157,8 @@ focus/hover routing in `handle_shortcuts` and the pins that assert them.
 * **Bindings, curves and windows move with their slot.** Bindings are part of
   `ProjSnap`, so the entry carries them before and after and updates the
   history base. Without that, removing a bound plugin would take two undos.
-* A track template, or a script that vanished from the folder, changes the
-  chain without an entry. Both call `chain_forget`.
+* A script that vanished from the folder changes the chain without an entry
+  and calls `chain_forget`.
 * The settings of removed plugins stay in memory while their entry does.
 
 ### Track instruments (v2430)
@@ -179,8 +179,26 @@ focus/hover routing in `handle_shortcuts` and the pins that assert them.
 * A sampler key map, a drum kit and the bend range belong to the track, not to
   the instrument. A swap leaves them alone.
 * A script that left the synths folder cannot come back: undo says so and drops
-  that track's instrument steps. A track template replaces the instrument
-  without an entry and drops them as well.
+  that track's instrument steps.
+
+### Track templates (v2440)
+
+`src/ui/template_undo.rs`. Loading a template is one gesture with a part for
+each thing it replaces: instrument, effect chain, volume, pan, gain and color.
+`History::seal_as` gives the step its own name.
+
+* **The chain part exchanges whole chains**, as the instrument part exchanges
+  instruments, and with the same two workers for hosted plugins. Knobs turned
+  without a step (MIDI) therefore survive on both sides.
+* **Bindings and curves keep their slot numbers.** They drive whatever the
+  template has in that slot and fit again after undo. The entry also remembers
+  what the track's curves pointed at: an effect added after the load and undone
+  again takes along a curve whose slot the template did not have.
+* Windows of the old chain close and undo does not reopen them.
+* The template window stays open after a load. It blocks the other shortcuts, but
+  lets undo and redo through unless its name box has the keyboard.
+* If one part cannot come back (its script was deleted), the rest does and the
+  status line says which part is missing (`Edits::take_lost`).
 
 ### Piano roll
 
@@ -238,7 +256,9 @@ master, also through the `chain.*` MCP tools.
 
 Instruments: choosing, swapping and removing a track's instrument.
 
-Mixer (v2200): volume, gain, pan, mute, solo, sidechain keys and their levels,
+Track templates: loading one, as a single step.
+
+Mixer (v2200): volume, gain, pan, mute, solo, color (v2440), sidechain keys and their levels,
 route, plugin-note route and master volume, from the mouse, a key, Set value or
 MCP; also the sidechain sources picked for one effect. MIDI bindings and
 automation playback add nothing.
@@ -287,9 +307,10 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
-`v2240_*`, `v2270_hosted_*` and `v2430_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`v2240_*`, `v2270_hosted_*`, `v2430_*` and `v2440_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
 `ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`, `ui::v2430_instrument_undo_pins`,
+`ui::v2440_template_undo_pins`,
 `vstedit::knobs::tests` and `history::tests`. `ui::v2270_real_editor_pins` turns
 knobs in real plugin windows on a display of its own (see the file header).
 
