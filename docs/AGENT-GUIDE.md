@@ -498,7 +498,7 @@ so concurrent additions survive. Do not add new registrations or pin
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 110). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 116). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s

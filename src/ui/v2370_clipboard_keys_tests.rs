@@ -189,7 +189,7 @@ fn v2370_a_text_field_keeps_the_system_keys() {
         if rebound {
             v2370_rebind_all(&mut app, &ctx);
         }
-        app.open_rack_search(&ctx);
+        app.open_rack_search();
         app.rack_search.as_mut().unwrap().query = "12".into();
         frame_keys(&mut app, &ctx, vec![]);
         frame_keys(&mut app, &ctx, vec![]);

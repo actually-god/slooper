@@ -303,7 +303,7 @@ fn v2390_the_palette_key_and_text_fields() {
         }
         app.palette = None;
 
-        app.open_rack_search(&ctx);
+        app.open_rack_search();
         frame_keys(&mut app, &ctx, vec![]);
         frame_keys(&mut app, &ctx, vec![]);
         assert!(ctx.text_edit_focused());
