@@ -3957,6 +3957,8 @@ pub struct App {
     /// value persists). `fader_live` blocks the mirror for the one strip
     /// fader the user is dragging THIS frame.
     master_dirty: bool,
+    /// v2510: the master fader as last set by hand; a curve moves `master_midi`.
+    master_set: u8,
     fader_live: Option<(usize, u8)>,
 
     // --- per-track effects framework ---
@@ -4940,6 +4942,7 @@ impl App {
             goto_pos: None,
             goto_what: "",
             master_dirty: true,
+            master_set: cfg.master_vol.min(127),
             fader_live: None,
             piano_roll: None,
             fx_registry,
@@ -28740,6 +28743,7 @@ impl App {
             rate: self.sample_rate,
             bpm,
             beats: self.metro_num_parsed(),
+            master: vol_amp(self.master_by_hand()),
             sampler_edits: Some(self.sampler_asset_edits()),
         };
         self.backend.engine.offline_render(project)
@@ -28747,12 +28751,26 @@ impl App {
 
     /// v2480: the bpm box without what a tempo curve in the project wrote there.
     fn bpm_by_hand(&self) -> u32 {
-        let curve = |c: &Clip| {
-            let a = self.assets.get(c.asset as usize).and_then(|a| a.automation.as_ref());
-            a.is_some_and(|a| a.target == crate::automation::TARGET_MASTER_TEMPO)
-        };
+        let curve = |_: &u32| self.has_curve(crate::automation::TARGET_MASTER_TEMPO);
+        self.bpm_curve.filter(curve).unwrap_or_else(|| self.metro_bpm_parsed())
+    }
+
+    /// v2510: the master fader without what a volume curve in the project made of
+    /// it. Once that curve is gone, the value it left is the user's.
+    fn master_by_hand(&mut self) -> u8 {
+        if self.master_dirty || !self.has_curve(crate::automation::TARGET_MASTER_VOL) {
+            self.master_set = self.master_midi;
+        }
+        self.master_set
+    }
+
+    /// Whether any clip on the timeline drives `target`.
+    fn has_curve(&self, target: &str) -> bool {
         let mut clips = self.arr.tracks.iter().flat_map(|t| &t.lanes).flat_map(|l| &l.clips);
-        self.bpm_curve.filter(|_| clips.any(curve)).unwrap_or_else(|| self.metro_bpm_parsed())
+        clips.any(|c| {
+            let a = self.assets.get(c.asset as usize).and_then(|a| a.automation.as_ref());
+            a.is_some_and(|a| a.target == target)
+        })
     }
 
     /// The user's tempo into the bpm box (typing goes there directly).
@@ -30827,6 +30845,7 @@ impl App {
             let mamp = vol_amp(self.master_midi);
             self.backend.gain.store(mamp.to_bits(), Ordering::Relaxed);
             self.master_dirty = false;
+            self.master_set = self.master_midi;
         } else {
             let live = f32::from_bits(self.backend.gain.load(Ordering::Relaxed));
             let m = if live > 0.0 {

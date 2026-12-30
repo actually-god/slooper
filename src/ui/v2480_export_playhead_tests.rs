@@ -6,19 +6,21 @@ use super::tests::{clear_canvas, frame, headless_app};
 use super::*;
 use crate::automation::{self as au, Automation, Node};
 
-const SR: u32 = 48_000;
+pub(super) const SR: u32 = 48_000;
 /// Every clip starts here, so a file also proves where it begins.
-const AT: u64 = 4_800;
+pub(super) const AT: u64 = 4_800;
 const CLIP: u64 = 24_000;
 /// overdrive "out" (0..2) and fm "gain" (0..1).
 const FX_OUT: &str = "fx:0:5";
 const SYNTH_GAIN: &str = "synth:0";
 
-struct Rig {
-    app: App,
-    ctx: egui::Context,
-    block: Box<dyn FnMut() -> f32>,
+pub(super) struct Rig {
+    pub app: App,
+    pub ctx: egui::Context,
+    pub block: Box<dyn FnMut() -> f32>,
     out: PathBuf,
+    /// The clips of the "selection" scope.
+    pub sel: Vec<(usize, usize, usize)>,
 }
 
 fn fixture(kind: crate::vsthost::VstKind) -> Arc<dyn crate::vsthost::StageEntry> {
@@ -35,7 +37,7 @@ fn fixture(kind: crate::vsthost::VstKind) -> Arc<dyn crate::vsthost::StageEntry>
 
 /// A tone on track 1 (through overdrive), a note on track 2 (`synth`, else the
 /// built-in FM), and on track 1's or 2's second lane one curve per target.
-fn rig(tag: &str, targets: &[(usize, &str)], synth: Option<Arc<dyn crate::vsthost::StageEntry>>) -> Rig {
+pub(super) fn rig(tag: &str, targets: &[(usize, &str)], synth: Option<Arc<dyn crate::vsthost::StageEntry>>) -> Rig {
     let mut app = headless_app(tag);
     app.sample_rate = SR;
     app.backend.engine.set_sample_rate(SR);
@@ -84,14 +86,14 @@ fn rig(tag: &str, targets: &[(usize, &str)], synth: Option<Arc<dyn crate::vsthos
     std::fs::create_dir_all(&out).unwrap();
     let block = Box::new(crate::audio::test_output_pump(&app.backend.engine, 512));
     let ctx = egui::Context::default();
-    let mut r = Rig { app, ctx, block, out };
+    let mut r = Rig { app, ctx, block, out, sel: vec![(0, 0, 0), (1, 0, 0)] };
     r.publish();
     r
 }
 
 impl Rig {
     /// Hand the arrangement to the audio engine (no manager thread here).
-    fn publish(&mut self) {
+    pub fn publish(&mut self) {
         self.app.push_project();
         let (app, e) = (&self.app, &self.app.backend.engine);
         let assets = Arc::new(app.assets.iter().map(|a| a.data.clone()).collect());
@@ -101,7 +103,7 @@ impl Rig {
     }
 
     /// Play from `from` to about `to`, with UI frames in between.
-    fn play(&mut self, from: u64, to: u64) {
+    pub fn play(&mut self, from: u64, to: u64) {
         self.app.backend.engine.seek_to(from);
         self.app.backend.engine.set_transport(true);
         let mut n = 0_usize;
@@ -116,21 +118,21 @@ impl Rig {
         frame(&mut self.app, &self.ctx, vec![]);
     }
 
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.app.backend.engine.set_transport(false);
         (self.block)();
         frame(&mut self.app, &self.ctx, vec![]);
     }
 
     /// The bytes of every file of one export scope.
-    fn export(&mut self, scope: &str) -> Vec<(String, Vec<u8>)> {
+    pub fn export(&mut self, scope: &str) -> Vec<(String, Vec<u8>)> {
         let _ = std::fs::remove_dir_all(&self.out);
         std::fs::create_dir_all(&self.out).unwrap();
         let app = &mut self.app;
         (app.export_sel, app.export_whole, app.export_tracks) =
             (scope == "selection", scope == "project", scope == "every track");
         app.selected = if scope == "track 2" { 1 } else { 0 };
-        app.sel_clips = vec![(0, 0, 0), (1, 0, 0)];
+        app.sel_clips = self.sel.clone();
         let to = if app.export_tracks { self.out.clone() } else { self.out.join("mix.wav") };
         app.export_path = to.to_string_lossy().into_owned();
         app.do_export();
@@ -168,10 +170,10 @@ impl Rig {
     }
 }
 
-const SCOPES: [&str; 5] = ["project", "selection", "track 1", "track 2", "every track"];
+pub(super) const SCOPES: [&str; 5] = ["project", "selection", "track 1", "track 2", "every track"];
 
 /// 16-bit mono samples after the 44-byte header.
-fn pcm(wav: &[u8]) -> Vec<i16> {
+pub(super) fn pcm(wav: &[u8]) -> Vec<i16> {
     wav[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect()
 }
 
@@ -260,6 +262,10 @@ fn v2480_export_starts_at_the_earliest_point_of_its_region() {
 fn v2480_edits_by_hand_and_a_removed_curve_reach_the_export() {
     let targets = [(0, au::TARGET_TRACK_VOL), (0, FX_OUT), (0, au::TARGET_MASTER_TEMPO)];
     let mut r = rig("v2480-hand", &targets, None);
+    // The volume curve starts late: the fader is heard before it (v2510).
+    let late = AT + 8_000;
+    r.app.arr.tracks[0].lanes[1].clips[0].pos = late;
+    r.publish();
     let peak = |files: Vec<(String, Vec<u8>)>| pcm(&files[0].1).iter().map(|v| v.unsigned_abs()).max().unwrap() as f32;
     let first = peak(r.export("track 1"));
     r.play(0, AT + 12_000);
@@ -269,7 +275,9 @@ fn v2480_edits_by_hand_and_a_removed_curve_reach_the_export() {
     let half = peak(r.export("track 1"));
     assert!((half / first - 0.5).abs() < 0.02, "effect level halved: {first} -> {half}");
     r.app.set_trk_vol(0, 0);
-    assert_eq!(peak(r.export("track 1")), 0.0, "fader down");
+    let down = pcm(&r.export("track 1")[0].1);
+    assert!(down[..late as usize - 256].iter().all(|v| *v == 0), "fader down");
+    assert!(down[late as usize..].iter().any(|v| v.abs() > 500), "the curve takes over");
 
     // Remove the curves: playback and the screen stay where they were left.
     r.play(0, AT + 12_000);
