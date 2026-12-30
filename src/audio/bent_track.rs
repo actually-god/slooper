@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::bent_note::{BentNote, Shifter};
+use super::export_curves::ParamCurve;
 use super::{midi3_raw, stage_midi_events, MidiEv};
 use crate::arrange::Clip;
 use crate::midipat::{bake_seg, bend_to_st, Note, NoteBend, Pattern};
@@ -26,6 +27,8 @@ pub(super) struct BentTrack<'a> {
     controls: Vec<MidiEv>,
     /// Per channel, see [`glide_line`].
     glides: [Vec<(u64, f32)>; 16],
+    /// v2540: the automation of the instrument's parameters.
+    pub curves: &'a [ParamCurve<'a>],
 }
 
 impl<'a> BentTrack<'a> {
@@ -38,7 +41,7 @@ impl<'a> BentTrack<'a> {
         // recorded RPN sequence depends on.
         controls.sort_by_key(|e| (e.0, e.1));
         let glides = std::array::from_fn(|ch| glide_line(clips, &controls, ch as u8, sr, tc));
-        BentTrack { clips, sr, tc, controls, glides }
+        BentTrack { clips, sr, tc, controls, glides, curves: &[] }
     }
 
     /// Note-on and note-off. `None` when the clip does not play the note.
@@ -149,10 +152,10 @@ impl<'a> BentTrack<'a> {
         from: u64,
         out: &mut [f32],
     ) -> Vec<NoteAt> {
-        // Each copy, with the time of the last controller message it has heard.
-        // A note first sends every message from before its start again, so an
-        // earlier one cannot leak into it. A later one can: that needs another
-        // copy.
+        // Each copy, with the time of the last controller message or first curve
+        // value it has heard. A note first sends every message from before its
+        // start again, so an earlier one cannot leak into it. A later one can:
+        // that needs another copy.
         let mut copies: Vec<(Arc<dyn StageEntry>, u64)> = Vec::new();
         for (i, at) in bent.iter().enumerate() {
             let Some(note) = self.note(*at) else { continue };
@@ -176,7 +179,7 @@ impl<'a> BentTrack<'a> {
                 if pick.is_none() {
                     *pick = Some(Shifter::pick(&**copy, self.sr, &tp)?);
                 }
-                let (audio, until) = note.render_until(&**copy, &tp, (*pick)?)?;
+                let (audio, until) = note.render_until(&**copy, &tp, (*pick)?, self.curves)?;
                 *heard = until.max(*heard);
                 Some(audio)
             };

@@ -351,7 +351,7 @@ fn v1930_unbent_note_equals_the_export() {
     let mut ev = Vec::new();
     stage_midi_events(&p, &cl, 48_000, tc, &mut ev);
     let mut export = vec![0.0; 300_000];
-    render_midi_vst_aligned(&b, &ev, 0, 300_000, &mut export, &tp);
+    render_midi_vst_aligned(&b, &ev, 0, 300_000, &mut export, &tp, &[]);
     let on = n.on as usize;
     let off = v1890_off(&bent, &export[on..on + bent.len()]);
     assert!(bent.len() > 40_000 && off < 1e-6, "{} samples, off by {off}", bent.len());

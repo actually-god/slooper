@@ -63,7 +63,7 @@ mod rt_recovery;
 mod synth_output;
 
 use crate::arrange::Arrangement;
-use export_curves::{ExportCurves, Level};
+use export_curves::{drive, drive_plugin, ExportCurves, Level, ParamCurve, CURVE_STEP};
 
 /// Fixed pool of mix slots; `Apply` maps the selected ports onto slots 0..n-1.
 pub const MAX_SLOTS: usize = 16;
@@ -3518,6 +3518,16 @@ impl OfflineRender {
         ExportCurves::new(&p.auto, heard.flat_map(|(t, tr)| tr.lanes.iter().flat_map(|l| &l.clips).map(move |c| (t, *c))))
     }
 
+    /// v2540: what drives instrument `h`. Like in playback, a track that plays the
+    /// default instrument has no parameters to automate.
+    fn instrument_curves<'a>(&self, curves: &ExportCurves<'a>, h: &SynthHandle) -> Vec<ParamCurve<'a>> {
+        curves.instrument(|t| match (self.synths.get(t).and_then(|s| s.as_deref()), h) {
+            (Some(SynthHandle::Script(a)), SynthHandle::Script(b)) => Arc::ptr_eq(a, b),
+            (Some(SynthHandle::Vst(a)), SynthHandle::Vst(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        })
+    }
+
     /// Track `t`'s volume x gain, silent while a mute curve says so.
     fn amp_level<'a>(&self, curves: &ExportCurves<'a>, t: usize) -> Level<'a> {
         use crate::automation::{TARGET_TRACK_GAIN, TARGET_TRACK_MUTE, TARGET_TRACK_VOL};
@@ -3585,6 +3595,7 @@ impl OfflineRender {
         (from, len): (u64, usize),
         selection: bool,
         own: &dyn Fn(usize) -> Vec<MidiEv>,
+        curves: &ExportCurves,
         memo: &NoteMemo,
     ) -> Arc<Vec<MidiEv>> {
         if let Some(done) = memo.borrow().get(&t) {
@@ -3601,14 +3612,15 @@ impl OfflineRender {
                 continue;
             }
             let mut ev = own(s);
-            ev.extend_from_slice(&self.routed_notes(s, (from, len), selection, own, memo));
+            ev.extend_from_slice(&self.routed_notes(s, (from, len), selection, own, curves, memo));
             if selection && ev.is_empty() {
                 continue;
             }
             let Some(copy) = spawn_entry_export(&**e, self.sample_rate(), &ev, self.curve_range(e)) else { continue };
             let mut unheard = vec![0.0f32; len];
             let tp = self.host_transport(from as i64);
-            render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &tp, &mut |at, got| {
+            let driven = self.instrument_curves(curves, &h);
+            render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &tp, &driven, &mut |at, got| {
                 notes.extend(got.iter().map(|&(o, k, c, d1, d2)| (from + (at + o) as u64, k, c, d1, d2)));
             });
         }
@@ -3639,8 +3651,10 @@ impl OfflineRender {
         clips: &[(&crate::midipat::Pattern, crate::arrange::Clip)],
         routed: &[MidiEv],
         (from, len): (u64, usize),
+        curves: &ExportCurves,
     ) -> Vec<f32> {
         let sr = self.sample_rate();
+        let curves = self.instrument_curves(curves, h);
         let tc = crate::tempo::TickCtx::new(self.project.tempo.as_deref(), sr);
         let mut bent_audio = Vec::new();
         let mut curve_range = 0;
@@ -3650,7 +3664,8 @@ impl OfflineRender {
                 clips.iter().for_each(|(pat, cl)| stage_midi_events(pat, cl, sr, tc, &mut ev));
             }
             SynthHandle::Vst(e) => {
-                let track = bent_track::BentTrack::new(clips, sr, tc);
+                let mut track = bent_track::BentTrack::new(clips, sr, tc);
+                track.curves = &curves;
                 curve_range = self.curve_range(e);
                 let mut bent = track.bent();
                 if !bent.is_empty() {
@@ -3678,7 +3693,7 @@ impl OfflineRender {
         }
         ev.extend_from_slice(routed);
         let mut out = vec![0.0f32; len];
-        render_midi_any(h, &mut ev, from, len, &mut out, sr, &self.host_transport(from as i64), curve_range);
+        render_midi_any(h, &mut ev, from, len, &mut out, sr, &self.host_transport(from as i64), curve_range, &curves);
         out.iter_mut().zip(bent_audio).for_each(|(o, x)| *o += x);
         out
     }
@@ -3783,7 +3798,7 @@ impl OfflineRender {
                     .iter()
                     .any(|c| matches!(assets.get(c.asset as usize), Some(d) if !d.is_empty()))
             });
-            let routed = self.routed_notes(t, (0, len.max(1)), false, &clip_events, &memo);
+            let routed = self.routed_notes(t, (0, len.max(1)), false, &clip_events, &curves, &memo);
             let has_midi = self.synth_for(t).is_some()
                 && (!routed.is_empty() || arr.tracks[t].lanes.iter().any(|l| {
                     l.clips
@@ -3798,7 +3813,7 @@ impl OfflineRender {
             // fresh synth, summed dry before the chain pass below.
             if has_midi {
                 let h = self.synth_for(t).expect("checked above");
-                let buf = self.render_instrument(&h, &midi_clips(t), &routed, (0, len.max(1)));
+                let buf = self.render_instrument(&h, &midi_clips(t), &routed, (0, len.max(1)), &curves);
                 for (k, x) in buf.into_iter().enumerate() {
                     trk[k] += x * scale;
                 }
@@ -3989,6 +4004,7 @@ impl OfflineRender {
                 &self.sync(0),
                 &sc_vec,
                 &slot_sc_rows(t),
+                &curves.chain(t, chains[t].slots().len()),
                 (&self.pan_level(&curves, t), 0),
                 &mut out,
             );
@@ -4075,7 +4091,8 @@ impl OfflineRender {
                         &self.sync(0),
                         &sc_vec,
                         &slot_sc_rows(t),
-                        (&self.pan_level(&curves, t), 0),
+                        &curves.chain(t, chains[t].slots().len()),
+                (&self.pan_level(&curves, t), 0),
                         &mut out,
                     );
                 }
@@ -4113,7 +4130,8 @@ impl OfflineRender {
                     &self.sync(0),
                     &sc_vec,
                     &slot_sc_rows(t),
-                    (&self.pan_level(&curves, t), 0),
+                    &curves.chain(t, chains[t].slots().len()),
+                (&self.pan_level(&curves, t), 0),
                     &mut out,
                 );
             }
@@ -4129,7 +4147,8 @@ impl OfflineRender {
         if any && only.is_none() {
             let mch = &self.master_fx;
             if !mch.is_empty() {
-                run_chain_over(mch, sr, &mut out, &self.sync(0), &[], &[]);
+                // The master chain is not an automation target (§ 13.1).
+                run_chain_over(mch, sr, &mut out, &self.sync(0), &[], &[], &[]);
             }
         }
         // v2510: after the master chain, like the live fader.
@@ -4212,7 +4231,7 @@ impl OfflineRender {
         };
         let clip_events = |t: usize| bent_track::BentTrack::new(&midi_clips(t), sr, tc).plain(&[]);
         let memo = NoteMemo::default();
-        let routed = |t: usize| self.routed_notes(t, (from, len), true, &clip_events, &memo);
+        let routed = |t: usize| self.routed_notes(t, (from, len), true, &clip_events, &curves, &memo);
         for t in 0..MAX_LOOPS {
             if bytrk.iter().all(|(k, _)| *k != t) && !routed(t).is_empty() {
                 bytrk.push((t, Vec::new()));
@@ -4226,7 +4245,7 @@ impl OfflineRender {
             let (own, routed) = (midi_clips(t), routed(t));
             if !own.is_empty() || !routed.is_empty() {
                 if let Some(h) = self.synth_for(t) {
-                    let buf = self.render_instrument(&h, &own, &routed, (from, len));
+                    let buf = self.render_instrument(&h, &own, &routed, (from, len), &curves);
                     for (k, x) in buf.into_iter().enumerate() {
                         trk[k] += x * tamp;
                     }
@@ -4280,6 +4299,7 @@ impl OfflineRender {
                 &self.sync(from as i64),
                 &[],
                 &[],
+                &curves.chain(t, chains[t].slots().len()),
                 (&self.pan_level(&curves, t), from),
                 &mut out,
             );
@@ -4870,7 +4890,12 @@ unsafe impl Send for ClipEntry {}
 /// a no-op when the track has no insert. Fresh per render PASS (v48: one
 /// continuous chain pass per track over the whole render span; the live
 /// chain is never advanced).
-fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: &[f32]) {
+/// v2540: `curves` drive the copy, read at the timeline position `at` gives for a
+/// sample of `chunk`.
+fn vst_chunk(
+    e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: &[f32],
+    curves: &[ParamCurve], at_tl: &dyn Fn(usize) -> u64,
+) {
     if let Some(e) = e {
         let lat = e.latency_samples() as usize;
         // v710: bounded slices — the entry's input ring holds 64 Ki samples
@@ -4879,6 +4904,8 @@ fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: 
         // ~1.4 s through a hosted plugin was misaligned). VST_BLOCK
         // multiples keep the plugin's internal block grid unchanged.
         const SLICE: usize = crate::vsthost::VST_BLOCK * 16;
+        // A plugin takes a new value once per block.
+        let slice = if curves.is_empty() { SLICE } else { crate::vsthost::VST_BLOCK };
         // v710 (card t_473f1089): plugin-delay compensation for the OFFLINE
         // passes. A plugin reporting `lat` samples of latency emits
         // input[k] at output[k + lat]: feed `lat` extra zeros after the
@@ -4894,7 +4921,8 @@ fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: 
         let mut out = vec![0.0f32; n + lat];
         let mut at = 0usize;
         while at < src.len() {
-            let end = (at + SLICE).min(src.len());
+            let end = (at + slice).min(src.len());
+            drive_plugin(curves, at_tl(at), e);
             let scs: &[f32] = if at < sc.len() { &sc[at..end.min(sc.len())] } else { &[] };
             e.process_with_sc(&src[at..end], scs, &mut out[at..end]);
             at = end;
@@ -5029,6 +5057,7 @@ fn render_host_transport(
 /// the pan-fold `out[k] += s * pdown` (v186/v253 routing laws: the chain
 /// runs on the folding path only, pan applies once on the master path).
 /// v2510: `pan` is that fold with the timeline position of the first sample.
+/// v2540: `curves` drive the chain's parameters, by slot.
 /// Returns whether the track contributed (`trk` non-empty) so callers
 /// keep their `any` accounting.
 #[allow(clippy::too_many_arguments)]
@@ -5039,10 +5068,11 @@ fn chain_fold_into(
     sync: &crate::fx::SyncInfoV1,
     sc: &[f32],
     slot_sc: &[Vec<f32>],
+    curves: &[Vec<ParamCurve>],
     (pan, from): (&Level, u64),
     out: &mut [f32],
 ) -> bool {
-    run_chain_over(chain, sr, &mut trk, sync, sc, slot_sc);
+    run_chain_over(chain, sr, &mut trk, sync, sc, slot_sc, curves);
     pan.ride(&mut trk, from);
     let pdown = pan.fixed();
     for (o, s) in out.iter_mut().zip(trk.iter()) {
@@ -5064,13 +5094,19 @@ fn run_chain_over(
     // published — preview/selection passes) feeds a masked slot sc = 0.0,
     // the documented silent-feed rule.
     slot_sc: &[Vec<f32>],
+    // v2540: the automation of each slot's parameters, on the private copies.
+    curves: &[Vec<ParamCurve>],
 ) {
+    // Curves are read where the sound is on the timeline: plugin latency is
+    // already taken out of an export.
+    let at_tl = |i: usize| sync.pos_samples.max(0) as u64 + i as u64;
     for (k, slot) in chain.slots().iter().enumerate() {
         // v80: export identity — a muted slot is skipped offline exactly
         // as the live bus skips it (the render must mirror the mix).
         if slot.bypass {
             continue;
         }
+        let curves = curves.get(k).map_or(&[][..], |c| c.as_slice());
         match &slot.kind {
             FxKind::Scripted { inst, desc } => {
                 if let Some(f) = inst.spawn_fresh(desc) {
@@ -5091,23 +5127,29 @@ fn run_chain_over(
                     } else {
                         sc
                     };
-                    // v239 OPT-R2 (sweep finding #5): a fresh private
-                    // copy's sliders are FROZEN for the whole pass —
-                    // single owner, no rides mid-render — so the 32-param
-                    // read happens ONCE per slot here, not once per
-                    // sample. Same values feed every call: bit-identical
-                    // pass, ~10-20 ns/sample cheaper per scripted slot.
-                    let frozen = f.frozen_params();
-                    for (i, x) in buf.iter_mut().enumerate() {
-                        *x = unsafe {
-                            f.process_private_st_sc_frozen(
-                                *x,
-                                *x,
-                                *sc_k.get(i).unwrap_or(&0.0),
-                                &frozen,
-                            )
+                    // v239 OPT-R2 (sweep finding #5): the 32-param read
+                    // happens here, not once per sample (~10-20 ns/sample).
+                    // Only a curve moves a private copy's sliders, so one
+                    // read holds for the whole pass or, v2540, for one step
+                    // of the curves.
+                    let step = if curves.is_empty() { buf.len().max(1) } else { CURVE_STEP };
+                    for (n, part) in buf.chunks_mut(step).enumerate() {
+                        let at = n * step;
+                        drive(curves, at_tl(at), |p, v, _| {
+                            f.set_param_norm(desc, p, v);
+                        });
+                        let frozen = f.frozen_params();
+                        for (i, x) in part.iter_mut().enumerate() {
+                            *x = unsafe {
+                                f.process_private_st_sc_frozen(
+                                    *x,
+                                    *x,
+                                    *sc_k.get(at + i).unwrap_or(&0.0),
+                                    &frozen,
+                                )
+                            }
+                            .0;
                         }
-                        .0;
                     }
                 }
             }
@@ -5123,7 +5165,7 @@ fn run_chain_over(
                     // v520: the offline pass's transport (tempo map at the
                     // pass origin, "playing") reaches the private copy.
                     pv.set_transport(&crate::vsthost::HostTransport::from_sync(sync));
-                    vst_chunk(Some(pv.as_ref()), buf, scol);
+                    vst_chunk(Some(pv.as_ref()), buf, scol, curves, &at_tl);
                 }
             }
         }
@@ -5143,16 +5185,17 @@ fn render_midi_any(
     sr: u32,
     tp: &crate::vsthost::HostTransport,
     curve_range: u8,
+    curves: &[ParamCurve],
 ) {
     match h {
         SynthHandle::Script(inst) => {
             if let Some(fresh) = inst.spawn_as_set() {
-                render_midi_events(&fresh, ev, from, len, out);
+                render_script_events(&fresh, ev, from, len, out, curves);
             }
         }
         SynthHandle::Vst(e) => {
             if let Some(pv) = spawn_entry_export(&**e, sr, ev, curve_range) {
-                render_midi_vst_aligned(&*pv, ev, from, len, out, tp);
+                render_midi_vst_aligned(&*pv, ev, from, len, out, tp, curves);
             }
         }
     }
@@ -5169,15 +5212,16 @@ fn render_midi_vst_aligned(
     len: usize,
     out: &mut [f32],
     tp: &crate::vsthost::HostTransport,
+    curves: &[ParamCurve],
 ) {
     let lat = e.latency_samples() as usize;
     if lat == 0 {
-        render_midi_vst(e, ev, from, len, out, tp);
+        render_midi_vst(e, ev, from, len, out, tp, curves);
         return;
     }
     let n = out.len();
     let mut tmp = vec![0.0f32; n + lat];
-    render_midi_vst(e, ev, from, len, &mut tmp, tp);
+    render_midi_vst(e, ev, from, len, &mut tmp, tp, curves);
     out.copy_from_slice(&tmp[lat..lat + n]);
 }
 
@@ -5188,12 +5232,14 @@ fn render_midi_vst(
     len: usize,
     out: &mut [f32],
     tp: &crate::vsthost::HostTransport,
+    curves: &[ParamCurve],
 ) {
-    render_midi_vst_notes(e, ev, from, len, out, tp, &mut |_, _| {});
+    render_midi_vst_notes(e, ev, from, len, out, tp, curves, &mut |_, _| {});
 }
 
 /// [`render_midi_vst`] that also hands over the notes the plugin generates,
 /// per chunk: `(chunk start in out, notes)`.
+#[allow(clippy::too_many_arguments)]
 fn render_midi_vst_notes(
     e: &dyn crate::vsthost::StageEntry,
     ev: &[(u64, u8, u8, u8, u8)],
@@ -5201,6 +5247,7 @@ fn render_midi_vst_notes(
     len: usize,
     out: &mut [f32],
     tp: &crate::vsthost::HostTransport,
+    curves: &[ParamCurve],
     notes: &mut dyn FnMut(usize, &[crate::vsthost::NoteEv]),
 ) {
     let mut got = Vec::with_capacity(note_route::NOTES_PER_BLOCK);
@@ -5243,6 +5290,7 @@ fn render_midi_vst_notes(
         }
         // v520: offline transport — the pass origin advanced to this chunk.
         e.set_transport(&tp.at_rel(done as i64));
+        drive_plugin(curves, from + done as u64, e);
         e.process_with_midi(&sil[..n], &mut out[done..done + n], &evq);
         got.clear();
         e.take_notes(n, &mut got);
@@ -6096,8 +6144,27 @@ pub fn render_midi_events(
     len: usize,
     out: &mut [f32],
 ) {
-    let mut p: [f32; crate::synth::MAX_PARAMS] = [0.0; crate::synth::MAX_PARAMS];
-    inst.read_params(&mut p);
+    render_script_events(inst, ev, from, len, out, &[]);
+}
+
+/// [`render_midi_events`] with the instrument's automation (v2540).
+fn render_script_events(
+    inst: &crate::synth::Instance,
+    ev: &mut [(u64, u8, u8, u8, u8)],
+    from: u64,
+    len: usize,
+    out: &mut [f32],
+    curves: &[ParamCurve],
+) {
+    let params = |at: usize| {
+        drive(curves, from + at as u64, |k, v, full| {
+            let _ = if full { inst.set_param_full(k, v) } else { inst.set_param_norm(k, v) };
+        });
+        let mut p = [0.0; crate::synth::MAX_PARAMS];
+        inst.read_params(&mut p);
+        p
+    };
+    let p = params(0);
     // Prime before events (see render_midi_block): a note at offset 0 must
     // not be delivered onto a script instrument that has never processed.
     unsafe { inst.process_into(&mut out[..0], &p) };
@@ -6108,7 +6175,16 @@ pub fn render_midi_events(
         .collect();
     // Note-offs (kind 0) before note-ons (kind 3) at one sample.
     ev.sort_unstable();
-    drive_script_events(inst, &ev, &p, out);
+    // Without curves the whole span is one step.
+    let step = if curves.is_empty() { out.len().max(1) } else { CURVE_STEP };
+    let mut rest = &mut ev[..];
+    for (n, part) in out.chunks_mut(step).enumerate() {
+        let at = n * step;
+        let (now, later) = rest.split_at_mut(rest.partition_point(|e| e.0 < at + part.len()));
+        now.iter_mut().for_each(|e| e.0 -= at);
+        drive_script_events(inst, now, &params(at), part);
+        rest = later;
+    }
     inst.all_off();
 }
 
@@ -15630,10 +15706,10 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(
             body.matches(hoist).count(),
             1,
-            "exactly one frozen-row read per pass (per slot, above the loop)"
+            "exactly one frozen-row read (per slot and curve step, above the loop)"
         );
         let loop_at = body
-            .find("for (i, x) in buf.iter_mut()")
+            .find("for (i, x) in part.iter_mut()")
             .expect("sample loop present");
         assert!(
             body.find(hoist).unwrap() < loop_at,
@@ -15742,6 +15818,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &offline_sync(&e, sr, 0),
             &[],
             std::slice::from_ref(&sc_row),
+            &[],
         );
         assert_eq!(
             a,
@@ -15756,6 +15833,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &mut b,
             &offline_sync(&e, sr, 0),
             &sc_row,
+            &[],
             &[],
         );
         assert_eq!(
@@ -15773,6 +15851,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &offline_sync(&e, sr, 0),
             &[],
             std::slice::from_ref(&sc_row),
+            &[],
         );
         assert_ne!(a, c, "a param change must change the render");
         assert_ne!(a, inp, "the scripted slot must move the signal");
@@ -15794,14 +15873,14 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         };
         let trk: Vec<f32> = (0..8).map(|i| i as f32 * 0.25 - 1.0).collect();
         let mut out = vec![0.5f32; 10];
-        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_sync(&e, sr, 0), &[], &[], (&Level::Fixed(0.5), 0), &mut out);
+        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_sync(&e, sr, 0), &[], &[], &[], (&Level::Fixed(0.5), 0), &mut out);
         assert!(any, "a non-empty row must report contribution");
         for k in 0..8 {
             assert_eq!(out[k], 0.5 + trk[k] * 0.5, "fold math at {k}");
         }
         assert_eq!(&out[8..], &[0.5, 0.5], "samples past the row stay untouched");
         let mut out2 = vec![0.25f32; 4];
-        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_sync(&e, sr, 0), &[], &[], (&Level::Fixed(1.0), 0), &mut out2);
+        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_sync(&e, sr, 0), &[], &[], &[], (&Level::Fixed(1.0), 0), &mut out2);
         assert!(!any2, "an empty row contributes nothing");
         assert_eq!(out2, vec![0.25f32; 4]);
     }
@@ -15879,6 +15958,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1890_private_copy_tests.rs");
     include!("v2480_export_values_tests.rs");
     include!("v2510_export_curves_tests.rs");
+    include!("v2540_export_plugin_curves_tests.rs");
     include!("v1930_bent_note_tests.rs");
     include!("v1950_voice_shift_tests.rs");
     include!("v1700_one_instrument_tests.rs");
@@ -17208,7 +17288,7 @@ mod w12g_tests {
             slots: Arc::new(vec![mk_slot(true)]),
         };
         let mut buf = inp.clone();
-        run_chain_over(&chain_on, 48000, &mut buf, &offline_sync(&e, 48000, 0), &[], &[]);
+        run_chain_over(&chain_on, 48000, &mut buf, &offline_sync(&e, 48000, 0), &[], &[], &[]);
         assert!(
             buf.iter().all(|v| (*v - 0.8).abs() < 1e-6),
             "a muted slot must pass audio through untouched; got {buf:?}"
@@ -17219,7 +17299,7 @@ mod w12g_tests {
             slots: Arc::new(vec![mk_slot(false)]),
         };
         let mut buf2 = inp.clone();
-        run_chain_over(&chain_off, 48000, &mut buf2, &offline_sync(&e, 48000, 0), &[], &[]);
+        run_chain_over(&chain_off, 48000, &mut buf2, &offline_sync(&e, 48000, 0), &[], &[], &[]);
         assert!(
             (buf2[1000] - 0.2).abs() < 1e-4,
             "un-muted quarter-gain renders 0.2 from 0.8; got {}",
@@ -17686,7 +17766,7 @@ mod w12g_tests {
             (700, 3, 2, 62, 0),  // note-on with vel 0 -> must clamp to 1
         ];
         let mut out = vec![0f32; 1024];
-        render_midi_vst(e, &ev, 0, 1024, &mut out, &crate::vsthost::HostTransport::idle());
+        render_midi_vst(e, &ev, 0, 1024, &mut out, &crate::vsthost::HostTransport::idle(), &[]);
         let msgs = rec.got.lock().unwrap().1.clone();
         let status = |m: [u8; 3]| m[0] & 0xF0;
         let by = |st: u8| -> Vec<(usize, [u8; 3])> {
@@ -19944,7 +20024,7 @@ mod v520_tests {
         assert_eq!((t.bpm, t.num, t.den), (90.0, 3, 4), "offline pass at the 90 BPM section");
         let rec = Rec::default();
         let mut out = vec![0.0f32; 1024];
-        render_midi_vst(&rec, &[], 0, 1024, &mut out, &t);
+        render_midi_vst(&rec, &[], 0, 1024, &mut out, &t, &[]);
         let got = rec.tp.lock().unwrap();
         assert_eq!(got.len(), 2, "one push per internal VST_BLOCK chunk");
         assert_eq!(got[0].pos_samples, 224_000);
@@ -20091,7 +20171,7 @@ mod v710_tests {
                 slots: Arc::new(vec![FxSlot::vst(ent)]),
             };
             let mut buf = impulse(4096, 1000);
-            run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[]);
+            run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[], &[]);
             let (at, pk) = argmax(&buf);
             assert!(pk > 0.5, "{f}: impulse survived the pass (peak {pk})");
             assert_eq!(at, 1000, "{f}: compensated pass lands on the dry position");
@@ -20111,7 +20191,7 @@ mod v710_tests {
             slots: Arc::new(vec![FxSlot::vst(ent)]),
         };
         let mut buf = impulse(300_000, 250_000);
-        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[]);
+        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[], &[]);
         let (at, pk) = argmax(&buf);
         assert!(pk > 0.5, "impulse survived (peak {pk})");
         assert_eq!(at, 250_000);
@@ -20134,7 +20214,7 @@ mod v710_tests {
         assert_eq!(TrackFx { slots: Arc::new(vec![]) }.latency_samples(), 0, "empty = 0");
         let e = Engine::new();
         let mut buf = impulse(4096, 500);
-        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[]);
+        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[], &[]);
         assert_eq!(argmax(&buf).0, 500, "a two-plugin chain compensates the SUM");
     }
 
@@ -20209,7 +20289,7 @@ mod v710_tests {
                 due: Default::default(),
             };
             let mut out = vec![0f32; 1024];
-            render_midi_vst_aligned(&s, &ev, 0, 1024, &mut out, &tp);
+            render_midi_vst_aligned(&s, &ev, 0, 1024, &mut out, &tp, &[]);
             let hits: Vec<usize> = out.iter().enumerate().filter(|(_, x)| **x > 0.5).map(|(i, _)| i).collect();
             assert_eq!(hits, vec![10, 700], "{label}: notes sit on their grid samples");
         }

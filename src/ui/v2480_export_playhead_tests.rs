@@ -11,8 +11,8 @@ pub(super) const SR: u32 = 48_000;
 pub(super) const AT: u64 = 4_800;
 const CLIP: u64 = 24_000;
 /// overdrive "out" (0..2) and fm "gain" (0..1).
-const FX_OUT: &str = "fx:0:5";
-const SYNTH_GAIN: &str = "synth:0";
+pub(super) const FX_OUT: &str = "fx:0:5";
+pub(super) const SYNTH_GAIN: &str = "synth:0";
 
 pub(super) struct Rig {
     pub app: App,
@@ -153,7 +153,7 @@ impl Rig {
         SCOPES.iter().map(|s| self.export(s)).collect()
     }
 
-    fn live(&self, target: &str) -> f32 {
+    pub fn live(&self, target: &str) -> f32 {
         let e = &self.app.backend.engine;
         match target {
             au::TARGET_TRACK_VOL => e.loop_vol(0),
@@ -262,11 +262,16 @@ fn v2480_export_starts_at_the_earliest_point_of_its_region() {
 fn v2480_edits_by_hand_and_a_removed_curve_reach_the_export() {
     let targets = [(0, au::TARGET_TRACK_VOL), (0, FX_OUT), (0, au::TARGET_MASTER_TEMPO)];
     let mut r = rig("v2480-hand", &targets, None);
-    // The volume curve starts late: the fader is heard before it (v2510).
+    // The volume and effect curves start late: the values set by hand are heard
+    // before them (v2510, v2540).
     let late = AT + 8_000;
-    r.app.arr.tracks[0].lanes[1].clips[0].pos = late;
+    for lane in &mut r.app.arr.tracks[0].lanes[1..3] {
+        lane.clips[0].pos = late;
+    }
     r.publish();
-    let peak = |files: Vec<(String, Vec<u8>)>| pcm(&files[0].1).iter().map(|v| v.unsigned_abs()).max().unwrap() as f32;
+    let peak = |files: Vec<(String, Vec<u8>)>| {
+        pcm(&files[0].1)[..late as usize - 256].iter().map(|v| v.unsigned_abs()).max().unwrap() as f32
+    };
     let first = peak(r.export("track 1"));
     r.play(0, AT + 12_000);
     r.stop();

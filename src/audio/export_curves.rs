@@ -1,8 +1,10 @@
 //! v2510: automation clips in an export. Playback evaluates every curve once per
 //! audio block (`Proc::eval_automation`); an export reads the same clips here, at
 //! timeline positions, so its values never depend on the playhead.
+use super::{parse_plugin_target, PluginTarget};
 use crate::arrange::Clip;
 use crate::automation::Automation;
+use crate::vsthost::StageEntry;
 
 /// Samples between two readings of a curve; the level ramps in between, so a jump
 /// (a mute, the start of a clip) does not click.
@@ -30,6 +32,39 @@ impl<'a> ExportCurves<'a> {
         self.pick(|_, a| a.target == target)
     }
 
+    /// v2540: what drives an instrument that the tracks `on` are bound to. A shared
+    /// one follows the curves of all of them.
+    pub(super) fn instrument(&self, on: impl Fn(usize) -> bool) -> Vec<ParamCurve<'a>> {
+        self.params(|t, target| match target {
+            PluginTarget::Synth(k) if on(t) => Some((k, false)),
+            PluginTarget::SynthFull(k) if on(t) => Some((k, true)),
+            _ => None,
+        })
+    }
+
+    /// v2540: what drives the first `slots` slots of track `t`'s chain, by slot.
+    pub(super) fn chain(&self, t: usize, slots: usize) -> Vec<Vec<ParamCurve<'a>>> {
+        let slot = |row| {
+            self.params(|on, target| match target {
+                PluginTarget::Fx(r, k) if (on, r) == (t, row) => Some((k, false)),
+                _ => None,
+            })
+        };
+        (0..slots).map(slot).collect()
+    }
+
+    fn params(&self, on: impl Fn(usize, PluginTarget) -> Option<(usize, bool)>) -> Vec<ParamCurve<'a>> {
+        let mut found: Vec<ParamCurve> = Vec::new();
+        for &(t, a, c) in &self.0 {
+            let Some((index, full)) = parse_plugin_target(&a.target).and_then(|target| on(t, target)) else { continue };
+            match found.iter_mut().find(|p| p.index == index) {
+                Some(p) => p.clips.push((a, c, full)),
+                None => found.push(ParamCurve { index, clips: vec![(a, c, full)] }),
+            }
+        }
+        found
+    }
+
     fn pick(&self, on: impl Fn(usize, &Automation) -> bool) -> Curve<'a> {
         Curve(self.0.iter().filter(|(t, a, _)| on(*t, a)).map(|&(_, a, c)| (a, c)).collect())
     }
@@ -48,6 +83,37 @@ impl Curve<'_> {
     pub(super) fn at(&self, pos: u64) -> Option<f32> {
         self.0.iter().rev().find_map(|(a, c)| a.in_clip(c, pos as i64))
     }
+}
+
+/// Every clip that drives one parameter of an instrument or effect. The flag marks
+/// a curve over the full range (`synth:<k>:full`).
+pub(super) struct ParamCurve<'a> {
+    index: usize,
+    clips: Vec<(&'a Automation, Clip, bool)>,
+}
+
+/// Pass every driven parameter's value at a timeline position to `set`, as
+/// (parameter, normalized value, full range). A later clip wins, like in playback;
+/// before its first clip a parameter keeps the value set by hand.
+pub(super) fn drive(curves: &[ParamCurve], pos: u64, mut set: impl FnMut(usize, f32, bool)) {
+    for p in curves {
+        let value = p.clips.iter().rev().find_map(|(a, c, full)| Some((a.in_clip(c, pos as i64)?, *full)));
+        if let Some((v, full)) = value {
+            set(p.index, v, full);
+        }
+    }
+}
+
+/// [`drive`] for a private copy of a hosted plugin.
+pub(super) fn drive_plugin(curves: &[ParamCurve], pos: u64, copy: &dyn StageEntry) {
+    drive(curves, pos, |k, v, _| copy.set_param_rt(k, v));
+}
+
+/// The last time up to `pos` at which a parameter got its first curve. A copy that
+/// has played until `pos` no longer has the value set by hand from before it.
+pub(super) fn last_start(curves: &[ParamCurve], pos: u64) -> u64 {
+    let first = curves.iter().filter_map(|p| p.clips.iter().map(|c| c.1.pos).min());
+    first.filter(|at| *at <= pos).max().unwrap_or(0)
 }
 
 /// A signal's level over an exported span.
