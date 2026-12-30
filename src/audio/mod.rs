@@ -12967,6 +12967,17 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         move |events| proc.process_block(block_frames, events, &io)
     }
 
+    /// Run real RT blocks; each call returns the output peak of one block.
+    pub(crate) fn test_output_pump(e: &Arc<Engine>, block_frames: usize) -> impl FnMut() -> f32 {
+        let mut proc = v117_proc(e);
+        let mut events = Vec::new();
+        move || {
+            let io = V117Io { out: vec![0.0; block_frames] };
+            proc.process_block(block_frames, &mut events, &io);
+            io.out.iter().fold(0.0, |m, x| x.abs().max(m))
+        }
+    }
+
     fn v1213_fm_registry() -> crate::synth::Registry {
         let dir = std::env::temp_dir().join(format!("sp-v1213-fm-{}", std::process::id()));
         crate::synth::Registry::open(dir)
@@ -15712,7 +15723,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 }
 
 #[cfg(test)]
-pub(crate) use tests::test_synth_pump;
+pub(crate) use tests::{test_output_pump, test_synth_pump};
 
 #[cfg(test)]
 // Drive exactly one queued project publish without opening an audio device.

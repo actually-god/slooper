@@ -7163,10 +7163,8 @@ impl App {
                     sc_duck_amount,
                     ..
                 } => {
-                    if slots.len() >= fx::MAX_FX_PER_TRACK {
-                        continue; // scripted slots share the historic cap; plugins are uncapped
-                    }
                     let Some(desc) = self.fx_registry.desc(stem).cloned() else {
+                        live.push(None); // keep row/instance alignment
                         continue;
                     };
                     let vals = fx::seed_values(params, &desc);
@@ -7302,10 +7300,8 @@ impl App {
                     sc_srcs,
                     ..
                 } => {
-                    if slots.len() >= fx::MAX_FX_PER_TRACK {
-                        continue;
-                    }
                     let Some(desc) = self.fx_registry.desc(stem).cloned() else {
+                        live.push(None); // keep row/instance alignment
                         continue;
                     };
                     let vals = fx::seed_values(params, &desc);
@@ -7334,7 +7330,7 @@ impl App {
             );
         }
         // v272: the master live row keeps the track law — row/instance
-        // alignment (dead rows are pruned before this runs).
+        // alignment.
         self.fx_live[FX_MASTER] = live;
         self.backend.cmd(Cmd::SetMasterEffects {
             chain: TrackFx {

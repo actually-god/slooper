@@ -45,8 +45,6 @@ pub(crate) use api::{gui_picker, gui_use_wheel, gui_wheel};
 
 /// Param count cap mirrors the ABI (RT param snapshots are fixed-size).
 pub const MAX_PARAMS: usize = SLOOPER_MAX_PARAMS;
-/// Effects per loop chain (bounds the RT snapshot arrays).
-pub const MAX_FX_PER_TRACK: usize = 8;
 
 /// ABI version this build speaks.
 pub const ABI_VERSION: u32 = SLOOPER_EFFECT_ABI;

@@ -17,14 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A mouse and keyboard on a connection of their own (XTEST).
-struct Hand {
+pub(super) struct Hand {
     d: *mut c_void,
     x11: libloading::Library,
     tst: libloading::Library,
 }
 
 impl Hand {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         unsafe {
             let x11 = libloading::Library::new("libX11.so.6").unwrap();
             let tst = libloading::Library::new("libXtst.so.6").unwrap();
@@ -42,7 +42,7 @@ impl Hand {
         }
     }
 
-    fn to(&self, x: i32, y: i32) {
+    pub(super) fn to(&self, x: i32, y: i32) {
         unsafe {
             let f: libloading::Symbol<unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_ulong) -> c_int> =
                 self.tst.get(b"XTestFakeMotionEvent\0").unwrap();
@@ -51,7 +51,7 @@ impl Hand {
         self.flush();
     }
 
-    fn button(&self, down: bool) {
+    pub(super) fn button(&self, down: bool) {
         unsafe {
             let f: libloading::Symbol<unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int> =
                 self.tst.get(b"XTestFakeButtonEvent\0").unwrap();
@@ -103,7 +103,7 @@ fn shot(plugin: &str, when: &str) {
 }
 
 /// Frames, with the CLAP pump this thread owns in tests.
-fn idle(app: &mut App, ctx: &egui::Context, ms: u64) {
+pub(super) fn idle(app: &mut App, ctx: &egui::Context, ms: u64) {
     for _ in 0..ms.div_ceil(10) {
         crate::vstedit::pump_clap_editors();
         frame_keys(app, ctx, vec![]);
@@ -111,10 +111,18 @@ fn idle(app: &mut App, ctx: &egui::Context, ms: u64) {
     }
 }
 
-fn turn_undo_redo(tag: &str, file: &str, kind: VstKind, in_plugin: bool) {
+/// Is this display ours to move the mouse on?
+pub(super) fn mouse_display(tag: &str) -> bool {
     let display = std::env::var("DISPLAY").unwrap_or_default();
-    if display.is_empty() || std::env::var("SLOOPER_TEST_MOUSE").ok() != Some(display) {
+    let ours = !display.is_empty() && std::env::var("SLOOPER_TEST_MOUSE").ok() == Some(display);
+    if !ours {
         eprintln!("skip {tag}: SLOOPER_TEST_MOUSE does not name this display");
+    }
+    ours
+}
+
+fn turn_undo_redo(tag: &str, file: &str, kind: VstKind, in_plugin: bool) {
+    if !mouse_display(tag) {
         return;
     }
     let path = std::env::var("SLOOPER_TEST_PLUGIN").unwrap_or_else(|_| format!("{}/{file}", real_home()));
