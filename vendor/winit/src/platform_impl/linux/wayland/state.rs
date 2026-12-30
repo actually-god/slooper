@@ -12,6 +12,7 @@ use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorHandler, CompositorState};
+use sctk::data_device_manager::DataDeviceManagerState;
 use sctk::output::{OutputHandler, OutputState};
 use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::ThemedPointer;
@@ -84,6 +85,9 @@ pub struct WinitState {
     /// The state of the text input on the client.
     pub text_input_state: Option<TextInputState>,
 
+    /// SLOOPER PATCH: brings the files dragged from other programs.
+    pub data_device_manager: Option<DataDeviceManagerState>,
+
     /// Observed monitors.
     pub monitors: Arc<Mutex<Vec<MonitorHandle>>>,
 
@@ -143,9 +147,15 @@ impl WinitState {
 
         let seat_state = SeatState::new(globals, queue_handle);
 
+        // SLOOPER PATCH: see `seat::file_drop`.
+        let data_device_manager = DataDeviceManagerState::bind(globals, queue_handle).ok();
+
         let mut seats = AHashMap::default();
         for seat in seat_state.seats() {
-            seats.insert(seat.id(), WinitSeatState::new());
+            // SLOOPER PATCH: see `WinitSeatState::with_data_device`.
+            let manager = data_device_manager.as_ref();
+            let seat_state = WinitSeatState::with_data_device(manager, queue_handle, &seat);
+            seats.insert(seat.id(), seat_state);
         }
 
         let (viewporter_state, fractional_scaling_manager) =
@@ -180,6 +190,7 @@ impl WinitState {
 
             seats,
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
+            data_device_manager,
 
             relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),
             pointer_constraints: PointerConstraintsState::new(globals, queue_handle)

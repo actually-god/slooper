@@ -131,6 +131,12 @@ windows = { version = "0.62", features = [
 [workspace]
 members = ["vendor/vst2"]
 
+# v2690: the test desktop that drags files over a winit window.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
+
 [build-dependencies]
 # v42: compiles the C++ exception-firewall shim (src/ffiguard/ffiguard.cpp).
 cc = "1"
