@@ -482,7 +482,7 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
                     t
                 )));
             }
-            app.synth_win = Some(t);
+            app.open_synth_window(t);
             let echo = format!("synth editor opened for {}", app.trk_phrase(t));
             commit(app, echo);
         }
@@ -1420,7 +1420,7 @@ mod tests {
         // 1:1 field mapping holds (the unbound refusal is v285's own pin).
         app.mcp05_set_track_synth(1, "piano");
         sc(&mut app, "windows.open", json!({"id": "synth:1"}));
-        assert_eq!(app.synth_win, Some(1));
+        assert_eq!(app.synth_tracks(), [1]);
         sc(&mut app, "windows.open", json!({"id": "synths:0"}));
         assert_eq!(app.synth_pick, Some(0));
         sc(&mut app, "windows.open", json!({"id": "drums"}));
@@ -1485,7 +1485,7 @@ mod tests {
                 msg.contains("outside chain.*"),
                 "message names where instruments DO bind: {msg}"
             );
-            assert_eq!(app.synth_win, None, "refusal is total — no phantom field set");
+            assert!(app.synth_wins.is_empty(), "refusal is total — no phantom field set");
         }
         // The roster stays honest (it always did — the ack was the lie).
         let l = wins(&mut app);
@@ -1530,7 +1530,7 @@ mod tests {
             "message points at the editor surface: {msg}"
         );
         assert!(msg.contains("vst:0"), "message names the editor id: {msg}");
-        assert_eq!(app.synth_win, None, "refusal is total");
+        assert!(app.synth_wins.is_empty(), "refusal is total");
     }
 
     #[test]
@@ -1553,7 +1553,7 @@ mod tests {
             "status echo: {}",
             ack["status"]
         );
-        assert_eq!(app.synth_win, Some(1));
+        assert_eq!(app.synth_tracks(), [1]);
         tick(&mut app, &ctx);
         let l = wins(&mut app);
         assert_eq!(
@@ -1563,7 +1563,7 @@ mod tests {
         );
         let ack = sc(&mut app, "windows.close", json!({"id": "synth:1"}));
         assert_eq!(ack["window"]["open"], false, "close echoes the closed state");
-        assert_eq!(app.synth_win, None);
+        assert!(app.synth_wins.is_empty());
     }
 
     #[test]

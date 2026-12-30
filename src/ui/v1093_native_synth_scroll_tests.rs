@@ -47,7 +47,7 @@ pub(super) fn rig(tag: &str, kind: Kind) -> (App, egui::Context, usize) {
             for _ in 0..3 {
                 run(&mut app, &ctx, vec![]);
             }
-            app.synth_win = Some(0);
+            app.open_synth_window(0);
         }
         Kind::Drums => app.show_drums = true,
     }

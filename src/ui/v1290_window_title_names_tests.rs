@@ -51,7 +51,7 @@ fn v1290_long_name_does_not_resize_the_floating_windows() {
     app.fx_window = Some(0);
     app.synth_pick = Some(1);
     app.set_track_synth_stem(2, "piano");
-    app.synth_win = Some(2);
+    app.open_synth_window(2);
     let sizes = |app: &mut App, ctx: &egui::Context| {
         for _ in 0..6 {
             frame(app, ctx, vec![]);
@@ -90,7 +90,7 @@ fn v1290_synth_window_title_shows_the_name() {
     let (mut app, ctx) = v1290_app("v1290synth");
     app.arr.set_track_name(0, "Keys");
     app.set_track_synth_stem(0, "piano");
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     assert!(v1290_shows(&mut app, &ctx, "\u{266a} piano \u{b7} Keys"));
     assert_eq!(v1290_title(&app, DynKind::Synth(0)), "\u{266a} piano \u{b7} Keys");
 }

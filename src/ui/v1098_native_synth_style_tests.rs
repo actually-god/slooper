@@ -27,7 +27,7 @@ fn rig(tag: &str, synth: Option<&str>) -> (App, egui::Context) {
     if let Some(stem) = synth {
         app.set_track_synth_stem(0, stem);
         assert!(app.track_synth_inst[0].is_some(), "fixture {stem} failed to bind");
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
     } else {
         app.show_drums = true;
     }

@@ -113,7 +113,7 @@ fn synth_rig(tag: &str) -> (App, egui::Context) {
     let ctx = egui::Context::default();
     app.show_rack = false;
     app.set_track_synth_stem(0, "fm");
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     for _ in 0..5 {
         frame_keys(&mut app, &ctx, vec![]);
     }

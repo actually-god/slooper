@@ -59,7 +59,7 @@ fn v1219_bundled_instrument_windows_show_their_live_output() {
         let handle = app.track_synth_inst[0].clone().unwrap_or_else(|| panic!("{stem} must bind"));
         engine.set_track_synth(0, Some(handle));
         let mut block = crate::audio::test_synth_pump(&engine, 512);
-        app.synth_win = Some(0);
+        app.open_synth_window(0);
         for _ in 0..4 { frame(&mut app, &ctx, vec![]); }
         let idx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Synth(0)).unwrap();
         app.dyn_wins[idx - 4].dock = [0, 1, 0];
@@ -107,7 +107,7 @@ fn v1219_bundled_instrument_windows_show_their_live_output() {
             assert!(!has_wave_ink(&shapes, wave) && !has_spectrum_ink(&shapes, spec), "silence clears both plots");
             engine.set_midi_live(true);
         }
-        app.synth_win = None;
+        app.synth_wins.clear();
         frame(&mut app, &ctx, vec![]);
         assert_eq!(engine.synth_output_track(), None);
     }

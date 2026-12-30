@@ -19,7 +19,7 @@ fn v1990_open(app: &mut App, ctx: &egui::Context, stem: &str) -> egui::Rect {
     v1990_inst(app);
     app.show_mixer = false;
     app.show_master = false;
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     for _ in 0..3 {
         frame(app, ctx, vec![]);
     }
@@ -364,7 +364,7 @@ fn v1990_granular_presets_keep_the_picked_sample() {
     }
     v1990_open(&mut app, &ctx, "granular");
     v1990_inst(&app).set_param(2, 77.0);
-    app.synth_preset_name = "cloud".into();
+    app.synth_wins[0].preset_name = "cloud".into();
     click_exact(&mut app, &ctx, "save");
     assert!(app.status.contains("synth preset saved: cloud"), "{}", app.status);
 
