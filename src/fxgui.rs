@@ -1669,7 +1669,9 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
         mouse_inside: inside as u32,
         mouse_down: (inside && ptr.2) as u32,
         mouse_pressed: (inside && ptr.3) as u32,
-        mouse_released: (inside && ptr.4) as u32,
+        // A release only ends a gesture, so the canvas hears it even when
+        // another window is under the pointer by then.
+        mouse_released: (ptr.4 && ptr.0.is_some_and(|p| rect.contains(p))) as u32,
         time: now,
         dt,
         frame: ed.frame_no,
