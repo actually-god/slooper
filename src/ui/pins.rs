@@ -141,6 +141,8 @@
 #[path = "v2080_granular_start_tests.rs"] mod v2080_granular_start_pins;
 #[path = "v2250_granular_ranges_tests.rs"] mod v2250_granular_ranges_pins;
 #[path = "v2360_granular_drag_tests.rs"] mod v2360_granular_drag_pins;
+// v2570: removing a rack asset keeps every synth on the sample it had.
+#[path = "v2570_remove_picked_sample_tests.rs"] mod v2570_remove_picked_sample_pins;
 #[path = "v1304_tri_mix_tests.rs"] mod v1304_tri_mix_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;

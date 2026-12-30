@@ -27530,6 +27530,30 @@ impl App {
             }
         }
         self.assets_gen = self.assets_gen.wrapping_add(1);
+        // v2570: so does each synth's picked sample, its "asset" setting.
+        // One whose own sample left gets the top of the range, which names no
+        // sample, so that a later one cannot slide into it.
+        let old_len = self.assets.len() + 1;
+        let mut repicked = false;
+        for t in 0..MAX_LOOPS {
+            let stem = self.track_synth[t].as_deref();
+            let desc = stem.and_then(|s| self.synth_registry.desc(s)).filter(|d| d.plays_sample());
+            let Some(none) = desc.map(|d| d.params[0].max) else { continue };
+            let moved = |v: f32| match v.round() as usize {
+                i if i == k => none,
+                i if i > k && i < old_len => v - 1.0,
+                _ => v,
+            };
+            if let Some(SynthHandle::Script(inst)) = self.track_synth_inst[t].as_deref() {
+                inst.remap_param(0, moved);
+            }
+            let Some(v) = self.track_synth_params[t].first_mut() else { continue };
+            if v.round() as usize == k {
+                self.track_synth_sample[t] = None; // the file to reload it from
+            }
+            repicked |= moved(*v) != *v;
+            *v = moved(*v);
+        }
         // v51: asset ids ARE table indices — every live key map's packed
         // ids shift with this removal. Re-push all maps (paths are the
         // durable identity; the instance holds ids).
@@ -27586,6 +27610,10 @@ impl App {
         // toggle would stop a DIFFERENT asset's preview on the next click.
         self.preview_playing = None;
         self.push_project();
+        // After the publish: a held note reads the old table until then.
+        if repicked {
+            self.save_config();
+        }
         self.status = if mgr_closed {
             "asset removed (its clips too); automation manager closed with it".into()
         } else if roll_closed {
