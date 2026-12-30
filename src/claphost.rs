@@ -954,6 +954,7 @@ static HOST: LazyLock<HostGlobals> = LazyLock::new(|| {
 /// one global `HOST_GUI` vtable can route every request to its entry.
 #[derive(Default)]
 pub(crate) struct HostSlot {
+    loaded: AtomicBool,
     report: std::sync::Mutex<Option<crate::vsthost::PresetLoadEvent>>,
     pub(crate) gui: GuiSlot,
     /// v287: the plugin instance this slot belongs to (set right after
@@ -1137,6 +1138,7 @@ unsafe extern "C-unwind" fn host_preset_loaded(
     host_cb_guard(|| {
         if let Some(slot) = unsafe { host_slot_of(host) } {
             let mut report = slot.report.lock().unwrap_or_else(|p| p.into_inner());
+            slot.loaded.store(true, Ordering::Release);
             *report = Some(crate::vsthost::PresetLoadEvent::Loaded {
                 location: unsafe { cstr_to_string(location) },
                 load_key: (!load_key.is_null()).then(|| unsafe { cstr_to_string(load_key) }),
@@ -2923,6 +2925,101 @@ impl ClapStageEntry {
     }
 }
 
+// Shared by open and live preset undo. Caller owns the loader lock and firewall.
+fn load_bytes(plugin: *const ffi::ClapPlugin, state_ext: *const ffi::ClapPluginState, bytes: &[u8]) -> bool {
+    if state_ext.is_null() { return false; }
+    struct Cur {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    unsafe extern "C-unwind" fn rd(
+        stream: *const ffi::ClapIStream,
+        buffer: *mut c_void,
+        n: u64,
+    ) -> i64 {
+        host_cb_guard(|| {
+            let c = unsafe { &mut *((*stream).ctx as *mut Cur) };
+            let avail = (c.bytes.len() - c.pos).min(n as usize);
+            if avail == 0 {
+                return 0;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    c.bytes.as_ptr().add(c.pos),
+                    buffer as *mut u8,
+                    avail,
+                );
+            }
+            c.pos += avail;
+            avail as i64
+        })
+    }
+    let mut cur = Cur {
+        bytes: bytes.to_vec(),
+        pos: 0,
+    };
+    let is = ffi::ClapIStream {
+        ctx: &mut cur as *mut Cur as *mut c_void,
+        read: rd,
+    };
+    unsafe { ((*state_ext).load)(plugin, &is) }
+}
+
+impl ClapStageEntry {
+    fn chunk_unlocked(&self) -> Option<Vec<u8>> {
+        if self.state_ext.is_null() {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        unsafe extern "C-unwind" fn wr(
+            stream: *const ffi::ClapOStream,
+            data: *const c_void,
+            n: u64,
+        ) -> i64 {
+            host_cb_guard(|| {
+                let buf = unsafe { &mut *((*stream).ctx as *mut Vec<u8>) };
+                let src = unsafe { std::slice::from_raw_parts(data as *const u8, n as usize) };
+                buf.extend_from_slice(src);
+                n as i64
+                    })
+        }
+        let os = ffi::ClapOStream {
+            ctx: &mut buf as *mut Vec<u8> as *mut c_void,
+            write: wr,
+        };
+        let ok = match crate::ffiguard::guarded(|| unsafe {
+            ((*self.state_ext).save)(self.plugin, &os)
+        }) {
+            Ok(ok) => ok,
+            // v116: a save-time throw (dead bridge) degrades to "no state"
+            // — the entry is NOT parked (GUI-side fault, RT may be fine).
+            Err(e) => {
+                eprintln!(
+                    "[slooper] CLAP plugin threw during state save (bridge lost?): {e} \u{201c}{}\u{201d} — state not captured",
+                    self.name
+                );
+                return None;
+            }
+        };
+        ok.then_some(buf)
+    }
+
+    pub(crate) fn preset_state(&self) -> (Vec<f32>, Option<Vec<u8>>) {
+        let _loader = vst_loader_lock();
+        let values = unsafe { current_values(self.plugin, self.params_ext, &self.ids, &self.ranges) };
+        (values, self.chunk_unlocked())
+    }
+
+    pub(crate) fn restore_preset(&self, bytes: &[u8]) -> bool {
+        let _loader = vst_loader_lock();
+        load_bytes(self.plugin, self.state_ext, bytes)
+    }
+
+    pub(crate) fn preset_reported(&self) -> bool {
+        self.host_slot.loaded.swap(false, Ordering::AcqRel)
+    }
+}
+
 impl StageEntry for ClapStageEntry {
     fn has_sc_bus(&self) -> bool {
         self.sc_bus
@@ -3128,6 +3225,7 @@ impl StageEntry for ClapStageEntry {
                 key_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
             )
         });
+        self.host_slot.loaded.store(false, Ordering::Release);
         let report = self
             .host_slot
             .report
@@ -3178,42 +3276,8 @@ impl StageEntry for ClapStageEntry {
     }
 
     fn chunk(&self) -> Option<Vec<u8>> {
-        if self.state_ext.is_null() {
-            return None;
-        }
         let _loader = vst_loader_lock();
-        let mut buf: Vec<u8> = Vec::new();
-        unsafe extern "C-unwind" fn wr(
-            stream: *const ffi::ClapOStream,
-            data: *const c_void,
-            n: u64,
-        ) -> i64 {
-            host_cb_guard(|| {
-                let buf = unsafe { &mut *((*stream).ctx as *mut Vec<u8>) };
-                let src = unsafe { std::slice::from_raw_parts(data as *const u8, n as usize) };
-                buf.extend_from_slice(src);
-                n as i64
-                    })
-        }
-        let os = ffi::ClapOStream {
-            ctx: &mut buf as *mut Vec<u8> as *mut c_void,
-            write: wr,
-        };
-        let ok = match crate::ffiguard::guarded(|| unsafe {
-            ((*self.state_ext).save)(self.plugin, &os)
-        }) {
-            Ok(ok) => ok,
-            // v116: a save-time throw (dead bridge) degrades to "no state"
-            // — the entry is NOT parked (GUI-side fault, RT may be fine).
-            Err(e) => {
-                eprintln!(
-                    "[slooper] CLAP plugin threw during state save (bridge lost?): {e} \u{201c}{}\u{201d} — state not captured",
-                    self.name
-                );
-                return None;
-            }
-        };
-        ok.then_some(buf)
+        self.chunk_unlocked()
     }
 
     fn live_patch(&self) -> (Vec<f32>, Option<crate::vsthost::VstPatch>) {
@@ -3784,45 +3848,7 @@ fn open_inner(
     // State load AFTER activate (plugins commonly defer real state until
     // active; the chunk already carries parameter values).
     if let Some(bytes) = state {
-        if !state_ext.is_null() {
-            struct Cur {
-                bytes: Vec<u8>,
-                pos: usize,
-            }
-            unsafe extern "C-unwind" fn rd(
-                stream: *const ffi::ClapIStream,
-                buffer: *mut c_void,
-                n: u64,
-            ) -> i64 {
-                host_cb_guard(|| {
-                    let c = unsafe { &mut *((*stream).ctx as *mut Cur) };
-                    let avail = (c.bytes.len() - c.pos).min(n as usize);
-                    if avail == 0 {
-                        return 0;
-                    }
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            c.bytes.as_ptr().add(c.pos),
-                            buffer as *mut u8,
-                            avail,
-                        );
-                    }
-                    c.pos += avail;
-                    avail as i64
-                            })
-            }
-            let mut cur = Cur {
-                bytes: bytes.to_vec(),
-                pos: 0,
-            };
-            let is = ffi::ClapIStream {
-                ctx: &mut cur as *mut Cur as *mut c_void,
-                read: rd,
-            };
-            unsafe {
-                ((*state_ext).load)(plugin, &is);
-            }
-        }
+        load_bytes(plugin, state_ext, bytes);
     }
 
     // ---- seed cells: plugin-current values, chain-row values override ----
@@ -4052,6 +4078,12 @@ fn open_inner(
             s.out_ports_arr = arr;
         }
         s.in_list.ctx = &mut s.inbuf_data as *mut InBuf as *mut c_void;
+    }
+    // v2420: this is the only baseline available for a plugin-initiated
+    // clap.preset-load notification without an open editor.
+    e.params.presets.bind(e.clone());
+    if !e.preset_load.is_null() || e.gui_api_ok.load(Ordering::Relaxed) {
+        e.params.presets.seed(&*e, e.chunk_unlocked());
     }
     // NOTE: all self-referential pointers were written AFTER the RtState
     // reached its final home inside the Arc; the UnsafeCell contents never

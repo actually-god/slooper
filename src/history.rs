@@ -274,6 +274,17 @@ impl<S: Clone, T> History<S, T> {
         self.open.iter().any(|p| !p.is_noop())
     }
 
+    /// Cancel a standalone asynchronous edit that the target refused. Its
+    /// unique old handle still identifies it after other edits or moves.
+    pub(crate) fn cancel_edit<V: PartialEq + 'static>(&mut self, old: &V)
+    where T: 'static {
+        self.undo.retain_mut(|(_, entry)| {
+            let Entry::Edits(edits) = entry else { return true };
+            let [part] = edits.parts.as_mut_slice() else { return true };
+            part.as_any_mut().downcast_ref::<Set<T, V>>().is_none_or(|s| &s.old != old)
+        });
+    }
+
     /// Drop every edit made to the places `gone` selects: they can no longer
     /// be put back. Snapshots are never affected.
     pub fn forget(&mut self, gone: impl Fn(Place) -> bool) {

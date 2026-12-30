@@ -117,7 +117,7 @@ undone value to the plugin, so the pump hands it over itself after 250 ms. For
 CLAP that is `params.flush` behind the restart gate, never during `process`.
 
 Limits: a silent plugin's edits by keyboard or wheel are not seen unless it
-reports values. Preset loads inside the plugin have their own card.
+reports values. See "Plugin state" for whole-patch changes.
 
 ### How each kind plugs in
 
@@ -179,25 +179,22 @@ are not compared. MCP note tools record the same way.
 
 ### Plugin state
 
-Reading a plugin's state waits on its control thread, so it never happens on
-the UI or audio thread, and never per frame.
+`vsthost/presets.rs` (v2420) keeps a journal per live instance. The factory
+program picker and CLAP location/file loads put two revision handles in the
+history at click time. The plugin owner fills them in one job: read, load,
+read again. Each revision includes the program, shared chunk (when supported)
+and normalized values, including tweaks still waiting for the next audio block.
+Undo and redo look up the slot or synth afresh and post to that same queue.
+An unfinished load returns `Busy`. Neither direction rebuilds the plugin or
+stops processing. The history limit is 100 gestures, not a byte limit.
 
-The preset producer must keep edit order independent of reply order:
-
-* Cache a baseline after load. Preserve intervening parameter tweaks with it
-  so the old side of a preset change includes unsaved edits.
-* At a preset change, record the old and new state **handles** in gesture order,
-  not when their bytes arrive. Identify each handle by a unique revision. Queue
-  the copy on the plugin control thread and fill the handle asynchronously.
-  Discard stale replies after load, removal or replacement.
-* Return `Busy` before writing anything if the required state isn't ready.
-  A ready handle lets the apply function queue restoration on the control
-  thread without waiting. Serialize restores and gate further dependent writes
-  until the instance is ready.
-* The state that comes back after an apply is ours: update the last known state,
-  do not record it. The same goes for parameter echoes of an applied value.
-* State can be megabytes. Share the bytes with `Arc`; whether the history also
-  needs a byte limit is for the preset card to measure.
+A named user preset is just a list of parameters. Its changed controls share
+one ordinary parameter step. Inside a native editor, `KnobWatch` compares a
+completed gesture with the state at editor open or the preceding gesture.
+CLAP can also report a preset without a window. These are best-effort: a
+plugin that exposes neither a program nor usable state can only return its
+parameters. An unreported change outside an observed click may be missed.
+No idle frame requests a chunk.
 
 ## What is undoable
 
@@ -226,7 +223,7 @@ automation playback add nothing.
 Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
-**Not undoable yet**, each has its own card: choosing an instrument, preset loads in hosted plugins, the tempo boxes, sample-editor settings.
+**Not undoable yet**, each has its own card: choosing an instrument, the tempo boxes, sample-editor settings.
 
 **Out of scope** (explicit): rack file removal (confirm-gated, the file
 leaves the disk), quantize-asset, takes being recorded, transport position,
