@@ -403,10 +403,31 @@ fn v2660_other_previews_replace_the_key_maps_notes() {
     app.roll_key_hold_on(60, vec![1]);
     app.smap_audition(0, 12);
     assert_eq!((voices(&app), app.roll_hold), (vec![(0, 12)], None));
-    // Two tracks selected: a key sounds on both, so it replaces the note the
-    // other map holds there.
-    app.select_track_plain(0);
-    app.select_track_click(1, true, false);
-    app.smap_audition(1, 14);
-    assert_eq!(voices(&app), [(0, 14), (1, 14)]);
+}
+
+/// With several tracks selected a key sounds on all of them, so two maps play
+/// on the same tracks. Neither may end the other's notes there.
+#[test]
+fn v2660_two_samplers_ring_side_by_side_on_shared_tracks() {
+    for close_first in [true, false] {
+        let (mut app, ctx) = rig("v2660shared", 2);
+        app.select_track_plain(0);
+        app.select_track_click(1, true, false);
+        let (a, b) = (key(&app, 0, 12), key(&app, 1, 17));
+        click(&mut app, &ctx, a);
+        assert_eq!(voices(&app), [(0, 12), (1, 12)], "{}", app.status);
+        hold(&mut app, &ctx, b);
+        assert_eq!(voices(&app), [(0, 12), (0, 17), (1, 12), (1, 17)], "{}", app.status);
+        // Another key of the same map replaces that map's notes only.
+        let next = key(&app, 1, 14);
+        frame_keys(&mut app, &ctx, vec![moved(next)]);
+        assert_eq!(voices(&app), [(0, 12), (0, 14), (1, 12), (1, 14)]);
+        app.close_synth_window(if close_first { 0 } else { 1 });
+        frames(&mut app, &ctx, 1);
+        let left = if close_first { 14 } else { 12 };
+        assert_eq!(voices(&app), [(0, left), (1, left)], "close_first {close_first}");
+        release(&mut app, &ctx, next);
+        frames(&mut app, &ctx, 40);
+        assert!(voices(&app).is_empty());
+    }
 }

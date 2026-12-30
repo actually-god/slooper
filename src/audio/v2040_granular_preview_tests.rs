@@ -148,7 +148,7 @@ fn v2040_granular_keys_end_clean() {
             v2040_preview(&r, 0, v1520_hold(key));
             let held = v2040_audio(&mut r, 15);
             assert!(v2040_peak(&held[8000..]) > 0.01, "{secs}s: {key} held");
-            assert_eq!(r.p.aud_iheld[0], 1, "only the new key is held");
+            assert_eq!(r.p.aud_copies[0].held, 1, "only the new key is held");
         }
         r.e.release_audition();
         let up = v2040_audio(&mut r, 10);

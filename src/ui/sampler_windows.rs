@@ -26,8 +26,8 @@ pub(super) struct SmapEdit {
 pub(super) struct SmapHold {
     track: usize,
     note: u8,
-    /// (preview voice, track it sounds on)
-    voices: Vec<(u64, usize)>,
+    /// Its preview voices, one per track it sounds on.
+    voices: Vec<u64>,
     /// When the tail ends. A held key calls `smap_audition` with every frame,
     /// which starts this over.
     until: Option<f64>,
@@ -45,8 +45,8 @@ impl App {
     }
 
     /// Preview `note` from the key map of track `t`, on a private copy of its
-    /// synth. It replaces what this window plays, and what other windows play
-    /// on the same tracks: a track has one preview copy at a time.
+    /// synth. It replaces what this window plays; every window has copies of
+    /// its own, also where two of them sound on the same track.
     pub(super) fn smap_audition(&mut self, t: usize, note: u8) {
         if self.sample_rate == 0 {
             return;
@@ -66,19 +66,11 @@ impl App {
             route.push(t);
             route.sort_unstable();
         }
-        let mut cut = Vec::new();
-        for h in &mut self.smap_holds {
-            h.voices.retain(|&(vid, on)| {
-                let keep = h.track != t && !route.contains(&on);
-                if !keep {
-                    cut.push(vid);
-                }
-                keep
-            });
+        if let Some(i) = self.smap_holds.iter().position(|h| h.track == t) {
+            let h = self.smap_holds.remove(i);
+            self.backend.engine.stop_voices(&h.voices);
         }
-        self.smap_holds.retain(|h| !h.voices.is_empty());
-        self.backend.engine.stop_voices(&cut);
-        let voices = self.audition_tracks(&route, vec![(0, 3, 0, note, 100)]);
+        let voices = self.audition_tracks_in(1 + t, &route, vec![(0, 3, 0, note, 100)]);
         if voices.is_empty() {
             self.status = "audition: no synth available".into();
             return;
@@ -99,7 +91,7 @@ impl App {
         for mut h in std::mem::take(&mut self.smap_holds) {
             let until = *h.until.get_or_insert(now + TAIL.as_secs_f64());
             if now >= until || !self.is_sampler_window(h.track) {
-                self.stop_smap_hold(&h);
+                self.backend.engine.stop_voices(&h.voices);
             } else {
                 next = next.min(until);
                 self.smap_holds.push(h);
@@ -110,15 +102,10 @@ impl App {
         }
     }
 
-    fn stop_smap_hold(&self, h: &SmapHold) {
-        let vids: Vec<u64> = h.voices.iter().map(|v| v.0).collect();
-        self.backend.engine.stop_voices(&vids);
-    }
-
     /// Another kind of preview starts: the key maps go quiet.
     pub(super) fn stop_smap_holds(&mut self) {
         for h in std::mem::take(&mut self.smap_holds) {
-            self.stop_smap_hold(&h);
+            self.backend.engine.stop_voices(&h.voices);
         }
     }
 

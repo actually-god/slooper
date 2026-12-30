@@ -18775,15 +18775,20 @@ impl App {
     /// v96 (sc-2): stage ONE event stream as an audition voice on EVERY
     /// track of the routing set, so a sidechain source and its target sound
     /// together and the v95 send tap ducks the target exactly like clip
-    /// playback would. Returns (voice id, track) of the voices staged.
-    fn audition_tracks(&mut self, set: &[usize], ev: Vec<crate::audio::MidiEv>) -> Vec<(u64, usize)> {
+    /// playback would. Returns the ids of the voices staged.
+    fn audition_tracks(&mut self, set: &[usize], ev: Vec<crate::audio::MidiEv>) -> Vec<u64> {
+        self.audition_tracks_in(0, set, ev)
+    }
+
+    /// `lane` 0 is the roll and the rack, `1 + t` the key map of track `t`.
+    fn audition_tracks_in(&mut self, lane: usize, set: &[usize], ev: Vec<crate::audio::MidiEv>) -> Vec<u64> {
         let ev: Arc<[crate::audio::MidiEv]> = ev.into();
         let mut staged = Vec::with_capacity(set.len());
         for &t in set {
             let Some(inst) = self.audition_voice(t) else {
                 continue;
             };
-            staged.push((self.backend.engine.play_audition(t, ev.clone(), inst), t));
+            staged.push(self.backend.engine.play_audition_in(lane, t, ev.clone(), inst));
         }
         staged
     }

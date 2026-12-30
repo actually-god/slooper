@@ -30,7 +30,7 @@ fn v2660_one_voice_ends_and_the_others_ring_on() {
         assert!(!r.e.audition_active() && r.e.aud_pool_empty(), "copies {copies}");
         v1630_run(&mut r);
         assert_eq!(held(1), 0, "copies {copies}");
-        assert_eq!((r.p.aud_held[1], r.p.aud_iheld[1]), (0, 0), "copies {copies}: no stuck note");
+        assert_eq!((r.p.aud_held[1], r.p.aud_copies[1].held), (0, 0), "copies {copies}: no stuck note");
     }
 }
 
@@ -51,4 +51,69 @@ fn v2660_a_finished_voice_does_not_start_again() {
         v1630_run(&mut r);
     }
     assert!(r.take()[0].is_empty(), "the finished phrase plays again");
+}
+
+/// Two lanes on one track: starting or ending one leaves the other's note
+/// sounding, on private copies and on a hosted plugin's live instance.
+#[test]
+fn v2660_two_lanes_share_a_track() {
+    for copies in [true, false] {
+        for (first, second) in [(60, 64), (60, 60)] {
+            for end_first in [true, false] {
+                let what = format!("copies {copies}, {first}+{second}, end_first {end_first}");
+                let mut r = v1630_rig(1024);
+                let own: [Arc<V1313Synth>; 2] = Default::default();
+                let inst = |i: usize| copies.then(|| Arc::new(SynthHandle::Vst(own[i].clone())));
+                let synth = |r: &V1313Rig, i: usize| if copies { own[i].clone() } else { r.synth[0].clone() };
+                let a = r.e.play_audition_in(1, 0, v1520_hold(first), inst(0));
+                for _ in 0..8 {
+                    v1630_run(&mut r);
+                }
+                let b = r.e.play_audition_in(2, 0, v1520_hold(second), inst(1));
+                for _ in 0..8 {
+                    v1630_run(&mut r);
+                }
+                let sa = synth(&r, 0);
+                let ons: Vec<_> = sa.take();
+                assert!(ons.iter().all(|m| m[0] == 0x90), "{what}: the first was cut: {ons:?}");
+                assert!(!sa.held.lock().unwrap().is_empty(), "{what}");
+                assert_eq!(sa.panics.load(Ordering::Relaxed), 0, "{what}");
+                r.e.stop_voices(&[if end_first { a } else { b }]);
+                for _ in 0..8 {
+                    v1630_run(&mut r);
+                }
+                let left = synth(&r, usize::from(end_first));
+                assert_eq!(left.held.lock().unwrap().len(), 1, "{what}: one note is left");
+                let off: Vec<_> = left.take().into_iter().filter(|m| m[0] == 0x80).collect();
+                let gone = if end_first { first } else { second };
+                let want = if copies || first == second { vec![] } else { vec![[0x80, gone, 0]] };
+                assert_eq!(off, want, "{what}");
+                r.e.stop_voices(&[a, b]);
+                for _ in 0..2 {
+                    v1630_run(&mut r);
+                }
+                assert!((0..2).all(|i| synth(&r, i).held.lock().unwrap().is_empty()), "{what}: stuck note");
+                assert!(r.p.aud_held[0] == 0 && r.p.aud_copies.iter().all(|c| c.held == 0), "{what}");
+            }
+        }
+    }
+}
+
+/// A row that has gone idle serves the next lane.
+#[test]
+fn v2660_idle_copy_rows_are_used_again() {
+    let mut r = v1630_rig(1024);
+    for lane in 1..=40 {
+        let own: Arc<V1313Synth> = Default::default();
+        let v = r.e.play_audition_in(lane, 0, v1520_hold(60), Some(Arc::new(SynthHandle::Vst(own.clone()))));
+        for _ in 0..3 {
+            v1630_run(&mut r);
+        }
+        assert_eq!(own.take(), [V1313_ON]);
+        r.e.stop_voices(&[v]);
+        for _ in 0..3 {
+            v1630_run(&mut r);
+        }
+    }
+    assert!(r.p.aud_copies.len() <= MAX_LOOPS + 2, "{} rows", r.p.aud_copies.len());
 }
