@@ -963,6 +963,17 @@ impl Instance {
         }
     }
 
+    /// v2570: rewrite a setting that names something by position, after the
+    /// positions moved. The user's value and the playing one both follow.
+    pub(crate) fn remap_param(&self, k: usize, to: impl Fn(f32) -> f32) {
+        if k < self.n_params {
+            for cell in [&self.set[k], &self.params[k]] {
+                cell.store(to(f32::from_bits(cell.load(Ordering::Relaxed))).to_bits(), Ordering::Relaxed);
+            }
+            self.param_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// v2480: a parameter no curve is on (`driven` says no) keeps what the
     /// last one left there as the user's value.
     pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
