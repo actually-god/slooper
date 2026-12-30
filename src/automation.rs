@@ -391,6 +391,11 @@ pub const TARGET_TRACK_SOLO: &str = "track.solo";
 pub const TARGET_MASTER_VOL: &str = "master.vol";
 pub const TARGET_MASTER_TEMPO: &str = "master.tempo";
 
+/// The tempo a [`TARGET_MASTER_TEMPO`] curve sets where its value is `v`: whole BPM.
+pub fn curve_bpm(v: f32) -> u32 {
+    (v.round() as i64).clamp(20, 300) as u32
+}
+
 /// Human-readable target name for windows and status lines. Plugin
 /// v34 R11: where inside the CURVE a timeline position lands for one
 /// automation clip. `off` is samples from the clip's first frame.

@@ -175,11 +175,10 @@ impl<'a> BentTrack<'a> {
                     }
                 };
                 let (copy, heard) = &mut copies[k];
-                let tp = tp(note.on);
                 if pick.is_none() {
-                    *pick = Some(Shifter::pick(&**copy, self.sr, &tp)?);
+                    *pick = Some(Shifter::pick(&**copy, self.sr, &tp(note.on))?);
                 }
-                let (audio, until) = note.render_until(&**copy, &tp, (*pick)?, self.curves)?;
+                let (audio, until) = note.render_until(&**copy, tp, (*pick)?, self.curves)?;
                 *heard = until.max(*heard);
                 Some(audio)
             };

@@ -235,5 +235,7 @@
 #[path = "v2510_export_mixer_curves_tests.rs"] mod v2510_export_mixer_curves_pins;
 // v2540: instrument and effect parameter curves in an export.
 #[path = "v2540_export_plugin_curves_tests.rs"] mod v2540_export_plugin_curves_pins;
+// v2550: tempo curves in an export.
+#[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;

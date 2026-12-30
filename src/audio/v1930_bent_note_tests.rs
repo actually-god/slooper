@@ -13,6 +13,10 @@ struct V1930Synth {
     /// The sound of a note at some Hz, after some seconds.
     tone: fn(f64, f64) -> f64,
     state: std::sync::Mutex<V1930State>,
+    /// v2550: every transport it was given.
+    tps: std::sync::Mutex<Vec<crate::vsthost::HostTransport>>,
+    /// v2550: can feed another track's instrument.
+    emits: bool,
 }
 struct V1930State {
     now: usize,
@@ -27,7 +31,7 @@ impl V1930Synth {
     fn new(lat: usize, release: usize) -> Self {
         let state = V1930State { now: 0, msgs: Vec::new(), level: 1.0, note: None, line: vec![0.0; lat].into() };
         let tone = |hz: f64, t: f64| (std::f64::consts::TAU * hz * t).sin();
-        V1930Synth { lat, release, tone, state: state.into() }
+        V1930Synth { lat, release, tone, state: state.into(), tps: Default::default(), emits: false }
     }
     /// Messages since the last call, timed from the note-on.
     fn heard(&self) -> Vec<(i64, [u8; 3])> {
@@ -65,6 +69,12 @@ impl crate::vsthost::StageEntry for V1930Synth {
     }
     fn latency_samples(&self) -> u32 {
         self.lat as u32
+    }
+    fn set_transport(&self, t: &crate::vsthost::HostTransport) {
+        self.tps.lock().unwrap().push(*t);
+    }
+    fn emits_notes(&self) -> bool {
+        self.emits
     }
     fn set_param(&self, _: usize, _: f32) {}
     fn set_param_rt(&self, _: usize, _: f32) {}
@@ -351,7 +361,7 @@ fn v1930_unbent_note_equals_the_export() {
     let mut ev = Vec::new();
     stage_midi_events(&p, &cl, 48_000, tc, &mut ev);
     let mut export = vec![0.0; 300_000];
-    render_midi_vst_aligned(&b, &ev, 0, 300_000, &mut export, &tp, &[]);
+    render_midi_vst_aligned(&b, &ev, 0, 300_000, &mut export, &|_| tp, &[]);
     let on = n.on as usize;
     let off = v1890_off(&bent, &export[on..on + bent.len()]);
     assert!(bent.len() > 40_000 && off < 1e-6, "{} samples, off by {off}", bent.len());
