@@ -83,6 +83,8 @@ pub struct FxEditor {
     pub(crate) raise: bool,
     /// Not drawn yet.
     pub(crate) fresh: bool,
+    /// The button that is down was pressed on this canvas.
+    held: bool,
     // --- user presets (files in `<fx_dir>/user presets/`, see fx.rs) ---
     fx_dir: PathBuf,
     /// Preset names owned by this stem, refreshed on open/save/delete.
@@ -131,6 +133,7 @@ impl FxEditor {
             picker_echo: None,
             raise: true,
             fresh: true,
+            held: false,
             fx_dir,
             preset_list,
             preset_sel: None,
@@ -1661,6 +1664,11 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
             && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
     });
     let (wheel, ctrl) = if wheel_here { wheel_input(ui) } else { (0.0, false) };
+    // The canvas hears the release of its own presses only, also when
+    // another window is under the pointer by then.
+    ed.held |= inside && ptr.3;
+    let released = ed.held && ptr.4 && ptr.0.is_some_and(|p| rect.contains(p));
+    ed.held &= ptr.2;
     let frame = GuiFrameV1 {
         width: rect.width(),
         height: rect.height(),
@@ -1669,9 +1677,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
         mouse_inside: inside as u32,
         mouse_down: (inside && ptr.2) as u32,
         mouse_pressed: (inside && ptr.3) as u32,
-        // A release only ends a gesture, so the canvas hears it even when
-        // another window is under the pointer by then.
-        mouse_released: (ptr.4 && ptr.0.is_some_and(|p| rect.contains(p))) as u32,
+        mouse_released: released as u32,
         time: now,
         dt,
         frame: ed.frame_no,

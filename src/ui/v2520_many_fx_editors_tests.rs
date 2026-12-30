@@ -462,3 +462,68 @@ fn v2520_two_docked_editors_both_work() {
     let texts = super::tests::painted_texts(&mut app, &ctx);
     assert!(!texts.iter().any(|t| t.contains("use of")), "widget ids clash: {texts:?}");
 }
+
+/// Counts the presses and releases its canvas is told about.
+const PROBE: &str = r#"include!("effect_api.rs");
+const fn p(label: &core::ffi::CStr) -> EffectParamV1 {
+    EffectParamV1 { label: label.as_ptr(), min: 0.0, max: 100.0, default: 0.0 }
+}
+static PARAMS: [EffectParamV1; 2] = [p(c"press"), p(c"release")];
+static DESC: EffectInfoV1 = EffectInfoV1 {
+    abi: SLOOPER_EFFECT_ABI, name: c"Mouse probe".as_ptr(), author: core::ptr::null(),
+    description: core::ptr::null(), n_params: 2, params: PARAMS.as_ptr(), create, destroy, process,
+};
+extern "C" fn create(_sr: f64) -> *mut core::ffi::c_void { 8 as *mut core::ffi::c_void }
+extern "C" fn destroy(_s: *mut core::ffi::c_void) {}
+extern "C" fn process(_s: *mut core::ffi::c_void, x: f32, _p: *const f32) -> f32 { x }
+#[no_mangle]
+pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
+extern "C" fn gcreate(_sr: f64) -> *mut core::ffi::c_void { 8 as *mut core::ffi::c_void }
+extern "C" fn gdraw(_g: *mut core::ffi::c_void, _s: *mut core::ffi::c_void,
+    f: *const GuiFrameV1, a: *const GuiApiV1) {
+    unsafe {
+        let api = &*a;
+        for (k, seen) in [(0, (*f).mouse_pressed), (1, (*f).mouse_released)] {
+            if seen != 0 {
+                (api.set_param)(api.ctx, k, (api.get_param)(api.ctx, k) + 1.0);
+            }
+        }
+    }
+}
+extern "C" fn gdestroy(_g: *mut core::ffi::c_void) {}
+static GUI: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI, want_width: 420.0, want_height: 300.0,
+    create: gcreate, draw: gdraw, destroy: gdestroy,
+};
+#[no_mangle]
+pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
+"#;
+
+/// A docked canvas lies under every floating window.
+#[test]
+fn v2520_a_docked_canvas_hears_its_own_gestures_only() {
+    let (under, over) = ((0, 0), (0, 1));
+    let (mut app, ctx) = rig("v2520release", &[], "overdrive");
+    std::fs::write(app.fx_registry.dir().join("v2520probe.rs"), PROBE).unwrap();
+    app.rescan_fx();
+    app.add_fx_script(0, "v2520probe");
+    app.add_fx_script(0, "v2520probe");
+    frames(&mut app, &ctx, 3);
+    open_all(&mut app, &ctx, &[under, over]);
+    assert!(app.fx_editor(0, 0).expect("probe editor").is_custom());
+    dock(&mut app, &ctx, under);
+    let panel = rect(&app, under);
+    place(&mut app, &ctx, over, [panel.min.x - 360.0, panel.max.y - 440.0, 460.0, 420.0]);
+    let front = rect(&app, over);
+    let covered = egui::pos2(panel.min.x + 20.0, panel.max.y - 130.0);
+    let visible = egui::pos2(front.max.x + 40.0, covered.y);
+    assert!(front.contains(covered) && panel.contains(visible), "{panel:?} {front:?}");
+    let heard = |app: &App, s: Slot| (value(app, s, "press").0, value(app, s, "release").0);
+
+    click(&mut app, &ctx, covered);
+    assert_eq!(heard(&app, under), (0.0, 0.0), "a click on the window in front");
+    assert_eq!(heard(&app, over), (1.0, 1.0));
+    drag(&mut app, &ctx, visible, covered);
+    assert_eq!(heard(&app, under), (1.0, 1.0), "its own drag, let go under the other window");
+    assert_eq!(heard(&app, over), (1.0, 1.0), "not the other window's gesture");
+}
