@@ -85,6 +85,9 @@ pub struct FxEditor {
     pub(crate) fresh: bool,
     /// The button that is down was pressed on this canvas.
     held: bool,
+    /// Index of its window, which stays the same when `slot` changes. Widget
+    /// ids use it, so the scroll position does not depend on the slot.
+    pub(crate) win: usize,
     // --- user presets (files in `<fx_dir>/user presets/`, see fx.rs) ---
     fx_dir: PathBuf,
     /// Preset names owned by this stem, refreshed on open/save/delete.
@@ -134,6 +137,7 @@ impl FxEditor {
             raise: true,
             fresh: true,
             held: false,
+            win: 0,
             fx_dir,
             preset_list,
             preset_sel: None,
@@ -142,16 +146,23 @@ impl FxEditor {
         }
     }
 
-    /// Go on editing the same effect after its chain was rebuilt: `slot` and
-    /// `inst` are its new place and instance.
-    pub(crate) fn rebind(&mut self, slot: usize, inst: Arc<fx::Instance>, sample_rate: f64) {
+    /// Go on editing the same effect after its chain was rebuilt: `inst` is its
+    /// new instance, `fx_dir` the effects folder in use.
+    pub(crate) fn rebind(&mut self, inst: Arc<fx::Instance>, sample_rate: f64, fx_dir: &std::path::Path) {
         // A script's canvas may touch the instance it drew for while it is
         // destroyed, so it goes first.
         self.custom = None;
         self.custom = Custom::create(inst.editor_gui(), sample_rate);
+        // The new canvas did not see the press of a button that is still down.
+        self.held = false;
         self.desc = inst.editor_desc().clone();
+        self.name = self.desc.name.clone();
         self.inst = inst;
-        self.slot = slot;
+        if self.fx_dir != fx_dir {
+            self.fx_dir = fx_dir.to_path_buf();
+            self.preset_sel = None;
+            self.refresh_presets();
+        }
     }
 
     pub fn is_custom(&self) -> bool {
@@ -1379,7 +1390,7 @@ pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>)
     // `available_height` is unbounded), minus the strip rows above it and
     // a 2 px margin so an exactly-fitting body never trips the bar.
     let view_h = ui.available_height();
-    let salt = ("fxbody-scroll", ed.loop_i, ed.slot);
+    let salt = ("fxbody-scroll", ed.win);
     // Reserve the floating bar's gutter (the v596 se_body idiom) so the custom
     // canvas (`available_width - 8`) never sizes itself UNDER a vertical bar.
     let body_w = (ui.available_width() - crate::kit::SCROLLBAR_W).max(40.0);
@@ -1693,7 +1704,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) -> u32 {
     // is clipped at the canvas edge (it already was, by the window).
     let mut canvas = ui.new_child(
         egui::UiBuilder::new()
-            .id_salt(("fxcanvas", ed.loop_i, ed.slot))
+            .id_salt(("fxcanvas", ed.win))
             .max_rect(rect)
             .layout(*ui.layout()),
     );

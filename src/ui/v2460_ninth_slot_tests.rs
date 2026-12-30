@@ -99,14 +99,14 @@ const LOOP: u64 = 48_000 * 20;
 
 /// The app with its audio engine playing a sine on track 0. Chains the UI
 /// publishes go through the real manager loop.
-struct Rig {
-    app: App,
+pub(super) struct Rig {
+    pub(super) app: App,
     ctx: egui::Context,
     cmds: Receiver<Cmd>,
 }
 
 impl Rig {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let mut app = headless_app(tag);
         app.sample_rate = 48_000;
         app.vst_scanned = true;
@@ -125,7 +125,7 @@ impl Rig {
     }
 
     /// Hand queued chains to the engine. Returns how many there were.
-    fn publish(&mut self) -> usize {
+    pub(super) fn publish(&mut self) -> usize {
         let chains: Vec<Cmd> = self
             .cmds
             .try_iter()
@@ -138,7 +138,7 @@ impl Rig {
         n
     }
 
-    fn frames(&mut self, n: usize) {
+    pub(super) fn frames(&mut self, n: usize) {
         for _ in 0..n {
             frame_keys(&mut self.app, &self.ctx, vec![]);
         }
@@ -215,7 +215,7 @@ impl Rig {
     }
 
     /// Drag the open editor's slider `label` to its left end.
-    fn slide_to_zero(&mut self, label: &str) {
+    pub(super) fn slide_to_zero(&mut self, label: &str) {
         let row = *kit_probe(label).last().unwrap_or_else(|| panic!("no slider {label:?}"));
         // The row is track, number, label: grab the track.
         let at = row.left_center() + egui::vec2(55.0, 0.0);
@@ -248,7 +248,7 @@ fn out_param(inst: &fx::Instance) -> Option<usize> {
 }
 
 /// Add the script and return its display name.
-fn script(app: &mut App, t: usize, stem: &str) -> String {
+pub(super) fn script(app: &mut App, t: usize, stem: &str) -> String {
     app.add_fx_script(t, stem);
     app.fx_registry.desc(stem).unwrap().name.clone()
 }

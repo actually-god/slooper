@@ -59,6 +59,8 @@ impl App {
             self.fx_rows[t].push(row);
             opened.borrow_mut().push(settings);
         }
+        // A slot may hold the same effect as before; it is still another one.
+        self.close_fx_editors_of(t);
         self.rebuild_fx(t);
         // Windows and running window checks belong to the old slots.
         self.remap_fx_views(t, &|_| None);
