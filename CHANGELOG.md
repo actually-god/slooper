@@ -33,8 +33,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Several effect editors can stay open at once.** Opening one no longer closes
   another. Clicking the row of an open editor brings its window to the front,
   and a new window does not open on top of another one's title bar. Removing an
-  effect closes only its editor. Adding or moving an effect, picking a sidechain
-  source and undoing a chain change still close that chain's editors.
+  effect closes only its editor. Other chain changes, such as adding, moving or
+  muting an effect or picking a sidechain source, still close that chain's
+  editors.
 - **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
   Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
   actions. Existing shortcuts are kept.
