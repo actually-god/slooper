@@ -95,7 +95,7 @@ const ACTIONS: &[Action] = &[
     Action {
         id: "cut",
         label: "Cut",
-        help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; Ctrl+Z restores them.",
+        help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; undo restores them.",
         default_visible: false,
         paint: paint_cut,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::CutClips)].map(KeyBind::label),

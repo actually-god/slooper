@@ -88,7 +88,7 @@ fn v2170_every_chain_window_click_undoes_and_redoes() {
     for (want, verb) in seen.iter().rev().skip(1).zip(["add", "remove", "move", "mute"]) {
         v377_combo(&mut app, &ctx, Key::Z, false);
         assert_eq!(&slots(&app, 0), want, "{}", app.status);
-        assert!(app.status.starts_with(&format!("undo \u{b7} {verb} \u{201c}")), "{}", app.status);
+        assert!(app.status.starts_with(&format!("undo (Ctrl+Z) \u{b7} {verb} \u{201c}")), "{}", app.status);
         assert_eq!(app.fx_live[0].iter().flatten().count(), want.len(), "every slot is live again");
     }
     for want in &seen[1..] {

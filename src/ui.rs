@@ -96,7 +96,7 @@ use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
 mod paint_erase;
 mod instrument_output;
 mod key_bind;
-use key_bind::{key_display, menu_key, KeyBind, MIXER_LAYOUT_KEY};
+use key_bind::{echo_key, key_display, key_or, menu_key, tip_key, KeyBind, MIXER_LAYOUT_KEY};
 mod note_routing;
 mod mixer_undo;
 use mixer_undo::Ctl;
@@ -922,9 +922,9 @@ enum RollGesture {
 /// in-flight "… release to finish" promise on screen forever and the
 /// one-click paint never reported its undo step (the feedback law the
 /// v386/v382 echoes exist for).
-fn paint_result_echo(n: u32) -> String {
+fn paint_result_echo(keys: &[Option<KeyBind>], n: u32) -> String {
     if n > 0 {
-        format!("painted {n} note(s) \u{b7} Ctrl+Z undoes the stroke")
+        format!("painted {n} note(s){}", echo_key(keys, MidiAction::Undo, "undoes the stroke"))
     } else {
         "painted 0 note(s) \u{b7} those steps already hold a note".into()
     }
@@ -932,20 +932,22 @@ fn paint_result_echo(n: u32) -> String {
 
 /// v1005: sweep-delete result — `n` notes, `g` glides (the legacy bend
 /// lane). Zero-deleted keeps the same line the drag commit shows.
-fn sweep_result_echo(n: u32, g: u32) -> String {
+fn sweep_result_echo(keys: &[Option<KeyBind>], n: u32, g: u32) -> String {
+    let undo = echo_key(keys, MidiAction::Undo, "undoes the sweep");
     if g > 0 {
-        format!("deleted {n} note(s) + {g} glide(s) \u{b7} Ctrl+Z undoes the sweep")
+        format!("deleted {n} note(s) + {g} glide(s){undo}")
     } else {
-        format!("deleted {n} note(s) \u{b7} Ctrl+Z undoes the sweep")
+        format!("deleted {n} note(s){undo}")
     }
 }
 
 /// v1005: velocity-curve result — `n` bars set, `under` eligible bars
 /// under the stroke (a selection-scoped stroke names the gap, v471).
-fn vel_curve_result_echo(n: usize, under: usize) -> String {
+fn vel_curve_result_echo(keys: &[Option<KeyBind>], n: usize, under: usize) -> String {
     if n > 0 {
         if under > n {
-            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} Ctrl+A or deselect for all")
+            let all = key_or(keys, MidiAction::SelectAllClips, "select all");
+            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} {all} or deselect for all")
         } else {
             format!("velocity curve: {n} note(s) set")
         }
@@ -5937,8 +5939,7 @@ impl App {
     /// How a copy or cut echo names the next step: the bound paste key, or
     /// nothing when paste has no key.
     fn paste_hint(&self, what: &str) -> String {
-        self.short_keys[MidiAction::idx(MidiAction::PasteClips)]
-            .map_or_else(String::new, |k| format!(" \u{b7} {} pastes {what}", k.label()))
+        echo_key(&self.short_keys, MidiAction::PasteClips, &format!("pastes {what}"))
     }
 
     /// Learn mode: the next key press, with Ctrl/Cmd and Shift if held,
@@ -6158,7 +6159,7 @@ impl App {
     fn nudge_clips(&mut self, dir: i32, coarse: bool) {
         if self.sel_clips.is_empty() || self.drag_clip.is_some() || self.clip_resize.is_some() {
             if self.sel_clips.is_empty() {
-                self.status = "nudge: select clips first \u{b7} arrows move them by the snap unit".into();
+                self.status = "nudge: select clips first \u{b7} each nudge moves them by the snap unit".into();
             }
             return;
         }
@@ -6276,7 +6277,7 @@ impl App {
             .filter(|i| *i < roll.pat.notes.len())
             .collect();
         if ids.is_empty() {
-            self.status = "nudge: select notes first \u{b7} arrows move them (Shift = coarse)".into();
+            self.status = "nudge: select notes first \u{b7} each nudge moves them (Shift = coarse)".into();
             return;
         }
         let (mut dt, mut dn) = (0i64, 0i64);
@@ -6742,10 +6743,9 @@ impl App {
         self.status = if redo {
             format!("redo \u{b7} {what}{} step(s) to redo", self.hist.redo_len())
         } else {
-            format!(
-                "undo \u{b7} {what}{} step(s) left \u{b7} Ctrl+Shift+Z redoes",
-                self.hist.undo_len()
-            )
+            let key = tip_key(&self.short_keys, MidiAction::Undo);
+            let redoes = key_bind::redo_echo(&self.short_keys);
+            format!("undo{key} \u{b7} {what}{} step(s) left{redoes}", self.hist.undo_len())
         };
     }
 
@@ -10267,7 +10267,8 @@ impl App {
     /// shifts the kept ids past each insertion that landed before them.
     fn split_selection(&mut self) {
         if self.sel_clips.is_empty() {
-            self.status = "split: select a clip first (S splits at the playhead)".into();
+            let key = echo_key(&self.short_keys, MidiAction::SplitSelection, "splits at the playhead");
+            self.status = format!("split: select a clip first{key}");
             return;
         }
         let ph = self.backend.engine.pos();
@@ -12808,7 +12809,10 @@ impl App {
                          The source file stays unchanged.",
                         asset.name
                     ),
-                    note: Some("Ctrl+Z does not cover sample edits.".into()),
+                    note: Some(format!(
+                        "{} does not cover sample edits.",
+                        key_or(&self.short_keys, MidiAction::Undo, "Undo")
+                    )),
                     confirm_label: "Reset sample",
                     alt_label: None,
                     alt_hover: None,
@@ -13025,12 +13029,12 @@ impl App {
                         .map_or("auto", |c| crate::xfcurve::XfCurve::from_id(c).label()),
                     if n == 1 { "" } else { "s" }
                 ),
-                note: Some(
+                note: Some(format!(
                     "Their other edits (fades, pitch, loop, trims) are untouched. \
-                     Ctrl+Z does not cover sample edits \u{2014} restore a recording \
-                     from its own editor (auto button)."
-                        .into(),
-                ),
+                     {} does not cover sample edits \u{2014} restore a recording \
+                     from its own editor (auto button).",
+                    key_or(&self.short_keys, MidiAction::Undo, "Undo")
+                )),
                 confirm_label: "Apply",
                 alt_label: None,
                 alt_hover: None,
@@ -17719,7 +17723,7 @@ impl App {
                     t_of(rect.min.x + fx * rect.width())
                 }) {
                     Some((n, t0, t1)) => format!(
-                        "automation: freehand curve > {} {} \u{2192} {} \u{b7} Ctrl+Z undoes \u{b7} {id}",
+                        "automation: freehand curve > {} {} \u{2192} {}{} \u{b7} {id}",
                         if self.auto_draw_mode == 1 {
                             "simple: 1 segment".to_string()
                         } else {
@@ -17727,6 +17731,7 @@ impl App {
                         },
                         pos_label(t0),
                         pos_label(t1),
+                        echo_key(&self.short_keys, MidiAction::Undo, "undoes"),
                         id = ed.target
                     ),
                     None => "automation: curve too short \u{b7} Z+drag a longer stroke across the canvas"
@@ -17869,11 +17874,12 @@ impl App {
             ed.drag = None;
         }
         resp.on_hover_text(format!(
-            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, hold Z and drag to draw a freehand curve (simplified into nodes on release; Ctrl+Z undoes it), double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
+            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, hold Z and drag to draw a freehand curve (simplified into nodes on release; {undo} takes it back), double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
             ed.target,
             crate::automation::describe_target(&ed.target),
             rmin,
-            rmax
+            rmax,
+            undo = key_or(&self.short_keys, MidiAction::Undo, "undo")
         ));
 
         // ---- node editor ------------------------------------------
@@ -19138,7 +19144,7 @@ impl App {
         match roll.gesture {
             RollGesture::Paint { n, .. } => {
                 if self.status.starts_with("paint: ") || self.status.starts_with("painting ") {
-                    self.status = paint_result_echo(n);
+                    self.status = paint_result_echo(&self.short_keys, n);
                 }
             }
             RollGesture::Sweep { n, g, .. } => {
@@ -19146,7 +19152,7 @@ impl App {
                 // (drag). "deleted …" lines (the v37 single delete, the
                 // commit result) are LATER truths — never clobbered.
                 if self.status.starts_with("sweep delete") {
-                    self.status = sweep_result_echo(n, g);
+                    self.status = sweep_result_echo(&self.short_keys, n, g);
                 }
             }
             RollGesture::VelCurve => {
@@ -19157,7 +19163,7 @@ impl App {
                 // once the gesture is gone).
                 roll.vel_live.clear();
                 if self.status.starts_with("velocity curve \u{b7}") {
-                    self.status = vel_curve_result_echo(0, 0);
+                    self.status = vel_curve_result_echo(&self.short_keys, 0, 0);
                 }
             }
             // v1010 (card t_380b2b9d): the three siblings below arm the same
@@ -22034,7 +22040,13 @@ impl App {
                     self.status = format!(
                         "moving a curve point{} \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
                          \u{b7} wheel = amount \u{b7} toolbar = type",
-                        if roll_curve_end(&roll.pat, idx, pi) { "" } else { " \u{b7} Delete removes it" }
+                        if roll_curve_end(&roll.pat, idx, pi) {
+                            String::new()
+                        } else {
+                            // Backspace always deletes, so it stands in for a cleared row.
+                            let key = key_or(&self.short_keys, MidiAction::DeleteSelection, "Backspace");
+                            format!(" \u{b7} {key} removes it")
+                        }
                     );
                     } else if paint_tool {
                         // v386 (card t_e3392369): Shift+LMB and the toolbar
@@ -22683,7 +22695,7 @@ impl App {
                     // v1005: ONE builder, shared with the watchdog's
                     // dead-gesture path — a click and a drag report the
                     // same line.
-                    self.status = paint_result_echo(total);
+                    self.status = paint_result_echo(&self.short_keys, total);
                 } else if let RollGesture::Sweep { from, prev, live, n, g } = roll.gesture {
                     // v386: final segment to the release point, then ONE
                     // result line. A never-live sweep (no drag) deletes
@@ -22707,7 +22719,7 @@ impl App {
                     }
                     // v1005: ONE builder, shared with the watchdog's
                     // dead-gesture path.
-                    self.status = sweep_result_echo(dn, dg);
+                    self.status = sweep_result_echo(&self.short_keys, dn, dg);
                 } else if matches!(roll.gesture, RollGesture::VelCurve) {
                     // v382: commit the stroke — every eligible bar's value
                     // := the curve at its MIDPOINT, in ONE mutation (the
@@ -22721,7 +22733,7 @@ impl App {
                     }
                     // v1005: ONE builder, shared with the watchdog's
                     // dead-gesture path (the zero case = no bars set).
-                    self.status = vel_curve_result_echo(n, under);
+                    self.status = vel_curve_result_echo(&self.short_keys, n, under);
                 } else if let RollGesture::NbDraw { idx } = roll.gesture {
                     // Fit the freehand stroke in the selected draw mode, then bake and
                     // re-audition the edit. Resolve the endpoint pitch before fitting.
@@ -23131,12 +23143,12 @@ impl App {
                         "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
                         true,
                     )
-                    .on_hover_text(
+                    .on_hover_text(format!(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
                          \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away (plus any glides it crosses in the legacy glide lane) \
-                         \u{b7} Ctrl+click / Ctrl+drag selects (Shift no longer does) \
-                         \u{b7} one Ctrl+Z undoes a whole stroke",
-                    );
+                         \u{b7} Ctrl+click / Ctrl+drag selects (Shift no longer does){}",
+                        echo_key(&self.short_keys, MidiAction::Undo, "undoes a whole stroke")
+                    ));
                 });
         // v55 (S2): the piano-roll right-click menu. The anchor clears
         // with the menu (grid v20 R4 pattern verbatim); egui opens the
@@ -31820,10 +31832,11 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 ui.separator();
                 let on = app.backend.engine.transport_on();
                 let play = if on { "STOP" } else { "PLAY" };
-                let play_btn = ui.button(crate::kit::transport_label(play)).on_hover_text(
-                    "Global transport (Space): all sounding tracks play together \
+                let play_btn = ui.button(crate::kit::transport_label(play)).on_hover_text(format!(
+                    "Global transport{}: all sounding tracks play together \
                  from the playhead. Stop holds the position.",
-                );
+                    tip_key(&app.short_keys, MidiAction::PlayAll)
+                ));
                 if play_btn.clicked() {
                     app.backend
                         .cmd(if on { Cmd::StopAll } else { Cmd::PlayAll });
@@ -32182,7 +32195,7 @@ fn file_buttons(ui: &mut egui::Ui, app: &mut App) {
 fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
     if ui
         .button("Export")
-        .on_hover_text("open the export dialog (default key: E, rebindable in Settings)")
+        .on_hover_text(format!("open the export dialog{}", tip_key(&app.short_keys, MidiAction::Export)))
         .clicked()
     {
         app.show_export = true;
@@ -32469,13 +32482,14 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
     // creates carries the per-section editor.
     if ui
         .button(RichText::new("+ time").small())
-        .on_hover_text(
+        .on_hover_text(format!(
             "Add a time section at the playhead (snapped to the nearest bar): from there \
              the project has its own tempo and time signature. It starts as a copy of the \
              section it splits; edit it with the bpm / beat boxes while the playhead is \
              inside it, or click its marker on the ruler (remove lives there too). \
-             Ctrl+Z undoes.",
-        )
+             {} takes it back.",
+            key_or(&app.short_keys, MidiAction::Undo, "Undo")
+        ))
         .clicked()
     {
         app.add_tempo_section();
@@ -45146,10 +45160,11 @@ fn tempo_markers(
                 // Section 1 is permanent: no remove.
                 if k > 0 && ui
                     .button("remove section")
-                    .on_hover_text(
+                    .on_hover_text(format!(
                         "Delete this time section: the previous section runs on through \
-                         its bars. Ctrl+Z brings it back.",
-                    )
+                         its bars. {} brings it back.",
+                        key_or(&app.short_keys, MidiAction::Undo, "Undo")
+                    ))
                     .clicked()
                 {
                     remove = true;
@@ -48377,8 +48392,10 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 app.export_tracks = false;
             }
             if app.export_sel && n_sel == 0 {
+                let all = app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)]
+                    .map_or_else(String::new, |k| format!(", {} selects all", k.label()));
                 ui.label(
-                    crate::kit::dialog_note("Nothing selected — click clips (Ctrl+click adds, Ctrl+A selects all)."),
+                    crate::kit::dialog_note(format!("Nothing selected — click clips (Ctrl+click adds{all}).")),
                 );
             }
             if app.export_whole {
@@ -120866,7 +120883,7 @@ mod tests {
             assert!(!prod.contains(needle), "{what}: stale copy {needle:?} is back");
         }
         let fresh: [&str; 7] = [
-            "default key: E, rebindable in Settings",
+            "open the export dialog{}",
             "0 dB sits at 115 of 127 on the slider",
             "[vst2] / [vst3] / [clap] plugin instrument",
             "VST2 / VST3 / CLAP plugins mix",
@@ -130880,6 +130897,7 @@ mod tests {
     include!("ui/v2390_edit_keys_tests.rs");
     include!("ui/v2390_unchanged_keys_tests.rs");
     include!("ui/v2400_save_search_zoom_keys_tests.rs");
+    include!("ui/v2410_key_hint_tests.rs");
     include!("ui/v1660_preview_follow_tests.rs");
     include!("ui/v1670_note_route_tests.rs");
 

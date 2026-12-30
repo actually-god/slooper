@@ -24,6 +24,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Save, save as, rack search and interface zoom have rows too.** They start at
   `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+F` and `Ctrl` with `=`, `-` and `0`, and can
   also run from a MIDI pad.
+- **Status lines and hovers name your own keys.** Move undo to `Ctrl+U` and the
+  piano roll says `Ctrl+U undoes the stroke`. Clear a key and it is no longer
+  mentioned.
 
 ### Added
 
