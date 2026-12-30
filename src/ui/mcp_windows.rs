@@ -4,8 +4,9 @@
 //! Registry model (design D4): every roster window answers to a STABLE
 //! machine id — the four primaries by [`PrimKind`] key
 //! (`rack`/`binds`/`monitor`/`mixer`), dynamic windows by `DynKind::key()`
-//! with the one params extension (`params:synth:<t>` /
-//! `params:chain:<t>:<r>`; `win_id`/`win_slot` in ui.rs). Roster indices
+//! (`win_id`/`win_slot` in ui.rs). A PARAMETERS window is `params:synth:<t>`
+//! or `params:chain:<t>:<r>`, any number at once; the bare `params` is the one
+//! opened last. Roster indices
 //! never surface. Host-side native plugin editor windows (Linux X11
 //! top-levels / Windows embedded chrome) are listed and closed here
 //! (`vst:<t>`, `vstfx:<t>:<row>`); move/resize/open of editors is a
@@ -391,6 +392,13 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         commit(app, format!("window \"{}\" opened", win_title(app, p.idx())));
         return Ok(json!({"window": entry(app, p.idx()), "status": app.status}));
     }
+    if id.starts_with("params:") && DynKind::from_key(id).is_none() {
+        return Err(ToolError::invalid(
+            "bad params id syntax — use params:synth:<track> or \
+             params:chain:<track>:<row> (bare \"params\" is the one \
+             opened last)",
+        ));
+    }
     let kind = DynKind::from_key(id).ok_or_else(|| {
         ToolError::not_found(format!("unknown window id \"{id}\" — live ids: {}", win_id_hints(app)))
     })?;
@@ -399,6 +407,7 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         match k {
             DynKind::Chain(t) | DynKind::Synth(t) | DynKind::Synths(t) | DynKind::Vst(t) => Some(t),
             DynKind::Fx(t, _) | DynKind::VstFx(t, _) => Some(t),
+            DynKind::Params(target) => target.map(GuiTarget::track),
             _ => None,
         }
     };
@@ -412,15 +421,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         }
     }
     match kind {
-        DynKind::Params => {
-            if id.starts_with("params:") && params_target(id).is_none() {
-                return Err(ToolError::invalid(
-                    "bad params id syntax — use params:synth:<track> or \
-                     params:chain:<track>:<row> (bare \"params\" re-shows the \
-                     current one)",
-                ));
-            }
-            let Some(target) = params_target(id) else {
+        DynKind::Params(target) => {
+            let Some(target) = target else {
                 if win_slot(app, "params").is_some_and(|i| win_visible(app, i)) {
                     return Ok(json!({"window": entry(app, win_slot(app, "params").unwrap()), "status": app.status}));
                 }
@@ -434,8 +436,7 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
                     "no plugin instance at {id} — open one first (chain tools / binding)"
                 )));
             };
-            app.params_win = Some(target);
-            app.params_filter.clear();
+            app.open_params_window(target);
             commit(app, format!("{}: parameter window opened", entry_arc.name()));
         }
         DynKind::Drums => {
@@ -596,21 +597,6 @@ fn open_editor_guard(app: &App, id: &str, kind: DynKind) -> ToolResult {
     )))
 }
 
-/// Target carried by an extended params id (`None` for the bare key).
-fn params_target(id: &str) -> Option<GuiTarget> {
-    let rest = id.strip_prefix("params:")?;
-    let mut it = rest.splitn(2, ':');
-    match (it.next()?, it.next()) {
-        ("synth", Some(t)) => Some(GuiTarget::Synth(t.parse().ok()?)),
-        ("chain", Some(tr)) => {
-            let mut p = tr.splitn(2, ':');
-            let (t, r) = (p.next()?.parse().ok()?, p.next()?.parse().ok()?);
-            Some(GuiTarget::Chain(t, r))
-        }
-        _ => None,
-    }
-}
-
 const CLOSE_DESC: &str = "Close a window by id (roster ids AND native plugin \
                           editor ids vst:<track> / vstfx:<track>:<row>, which \
                           close through the same in-place protocol the editor's \
@@ -671,6 +657,8 @@ fn close(app: &mut App, args: &Value) -> ToolResult {
     if !win_visible(app, idx) {
         return Err(ToolError::not_found(format!("window \"{id}\" is not open")));
     }
+    // Not `kind`: the bare `params` stands for the window in this slot.
+    let kind = app.dyn_wins[idx - 4].kind;
     dyn_set(app, kind, false);
     commit(app, format!("window \"{}\" closed", win_title(app, idx)));
     Ok(json!({"window": entry(app, idx), "status": app.status}))
@@ -1075,27 +1063,32 @@ mod tests {
     fn v111_mcp_windows_params_key_both_ways() {
         let mut app = headless_app("v111pk");
         // Config back-compat: the unit kind still parses from its bare key.
-        assert_eq!(DynKind::from_key("params"), Some(DynKind::Params));
-        assert_eq!(DynKind::from_key("params:chain:2:1"), Some(DynKind::Params));
-        assert_eq!(DynKind::from_key("params:synth:9"), Some(DynKind::Params));
+        assert_eq!(DynKind::from_key("params"), Some(DynKind::Params(None)));
+        let chain = DynKind::Params(Some(GuiTarget::Chain(2, 1)));
+        assert_eq!(DynKind::from_key("params:chain:2:1"), Some(chain));
+        assert_eq!(DynKind::from_key("params:synth:9"), Some(DynKind::Params(Some(GuiTarget::Synth(9)))));
         // Registry direction: a live params window REPORTS its extended id…
-        app.params_win = Some(GuiTarget::Chain(2, 1));
-        let idx = app.dyn_reg(DynKind::Params, "Test — parameters".into());
+        app.open_params_window(GuiTarget::Chain(2, 1));
+        let idx = app.dyn_reg(chain, "Test — parameters".into());
         assert_eq!(win_id(&app, idx), "params:chain:2:1");
         // …and that id RESOLVES back to the same slot; so does the bare key.
         assert_eq!(win_slot(&app, "params:chain:2:1"), Some(idx));
         assert_eq!(win_slot(&app, "params"), Some(idx));
-        app.params_win = Some(GuiTarget::Synth(1));
-        assert_eq!(win_id(&app, idx), "params:synth:1");
+        // v2670: another plugin has a window of its own; the bare key is the
+        // one opened last.
+        app.open_params_window(GuiTarget::Synth(1));
+        let synth = app.dyn_reg(DynKind::Params(Some(GuiTarget::Synth(1))), "Synth — parameters".into());
+        assert_eq!(win_id(&app, synth), "params:synth:1");
+        assert_eq!(win_id(&app, idx), "params:chain:2:1");
+        assert_eq!(win_slot(&app, "params"), Some(synth));
         // Tool level: the close resolves through the bare key…
         let ack = sc(&mut app, "windows.close", json!({"id": "params"}));
-        assert_eq!(ack["window"]["id"], "params");
-        assert_eq!(app.params_win, None, "closed through bare id");
+        assert_eq!(ack["window"]["id"], "params:synth:1");
+        assert_eq!(app.params_targets(), [GuiTarget::Chain(2, 1)], "closed through bare id");
         // …and through the extended id.
-        app.params_win = Some(GuiTarget::Synth(0));
-        let ack = sc(&mut app, "windows.close", json!({"id": "params:synth:0"}));
+        let ack = sc(&mut app, "windows.close", json!({"id": "params:chain:2:1"}));
         assert_eq!(ack["window"]["open"], false);
-        assert_eq!(app.params_win, None, "closed through extended id");
+        assert!(app.params_wins.is_empty(), "closed through extended id");
         // An open with a target that has no live plugin is honest failure.
         let (kind, msg) = err(&mut app, "windows.open", json!({"id": "params:chain:0:0"}));
         assert_eq!(kind, "not_found", "{msg}");
@@ -1965,7 +1958,7 @@ mod tests {
             program: None,
         });
         // The stand-in window: the banned-editor surface (v23 doctrine).
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         for _ in 0..4 {
             tick(&mut app, &ctx);
         }

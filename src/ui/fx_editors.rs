@@ -75,7 +75,8 @@ impl App {
     /// The slots of chain `t` get new numbers: `map` takes an old one to the new
     /// one, `None` for a slot that left. Call it after the rows changed and
     /// before the chain is rebuilt. Every editor goes with its effect, and so
-    /// does what is remembered about its window, open or not.
+    /// does what is remembered about its window, open or not. The same holds for
+    /// the place of a plugin's PARAMETERS window.
     pub(super) fn renumber_fx_editors(&mut self, t: usize, map: &dyn Fn(usize) -> Option<usize>) {
         self.fx_editors.retain_mut(|ed| {
             if ed.loop_i == t {
@@ -96,8 +97,12 @@ impl App {
         for slot in &mut to {
             *slot = slot.or_else(|| free.next());
         }
+        let place = |r: usize| to.get(r).copied().flatten().unwrap_or(r);
         let moved = |kind: DynKind| match kind {
-            DynKind::Fx(t2, r) if t2 == t => DynKind::Fx(t, to.get(r).copied().flatten().unwrap_or(r)),
+            DynKind::Fx(t2, r) if t2 == t => DynKind::Fx(t, place(r)),
+            DynKind::Params(Some(GuiTarget::Chain(t2, r))) if t2 == t => {
+                DynKind::Params(Some(GuiTarget::Chain(t, place(r))))
+            }
             other => other,
         };
         for w in &mut self.dyn_wins {
@@ -109,7 +114,7 @@ impl App {
         let hist = std::mem::take(&mut self.dock_hist.0).into_iter();
         self.dock_hist.0 = hist
             .map(|(key, v)| match DynKind::from_key(&key) {
-                Some(d @ DynKind::Fx(..)) => (moved(d).key(), v),
+                Some(d @ (DynKind::Fx(..) | DynKind::Params(Some(_)))) => (moved(d).key(), v),
                 _ => (key, v),
             })
             .collect();

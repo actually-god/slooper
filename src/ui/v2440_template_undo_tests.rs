@@ -532,11 +532,11 @@ fn v2440_views_of_the_old_chain_close() {
     let e = entry(&app, 0).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     app.editor_probes.push((GuiTarget::Chain(0, 0), chunk_synth().path, rx, e));
-    app.params_win = Some(GuiTarget::Chain(0, 0));
+    app.open_params_window(GuiTarget::Chain(0, 0));
     app.vst_pending_gui.push((0, 0));
     app.vst_pending_gui.push((1, 0));
     app.track_template_apply(0, "lead");
-    assert!(app.params_win.is_none());
+    assert!(app.params_wins.is_empty());
     assert_eq!(app.vst_pending_gui, [(1, 0)]);
     app.vst_pending_gui.clear();
     undo(&mut app, &ctx);

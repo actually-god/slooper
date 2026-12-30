@@ -88,10 +88,10 @@ fn v1197_clap_presets_follow_the_live_entry() {
         if Arc::ptr_eq(entry, &replacement) {
             app.fx_rows[0][slot] = entry.row();
         }
-        app.params_win = Some(GuiTarget::Chain(0, slot));
+        app.open_params_window(GuiTarget::Chain(0, slot));
         for _ in 0..2 {
             tests::frame(&mut app, &ctx, vec![]);
-            let [preset] = app.params_preset_locs.as_slice() else {
+            let [preset] = app.params_wins.last().unwrap().preset_locs.as_slice() else {
                 panic!("expected one discovered preset for {}", entry.path().display());
             };
             assert_eq!(preset.name, entry.label, "preset for slot {slot}");
@@ -110,10 +110,10 @@ fn v1197_factory_programs_follow_the_live_entry() {
     app.fx_rows[0].extend([first.row(), second.row()]);
 
     for (slot, entry) in [first, second].iter().enumerate() {
-        app.params_win = Some(GuiTarget::Chain(0, slot));
+        app.open_params_window(GuiTarget::Chain(0, slot));
         for _ in 0..2 {
             tests::frame(&mut app, &ctx, vec![]);
-            assert_eq!(app.params_programs, ["Init", entry.label], "programs for slot {slot}");
+            assert_eq!(app.params_wins.last().unwrap().programs, ["Init", entry.label], "programs for slot {slot}");
             assert_eq!(entry.list_reads.load(Ordering::Relaxed), 1, "repaint fetched programs again");
         }
     }

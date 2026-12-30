@@ -112,6 +112,7 @@ mod instrument_undo;
 mod template_undo;
 mod tempo_undo;
 mod sample_undo;
+mod params_windows;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -2441,7 +2442,7 @@ const PAN_WHEEL_LINE: f32 = 80.0;
 /// What a plugin editor window (or its stand-in) belongs to. The GUI
 /// hosts plugin instances at exactly two kinds of places, and the v23
 /// editor crash-guard must route its verdict back to the right one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum GuiTarget {
     /// A track's bound VST instrument.
     Synth(usize),
@@ -3967,7 +3968,7 @@ pub struct App {
     fx_live: Vec<Vec<Option<std::sync::Arc<fx::Instance>>>>,
     fx_window: Option<usize>,
     /// Open vendor editor windows for chain plugins, keyed by (track, row).
-    /// The crash guard can route an unsafe editor to `params_win` instead.
+    /// The crash guard can route an unsafe editor to `params_wins` instead.
     fx_vst_editors: std::collections::HashMap<(usize, usize), crate::vstedit::EditorWindow>,
     /// v20/v22: last state chunk harvested from each track's VST synth
     /// editor; re-applied when the binding rebuilds. v22: this is REAL
@@ -3990,32 +3991,12 @@ pub struct App {
     /// v23: in-flight editor-probe children: (target, plugin path,
     /// verdict receiver, entry to open on success).
     editor_probes: Vec<InFlightProbe>,
-    /// v23: plugin whose stand-in parameter window is open.
-    params_win: Option<GuiTarget>,
-    /// v23: filter text of the parameter window (huge plugins expose
-    /// thousands of params — without a filter they are unusable).
-    params_filter: String,
-    /// v34 R2: name buffer + cached preset list for the parameter bar.
-    params_preset_name: String,
-    params_presets: Vec<String>,
-    params_presets_for: String,
+    /// v2670: the open PARAMETERS windows (`ui/params_windows.rs`).
+    params_wins: Vec<params_windows::ParamsWin>,
     /// v69: drum kit preset bar: cached folder list, the same for every synth
     /// window (refreshed on save/delete and on first paint of the kit page).
     kit_presets: Vec<String>,
     kit_presets_ready: bool,
-    /// The live entry that supplied both factory preset snapshots. A weak
-    /// reference distinguishes replacements without keeping the plugin alive.
-    params_factory_for: Option<std::sync::Weak<dyn crate::vsthost::StageEntry>>,
-    /// Factory programs; empty when there is no choice to show.
-    params_programs: Vec<String>,
-    /// v62: ctx time the parameters window may next re-read the plugin's
-    /// LIVE factory program (editor-side-change sync, ~1 s throttle).
-    params_prog_sync_at: f64,
-    /// v67: throttle for the plugin-side preset-load report pump.
-    params_preset_sync_at: f64,
-    /// Discovered CLAP presets for the live entry. The backend memoizes
-    /// discovery, so revisiting an entry does not run plugin discovery again.
-    params_preset_locs: Vec<crate::vsthost::PresetLocation>,
     /// v62: per-track selected VST2 factory program (-1 = none). Seeded
     /// from config, pushed by the PARAMETERS combo, captured on save.
     track_synth_program: Vec<i32>,
@@ -4971,8 +4952,7 @@ impl App {
                 .map(|(k, v)| (Self::probe_key(k), *v))
                 .collect(),
             editor_probes: Vec::new(),
-            params_win: None,
-            params_filter: String::new(),
+            params_wins: Vec::new(),
             synth_patch_params: vec![Vec::new(); MAX_LOOPS],
             vst_note: String::new(),
             fx_editors: Vec::new(),
@@ -4998,16 +4978,8 @@ impl App {
             auto_node: None,
             auto_node_pts: Vec::new(),
             auto_edit_pts: Vec::new(),
-            params_preset_name: String::new(),
-            params_presets: Vec::new(),
-            params_presets_for: String::new(),
             kit_presets: Vec::new(),
             kit_presets_ready: false,
-            params_factory_for: None,
-            params_programs: Vec::new(),
-            params_prog_sync_at: 0.0,
-            params_preset_sync_at: 0.0,
-            params_preset_locs: Vec::new(),
             track_synth_sample,
             track_synth_program: (0..MAX_LOOPS)
                 .map(|t| cfg.track_synth_programs.get(t).copied().unwrap_or(-1))
@@ -7746,8 +7718,7 @@ impl App {
                     "{}: plugin window disabled (crashes this X server) \u{2014} parameter window instead",
                     entry.name()
                 );
-                self.params_win = Some(target);
-                self.params_filter.clear();
+                self.open_params_window(target);
             }
             None => {
                 if !user_initiated {
@@ -7866,8 +7837,7 @@ impl App {
                         entry.name()
                     );
                     if self.target_alive(target, &*entry) {
-                        self.params_win = Some(target);
-                        self.params_filter.clear();
+                        self.open_params_window(target);
                     }
                 }
                 Ok(crate::vsthost::EditorProbe::Skip) => {
@@ -7924,6 +7894,7 @@ impl App {
     /// points cannot drift apart).
     fn clap_preset_file_action(
         &mut self,
+        target: GuiTarget,
         entry: &std::sync::Arc<dyn crate::vsthost::StageEntry>,
         path: &std::path::Path,
     ) {
@@ -7931,7 +7902,6 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let Some(target) = self.params_win else { return };
         self.pick_preset(target, entry, crate::vsthost::presets::Pick::File(path.to_owned()), format!("preset > “{shown}”"));
     }
 
@@ -8025,22 +7995,27 @@ impl App {
     /// open editors — so what you dial sticks, and survives restarts.
     /// Huge plugins publish thousands of params, hence the filter box:
     /// at most 400 rows are laid out per frame.
-    fn params_window(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.params_win else {
-            return;
-        };
+    fn params_window(&mut self, ctx: &egui::Context, target: GuiTarget) {
         let Some(entry) = self.target_entry(target) else {
-            // It shows the next instrument once that has loaded.
-            if !matches!(target, GuiTarget::Synth(t) if self.vst_synth_open[t].is_some()) {
-                self.params_win = None;
-            }
             return;
         };
+        let Some(w) = self.params_wins.iter_mut().find(|w| w.target == target) else {
+            return;
+        };
+        let (raise, fresh) = (std::mem::take(&mut w.raise), std::mem::take(&mut w.fresh));
         // v35: PARAMETERS window joins the dock system — registry slot,
         // shared body, floating chrome (with carry) owned here.
         // v82: the title string has ONE home (registry slot + window).
-        let title = Self::params_title(entry.name());
-        let idx = self.dyn_reg(DynKind::Params, title.clone());
+        let title = self.params_title(target, entry.name());
+        let idx = self.dyn_reg(DynKind::Params(Some(target)), title.clone());
+        let id = params_windows::params_win_id(idx);
+        if raise {
+            self.reveal_window(ctx, idx, id);
+        }
+        let known = self.dyn_rect(idx).is_some();
+        if fresh && known {
+            self.place_clear(idx);
+        }
         // v348: ONE floating scaffold (`dyn_window`) — dock-skip, open flag,
         // floor, carry, forced-rect adoption, rect memory all live there.
         let (open, _) = self.dyn_window(
@@ -8048,31 +8023,40 @@ impl App {
             idx,
             true,
             title,
-            egui::Id::new("slooper_params_win"),
+            id,
             |w| w.default_pos([420.0, 140.0]).default_width(460.0).default_height(460.0),
             true,
-            |app, ui| app.params_body(ui, target, &entry),
+            |app, ui| app.params_win_body(ui, target, &entry),
         );
+        // Never placed before: egui just chose the spot, in a frame it does
+        // not show yet.
+        if fresh && !known {
+            self.place_clear(idx);
+        }
         if !open {
-            self.params_win = None;
+            self.close_params_window(target);
         }
     }
 
-    /// v82: the ONE title of the PARAMETERS window / dock registry slot.
-    fn params_title(name: &str) -> String {
+    /// v82: the ONE title of the PARAMETERS window / dock registry slot. It
+    /// names the place too: two copies of a plugin can be open side by side.
+    fn params_title(&self, target: GuiTarget, name: &str) -> String {
+        let name = editor_window_title(&self.arr, target, name);
         format!("{name} \u{2014} parameters")
     }
 
     /// v35: PARAMETERS body — ONE body shared by the floating window and
     /// the docked panel: filter, preset bar and the slider mirror all
-    /// behave identically either way.
+    /// behave identically either way. `win` is its place in `params_wins`.
     fn params_body(
         &mut self,
         ui: &mut egui::Ui,
         target: GuiTarget,
         entry: &std::sync::Arc<dyn crate::vsthost::StageEntry>,
+        win: usize,
+        id: egui::Id,
     ) {
-        let mut new_filter = self.params_filter.clone();
+        let mut new_filter = self.params_wins[win].filter.clone();
         // v34 R2: preset-bar actions collected in the body, run after.
         let mut do_save = false;
         let mut do_del = false;
@@ -8172,13 +8156,13 @@ impl App {
             // v34 R2: user preset bar — save/load the CURRENT value
             // snapshot for ANY hosted plugin (works even when the
             // plugin has no usable window of its own).
-            if self.params_presets_for != entry.name() {
-                let nm = entry.name().to_string();
-                self.params_presets_for = nm.clone();
-                self.params_presets = Self::list_param_presets(&nm);
+            let w = &mut self.params_wins[win];
+            if w.presets_for != entry.name() {
+                w.presets_for = entry.name().to_string();
+                w.presets = Self::list_param_presets(entry.name());
             }
             // v87 (TS-013): clipped picker rows hover their preset file.
-            let pdir = Self::param_preset_dir(&self.params_presets_for);
+            let pdir = Self::param_preset_dir(&w.presets_for);
             // v77 (TS-003): ONE preset bar renderer — copy stays here, every
             // click runs through crate::presetbar (no per-site markup).
             let spec = crate::presetbar::PresetBarSpec {
@@ -8202,10 +8186,10 @@ impl App {
             };
             if let Some(act) = crate::presetbar::render(
                 ui,
-                egui::Id::new("slooper_param_presets"),
+                egui::Id::new("slooper_param_presets").with(id),
                 &spec,
-                &mut self.params_preset_name,
-                &self.params_presets,
+                &mut w.preset_name,
+                &w.presets,
                 |_| {},
             ) {
                 match act {
@@ -8219,20 +8203,21 @@ impl App {
             // user preset store above. Compare allocation addresses without
             // upgrading the old entry or allocating a key on every paint.
             let can_pl = entry.supports_preset_load();
-            if !self.params_factory_for.as_ref().is_some_and(|cached| {
+            let w = &mut self.params_wins[win];
+            if !w.factory_for.as_ref().is_some_and(|cached| {
                 std::ptr::addr_eq(cached.as_ptr(), Arc::as_ptr(entry))
             }) {
                 let ps = entry.programs();
-                self.params_programs = if ps.len() > 1 { ps } else { Vec::new() };
-                self.params_preset_locs = if can_pl { entry.preset_locations() } else { Vec::new() };
-                self.params_factory_for = Some(Arc::downgrade(entry));
+                w.programs = if ps.len() > 1 { ps } else { Vec::new() };
+                w.preset_locs = if can_pl { entry.preset_locations() } else { Vec::new() };
+                w.factory_for = Some(Arc::downgrade(entry));
             }
-            if !self.params_programs.is_empty() {
+            if !w.programs.is_empty() {
                 // VST3 reads the program cell. VST2 readback belongs to
                 // the editor pump, never wait for its dispatcher here.
                 let now = ui.ctx().input(|i| i.time);
-                if now >= self.params_prog_sync_at {
-                    self.params_prog_sync_at = now + 1.0;
+                if now >= w.prog_sync_at {
+                    w.prog_sync_at = now + 1.0;
                     if entry.kind() != crate::vsthost::VstKind::V2 {
                         entry.refresh_program();
                     }
@@ -8246,13 +8231,13 @@ impl App {
                 }
                 let cur = entry.current_program();
                 let sel = cur
-                    .and_then(|i| self.params_programs.get(i).cloned())
+                    .and_then(|i| w.programs.get(i).cloned())
                     .unwrap_or_else(|| "(unknown)".to_string());
                 // v82 (TS-006): the row renders through the shared TS-003
                 // picker — same popup rows as the preset bar, same label
                 // column as the filter row (no per-site combo markup).
-                let items: Vec<crate::presetbar::PickerItem> = self
-                    .params_programs
+                let items: Vec<crate::presetbar::PickerItem> = w
+                    .programs
                     .iter()
                     .map(|p| crate::presetbar::PickerItem {
                         display: p.chars().take(40).collect::<String>(),
@@ -8263,7 +8248,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if let Some(i) = crate::presetbar::picker_row(
                         ui,
-                        egui::Id::new("slooper_v60_programs"),
+                        egui::Id::new("slooper_v60_programs").with(id),
                         &crate::presetbar::PickerRowSpec {
                             label: Some("program"),
                             label_width: crate::presetbar::LABEL_COL,
@@ -8309,7 +8294,7 @@ impl App {
                     ui.horizontal(|ui| {
                         if let Some(i) = crate::presetbar::picker_row(
                             ui,
-                            egui::Id::new("slooper_v103_bend_range"),
+                            egui::Id::new("slooper_v103_bend_range").with(id),
                             &crate::presetbar::PickerRowSpec {
                                 label: Some("bend range"),
                                 label_width: crate::presetbar::LABEL_COL,
@@ -8335,8 +8320,8 @@ impl App {
             // with no host-side trace; the echo closes that feedback loop
             // (goal 1) and the save-time chunk harvest persists the state.
             let now = ui.ctx().input(|i| i.time);
-            if now >= self.params_preset_sync_at {
-                self.params_preset_sync_at = now + 1.0;
+            if now >= self.params_wins[win].preset_sync_at {
+                self.params_wins[win].preset_sync_at = now + 1.0;
                 if let Some(r) = entry.take_preset_report() {
                     match r {
                         crate::vsthost::PresetLoadEvent::Loaded { location, load_key } => {
@@ -8360,7 +8345,7 @@ impl App {
             // CLAP preset-load support exposes discovered presets and a
             // file picker. Both use the entry's loader and echo the verdict.
             if can_pl {
-                let locs = self.params_preset_locs.clone();
+                let locs = self.params_wins[win].preset_locs.clone();
                 let mut pick_loc: Option<usize> = None;
                 let mut file_pick: Option<std::path::PathBuf> = None;
                 // v82 (TS-006): same shared picker as the program row (the
@@ -8387,7 +8372,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if let Some(i) = crate::presetbar::picker_row(
                         ui,
-                        egui::Id::new("slooper_v79_preset_locs"),
+                        egui::Id::new("slooper_v79_preset_locs").with(id),
                         &crate::presetbar::PickerRowSpec {
                             label: None,
                             label_width: 0.0,
@@ -8414,12 +8399,12 @@ impl App {
                     }
                 });
                 if let Some(i) = pick_loc {
-                    let loc = self.params_preset_locs[i].clone();
+                    let loc = self.params_wins[win].preset_locs[i].clone();
                     let label = format!("preset > “{}”", loc.name);
                     self.pick_preset(target, entry, crate::vsthost::presets::Pick::Location(loc), label);
                 }
                 if let Some(p) = file_pick {
-                    self.clap_preset_file_action(entry, &p);
+                    self.clap_preset_file_action(target, entry, &p);
                 }
             }
             // v74: carry the FULL descriptor — every row renders through the
@@ -8470,14 +8455,13 @@ impl App {
                     // the shared renderer, the owning track from `target`
                     // (hosted rows are always track-scoped: synth or chain
                     // slot; the MASTER chain is script-only, no host rows).
-                    let own = match target {
-                        GuiTarget::Chain(t, _) | GuiTarget::Synth(t) => t,
-                    };
+                    let own = target.track();
                     self.mix_geom.param_rows.push((
                         own.min(u16::MAX as usize) as u16,
                         out.kind,
                         out.norm,
                         out.r.rect,
+                        id,
                     ));
                     if !entry.params().presets.busy() && p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
@@ -8546,12 +8530,12 @@ impl App {
         if let Some(e) = echo {
             self.status = e;
         }
-        self.params_filter = new_filter;
+        self.params_wins[win].filter = new_filter;
         // v60: apply the program picked this frame (deferred so the row
         // closed before we touch self.status).
         if let Some(i) = pick_prog {
-            let nm = self.params_programs.get(i).cloned().unwrap_or_default();
-            if i >= self.params_programs.len() || entry.is_dead() {
+            let nm = self.params_wins[win].programs.get(i).cloned().unwrap_or_default();
+            if i >= self.params_wins[win].programs.len() || entry.is_dead() {
                 self.status = format!("program “{nm}” refused by the plugin");
             } else {
                 self.pick_preset(target, entry, crate::vsthost::presets::Pick::Program(i), format!("program > “{nm}”"));
@@ -8578,12 +8562,11 @@ impl App {
         }
         // v34 R2: run the preset-bar actions collected this frame.
         if do_save {
-            let nm = self.params_preset_name.clone();
+            let nm = self.params_wins[win].preset_name.clone();
             match self.save_param_preset(target, &nm) {
                 Ok(n) => {
                     self.status = format!("preset \u{201c}{nm}\u{201d} saved ({n} params)");
-                    let p = self.params_presets_for.clone();
-                    self.params_presets = Self::list_param_presets(&p);
+                    self.param_presets_changed(entry.name());
                 }
                 Err(e) => self.status = format!("preset: {e}"),
             }
@@ -8596,12 +8579,11 @@ impl App {
             }
         }
         if do_del {
-            let nm = self.params_preset_name.clone();
+            let nm = self.params_wins[win].preset_name.clone();
             match self.delete_param_preset(target, &nm) {
                 Ok(()) => {
                     self.status = format!("preset \u{201c}{nm}\u{201d} deleted");
-                    let p = self.params_presets_for.clone();
-                    self.params_presets = Self::list_param_presets(&p);
+                    self.param_presets_changed(entry.name());
                 }
                 Err(e) => self.status = format!("preset: {e}"),
             }
@@ -26124,8 +26106,7 @@ impl App {
             // parameter window.
             // Plugins without a usable native editor use the dockable host
             // parameter window, regardless of plugin format.
-            self.params_win = Some(GuiTarget::Synth(t));
-            self.params_filter.clear();
+            self.open_params_window(GuiTarget::Synth(t));
             self.status = format!(
                 "{}: parameter window opened \u{2014} this plugin has no window of its own",
                 entry.name()
@@ -26209,8 +26190,7 @@ impl App {
             return;
         }
         // Plugins without a usable native editor use the host parameter window.
-        self.params_win = Some(GuiTarget::Chain(t, row));
-        self.params_filter.clear();
+        self.open_params_window(GuiTarget::Chain(t, row));
         self.status = format!(
             "{}: parameter window opened \u{2014} this plugin has no window of its own",
             entry.name()
@@ -26746,45 +26726,26 @@ impl App {
         // EditorWindow handle, so mirror its target the same way: cells →
         // row / binding snapshot → config. Without this the sliders would
         // sound live but evaporate on restart.
-        if let Some(target) = self.params_win {
-            let (snap, dirty2) = match target {
-                GuiTarget::Chain(t, r) => {
-                    let cur = self.target_entry(target).map(|e| {
-                        (0..e.descs().len())
-                            .map(|k| e.params().get(k))
-                            .collect::<Vec<f32>>()
-                    });
-                    if let (Some(snap), Some(rows)) = (cur, self.fx_rows.get_mut(t)) {
-                        if let Some(ChainRow::Vst { params, .. }) = rows.get_mut(r) {
-                            let d = snap.as_slice() != params.as_slice();
-                            if d {
-                                *params = snap.clone();
-                            }
-                            (snap, d)
-                        } else {
-                            (snap, false)
-                        }
-                    } else {
-                        (Vec::new(), false)
-                    }
-                }
-                GuiTarget::Synth(t) => {
-                    let snap = self.target_entry(target).map(|e| e.params().values());
-                    if let (Some(vals), Some(slot)) = (snap, self.track_synth_params.get_mut(t)) {
-                        let d = vals.as_slice() != slot.as_slice();
-                        if d {
-                            *slot = vals.clone();
-                        }
-                        (vals, d)
-                    } else {
-                        (Vec::new(), false)
-                    }
-                }
+        let mut dirty = false;
+        for n in 0..self.params_wins.len() {
+            let target = self.params_wins[n].target;
+            let Some(vals) = self.target_entry(target).map(|e| e.params().values()) else {
+                continue;
             };
-            let _ = snap;
-            if dirty2 {
-                self.save_config();
+            let saved = match target {
+                GuiTarget::Chain(t, r) => match self.fx_rows[t].get_mut(r) {
+                    Some(ChainRow::Vst { params, .. }) => params,
+                    _ => continue,
+                },
+                GuiTarget::Synth(t) => &mut self.track_synth_params[t],
+            };
+            if *saved != vals {
+                *saved = vals;
+                dirty = true;
             }
+        }
+        if dirty {
+            self.save_config();
         }
     }
 
@@ -28126,6 +28087,7 @@ impl App {
         self.select_track_plain(self.selected.min(self.n_tracks - 1));
         if sel.instruments {
             self.synth_wins.clear(); // other synths now, even of the same name
+            self.params_wins.retain(|w| !matches!(w.target, GuiTarget::Synth(_)));
         }
         // Per-track synths (missing slots fall back to the default piano).
         for t in 0..MAX_LOOPS {
@@ -28506,11 +28468,10 @@ impl App {
         // Script editors are not here: they have to move before the chain is
         // rebuilt (`renumber_fx_editors`). Params windows and pending loads
         // ride the map.
-        if let Some(GuiTarget::Chain(t2, r)) = self.params_win {
-            if t2 == t {
-                self.params_win = map(r).map(|n| GuiTarget::Chain(t2, n));
-            }
-        }
+        self.params_wins.retain_mut(|w| match &mut w.target {
+            GuiTarget::Chain(t2, r) if *t2 == t => map(*r).map(|n| *r = n).is_some(),
+            _ => true,
+        });
         // An open plugin window and a running window check stay with their
         // slot too: with two copies of one plugin in the chain they would
         // otherwise end up on the other copy.
@@ -30026,11 +29987,12 @@ impl App {
             .iter()
             // § 11.3: `params[0..n_params]`, cap 512.
             .take(512)
-            .map(|&(track, kind, norm, rect)| VmParam {
+            .map(|&(track, kind, norm, rect, win)| VmParam {
                 track,
                 kind,
                 norm,
                 rect,
+                win,
             })
             .collect();
         let (edges, _truncated) = build_edges(
@@ -30381,7 +30343,7 @@ impl App {
         // v23: the stand-in parameter window (plugins whose own window is
         // banned by the crash guard). Painted here, with every other
         // window, so it exists on the same frame the guard decides.
-        self.params_window(ui.ctx());
+        self.params_windows(ui.ctx());
         // ---- v18: OS file drops (drain exactly once per frame) ----
         // winit delivers file-manager drops through raw input. Folders
         // become rack folders on the spot; audio/midi files queue for
@@ -31137,10 +31099,12 @@ impl App {
             self.dyn_wins[n].title = title;
             return 4 + n;
         }
-        let (dock, rect, tab_act) = self
-            .dyn_seed
-            .iter()
-            .find(|(k, _, _, _)| *k == kind)
+        // A PARAMETERS window without a place of its own takes the one the
+        // single window had before there was one per plugin.
+        let old = matches!(kind, DynKind::Params(_)).then_some(DynKind::Params(None));
+        let seed = |kind: DynKind| self.dyn_seed.iter().find(|(k, _, _, _)| *k == kind);
+        let (dock, rect, tab_act) = seed(kind)
+            .or_else(|| seed(old?))
             .map(|(_, d, r, t)| (*d, *r, *t))
             .unwrap_or(([0, 1, 0], [0.0; 4], false));
         self.dyn_wins.push(DynWin {
@@ -31584,7 +31548,6 @@ impl App {
                 // v421: the mixer's own float window layer (see `covering_window_rects`).
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
                 master_win: Some(egui::Id::new("master_out_window")),
-                params_win: Some(egui::Id::new("slooper_params_win")),
                 protected: &self.mix_geom.protected.rects,
             });
             let _ = stats;
@@ -33451,7 +33414,9 @@ fn over_side_window(app: &App, pt: egui::Pos2) -> bool {
 /// that paints its own floating chrome when the dock does not hold it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum DynKind {
-    Params,
+    /// The PARAMETERS window of one hosted plugin. `None` is the bare id
+    /// `params` of older configs and layouts: no window, only its place.
+    Params(Option<GuiTarget>),
     Chain(usize),
     Synth(usize),
     /// v36: script (Rust) FX editor window — the plugin GUI itself,
@@ -33483,11 +33448,12 @@ pub(crate) struct DynWin {
 }
 
 impl DynKind {
-    /// Stable config key (v35 persistence): "params" | "drums" | "roll"
-    /// | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
+    /// Stable config key (v35 persistence): "params:synth:<track>"
+    /// | "params:chain:<track>:<row>" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
     fn key(self) -> String {
         match self {
-            DynKind::Params => "params".into(),
+            DynKind::Params(None) => "params".into(),
+            DynKind::Params(Some(target)) => format!("params:{}", target.key()),
             DynKind::Chain(t) => format!("chain:{t}"),
             DynKind::Synth(t) => format!("synth:{t}"),
             DynKind::Fx(t, r) => format!("fx:{t}:{r}"),
@@ -33517,11 +33483,14 @@ impl DynKind {
         if let Some(rest) = s.strip_prefix("vst:") {
             return Some(DynKind::Vst(rest.parse().ok()?));
         }
+        if let Some(rest) = s.strip_prefix("params:") {
+            return GuiTarget::from_key(rest).map(|target| DynKind::Params(Some(target)));
+        }
         let mut parts = s.splitn(2, ':');
         let head = parts.next()?;
         let arg = parts.next().and_then(|a| a.parse::<usize>().ok());
         Some(match (head, arg) {
-            ("params", _) => DynKind::Params,
+            ("params", _) => DynKind::Params(None),
             ("drums", _) => DynKind::Drums,
             ("master", _) => DynKind::Master,
             ("roll", _) => DynKind::Roll,
@@ -33560,7 +33529,7 @@ fn dyn_seed_for(docks: &[crate::config::DynDock]) -> Vec<(DynKind, [i16; 3], [f3
 /// a docked window cannot resurrect itself on the next frame).
 fn dyn_open(app: &App, k: DynKind) -> bool {
     match k {
-        DynKind::Params => app.params_win.is_some(),
+        DynKind::Params(target) => target.is_some_and(|target| app.params_open(target)),
         DynKind::Chain(t) => app.fx_window == Some(t),
         DynKind::Synth(t) => app.synth_window(t).is_some(),
         DynKind::Fx(t, r) => app.fx_editor(t, r).is_some(),
@@ -33585,7 +33554,12 @@ fn dyn_open(app: &App, k: DynKind) -> bool {
 }
 fn dyn_set(app: &mut App, k: DynKind, v: bool) {
     match k {
-        DynKind::Params => app.params_win = if v { app.params_win } else { None },
+        // Opening needs the target's live plugin, so `true` is a no-op here.
+        DynKind::Params(target) => {
+            if let (Some(target), false) = (target, v) {
+                app.close_params_window(target);
+            }
+        }
         DynKind::Chain(_) => app.fx_window = if v { app.fx_window } else { None },
         DynKind::Synth(t) => {
             if !v {
@@ -34086,42 +34060,26 @@ impl PrimKind {
 }
 
 /// v111/MCP-03: the stable id of a roster slot. Primaries key by
-/// [`PrimKind`]; dynamic windows key by `DynKind::key()` — with ONE
-/// extension (design D4 ⚠ note): the PARAMETERS window's kind stays the
-/// unit `Params` (config schema untouched, `from_key("params")` keeps
-/// parsing for back-compat), but its *id* carries the live [`GuiTarget`]
-/// (`params:synth:<t>` / `params:chain:<t>:<r>`) so plugin windows never
-/// collide on a key that their title had to disambiguate before.
+/// [`PrimKind`]; dynamic windows key by `DynKind::key()`.
 pub(crate) fn win_id(app: &App, idx: usize) -> String {
     if idx < 4 {
         return PrimKind::from_idx(idx).key().to_string();
     }
-    let w = match app.dyn_wins.get(idx - 4) {
-        Some(w) => w,
-        None => return String::new(),
-    };
-    match w.kind {
-        DynKind::Params => match app.params_win {
-            Some(GuiTarget::Synth(t)) => format!("params:synth:{t}"),
-            Some(GuiTarget::Chain(t, r)) => format!("params:chain:{t}:{r}"),
-            None => "params".into(),
-        },
-        k => k.key(),
-    }
+    app.dyn_wins.get(idx - 4).map_or_else(String::new, |w| w.kind.key())
 }
 
 /// v111/MCP-03: resolve a stable id to a REGISTERED roster slot. Accepts
-/// PrimKind keys, every DynKind key, and the extended params ids —
-/// `DynKind::from_key` head-matches `params`, so `params` and
-/// `params:synth:<t>`/`params:chain:<t>:<r>` all land on the Params slot.
-/// The target part of an extended id is validated by the tools against the
-/// live window, not here. Kinds that never opened this session have no
+/// PrimKind keys and every DynKind key; the bare `params` is the PARAMETERS
+/// window asked for last. Kinds that never opened this session have no
 /// slot (their id resolves only through `windows.open`).
 pub(crate) fn win_slot(app: &App, id: &str) -> Option<usize> {
     if let Some(p) = PrimKind::from_key(id) {
         return Some(p.idx());
     }
-    let kind = DynKind::from_key(id)?;
+    let kind = match DynKind::from_key(id)? {
+        DynKind::Params(None) => DynKind::Params(Some(app.params_wins.last()?.target)),
+        kind => kind,
+    };
     app.dyn_wins.iter().position(|w| w.kind == kind).map(|n| 4 + n)
 }
 
@@ -34291,7 +34249,7 @@ fn docked_dyn_win_at(app: &App, p: egui::Pos2) -> bool {
             app.dyn_wins[i - 4].kind,
             DynKind::Roll
                 | DynKind::Drums
-                | DynKind::Params
+                | DynKind::Params(_)
                 | DynKind::Synth(_)
                 | DynKind::Vst(_)
                 | DynKind::VstFx(_, _)
@@ -35834,11 +35792,9 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 app.embed_body(ui, xid, size, painted);
             }
         }
-        DynKind::Params => {
-            if let Some(target) = app.params_win {
-                if let Some(entry) = app.target_entry(target) {
-                    app.params_body(ui, target, &entry);
-                }
+        DynKind::Params(target) => {
+            if let Some((target, entry)) = target.and_then(|g| Some((g, app.target_entry(g)?))) {
+                app.params_win_body(ui, target, &entry);
             }
         }
     }
@@ -40920,7 +40876,7 @@ struct MixGeom {
     mixer_view: egui::Rect,
     /// v331: fx-chain param-row rects, recorded by params_body.
     /// v711: (owning track, kind 0 slider / 1 picker, norm 0..1, rect).
-    param_rows: Vec<(u16, u8, f32, egui::Rect)>,
+    param_rows: Vec<(u16, u8, f32, egui::Rect, egui::Id)>,
     /// The MASTER OUT meter and fader record these theme anchors when painted.
     /// The next frame starts with Rect::NOTHING, so closing the panel leaves
     /// neither anchor behind (v1176_master_anchors_follow_panel_visibility_across_float).
@@ -43427,8 +43383,7 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
                 .on_hover_text("open this instrument's preset + parameter page")
                 .clicked()
             {
-                app.params_win = Some(GuiTarget::Synth(t));
-                app.params_filter.clear();
+                app.open_params_window(GuiTarget::Synth(t));
                 ui.close();
             }
         }));
@@ -62325,11 +62280,11 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert_eq!(
-            app.params_programs,
+            app.params_wins[0].programs,
             vec!["Init", "Fat", "Thin"],
             "program cache fills from the entry"
         );
@@ -62407,11 +62362,11 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert_eq!(
-            app.params_programs,
+            app.params_wins[0].programs,
             vec!["init", "pluck", "bass", "lead"],
             "program cache fills from the VST3 unit list"
         );
@@ -62493,11 +62448,11 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert_eq!(
-            app.params_programs,
+            app.params_wins[0].programs,
             vec!["kit-a", "kit-b", "kit-c"],
             "the enumerated unit-0 (drums) list fills the combo, never the foreign unit's"
         );
@@ -62577,11 +62532,11 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert!(
-            app.params_preset_locs.iter().any(|l| l.name == "Fix Factory B"),
+            app.params_wins[0].preset_locs.iter().any(|l| l.name == "Fix Factory B"),
             "preset cache fills from the entry"
         );        let click = |app: &mut App, ctx: &egui::Context, p: egui::Pos2| {
             for ev in [
@@ -62643,9 +62598,9 @@ mod tests {
             crate::claphost::open(&p, Some("com.slooper.fixture-gain"), 48_000, None, None)
                 .expect("fixture opens");
         app.track_synth_inst[0] = Some(Arc::new(SynthHandle::Vst(entry.clone())));
-        app.params_win = Some(GuiTarget::Synth(0));
+        app.open_params_window(GuiTarget::Synth(0));
         app.status = String::new();
-        app.clap_preset_file_action(&entry, &dir.join("single.fxp"));
+        app.clap_preset_file_action(GuiTarget::Synth(0), &entry, &dir.join("single.fxp"));
         assert!(
             app.status.contains("single.fxp") && app.status.contains("(live)"),
             "success echo: {}",
@@ -62657,7 +62612,7 @@ mod tests {
             "file load applied live: {:?}",
             String::from_utf8_lossy(&chunk)
         );
-        app.clap_preset_file_action(&entry, &dir.join("bad.fxp"));
+        app.clap_preset_file_action(GuiTarget::Synth(0), &entry, &dir.join("bad.fxp"));
         assert!(
             app.status.contains("FAILED") && app.status.contains("no preset"),
             "failure echo carries the plugin message: {}",
@@ -62709,7 +62664,7 @@ mod tests {
             "ban must announce itself: {}",
             app.status
         );
-        assert_eq!(app.params_win, Some(GuiTarget::Chain(0, 0)));
+        assert_eq!(app.params_targets(), [GuiTarget::Chain(0, 0)]);
         // A second click on a banned plugin stays on the stand-in (no
         // vendor window is ever attempted — that is the crash never eaten).
         app.open_plugin_gui(GuiTarget::Chain(0, 0), entry.clone(), true);
@@ -62741,7 +62696,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(app.dock_rects[idx][2] > 8.0, "docked params painted");
         set_visible(&mut app, idx, false);
-        assert_eq!(app.params_win, None, "dock close clears the owner");
+        assert!(app.params_wins.is_empty(), "dock close clears the owner");
         frame(&mut app, &ctx, vec![]); // and frames cleanly
         std::mem::forget(entry);
     }
@@ -63103,8 +63058,8 @@ mod tests {
         )));
         app.toggle_synth_gui(0);
         assert_eq!(
-            app.params_win,
-            Some(GuiTarget::Synth(0)),
+            app.params_targets(),
+            [GuiTarget::Synth(0)],
             "GUI button opened the parameter window: {}",
             app.status
         );
@@ -63156,8 +63111,8 @@ mod tests {
         });
         app.vst_row_gui(0, 0);
         assert_eq!(
-            app.params_win,
-            Some(GuiTarget::Chain(0, 0)),
+            app.params_targets(),
+            [GuiTarget::Chain(0, 0)],
             "row click opened the parameter window: {}",
             app.status
         );
@@ -84283,7 +84238,7 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert!(
@@ -84292,7 +84247,7 @@ mod tests {
             app.status
         );
         assert!(
-            app.params_programs.is_empty(),
+            app.params_wins[0].programs.is_empty(),
             "the echo works with NO factory programs (CLAP has none by ABI)"
         );
         app.status = String::new();
@@ -86320,7 +86275,7 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         kit_clear();
         frame(&mut app, &ctx, vec![]);
         // R2: hosted rows render through the SAME kit renderer (the
@@ -88726,7 +88681,7 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         frame(app, ctx, vec![]);
     }
 
@@ -88987,7 +88942,7 @@ mod tests {
         app2.track_synth_inst[0] = Some(std::sync::Arc::new(crate::audio::SynthHandle::Vst(
             v74_host_entry() as std::sync::Arc<dyn crate::vsthost::StageEntry>,
         )));
-        app2.params_win = Some(GuiTarget::Synth(0));
+        app2.open_params_window(GuiTarget::Synth(0));
         frame(&mut app2, &ctx2, vec![]);
         kit_clear();
         frame(&mut app2, &ctx2, vec![]);
@@ -89043,7 +88998,7 @@ mod tests {
             "the unmatched row is out of the list"
         );
         // unmatched filter -> honest in-window empty state (not a blank)
-        app.params_filter = "zzz".into();
+        app.params_wins[0].filter = "zzz".into();
         frame(&mut app, &ctx, vec![]);
         let texts = painted_texts(&mut app, &ctx);
         assert!(
@@ -89051,7 +89006,7 @@ mod tests {
             "an empty filter result must say so; galleys: {texts:?}"
         );
         // clear -> back to the plain count
-        app.params_filter = String::new();
+        app.params_wins[0].filter = String::new();
         frame(&mut app, &ctx, vec![]);
         let texts = painted_texts(&mut app, &ctx);
         assert!(
@@ -92876,7 +92831,7 @@ mod tests {
         let entry = load.entry.clone();
         app.land_track_synth_vst(0, entry.clone());
         assert_eq!(entry.bend_range(), 2, "a fresh bind adopts the track default");
-        app.params_win = Some(GuiTarget::Synth(0));
+        app.open_params_window(GuiTarget::Synth(0));
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert!(
@@ -93084,18 +93039,18 @@ mod tests {
         // and a script editor on row 2, which follows its effect (v2520).
         app.open_fx_editor(0, 2);
         assert!(!app.fx_editors.is_empty(), "script editor opens headless");
-        app.params_win = Some(GuiTarget::Chain(0, 2));
+        app.open_params_window(GuiTarget::Chain(0, 2));
         v115_hold_row(&mut app, 0); // row 3
         app.vst_pending_gui.push((0, 1));
         app.remove_fx_row(0, 0);
         assert!(app.fx_editor(0, 1).is_some(), "the editor follows its row");
         assert_eq!(app.fx_editors.len(), 1, "and is not left on the old one");
-        assert!(matches!(app.params_win, Some(GuiTarget::Chain(0, 1))), "params window follows: {:?}", app.params_win);
+        assert_eq!(app.params_targets(), [GuiTarget::Chain(0, 1)], "params window follows");
         assert_eq!(app.vst_pending_gui, vec![(0usize, 0usize)], "pending load follows its row");
         // Deleting the params window's row CLOSES it (never retargets chrome).
         app.remove_fx_row(0, 1);
         assert!(app.fx_editors.is_empty(), "editor of a destroyed row closes");
-        assert!(app.params_win.is_none(), "params window on a destroyed row closes");
+        assert!(app.params_wins.is_empty(), "params window on a destroyed row closes");
         assert_eq!(app.vst_pending_gui, vec![(0usize, 0usize)], "survivor keeps its row");
         app.remove_fx_row(0, 0);
         assert!(app.vst_pending_gui.is_empty(), "pending load of a destroyed row is dropped");
@@ -119219,7 +119174,7 @@ mod tests {
         assert_eq!(win_min_size(&app, fx), [240.0, 140.0]);
         let roll = app.dyn_reg(DynKind::Roll, "r".into());
         assert_eq!(win_min_size(&app, roll), [80.0, 70.0]);
-        let params = app.dyn_reg(DynKind::Params, "p".into());
+        let params = app.dyn_reg(DynKind::Params(Some(GuiTarget::Synth(0))), "p".into());
         assert_eq!(win_min_size(&app, params), [80.0, 70.0]);
     }
 
@@ -127975,7 +127930,7 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
+        app.open_params_window(GuiTarget::Chain(0, 0));
         v396_analog_on(&mut app, &ctx);
         for _ in 0..2 {
             kit_clear();
@@ -128034,7 +127989,7 @@ mod tests {
             open_rx: None,
             program: None,
         });
-        app.params_win = Some(GuiTarget::Chain(1, 0));
+        app.open_params_window(GuiTarget::Chain(1, 0));
         for _ in 0..3 {
             kit_clear();
             let _ = v338_frame(&mut app, &ctx, vec![]);
@@ -128388,7 +128343,7 @@ mod tests {
                         tags: &[],
                         protected: &[],
                         edge_slots: &[],
-                        mixer_win: None, master_win: None, params_win: None,
+                        mixer_win: None, master_win: None,
                     };
                     let _ = paint(&frame);
                 });
