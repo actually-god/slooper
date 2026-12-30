@@ -31,6 +31,7 @@
 //! GUI toolkits bind their event loop to the thread that first touches the
 //! plugin. Editors are pumped there as state machines, never blocking loops.
 
+pub(crate) mod edit_keys;
 pub(crate) mod knobs;
 
 #[cfg(unix)]
@@ -506,8 +507,9 @@ impl LiveSync {
     }
 
     /// v2270: look for finished edits. Runs before [`Self::drain_edits`], which
-    /// overwrites the values the knobs had.
-    pub(crate) fn watch_edits(&mut self, editor: &mut vst3_host::LiveEditor, mouse: impl Fn() -> knobs::Mouse) {
+    /// overwrites the values the knobs had. True when a finished edit changed a
+    /// cell: its plugin named the knob but not the value.
+    pub(crate) fn watch_edits(&mut self, editor: &mut vst3_host::LiveEditor, mouse: impl Fn() -> knobs::Mouse) -> bool {
         use knobs::Report;
         use vst3_host::plugin::ParameterEditKind as Kind;
         let mut told = editor.take_gestures().into_iter();
@@ -521,7 +523,29 @@ impl LiveSync {
                 (Kind::ValueChange, v) => Report::Value(cell as u32, v.unwrap_or(f64::NAN)),
             });
         };
-        self.watch.step(Instant::now(), next, mouse, |k| Some(editor.controller_value(ids[k]) as f32));
+        let mut asked = Vec::new();
+        self.watch.step(Instant::now(), next, mouse, |k| {
+            let v = editor.controller_value(ids[k]);
+            asked.push((k, v));
+            Some(v as f32)
+        });
+        let mut touched = false;
+        for (k, v) in asked {
+            if v.is_finite() && v != self.seen_model[k] && self.writable.get(k).copied().unwrap_or(false) {
+                self.seen_model[k] = v;
+                self.params.set(k, v as f32);
+                self.seen_cell[k] = self.params.get(k);
+                self.watch.wrote(k);
+                self.edited.insert(self.ids[k]);
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    /// v2380: see [`knobs::KnobWatch::send_keys`].
+    pub(crate) fn send_keys(&self, window: u64) {
+        self.watch.send_keys(window);
     }
 
     /// Edits the plugin's own UI reported, routed into the cells. True

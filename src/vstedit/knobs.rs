@@ -133,6 +133,8 @@ struct Knob {
     open: bool,
     /// Never announced.
     loose: bool,
+    /// `new` is the plugin's own report, or the pump has read them all.
+    told: bool,
 }
 
 /// One per open plugin window, on its pump thread.
@@ -226,11 +228,27 @@ impl KnobWatch {
             return;
         }
         for i in 0..self.knobs.len() {
-            if self.knobs[i].new.is_none() {
-                self.knobs[i].new = read(self.knobs[i].cell).filter(|v| v.is_finite());
+            let k = self.knobs[i].cell;
+            if self.knobs[i].told {
+                continue;
             }
+            let Some(v) = read(k).filter(|v| v.is_finite()) else { continue };
+            // v2380: the cell follows now, not at the next pull. An undo
+            // before that would find the old value there and send nothing.
+            if self.adopts {
+                self.saw(now, k, v);
+            }
+            self.knobs[i].new = Some(v);
         }
         self.finish(now);
+    }
+
+    /// v2380: send on the edit keys pressed in `window`, once the user's edits
+    /// from before them are in the history.
+    pub(crate) fn send_keys(&self, window: u64) {
+        let held = !self.announces() && self.mouse.down && self.here;
+        let busy = held || !self.knobs.is_empty() || self.sweep > 0;
+        super::edit_keys::deliver(window, |age| busy && age < FORGOTTEN * 2);
     }
 
     fn find_host_writes(&mut self, now: Instant) {
@@ -283,7 +301,7 @@ impl KnobWatch {
                 let old = if Self::since(self.self_at[k], now, SETTLE) { self.before[k] } else { self.seen[k] };
                 match self.knobs.iter_mut().find(|o| o.cell == k) {
                     Some(o) => (o.open, o.loose) = (true, false),
-                    None => self.knobs.push(Knob { cell: k, old, new: None, open: true, loose: false }),
+                    None => self.knobs.push(Knob { cell: k, old, new: None, open: true, loose: false, told: false }),
                 }
             }
             Report::Value(_, v) if v.is_finite() => {
@@ -305,7 +323,7 @@ impl KnobWatch {
                     self.loosen(k, self.seen[k]);
                 }
                 if let Some(o) = self.knobs.iter_mut().find(|o| o.cell == k) {
-                    o.new = Some(v);
+                    (o.new, o.told) = (Some(v), true);
                 }
                 self.moved_at = now;
                 if self.adopts {
@@ -325,7 +343,7 @@ impl KnobWatch {
         if self.knobs.is_empty() {
             self.pressed = self.mouse.down;
         }
-        self.knobs.push(Knob { cell, old, new: None, open: false, loose: true });
+        self.knobs.push(Knob { cell, old, new: None, open: false, loose: true, told: true });
     }
 
     fn adopt(&mut self, k: usize, v: f32) {

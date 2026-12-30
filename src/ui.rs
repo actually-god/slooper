@@ -90,6 +90,7 @@ mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
 mod param_history;
+mod plugin_keys;
 mod roll_commands;
 mod roll_history;
 use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
@@ -1029,24 +1030,13 @@ const SAVE_SLOTS: [usize; 2] = [110, 111];
 /// slot's combo, OR Shift + the undo combo unless a slot is bound to that).
 /// Key auto-repeat is accepted so a held Ctrl+Z keeps stepping back.
 fn undo_combo(ctx: &egui::Context, keys: &[Option<KeyBind>; N_ACTIONS]) -> Option<bool> {
-    let [undo, redo] = HISTORY_SLOTS.map(|s| keys[s]);
     ctx.input(|i| {
         i.events.iter().find_map(|e| {
             let (key, modifiers, _) = key_bind::press_event(e, i.modifiers)?;
-            let press = KeyBind::from_press(key, &modifiers)?;
-            // An old table may hold Ctrl+C or Ctrl+S here, from when those
-            // were fixed to another command: that command still wins.
-            if ROLL_EDIT_SLOTS.iter().chain(&SAVE_SLOTS).any(|s| keys[*s] == Some(press)) {
-                return None;
-            }
-            if undo == Some(press) {
-                Some(false)
-            } else if redo == Some(press)
-                || (press.shift && undo == Some(press.unshifted()) && !keys.contains(&Some(press)))
-            {
-                Some(true)
-            } else {
-                None
+            match key_bind::edit_action(keys, KeyBind::from_press(key, &modifiers)?)? {
+                MidiAction::Undo => Some(false),
+                MidiAction::Redo => Some(true),
+                _ => None,
             }
         })
     })
@@ -5362,6 +5352,7 @@ impl App {
         if self.hosted_edits_waiting() {
             ctx.request_repaint_after(crate::vstedit::knobs::NOTCH_REST);
         }
+        self.plugin_window_keys();
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -5815,8 +5806,30 @@ impl App {
         }
     }
 
+    /// A copy, cut or paste key for the focused roll.
+    fn roll_clipboard_key(&mut self, a: MidiAction, roll: &mut PianoRoll) {
+        match a {
+            // v21: say so, or copy with no notes selected reads as "clip
+            // copy/paste is broken".
+            MidiAction::CopyClips if roll.sel_notes.is_empty() => {
+                self.status = "piano roll has the keyboard \u{b7} select notes to copy \
+                               (click outside the roll for clip copy)"
+                    .into();
+            }
+            MidiAction::CopyClips => self.roll_copy_notes(roll),
+            MidiAction::CutClips => self.roll_cut_notes(roll),
+            // The group's left edge goes to the playhead, as for clips.
+            _ => self.roll_paste_notes(roll, roll.playhead_tick),
+        }
+    }
+
     /// A dialog, the palette, a listening cell or a text field has the keys.
     fn keys_taken(&self, ctx: &egui::Context) -> bool {
+        self.keys_claimed() || ctx.text_edit_focused()
+    }
+
+    /// [`Self::keys_taken`] without the text fields.
+    fn keys_claimed(&self) -> bool {
         self.palette.is_some()
             || self.key_modal_open()
             || self.pending_confirm.is_some()
@@ -5824,7 +5837,6 @@ impl App {
             || self.midi_learning_slot.is_some()
             || self.knob_learn.is_some()
             || self.value_learning.is_some()
-            || ctx.text_edit_focused()
     }
 
     /// Does this press (see [`key_bind::effective`]) delete? The delete row's
@@ -19285,29 +19297,10 @@ impl App {
             && !self.key_modal_open()
         {
             let [c, x, v, dup, a, d] = self.roll_edit_keys(ui.ctx());
-            if c {
-                // v64: ONE copy implementation shared with the RMB menu row.
-                if roll.sel_notes.is_empty() {
-                    // v21: the roll owning the keys used to be INVISIBLE —
-                    // copy with no selected notes silently did nothing and
-                    // read as "clip copy/paste is broken".
-                    self.status = "piano roll has the keyboard \u{b7} select notes to copy \
-                                   (click outside the roll for clip copy)"
-                        .into();
-                } else {
-                    self.roll_copy_notes(&mut roll);
+            for (hit, a) in [(c, MidiAction::CopyClips), (x, MidiAction::CutClips), (v, MidiAction::PasteClips)] {
+                if hit {
+                    self.roll_clipboard_key(a, &mut roll);
                 }
-            }
-            if x {
-                // v359: ONE cut implementation shared with the RMB menu row.
-                self.roll_cut_notes(&mut roll);
-            }
-            if v {
-                // Anchor the group's left edge at the playhead (the
-                // same rule as the clip clipboard).
-                // v64: ONE paste implementation shared with the RMB menu row.
-                let ph = roll.playhead_tick;
-                self.roll_paste_notes(&mut roll, ph);
             }
             if dup {
                 // v630 (card t_1b939db9): ONE duplicate body shared with the RMB row.
@@ -130958,6 +130951,7 @@ mod tests {
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1107_toolbar_copy_tests.rs");
     include!("ui/v2370_clipboard_keys_tests.rs");
+    include!("ui/v2380_plugin_keys_tests.rs");
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1113_toolbar_delete_tests.rs");

@@ -77,6 +77,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::vsthost::Vst2Handle;
 
+/// v2380: slooper's edit keys, taken from the plugin (see the module docs).
+#[path = "win32_keys.rs"]
+mod keys;
+use keys::KeyHook;
+
 /// v2270: the mouse as the undo history's gesture finder needs it.
 unsafe fn mouse(editor: HWND) -> super::knobs::Mouse {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
@@ -527,6 +532,7 @@ fn forget_window(win: HWND) {
         t.parent.remove(&k);
         t.dpi.remove(&k);
     }
+    super::edit_keys::forget(win.0 as u64);
 }
 
 /// v710: record the DPI a `WM_DPICHANGED` announced for `win`.
@@ -1366,6 +1372,7 @@ struct Editor {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    _keys: KeyHook,
 }
 
 /// Create the container and dispatch `effEditOpen` — all on the GUI
@@ -1430,6 +1437,7 @@ unsafe fn make_editor(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        _keys: KeyHook::new(),
     })
 }
 
@@ -1516,6 +1524,7 @@ impl Editor {
                         });
                         self.watch.pulled(n);
                     }
+                    self.watch.send_keys(self.win.0 as u64);
                     // v36: audioMasterSizeWindow — the plugin asked to
                     // resize its own window. Grow the container to exactly
                     // what it asked for.
@@ -1700,6 +1709,7 @@ struct Editor3 {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    _keys: KeyHook,
     /// v20/v221: harvest gate — sticky "the user demonstrably edited
     /// through this window" verdict (plugin-UI edit, restartComponent,
     /// model-sync diff, host injection) gating the teardown harvest,
@@ -1926,6 +1936,7 @@ unsafe fn make_editor3(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        _keys: KeyHook::new(),
         harvest: super::HarvestGate::new(),
         sync: Instant::now(),
     })
@@ -2024,8 +2035,8 @@ impl Editor3 {
                         offer_content_scale_dpi(plugin, dpi, self.dbg, &self.title);
                     }
                     plugin.service_run_loop();
-                    self.live.watch_edits(plugin, || mouse(self.win));
-                    if self.live.drain_edits(plugin) {
+                    let named = self.live.watch_edits(plugin, || mouse(self.win));
+                    if self.live.drain_edits(plugin) || named {
                         self.harvest.mark_edit();
                     }
                     self.live.push_host(plugin);
@@ -2037,6 +2048,7 @@ impl Editor3 {
                             self.harvest.mark_edit();
                         }
                     }
+                    self.live.send_keys(self.win.0 as u64);
                     // The plugin may request a size change.
                     if let Some((w, h)) = plugin.take_resize_request() {
                         if w > 0 && h > 0 {
@@ -2136,8 +2148,8 @@ impl Editor3 {
         }
         if let Some(p) = self.plugin.as_mut() {
             // Gestures made since the last pump.
-            self.live.watch_edits(p, || unsafe { mouse(self.win) });
-            let edited = self.live.drain_edits(p);
+            let named = self.live.watch_edits(p, || unsafe { mouse(self.win) });
+            let edited = self.live.drain_edits(p) || named;
             if self.live.pull_model(p) || edited {
                 self.harvest.mark_edit();
             }
@@ -2294,6 +2306,7 @@ struct EditorClap {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    _keys: KeyHook,
 }
 
 unsafe fn make_editor_clap(
@@ -2355,6 +2368,7 @@ unsafe fn make_editor_clap(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        _keys: KeyHook::new(),
     };
     let (parented, shown, can) = {
         let _loader = crate::vsthost::vst_loader_lock();
@@ -2516,6 +2530,7 @@ impl EditorClap {
                         });
                         self.watch.pulled(n);
                     }
+                    self.watch.send_keys(self.win.0 as u64);
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
                         let kids = count_children(self.win);
