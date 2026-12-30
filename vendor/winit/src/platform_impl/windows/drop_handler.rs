@@ -122,8 +122,13 @@ impl FileDropHandler {
     }
 
     pub unsafe extern "system" fn DragLeave(this: *mut IDropTarget) -> HRESULT {
-        use crate::event::WindowEvent::HoveredFileCancelled;
+        use crate::event::WindowEvent::{CursorLeft, HoveredFileCancelled};
         let drop_handler = unsafe { Self::from_interface(this) };
+        // SLOOPER PATCH: undo the reported position (see `send_cursor`).
+        drop_handler.send_event(Event::WindowEvent {
+            window_id: RootWindowId(WindowId(drop_handler.window)),
+            event: CursorLeft { device_id: DEVICE_ID },
+        });
         if drop_handler.hovered_is_valid {
             drop_handler.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(drop_handler.window)),

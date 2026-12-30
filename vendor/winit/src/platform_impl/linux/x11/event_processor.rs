@@ -582,6 +582,11 @@ impl EventProcessor {
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
             callback(&self.target, event);
+            // SLOOPER PATCH: undo the reported position (see `XdndPosition`).
+            let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+            let event =
+                Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
+            callback(&self.target, event);
         }
     }
 

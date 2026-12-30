@@ -17,7 +17,8 @@ next to this file). Two deviations, every site marked `SLOOPER PATCH`:
   paths, and lossy (instead of panicking) UTF-8 handling of IME payloads.
 * `src/platform_impl/linux/x11/event_processor.rs` (`XdndPosition`) and
   `src/platform_impl/windows/drop_handler.rs` (`DragOver`, `Drop`) send
-  `CursorMoved` while a file from another program is dragged over the window.
+  `CursorMoved` while a file from another program is dragged over the window,
+  and `CursorLeft` when the drag leaves it.
   The system sends no pointer motion then, so a drop was handled where the
   pointer had been before the drag.
 
