@@ -52,6 +52,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **No more hum from effects on a selected track while it plays.** With an audio
+  input connected, slooper ran the track's effects twice, once for the clips
+  and once for the input, which added a low buzz to many VST2, VST3 and CLAP
+  plugins and disturbed built-in effects too. Clips and live input now go
+  through the effects together. During a preview bounce (**p**) you hear your
+  input without that track's effects.
 - **Effects past the eighth slot of a chain work.** With eight slots already in
   use, a built-in effect added below them was silently skipped: it did not
   change the sound, and clicking it opened nothing. Every slot now plays and
