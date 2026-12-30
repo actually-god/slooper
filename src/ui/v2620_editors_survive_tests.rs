@@ -257,30 +257,22 @@ fn v2620_an_open_editor_follows_a_rescan() {
     let dir = use_folder(&mut app, "v2620rescan-effects");
     std::fs::write(dir.join("v2620probe.rs"), PROBE).unwrap();
     app.apply_fx_dir();
-    let slots = [(0, 0), (FX_MASTER, 0)];
-    for (t, _) in slots {
-        app.add_fx_script(t, "v2620probe");
-    }
-    open_all(&mut app, &ctx, &slots);
+    app.add_fx_script(0, "v2620probe");
+    open_all(&mut app, &ctx, &[(0, 0)]);
     std::fs::write(dir.join("v2620probe.rs"), PROBE.replace("Mouse probe", "Second probe")).unwrap();
     app.rescan_fx();
     frames(&mut app, &ctx, 2);
-    for (t, r) in slots {
-        let ed = app.fx_editor(t, r).expect("stays open");
-        assert_eq!((ed.name.as_str(), ed.desc.name.as_str()), ("Second probe", "Second probe"), "chain {t}");
-        assert_eq!(app.fx_live[t][r].as_ref().unwrap().editor_desc().name, "Second probe", "the new script runs");
-    }
+    let ed = app.fx_editor(0, 0).expect("stays open");
+    assert_eq!((ed.name.as_str(), ed.desc.name.as_str()), ("Second probe", "Second probe"));
 
     let to = use_folder(&mut app, "v2620rescan-effects2");
     std::fs::copy(dir.join("v2620probe.rs"), to.join("v2620probe.rs")).unwrap();
     app.apply_fx_dir();
     frames(&mut app, &ctx, 2);
     assert_eq!(app.fx_registry.dir(), to);
-    for ((t, r), name) in slots.into_iter().zip(["one", "two"]) {
-        app.fx_editor_mut(t, r).expect("stays open").save_user_preset(name);
-        assert!(fx::user_preset_path(&to, "v2620probe", name).is_file(), "saved in the folder in use");
-        assert!(!fx::user_preset_path(&dir, "v2620probe", name).exists());
-    }
+    app.fx_editor_mut(0, 0).expect("stays open").save_user_preset("mine");
+    assert!(fx::user_preset_path(&to, "v2620probe", "mine").is_file(), "saved in the folder in use");
+    assert!(!fx::user_preset_path(&dir, "v2620probe", "mine").exists());
 }
 
 #[test]

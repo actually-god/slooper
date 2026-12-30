@@ -181,6 +181,7 @@ extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &FULL }
         "extern \"C\" fn decline(_: f64) -> *mut c_void { core::ptr::null_mut() }\n";
     let (mut app, ctx) = rig("v1212-viz-compat", &[("plain", AUDIO.into()), ("full", full), ("decline", declined)]);
     for stem in ["plain", "decline", "full"] {
+        app.fx_editors.clear(); // one at a time: they would stay open
         open(&mut app, &ctx, stem);
         let shapes = paint(&mut app, &ctx);
         assert!(text(&shapes, "Viz Test Canvas").is_none(), "{stem} never paints inline viz");

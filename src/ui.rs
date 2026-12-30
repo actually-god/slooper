@@ -9234,10 +9234,9 @@ impl App {
         });
         if map.contains(&None) {
             self.chain_forget(FX_MASTER);
+            self.renumber_fx_editors(FX_MASTER, &|r| map.get(r).copied().flatten());
+            self.rebuild_master_fx();
         }
-        // Always, like a track: an edited script runs after the rescan.
-        self.renumber_fx_editors(FX_MASTER, &|r| map.get(r).copied().flatten());
-        self.rebuild_master_fx();
     }
 
     /// Compile/load every script in the folder again and refresh all rows.
