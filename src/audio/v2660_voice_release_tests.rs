@@ -65,13 +65,21 @@ fn v2660_two_lanes_share_a_track() {
                 let own: [Arc<V1313Synth>; 2] = Default::default();
                 let inst = |i: usize| copies.then(|| Arc::new(SynthHandle::Vst(own[i].clone())));
                 let synth = |r: &V1313Rig, i: usize| if copies { own[i].clone() } else { r.synth[0].clone() };
+                // The rig's synth is level 1 while a key is down.
+                let level = |r: &V1313Rig| r.io.l.last().copied().unwrap().abs();
                 let a = r.e.play_audition_in(1, 0, v1520_hold(first), inst(0));
                 for _ in 0..8 {
                     v1630_run(&mut r);
                 }
+                let one = level(&r);
+                assert!(one > 0.01, "{what}: {one}");
                 let b = r.e.play_audition_in(2, 0, v1520_hold(second), inst(1));
                 for _ in 0..8 {
                     v1630_run(&mut r);
+                }
+                if copies {
+                    let two = level(&r);
+                    assert!((two / one - 2.0).abs() < 0.05, "{what}: both are heard, {one} then {two}");
                 }
                 let sa = synth(&r, 0);
                 let ons: Vec<_> = sa.take();
@@ -82,6 +90,7 @@ fn v2660_two_lanes_share_a_track() {
                 for _ in 0..8 {
                     v1630_run(&mut r);
                 }
+                assert!((level(&r) / one - 1.0).abs() < 0.05, "{what}: the other is still heard");
                 let left = synth(&r, usize::from(end_first));
                 assert_eq!(left.held.lock().unwrap().len(), 1, "{what}: one note is left");
                 let off: Vec<_> = left.take().into_iter().filter(|m| m[0] == 0x80).collect();
