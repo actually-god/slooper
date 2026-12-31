@@ -18,6 +18,7 @@ use crate::keyboard::ModifiersState;
 
 use crate::platform_impl::common::xkb::Context;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
+use crate::platform_impl::wayland::seat::SeatClipboard;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
@@ -63,6 +64,13 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             },
             WlKeyboardEvent::Enter { surface, .. } => {
                 let window_id = wayland::make_wid(&surface);
+
+                // SLOOPER PATCH: copying and pasting need the keyboard focus, and
+                // the name of the seat is known by now.
+                if let Some(device) = &seat_state.data_device {
+                    let name = state.seat_state.info(&data.seat).and_then(|seat| seat.name);
+                    SeatClipboard::share(name, device);
+                }
 
                 // Mark the window as focused.
                 let was_unfocused = match state.windows.get_mut().get(&window_id) {

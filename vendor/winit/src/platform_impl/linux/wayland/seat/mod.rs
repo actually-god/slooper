@@ -21,12 +21,14 @@ use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
 
+mod clipboard;
 mod file_drop;
 mod keyboard;
 mod pointer;
 mod text_input;
 mod touch;
 
+pub use clipboard::SeatClipboard;
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
 pub use text_input::{TextInputState, ZwpTextInputV3Ext};
@@ -62,7 +64,8 @@ pub struct WinitSeatState {
     /// Whether we have pending modifiers.
     modifiers_pending: bool,
 
-    /// SLOOPER PATCH: brings the files dragged from other programs.
+    /// SLOOPER PATCH: brings the files dragged from other programs, and serves
+    /// the clipboard.
     data_device: Option<DataDevice>,
 
     /// SLOOPER PATCH: the file drag over one of our windows.
@@ -76,8 +79,7 @@ impl WinitSeatState {
 
     /// SLOOPER PATCH: a seat that takes dragged files, see `file_drop`.
     ///
-    /// Mutter only serves the data device a program made last. Make ours with
-    /// the seat, so the one of the clipboard comes later and pasting works.
+    /// The clipboard uses this data device too, see `clipboard`.
     pub fn with_data_device(
         manager: Option<&DataDeviceManagerState>,
         queue_handle: &QueueHandle<WinitState>,

@@ -132,7 +132,9 @@ windows = { version = "0.62", features = [
 members = ["vendor/vst2"]
 
 # v2690: the test desktop that drags files over a winit window.
+# v2810: with the clipboard of egui.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+smithay-clipboard = "0.7.3"
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["server"] }
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
@@ -149,6 +151,10 @@ winresource = "0.1"
 # those IM errors into log lines; nothing else differs from the release.
 [patch.crates-io]
 winit = { path = "vendor/winit" }
+# SLOOPER PATCH (v2810): the clipboard uses winit's data device instead of
+# making its own. Mutter (GNOME) serves only the last one a program made, so
+# dragged files never reached the window.
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.release]
 lto = true

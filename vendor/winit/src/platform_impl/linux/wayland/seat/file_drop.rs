@@ -270,8 +270,9 @@ impl DataOfferHandler for WinitState {
     }
 
     // KWin chooses the action again when Shift or Ctrl changes, once for each
-    // data device of the program, and the last choice counts. The clipboard's
-    // device asks for nothing, so the drop would be cancelled. Ask again.
+    // data device of the program, and the last choice counts. A device of
+    // another library asks for nothing, so the drop would be cancelled. Ask
+    // again.
     fn selected_action(
         &mut self,
         connection: &Connection,

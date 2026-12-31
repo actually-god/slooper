@@ -28,13 +28,14 @@ next to this file). Two deviations, every site marked `SLOOPER PATCH`:
   `text/uri-list`, and `CursorMoved`/`CursorLeft` as the drag moves, because the
   compositor sends no pointer motion then. It accepts a copy only, and reads the
   list on the event loop without blocking. `seat/mod.rs` and `state.rs` make one
-  data device per seat, as soon as the seat is known: mutter only serves the
-  device a program made last, and the clipboard's must be that one. So mutter
-  (GNOME) sends this device no drags while a clipboard exists. KWin chooses the
-  action for each device when Shift or Ctrl changes, so `selected_action` asks
-  for the copy again. The
-  `wayland` feature in `Cargo.toml` adds `percent-encoding`.
-  Test: `src/v2690_wayland_file_drop_tests.rs`.
+  data device per seat. Mutter (GNOME) only serves the device a program made
+  last, so there must be no second one: `seat/clipboard.rs` (new) hands it to
+  the clipboard, see `vendor/smithay-clipboard/VENDOR-NOTES.md`. KWin chooses
+  the action for each device when Shift or Ctrl changes, so `selected_action`
+  asks for the copy again, in case another library makes one. The `wayland`
+  feature in `Cargo.toml` adds `percent-encoding`.
+  Tests: `src/v2690_wayland_file_drop_tests.rs` and
+  `src/v2810_wayland_clipboard_tests.rs`.
 
 `tests/` and `images/` trimmed from the vendored copy. Re-derive by copying
 a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the
