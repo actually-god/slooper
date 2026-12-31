@@ -16,6 +16,8 @@ pub(super) struct SynthWin {
     /// The preset files of synth `presets_for`, read once.
     pub(super) presets: Vec<String>,
     pub(super) presets_for: String,
+    /// The key map, if the synth is a sampler.
+    pub(super) map: sampler_windows::SmapEdit,
 }
 
 impl App {
@@ -62,6 +64,11 @@ impl App {
     pub(super) fn prune_synth_windows(&mut self) {
         let mut wins = std::mem::take(&mut self.synth_wins);
         wins.retain(|w| w.track < self.n_tracks && self.synth_preset_ctx(w.track).is_some());
+        for w in wins.iter_mut() {
+            if self.synth_preset_ctx(w.track).is_none_or(|(_, d)| !d.has_key_map()) {
+                w.map = Default::default();
+            }
+        }
         self.synth_wins = wins;
     }
 

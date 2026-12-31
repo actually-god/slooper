@@ -15,6 +15,12 @@ next to this file). Two deviations, every site marked `SLOOPER PATCH`:
 * `src/platform_impl/linux/x11/ime/context.rs` — same policy for the
   `XVaCreateNestedList` expects on the IC-creation and `set_spot` event
   paths, and lossy (instead of panicking) UTF-8 handling of IME payloads.
+* `src/platform_impl/linux/x11/event_processor.rs` (`XdndPosition`) and
+  `src/platform_impl/windows/drop_handler.rs` (`DragOver`, `Drop`) send
+  `CursorMoved` while a file from another program is dragged over the window,
+  and `CursorLeft` when the drag leaves it.
+  The system sends no pointer motion then, so a drop was handled where the
+  pointer had been before the drag.
 
 * `src/platform_impl/linux/wayland/` — upstream has no `wl_data_device` code,
   so a native Wayland window got no file drops. `seat/file_drop.rs` (new) sends

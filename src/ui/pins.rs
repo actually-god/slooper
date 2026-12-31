@@ -225,6 +225,8 @@
 #[path = "v2520_many_fx_editors_tests.rs"] mod v2520_many_fx_editors_pins;
 // v2630: windows of built-in synths stay open side by side.
 #[path = "v2630_many_synth_windows_tests.rs"] mod v2630_many_synth_windows_pins;
+// v2660: sampler windows do not share their editing state.
+#[path = "v2660_sampler_state_tests.rs"] mod v2660_sampler_state_pins;
 // v2670: PARAMETERS windows of hosted plugins stay open side by side.
 #[path = "v2670_many_params_windows_tests.rs"] mod v2670_many_params_windows_pins;
 // v2620: they stay open through chain edits.

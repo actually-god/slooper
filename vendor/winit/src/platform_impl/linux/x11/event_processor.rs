@@ -485,10 +485,21 @@ impl EventProcessor {
             // where `shift = mem::size_of::<c_short>() * 8`
             // Note that coordinates are in "desktop space", not "window space"
             // (in X11 parlance, they're root window coordinates)
-            // let packed_coordinates = xev.data.get_long(2);
-            // let shift = mem::size_of::<libc::c_short>() * 8;
-            // let x = packed_coordinates >> shift;
-            // let y = packed_coordinates & !(x << shift);
+            // SLOOPER PATCH: the drag source holds the pointer, so no motion event
+            // arrives. Report it, or the drop lands at a stale place.
+            let packed_coordinates = xev.data.get_long(2);
+            let (x, y) = ((packed_coordinates >> 16) as i16, packed_coordinates as i16);
+            let at = wt.xconn.xcb_connection().translate_coordinates(wt.root, window, x, y);
+            if let Some(at) = at.ok().and_then(|c| c.reply().ok()) {
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::CursorMoved {
+                        device_id: mkdid(util::VIRTUAL_CORE_POINTER),
+                        position: PhysicalPosition::new(at.dst_x as f64, at.dst_y as f64),
+                    },
+                };
+                callback(&self.target, event);
+            }
 
             // By our own state flow, `version` should never be `None` at this point.
             let version = self.dnd.version.unwrap_or(5);
@@ -570,6 +581,11 @@ impl EventProcessor {
         if xev.message_type == atoms[XdndLeave] as c_ulong {
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
+            callback(&self.target, event);
+            // SLOOPER PATCH: undo the reported position (see `XdndPosition`).
+            let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+            let event =
+                Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
             callback(&self.target, event);
         }
     }

@@ -1673,6 +1673,34 @@ pub struct AudVoiceReq {
     pub track: usize,
     pub ev: std::sync::Arc<[MidiEv]>,
     pub inst: Option<Arc<SynthHandle>>,
+    /// v2660: who plays it. A new voice replaces the copy its own lane has on
+    /// the track; copies of other lanes sound beside it. 0 = roll and rack.
+    pub lane: usize,
+}
+
+/// v2660: one private preview copy on a track, and what it is playing.
+#[derive(Default)]
+struct AudCopy {
+    track: usize,
+    lane: usize,
+    /// This block's events.
+    block: Vec<AudRow>,
+    /// The copy it renders through (its youngest voice's).
+    inst: Option<Arc<SynthHandle>>,
+    /// Notes held on it.
+    held: i32,
+    /// Still advancing, and for how many quiet blocks.
+    sus: bool,
+    quiet: u32,
+    /// v2040: fade of a cut copy.
+    dc: AudDeclick,
+    res: EdoRes,
+}
+
+impl AudCopy {
+    fn idle(&self) -> bool {
+        self.inst.is_none() && self.held <= 0 && !self.sus && self.block.is_empty() && !self.dc.pending()
+    }
 }
 
 /// v1630: shortest time a clicked key sounds. A click can be shorter than
@@ -1735,6 +1763,14 @@ impl AudDeclick {
 /// Identity of a preview copy for [`AudDeclick`]; 0 = none.
 fn aud_copy_addr(h: &Option<Arc<SynthHandle>>) -> usize {
     h.as_ref().map_or(0, |h| Arc::as_ptr(h) as usize)
+}
+
+/// v2660: the row of the copy `req` plays.
+fn aud_copy_row(rows: &[AudCopy], req: &AudVoiceReq) -> Option<usize> {
+    if req.lane == 0 {
+        return Some(req.track); // laid out so by `Proc`
+    }
+    rows.iter().position(|c| (c.track, c.lane) == (req.track, req.lane))
 }
 
 /// v1630: a held key, i.e. note-ons at sample 0 and nothing after them.
@@ -3230,18 +3266,27 @@ impl Engine {
     /// note-off is a HELD note: it sustains until `release_audition` or
     /// `stop_audition` (that is how press-and-hold works). Works with the transport stopped and
     /// while the track's play flag is off.
-    pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) {
-        // One voice per routed track, and every track can be routed.
+    /// Returns the voice's id for `stop_voices` (0 = nothing to play).
+    pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) -> u64 {
+        self.play_audition_in(0, track, ev, inst)
+    }
+
+    /// [`Self::play_audition`] in a lane of its own (see [`AudVoiceReq::lane`]).
+    pub fn play_audition_in(
+        &self, lane: usize, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>,
+    ) -> u64 {
+        // One voice per routed track in each lane, and every track can be routed.
         const MAX_AUD_VOICES: usize = MAX_LOOPS;
         if ev.is_empty() {
-            return;
+            return 0;
         }
         let mut v = (**self.aud_voices.lock().unwrap()).clone();
         // v1630: a new start cuts what is left of a released key.
         let released = self.aud_rel.load(Ordering::SeqCst);
         v.retain(|r| r.vid > released);
-        if v.len() >= MAX_AUD_VOICES {
-            v.remove(0);
+        if v.iter().filter(|r| r.lane == lane).count() >= MAX_AUD_VOICES {
+            let oldest = v.iter().position(|r| r.lane == lane);
+            oldest.map(|i| v.remove(i));
         }
         let vid = self.aud_vid.fetch_add(1, Ordering::Relaxed) + 1;
         v.push(AudVoiceReq {
@@ -3249,6 +3294,7 @@ impl Engine {
             track,
             ev,
             inst,
+            lane,
         });
         *self.aud_voices.lock().unwrap() = Arc::new(v);
         self.aud_pos.store(0, Ordering::Relaxed);
@@ -3257,6 +3303,7 @@ impl Engine {
         self.aud_drained.store(false, Ordering::Relaxed);
         self.aud_gen.fetch_add(1, Ordering::SeqCst);
         self.aud_on.store(true, Ordering::Relaxed);
+        vid
     }
 
     /// Purge every audition voice. On the generation bump the RT thread
@@ -3267,6 +3314,21 @@ impl Engine {
         self.aud_pos.store(0, Ordering::Relaxed);
         self.aud_gen.fetch_add(1, Ordering::SeqCst);
         self.aud_on.store(false, Ordering::Relaxed);
+    }
+
+    /// v2660: end these voices as `stop_audition` does; the others play on.
+    pub fn stop_voices(&self, vids: &[u64]) {
+        let mut pool = self.aud_voices.lock().unwrap();
+        let left: Vec<AudVoiceReq> = pool.iter().filter(|r| !vids.contains(&r.vid)).cloned().collect();
+        if left.len() == pool.len() {
+            return;
+        }
+        let released = self.aud_rel.load(Ordering::SeqCst);
+        if left.iter().all(|r| r.vid <= released) {
+            self.aud_on.store(false, Ordering::Relaxed);
+        }
+        *pool = Arc::new(left);
+        self.aud_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// v1630: the key is up. A voice the RT has already played for
@@ -6543,12 +6605,10 @@ impl Proc {
         // way (their quiet tails keep the block alive until they decay).
         let aud_any = !self.aud.is_empty()
             || self.aud_held.iter().any(|h| *h > 0)
-            || self.aud_iheld.iter().any(|h| *h > 0)
-            || self.aud_isus.iter().any(|s| *s)
+            || self.aud_copies.iter().any(|c| c.held > 0 || c.sus || c.dc.pending())
             || self.aud_pv_held > 0
             || self.aud_pv_sus
             || !self.aud_pblock.is_empty()
-            || self.aud_idc.iter().any(AudDeclick::pending)
             || self.aud_pv_dc.pending()
             // v250: a voice retiring THIS block staged its final events
             // (typically the note-off) into the rows, then drained the
@@ -6594,7 +6654,6 @@ impl Proc {
             mono,
             midi_scratch,
             edo_res,
-            aud_i_res,
             aud_p_res,
             midi_live,
             midi_ring_to,
@@ -6616,12 +6675,7 @@ impl Proc {
             aud_held,
             aud_tail,
             aud_block,
-            aud_iblock,
-            aud_iinst,
-            aud_iheld,
-            aud_isus,
-            aud_iquiet,
-            aud_idc,
+            aud_copies,
             aud_imask,
             aud_pblock,
             aud_pv_inst,
@@ -6911,14 +6965,15 @@ impl Proc {
         // so an audition can never touch the instance the clips and the
         // live keyboard play. Its mono output sums into the track's scratch
         // row afterwards, so it still rides that track's chain/gain/pan.
-        for t in 0..MAX_LOOPS {
-            let has_ev = !aud_iblock[t].is_empty();
-            let held = aud_iheld[t];
-            if !has_ev && held <= 0 && !aud_isus[t] {
-                aud_iinst[t] = None; // row finished: release the copy
+        for c in aud_copies.iter_mut() {
+            let t = c.track;
+            let has_ev = !c.block.is_empty();
+            let held = c.held;
+            if !has_ev && held <= 0 && !c.sus {
+                c.inst = None; // row finished: release the copy
             }
-            let handle = aud_iinst[t].clone();
-            let fading = aud_idc[t].begin(aud_copy_addr(&handle), sr);
+            let handle = c.inst.clone();
+            let fading = c.dc.begin(aud_copy_addr(&handle), sr);
             if handle.is_none() && !fading {
                 continue;
             }
@@ -6934,10 +6989,10 @@ impl Proc {
                 row.resize(block_n, 0.0);
             }
             if fading {
-                aud_idc[t].mix(&mut row[..block_n]);
+                c.dc.mix(&mut row[..block_n]);
             }
             let Some(handle) = handle else { continue };
-            let mut ev = std::mem::take(&mut aud_iblock[t]);
+            let mut ev = std::mem::take(&mut c.block);
             ev.sort_unstable();
             mono.clear();
             mono.resize(block_n, 0.0);
@@ -6952,7 +7007,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(off, kind, ch, d1, d2) in ev.iter() {
-                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.tune_mode());
+                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut c.res, e.tune_mode());
                     }
                     e.set_transport(&htp);
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
@@ -6966,23 +7021,23 @@ impl Proc {
                     peak = a;
                 }
             }
-            aud_idc[t].end(&mono[..block_n]);
+            c.dc.end(&mono[..block_n]);
             // Copy-row sustain: keep advancing while its own notes are
             // held, and decay out with the same quiet-tail rule the live
             // pass uses (piano damper time, no infinite spin-up).
             if has_ev {
-                aud_isus[t] = true;
-                aud_iquiet[t] = 0;
+                c.sus = true;
+                c.quiet = 0;
             }
             if held <= 0 && !has_ev {
                 if peak >= MIDI_SILENCE_FLOOR {
-                    aud_iquiet[t] = 0;
+                    c.quiet = 0;
                 } else {
-                    aud_iquiet[t] = aud_iquiet[t].saturating_add(1);
-                    if aud_iquiet[t] >= MIDI_QUIET_BLOCKS {
-                        aud_isus[t] = false;
-                        aud_iquiet[t] = 0;
-                        aud_iinst[t] = None;
+                    c.quiet = c.quiet.saturating_add(1);
+                    if c.quiet >= MIDI_QUIET_BLOCKS {
+                        c.sus = false;
+                        c.quiet = 0;
+                        c.inst = None;
                     }
                 }
             }
@@ -7345,11 +7400,10 @@ struct Proc {
     /// v164: last-note EDO residual currency (semitones) per (track, ch)
     /// for `stage_edo`'s lane-bend composition (see its doc). One row per
     /// FEED CONTEXT: `edo_res` serves the shared live instances,
-    /// `aud_i_res` the headless audition copies (separate instances — a
+    /// `AudCopy::res` a headless audition copy (a separate instance — a
     /// preview must not poison the live currency and vice versa),
     /// `aud_p_res` the default-audition pseudo-slot.
     edo_res: [EdoRes; MAX_LOOPS],
-    aud_i_res: [EdoRes; MAX_LOOPS],
     aud_p_res: EdoRes,
     midi_live: [bool; MAX_LOOPS],
     /// Latest staged note-off per track (timeline samples): the synth keeps
@@ -7399,6 +7453,8 @@ struct Proc {
     /// with the transport stopped.
     aud: Vec<(crate::audio::AudVoiceReq, u64)>,
     aud_seen_gen: u64,
+    /// v2660: highest voice id taken from the pool so far.
+    aud_top: u64,
     /// Staged-but-not-released AUDITION notes per track. Like
     /// `live_notes` a held audition note keeps the synth advancing and the
     /// transport-stop cleanup from killing it mid-voice.
@@ -7421,21 +7477,16 @@ struct Proc {
     /// v1670: plugin-generated notes on their way to other tracks.
     note_routes: note_route::NoteRoutes,
     /// v46: STAGED-COPY audition rows — voices that carry their own
-    /// headless synth copy. Events stage into `aud_iblock` (never merged
-    /// into the track's live synth stream), `aud_iinst` names the copy the
-    /// row renders through (youngest voice's), `aud_iheld` counts its held
-    /// notes, and `aud_isus`/`aud_iquiet` are the copy-row's own sustain
-    /// bookkeeping (mirrors `midi_sustain`/`midi_quiet` for the live path).
+    /// headless synth copy. Events stage into the row (never merged into the
+    /// track's live synth stream), and the row keeps its own sustain (mirrors
+    /// `midi_sustain`/`midi_quiet` for the live path).
     /// The rendered mono row sums into `midi_scratch[t]` AFTER the live
     /// synth pass, so the copy's audio still rides the track's chain.
-    aud_iblock: Vec<Vec<AudRow>>,
-    aud_iinst: Vec<Option<Arc<SynthHandle>>>,
-    aud_iheld: [i32; MAX_LOOPS],
-    aud_isus: [bool; MAX_LOOPS],
-    aud_iquiet: [u32; MAX_LOOPS],
-    /// v2040: fade of a cut copy per track, and the tracks whose copy or
-    /// fade rendered this block (heard even with their play flag off).
-    aud_idc: [AudDeclick; MAX_LOOPS],
+    /// v2660: lane 0 of track `t` is row `t`; other lanes follow, and a row
+    /// that has gone idle serves the next one.
+    aud_copies: Vec<AudCopy>,
+    /// v2040: the tracks whose copy or its fade rendered this block (heard
+    /// even with their play flag off).
     aud_imask: u128,
     /// v46: the DEFAULT (no-track) audition pseudo-slot (`AUD_PV`):
     /// renders through `aud_pv_inst`, mixes dead-centre into the master
@@ -7617,7 +7668,6 @@ fn new_proc(
         midi_scratch: vec![Vec::new(); MAX_LOOPS],
         // v164: EDO residual currency tables (see the Proc field doc).
         edo_res: [EdoRes::default(); MAX_LOOPS],
-        aud_i_res: [EdoRes::default(); MAX_LOOPS],
         aud_p_res: EdoRes::default(),
         midi_live: [false; MAX_LOOPS],
         midi_ring_to: [0u64; MAX_LOOPS],
@@ -7639,6 +7689,7 @@ fn new_proc(
         // taken on the first generation bump like every other table.
         aud: Vec::new(),
         aud_seen_gen: engine.aud_gen(),
+        aud_top: 0,
         aud_held: [0i32; MAX_LOOPS],
         aud_mask: 0,
         aud_block: vec![Vec::new(); MAX_LOOPS],
@@ -7646,12 +7697,11 @@ fn new_proc(
         aud_tail: 0,
         pat_ran: false,
         note_routes: note_route::NoteRoutes::new(),
-        aud_iblock: vec![Vec::new(); MAX_LOOPS],
-        aud_iinst: vec![None; MAX_LOOPS],
-        aud_iheld: [0i32; MAX_LOOPS],
-        aud_isus: [false; MAX_LOOPS],
-        aud_iquiet: [0u32; MAX_LOOPS],
-        aud_idc: [AudDeclick::default(); MAX_LOOPS],
+        aud_copies: {
+            let mut v = Vec::with_capacity(MAX_LOOPS * 2);
+            v.extend((0..MAX_LOOPS).map(|track| AudCopy { track, ..Default::default() }));
+            v
+        },
         aud_imask: 0,
         aud_pblock: Vec::new(),
         aud_pv_inst: None,
@@ -9045,7 +9095,7 @@ impl Proc {
             // A jump in the timeline: nothing that was ringing still applies.
             // v416: every EDO voice table forgets its (now dead) notes.
             self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
-            self.aud_i_res.iter_mut().for_each(EdoRes::clear_voices);
+            self.aud_copies.iter_mut().for_each(|c| c.res.clear_voices());
             self.aud_p_res.clear_voices();
             for inst in self.synths_cache.iter().flatten() {
                 inst.all_off();
@@ -9152,7 +9202,14 @@ impl Proc {
                 // v1520: a live-instance voice may leave a pedal or wheel
                 // engaged with no note held, so release it regardless.
                 if req.inst.is_none() && req.track < MAX_LOOPS {
-                    let left = aud_leftovers(req.ev.as_ref(), *cur);
+                    let mut left = aud_leftovers(req.ev.as_ref(), *cur);
+                    // v2660: not a note that another voice holds on this plugin.
+                    for (o, at) in self.aud.iter() {
+                        if o.inst.is_none() && o.track == req.track && snap.iter().any(|r| r.vid == o.vid) {
+                            let on = aud_leftovers(o.ev.as_ref(), *at);
+                            left.notes.iter_mut().zip(on.notes).for_each(|(n, on)| *n &= !on);
+                        }
+                    }
                     aud_queue_release(&mut self.aud_release, req.track, &left);
                 }
                 if pend == 0 {
@@ -9163,10 +9220,12 @@ impl Proc {
                     // synth — all_off kills the held notes on the copy.
                     (Some(h), true) => {
                         h.all_off();
-                        self.aud_idc[req.track].cut();
-                        self.aud_i_res[req.track].clear_voices();
-                        let t = req.track;
-                        self.aud_iheld[t] -= pend.min(self.aud_iheld[t].max(0));
+                        if let Some(i) = aud_copy_row(&self.aud_copies, req) {
+                            let c = &mut self.aud_copies[i];
+                            c.dc.cut();
+                            c.res.clear_voices();
+                            c.held -= pend.min(c.held.max(0));
+                        }
                     }
                     (Some(h), false) => {
                         h.all_off();
@@ -9213,16 +9272,15 @@ impl Proc {
                     // silent-second-round bug). Clear every row the mask
                     // forgets here.
                     self.aud_block[t].clear();
-                    self.aud_iblock[t].clear();
-                    if self.aud_iheld[t] > 0 || self.aud_isus[t] {
-                        if let Some(h) = &self.aud_iinst[t] {
+                }
+                for c in &mut self.aud_copies {
+                    c.block.clear();
+                    if c.held > 0 || c.sus {
+                        if let Some(h) = c.inst.take() {
                             h.all_off();
                         }
-                        self.aud_i_res[t].clear_voices();
-                        self.aud_iinst[t] = None;
-                        self.aud_iheld[t] = 0;
-                        self.aud_isus[t] = false;
-                        self.aud_iquiet[t] = 0;
+                        c.res.clear_voices();
+                        (c.held, c.sus, c.quiet) = (0, false, 0);
                     }
                 }
                 if self.aud_pv_held > 0 || self.aud_pv_sus {
@@ -9238,9 +9296,14 @@ impl Proc {
                 self.aud_pblock.clear();
                 self.aud_mask = 0;
             }
+            // v2660: a voice taken before and no longer in `aud` has played
+            // out. The pool may still list it; it must not start again.
             let old = std::mem::take(&mut self.aud);
+            let seen = self.aud_top;
+            self.aud_top = snap.last().map_or(seen, |r| r.vid.max(seen));
             self.aud = snap
                 .iter()
+                .filter(|r| r.vid > seen || old.iter().any(|(q, _)| q.vid == r.vid))
                 .map(|r| {
                     let cur = old
                         .iter()
@@ -9250,6 +9313,17 @@ impl Proc {
                     (r.clone(), cur)
                 })
                 .collect();
+            // v2660: a row for every copy that joined in a lane of its own.
+            for (req, _) in self.aud.iter().filter(|(r, _)| r.inst.is_some() && r.track < MAX_LOOPS) {
+                if aud_copy_row(&self.aud_copies, req).is_some() {
+                    continue;
+                }
+                let idle = |c: &AudCopy| c.lane != 0 && c.idle() && !self.aud.iter().any(|(r, _)| (r.track, r.lane) == (c.track, c.lane));
+                match self.aud_copies.iter().position(idle) {
+                    Some(i) => (self.aud_copies[i].track, self.aud_copies[i].lane) = (req.track, req.lane),
+                    None => self.aud_copies.push(AudCopy { track: req.track, lane: req.lane, ..Default::default() }),
+                }
+            }
         }
         {
             // Clear last block's rows first (bounded by aud_mask).
@@ -9259,9 +9333,9 @@ impl Proc {
                 m &= m - 1;
                 if t < MAX_LOOPS {
                     self.aud_block[t].clear();
-                    self.aud_iblock[t].clear();
                 }
             }
+            self.aud_copies.iter_mut().for_each(|c| c.block.clear());
             self.aud_mask = 0;
             self.aud_pblock.clear();
         }
@@ -9281,13 +9355,13 @@ impl Proc {
             // legacy live-track row. Only copy/PV voices re-arm their
             // instance slot (the row renders through whatever it names).
             let pv = req.track >= MAX_LOOPS;
-            let copy = !pv && req.inst.is_some();
+            let copy = if pv || req.inst.is_none() { None } else { aud_copy_row(&self.aud_copies, req) };
             if pv {
                 if req.inst.is_some() {
                     self.aud_pv_inst = req.inst.clone();
                 }
-            } else if copy {
-                self.aud_iinst[req.track] = req.inst.clone();
+            } else if let Some(i) = copy {
+                self.aud_copies[i].inst = req.inst.clone();
             }
             // v1630: a released key's note-offs follow its note-ons through
             // the same row, AUD_MIN_MS after the start at the earliest.
@@ -9310,16 +9384,16 @@ impl Proc {
                                 _ => {}
                             }
                         }
-                    } else if copy {
-                        let t = req.track;
-                        if self.aud_iblock[t].len() < 1024 {
-                            self.aud_iblock[t].push((o, kind, ch, d1, d2));
+                    } else if let Some(i) = copy {
+                        let c = &mut self.aud_copies[i];
+                        if c.block.len() < 1024 {
+                            c.block.push((o, kind, ch, d1, d2));
                             match kind {
-                                3 => self.aud_iheld[t] += 1,
-                                0 => self.aud_iheld[t] = (self.aud_iheld[t] - 1).max(0),
+                                3 => c.held += 1,
+                                0 => c.held = (c.held - 1).max(0),
                                 _ => {}
                             }
-                            self.aud_mask |= 1u128 << t;
+                            self.aud_mask |= 1u128 << c.track;
                         }
                     } else {
                         let t = req.track.min(MAX_LOOPS - 1);
@@ -9381,7 +9455,7 @@ impl Proc {
         }
         if self.aud.is_empty()
             && !self.aud_held.iter().any(|h| *h > 0)
-            && !self.aud_iheld.iter().any(|h| *h > 0)
+            && !self.aud_copies.iter().any(|c| c.held > 0)
             && self.aud_pv_held <= 0
         {
             // aud_on flips off only after OUR generation actually drained
@@ -15949,6 +16023,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
     include!("v2040_granular_preview_tests.rs");
+    include!("v2660_voice_release_tests.rs");
     include!("v2250_granular_ranges_tests.rs");
     include!("v2310_sampler_preview_tests.rs");
     include!("v1650_transport_tests.rs");
