@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_data_source, wl_keyboard, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_server::{
     backend::ClientData, Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New,
@@ -26,6 +26,9 @@ use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::platform::wayland::EventLoopBuilderExtWayland;
 use winit::window::{Window, WindowId};
 
+#[path = "v2810_wayland_clipboard_tests.rs"]
+mod v2810_wayland_clipboard_tests;
+
 type Log = Arc<Mutex<Vec<String>>>;
 
 #[derive(Default)]
@@ -33,7 +36,12 @@ struct Desktop {
     surface: Option<wl_surface::WlSurface>,
     xdg: Option<(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel)>,
     configured: bool,
+    seats: Vec<wl_seat::WlSeat>,
+    keyboards: Vec<wl_keyboard::WlKeyboard>,
+    /// The device made last. Like mutter, this desktop serves no other.
     device: Option<wl_data_device::WlDataDevice>,
+    /// What the program copied, with the serial it gave.
+    copied: Option<(wl_data_source::WlDataSource, u32)>,
     /// The pipe the window waits on for the file list.
     pipe: Option<OwnedFd>,
     log: Log,
@@ -61,10 +69,22 @@ macro_rules! globals {
 globals!(
     wl_compositor::WlCompositor,
     wl_shm::WlShm,
-    wl_seat::WlSeat,
     xdg_wm_base::XdgWmBase,
     wl_data_device_manager::WlDataDeviceManager
 );
+
+impl GlobalDispatch<wl_seat::WlSeat, ()> for Desktop {
+    fn bind(
+        me: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        id: New<wl_seat::WlSeat>,
+        _: &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        me.seats.push(init.init(id, ()));
+    }
+}
 
 macro_rules! requests {
     ($ty:ty, |$me:ident, $from:ident, $req:ident, $init:ident| $body:expr) => {
@@ -86,9 +106,21 @@ macro_rules! requests {
 requests!(wl_region::WlRegion, |_me, _from, _req, _init| ());
 requests!(wl_buffer::WlBuffer, |_me, _from, _req, _init| ());
 requests!(wl_callback::WlCallback, |_me, _from, _req, _init| ());
-requests!(wl_seat::WlSeat, |_me, _from, _req, _init| ());
+requests!(wl_keyboard::WlKeyboard, |_me, _from, _req, _init| ());
+requests!(wl_data_source::WlDataSource, |_me, _from, _req, _init| ());
 requests!(xdg_toplevel::XdgToplevel, |_me, _from, _req, _init| ());
-requests!(wl_data_device::WlDataDevice, |_me, _from, _req, _init| ());
+requests!(wl_seat::WlSeat, |me, _from, req, init| {
+    if let wl_seat::Request::GetKeyboard { id } = req {
+        me.keyboards.push(init.init(id, ()));
+    }
+});
+requests!(wl_data_device::WlDataDevice, |me, from, req, _init| {
+    if let wl_data_device::Request::SetSelection { source: Some(source), serial } = req {
+        if me.device.as_ref() == Some(from) {
+            me.copied = Some((source, serial));
+        }
+    }
+});
 requests!(wl_compositor::WlCompositor, |me, _from, req, init| match req {
     wl_compositor::Request::CreateSurface { id } => me.surface = Some(init.init(id, ())),
     wl_compositor::Request::CreateRegion { id } => drop(init.init(id, ())),
@@ -125,10 +157,12 @@ requests!(xdg_surface::XdgSurface, |me, from, req, init| {
         me.xdg = Some((from.clone(), init.init(id, ())));
     }
 });
-requests!(wl_data_device_manager::WlDataDeviceManager, |me, _from, req, init| {
-    if let wl_data_device_manager::Request::GetDataDevice { id, .. } = req {
+requests!(wl_data_device_manager::WlDataDeviceManager, |me, _from, req, init| match req {
+    wl_data_device_manager::Request::GetDataDevice { id, .. } => {
         me.device = Some(init.init(id, ()));
     }
+    wl_data_device_manager::Request::CreateDataSource { id } => drop(init.init(id, ())),
+    _ => {}
 });
 requests!(wl_data_offer::WlDataOffer, |me, _from, req, _init| {
     use wl_data_offer::Request;
@@ -156,6 +190,22 @@ struct Script {
 }
 
 impl Script {
+    /// A desktop whose only client is this process, which connects next.
+    fn new() -> Self {
+        let display = Display::<Desktop>::new().unwrap();
+        let mut dh = display.handle();
+        dh.create_global::<Desktop, wl_compositor::WlCompositor, ()>(4, ());
+        dh.create_global::<Desktop, wl_shm::WlShm, ()>(1, ());
+        dh.create_global::<Desktop, wl_seat::WlSeat, ()>(5, ());
+        dh.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(1, ());
+        dh.create_global::<Desktop, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        dh.insert_client(ours, Arc::new(NoData)).unwrap();
+        // winit takes this connection and unsets the variable.
+        std::env::set_var("WAYLAND_SOCKET", theirs.into_raw_fd().to_string());
+        Self { display, desk: Desktop::default() }
+    }
+
     fn wait(&mut self, what: &str, done: impl Fn(&Desktop) -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
@@ -174,9 +224,8 @@ impl Script {
         self.wait(line, |d| d.log.lock().unwrap().iter().any(|l| l == line));
     }
 
-    /// Start a drag at (`x`, 20) that offers `mime`.
-    fn enter(&mut self, mime: &str, x: f64) -> wl_data_offer::WlDataOffer {
-        self.desk.log.lock().unwrap().clear();
+    /// Tell the program about something another one offers as `mime`.
+    fn offer(&mut self, mime: &str) -> wl_data_offer::WlDataOffer {
         let device = self.desk.device.clone().unwrap();
         let client = device.client().unwrap();
         let offer = client
@@ -188,6 +237,14 @@ impl Script {
             .unwrap();
         device.data_offer(&offer);
         offer.offer(mime.into());
+        offer
+    }
+
+    /// Start a drag at (`x`, 20) that offers `mime`.
+    fn enter(&mut self, mime: &str, x: f64) -> wl_data_offer::WlDataOffer {
+        self.desk.log.lock().unwrap().clear();
+        let offer = self.offer(mime);
+        let device = self.desk.device.clone().unwrap();
         let surface = self.desk.surface.clone().unwrap();
         device.enter(7, &surface, x, 20.0, Some(&offer));
         offer
@@ -240,7 +297,7 @@ impl ApplicationHandler for App {
     }
 }
 
-fn desktop_script(mut s: Script, list: &str) {
+fn desktop_script(s: &mut Script, list: &str) {
     use wl_data_device_manager::DndAction;
     s.wait("window", |d| d.configured && d.surface.is_some());
     // This desktop announces no seat capabilities: the device has to come with
@@ -321,6 +378,28 @@ fn desktop_script(mut s: Script, list: &str) {
     assert_eq!(s.window_log(), ["moved 14 20"]);
 }
 
+/// Run `app` on the desktop of `script` until `steps` are through.
+fn play(
+    app: impl ApplicationHandler,
+    mut script: Script,
+    steps: impl FnOnce(&mut Script) + Send + 'static,
+) {
+    let desktop = std::thread::spawn(move || {
+        steps(&mut script);
+        script
+    });
+    let mut el = EventLoop::builder().with_wayland().with_any_thread(true).build().unwrap();
+    assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
+    // Goes before the event loop: a clipboard uses its connection.
+    let mut app = app;
+    while !desktop.is_finished() {
+        el.pump_app_events(Some(Duration::from_millis(5)), &mut app);
+    }
+    if let Err(panic) = desktop.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// One test: winit allows a single event loop per process.
 #[test]
 fn v2690_wayland_file_drag_hovers_leaves_and_drops() {
@@ -336,30 +415,8 @@ fn v2690_wayland_file_drag_hovers_leaves_and_drops() {
          file://{at}/missing.wav\r\nfile://localhost{at}/snare.wav\r\n"
     );
 
-    let log = Log::default();
-    let display = Display::<Desktop>::new().unwrap();
-    let mut dh = display.handle();
-    dh.create_global::<Desktop, wl_compositor::WlCompositor, ()>(4, ());
-    dh.create_global::<Desktop, wl_shm::WlShm, ()>(1, ());
-    dh.create_global::<Desktop, wl_seat::WlSeat, ()>(5, ());
-    dh.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(1, ());
-    dh.create_global::<Desktop, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
-    let (ours, theirs) = UnixStream::pair().unwrap();
-    dh.insert_client(ours, Arc::new(NoData)).unwrap();
-
-    // winit takes this connection and unsets the variable.
-    std::env::set_var("WAYLAND_SOCKET", theirs.into_raw_fd().to_string());
-    let script = Script { display, desk: Desktop { log: log.clone(), ..Default::default() } };
-    let desktop = std::thread::spawn(move || desktop_script(script, &list));
-    let mut el = EventLoop::builder().with_wayland().with_any_thread(true).build().unwrap();
-    assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
-    let mut app = App { window: None, log };
-    while !desktop.is_finished() {
-        el.pump_app_events(Some(Duration::from_millis(5)), &mut app);
-    }
-    let result = desktop.join();
+    let script = Script::new();
+    let app = App { window: None, log: script.desk.log.clone() };
+    play(app, script, move |s| desktop_script(s, &list));
     let _ = std::fs::remove_dir_all(&dir);
-    if let Err(panic) = result {
-        std::panic::resume_unwind(panic);
-    }
 }
