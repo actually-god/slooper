@@ -115,7 +115,11 @@ jobs:
           bash scripts/ci-suite-guard.sh linux-pair-fx-auto-slider target/test-logs/ci-linux-pair-fx-auto-slider.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_auto_slider_rmb_auto
           bash scripts/ci-suite-guard.sh linux-pair-fx-bridge-slider target/test-logs/ci-linux-pair-fx-bridge-slider.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_bridge_slider_rmb_auto
           bash scripts/ci-suite-guard.sh linux-pair-fx-teardown target/test-logs/ci-linux-pair-fx-teardown.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_pair_teardown_survives_heap_churn
+      # The grep needs plain text: with the workflow-wide `always`, a colour
+      # code opens each line and no warning ever matches (both clippy steps).
       - name: Clippy zero
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           cargo clippy --all-targets --locked 2>&1 | tee clippy.log
@@ -142,8 +146,12 @@ jobs:
       # v375: the Windows leg of the BOTH-OS clippy-zero law — cfg(windows)
       # items are never compiled by the native clippy gate.
       - name: Clippy zero (gnullvm)
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
+          # build.rs embeds the icon with llvm-windres, and warns without it
+          PATH="$PATH:$(dirname "$CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER")"
           cargo clippy --target x86_64-pc-windows-gnullvm --all-targets --locked 2>&1 | tee clippy-win.log
           ! grep -qE '^warning: |^error' clippy-win.log
 

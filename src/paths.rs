@@ -651,6 +651,21 @@ mod tests {
         assert!(active(&q), "quick gate win leg must run gnullvm clippy");
     }
 
+    /// v2720 (t_ad972e5c): both CI clippy steps grep their log for
+    /// `^warning: `. The workflow colours cargo output, and a colour code at
+    /// the start of the line hid every warning, so each step turns it off.
+    #[test]
+    fn v2720_ci_clippy_steps_grep_plain_text() {
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        let steps: Vec<&str> = wf.split("\n      - name: ").filter(|s| s.starts_with("Clippy zero")).collect();
+        assert_eq!(steps.len(), 2, "one native and one gnullvm clippy step");
+        for step in steps {
+            let active = |needle: &str| step.lines().any(|l| l.trim_start().starts_with(needle));
+            assert!(active("CARGO_TERM_COLOR: never"), "coloured log defeats the grep:\n{step}");
+            assert!(active("! grep -qE '^warning: |^error' clippy"), "the log is the verdict:\n{step}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn v1173_compiler_gates_share_harness_admission() {

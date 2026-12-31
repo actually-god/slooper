@@ -1117,8 +1117,8 @@ impl Instance {
     unsafe fn load_map_into(&self, slots: *mut u64, max: u32, mode: *mut u32) -> u32 {
         let n = (self.map_n.load(Ordering::Acquire) as usize).min(MAX_MAP_SLOTS);
         let out = n.min(max as usize);
-        for i in 0..out {
-            *slots.add(i) = self.map[i].load(Ordering::Acquire);
+        for (i, slot) in self.map[..out].iter().enumerate() {
+            *slots.add(i) = slot.load(Ordering::Acquire);
         }
         if !mode.is_null() {
             *mode = self.map_mode.load(Ordering::Relaxed);

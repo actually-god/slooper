@@ -3953,14 +3953,14 @@ impl OfflineRender {
         // play/stop flag: stem exports always come out complete.
         let solo_filter = self.tracks.iter().any(|t| t.solo);
         let mut targets: Vec<usize> = Vec::new();
-        for t in 0..MAX_LOOPS {
+        for (t, tr) in self.tracks.iter().enumerate() {
             if let Some(w) = only {
                 if t != w {
                     continue;
                 }
-            } else if !self.tracks[t].on {
+            } else if !tr.on {
                 continue; // exports mirror the live mix
-            } else if solo_filter && !self.tracks[t].solo {
+            } else if solo_filter && !tr.solo {
                 continue; // v215: exports mirror the live solo state too
             }
             targets.push(t);
@@ -4104,8 +4104,8 @@ impl OfflineRender {
                 }
             };
             let mut rt_acc: Vec<Option<Vec<f32>>> = vec![None; MAX_LOOPS];
-            for ki in 0..rt_g.n_topo {
-                let t = rt_g.topo[ki] as usize;
+            for &tt in &rt_g.topo[..rt_g.n_topo] {
+                let t = tt as usize;
                 if !aud(t) {
                     continue; // § 4.3 cascade: a dead node propagates nothing
                 }
@@ -10108,8 +10108,8 @@ impl Proc {
         // — fed per-sample by the in-loop edge sum, consumed at the same
         // index by the destination's chain input (§ 4.1).
         if !self.rt_graph.fast {
-            for k in 0..self.rt_n_needs {
-                let t = self.rt_needs[k] as usize;
+            for &tt in &self.rt_needs[..self.rt_n_needs] {
+                let t = tt as usize;
                 if rt_in[t].len() < n {
                     rt_in[t].resize(n, 0.0);
                 }
@@ -10287,9 +10287,8 @@ impl Proc {
                         if self.rt_has_in[si] {
                             v += rt_in[si][i];
                         }
-                        for k in self.rt_off[si] as usize..self.rt_off[si + 1] as usize {
-                            let d = self.rt_dsts[k] as usize;
-                            rt_in[d][i] += v;
+                        for &d in &self.rt_dsts[self.rt_off[si] as usize..self.rt_off[si + 1] as usize] {
+                            rt_in[d as usize][i] += v;
                         }
                     }
                 }

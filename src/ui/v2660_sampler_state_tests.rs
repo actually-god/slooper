@@ -315,8 +315,8 @@ fn v2660_a_key_in_one_sampler_does_not_cut_another() {
 #[test]
 fn v2660_dragging_a_layer_keeps_the_other_samplers_note() {
     let (mut app, ctx) = rig("v2660drag", 2);
-    for t in 0..2 {
-        app.sampler_maps[t].as_mut().unwrap().slots[0].root = 12;
+    for map in &mut app.sampler_maps[..2] {
+        map.as_mut().unwrap().slots[0].root = 12;
     }
     frames(&mut app, &ctx, 2);
     let a = key(&app, 0, 16);
