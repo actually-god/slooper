@@ -249,10 +249,11 @@ fn v2700_each_window_lists_and_edits_its_own_chain() {
     }
     // The picker of one window adds to its own chain.
     rig.click_text(1, "+ effect");
-    let item = format!("{}  (limiter)", rig.name("limiter"));
+    // The first one: the list scrolls, and other tests leave effects in it.
+    let item = format!("{}  (autopan)", rig.name("autopan"));
     let at = rig.texts().into_iter().rev().find(|(s, _)| *s == item).expect("the picker lists it").1;
     rig.click(at.center());
-    assert_eq!(rig.stems(), [vec!["chorus"], vec!["overdrive", "limiter"], vec!["parametric_eq"]]);
+    assert_eq!(rig.stems(), [vec!["chorus"], vec!["overdrive", "autopan"], vec!["parametric_eq"]]);
 
     // Docked windows share one parent; their widgets must not.
     rig.place(FX_MASTER, [5.0, 60.0, 466.0, 760.0]);
@@ -391,8 +392,8 @@ fn v2700_a_note_shows_in_one_window() {
     let mut rig = Rig::new("v2700note");
     rig.open(&[0, 1]);
     rig.tile(&[0, 1]);
-    let n = rig.app.fx_registry.stems().len();
-    let note = format!("{n} valid effect(s), 0 rejected");
+    let bad = rig.app.fx_registry.items().iter().filter(|e| e.error.is_some()).count();
+    let note = format!("{} valid effect(s), {bad} rejected", rig.app.fx_registry.stems().len());
     rig.click_text(0, "Rescan");
     assert!(rig.text_in(0, &note).is_some(), "{}", rig.app.status);
     assert!(rig.text_in(1, &note).is_none());
