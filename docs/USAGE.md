@@ -294,6 +294,34 @@ either **docked** into a screen edge or a **free-floating** window:
   below it. Type (e.g. `theme`) or tap a chip to filter; click **all** to
   clear the filter.
 
+#### Synth, effect and chain windows
+
+Any number of these can be open at once, for the same track or different ones.
+Opening one never closes another. Each stays open until you close it, or until
+what it shows is removed or replaced:
+
+| Window | Closes by itself when |
+| --- | --- |
+| Built-in synth, sampler included | its instrument is removed or swapped for a plugin. Another built-in synth takes over the open window |
+| Built-in effect editor | its effect is removed, its script is gone, or a track template replaces the chain |
+| A plugin's own window, or its **PARAMETERS** | the plugin is removed or replaced |
+| **FX chain** | a project with its own effects is loaded. Removing the last effect leaves it open |
+
+- Adding, moving or muting other effects closes nothing: each window stays with
+  its own effect.
+- Loading a project closes the windows of the instruments and effects it
+  replaces.
+- Lowering **tracks:** in Settings closes the synth, **PARAMETERS** and chain
+  windows of the tracks it hides. Effect editors and plugins' own windows stay.
+- If the JACK server restarts, instrument plugins load again and their own
+  windows close. Click the strip's **GUI** button to reopen one.
+- Applying a layout template reopens the synth and chain windows saved in it
+  and can close others.
+- Asking for a window that is already open brings it to the front. For a
+  plugin's own window, the same click closes it.
+
+<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730. -->
+
 <!-- UI sweep: #611 (v593), #615 (v594), #724 (v1036), #737 (v1028), #822 (v1083). -->
 
 **Custom themes** sit in the same GUI section: the **ui theme** combo picks
@@ -705,10 +733,10 @@ the plugin's OWN window — every hosted generation, VST2, VST3 and CLAP
 alike (requires an X11 display on Linux; XWayland counts). Plugins without
 a drawable editor say so in the status line (a CLAP without a GUI opens its
 automatic parameter window); script synths keep the **sliders**
-window. You can keep the windows of any number of tracks open at once; one
-closes when you close it or its instrument goes. The same goes
-for the **PARAMETERS** windows of plugins: one per plugin, each with its own
-filter, preset name and program list. In one, the filter, result count and help text share
+window. Any number of these can be open at once
+([what closes one](#synth-effect-and-chain-windows)). Each plugin has its own
+**PARAMETERS** window, with its own filter, preset name and program list. In
+one, the filter, result count and help text share
 one row above the parameter list and wrap if needed. On Windows, an embedded plugin editor can
 scroll if it is larger than its slot. On Linux, an X11 plugin editor is
 its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
@@ -1665,8 +1693,7 @@ Each track has **one ordered mixer chain** — runtime-compiled Rust effect
 scripts and binary VST2/VST3 plugins interleaved in the same list (top of
 the list = first in the signal path). Open it with the strip's **FX** chip.
 You can keep the chain windows of any number of tracks and MASTER open at
-once; one closes when you close it, its track goes, or a project with its own
-effects is loaded. In each window:
+once ([what closes one](#synth-effect-and-chain-windows)). In each window:
 
 - **Chain (top = first)** — one row per slot: **↑ / ↓** reorder, **×**
   remove. A slot whose file vanished or failed to load stays visible as
@@ -1812,9 +1839,9 @@ Click a loaded effect in the chain to open its editor. The plot sits above
 the controls, or inside the editor's own custom layout. Timed histories start
 fresh when you reopen.
 
-Any number of effect editors can be open. Each stays with its effect while you
-change the chain; its plot starts fresh then too. It closes when the effect is
-removed or the whole chain is replaced.
+Any number of effect editors can be open
+([what closes one](#synth-effect-and-chain-windows)). Each stays with its effect
+while you change the chain; its plot starts fresh then too.
 
 | Effect | What it shows |
 | --- | --- |
