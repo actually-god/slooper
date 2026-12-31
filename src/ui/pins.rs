@@ -20,6 +20,8 @@
 #[path = "v1027_chain_header_tests.rs"] mod v1027_chain_header_pins;
 // v1066: shared plugin-folders renderer pins (chain window + synth picker).
 #[path = "v1066_plugin_folders_tests.rs"] mod v1066_plugin_folders_pins;
+// v2700: FX chain windows stay open side by side.
+#[path = "v2700_many_chain_windows_tests.rs"] mod v2700_many_chain_windows_pins;
 // v1032: chain / synth picker / rack overlap sweep pins.
 #[path = "v1032_panels_overlap_tests.rs"] mod v1032_panels_overlap_pins;
 
@@ -225,8 +227,6 @@
 #[path = "v2630_many_synth_windows_tests.rs"] mod v2630_many_synth_windows_pins;
 // v2670: PARAMETERS windows of hosted plugins stay open side by side.
 #[path = "v2670_many_params_windows_tests.rs"] mod v2670_many_params_windows_pins;
-// v2700: FX chain windows stay open side by side.
-#[path = "v2700_many_chain_windows_tests.rs"] mod v2700_many_chain_windows_pins;
 // v2620: they stay open through chain edits.
 #[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
 // v2500: windows of hosted plugins stay open side by side.
