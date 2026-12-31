@@ -315,14 +315,14 @@ what it shows is removed or replaced:
 - There is no command that removes a single track. Lowering **tracks:** in
   Settings only hides tracks. It closes their synth, **PARAMETERS** and chain
   windows. Effect editors and plugins' own windows stay.
-- If the JACK server restarts, instrument plugins load again and their own
-  windows close. Click the strip's **GUI** button to reopen one.
+- If the JACK server restarts, instrument plugins load again. Their own windows
+  close while they load and then open again. One you had closed stays closed.
 - Applying a layout template reopens the synth and chain windows saved in it
   and can close others.
 - Asking for a window that is already open brings it to the front. For a
   plugin's own window, the same click closes it.
 
-<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730. -->
+<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730, v2780. -->
 
 <!-- UI sweep: #611 (v593), #615 (v594), #724 (v1036), #737 (v1028), #822 (v1083). -->
 
@@ -465,7 +465,7 @@ on the clip). Three buttons then act on the selected asset:
 | --- | --- |
 | **Quantize** | snaps the asset's content start/end onto the current quantize subdivision grid (see [Quantize & trim](#quantize--trim)) |
 | **Trim** | clips silence off the start and end (short edge fades prevent clicks) |
-| **Remove** | drops the asset **and every clip that references it** (the file on disk is untouched) |
+| **Remove** | drops the asset **and every clip that references it**, takes its slots out of every sampler key map and silences the drum pads that play it (the file on disk is untouched) |
 
 - **Merge two assets**: click one asset to select it, then right-click
   another of the SAME kind and pick **merge into "…"**. Audio assets are

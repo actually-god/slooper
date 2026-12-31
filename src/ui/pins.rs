@@ -145,6 +145,8 @@
 #[path = "v2360_granular_drag_tests.rs"] mod v2360_granular_drag_pins;
 // v2570: removing a rack asset keeps every synth on the sample it had.
 #[path = "v2570_remove_picked_sample_tests.rs"] mod v2570_remove_picked_sample_pins;
+// v2790: a removed sample leaves the key maps and drum pads that used it.
+#[path = "v2790_remove_mapped_sample_tests.rs"] mod v2790_remove_mapped_sample_pins;
 #[path = "v1304_tri_mix_tests.rs"] mod v1304_tri_mix_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;

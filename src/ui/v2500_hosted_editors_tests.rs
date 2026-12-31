@@ -159,6 +159,15 @@ impl Rig {
         self.app.track_synth_inst[t] = Some(Arc::new(SynthHandle::Vst(e.clone())));
     }
 
+    /// The audio server comes back, and with it the instrument of track `t`
+    /// once the returned channel says so.
+    fn restart(&mut self, sample_rate: u32, t: usize) -> Loader {
+        self.app.handle_evt(Evt::Ready { client_name: "slooper".into(), sample_rate });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app.vst_synth_open[t].as_mut().expect("the instrument loads again").1 = rx;
+        tx
+    }
+
     /// The app's own work between paints: reaping, titles, saving, loads.
     fn frames(&mut self) {
         use eframe::App as _;
@@ -363,7 +372,8 @@ fn v2730_usage_says_what_closes_a_window() {
          If you untick **Effects setup** when you import it, your effects and their windows stay.",
         "Lowering **tracks:** in Settings only hides tracks. It closes their synth, **PARAMETERS** and chain windows. \
          Effect editors and plugins' own windows stay.",
-        "If the JACK server restarts, instrument plugins load again and their own windows close.",
+        "If the JACK server restarts, instrument plugins load again. Their own windows close while they load and then \
+         open again. One you had closed stays closed.",
     ] {
         assert!(s.contains(claim), "USAGE.md lost: {claim}");
     }
@@ -399,15 +409,11 @@ fn v2730_usage_says_what_closes_a_window() {
     assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "all open at once");
 
     // The server is back: the instrument loads again.
-    rig.app.handle_evt(Evt::Ready { client_name: "slooper".into(), sample_rate: 48_000 });
-    let (load, rx) = std::sync::mpsc::channel();
-    let stem = rig.app.track_synth[1].clone().unwrap();
-    rig.app.vst_synth_open[1] = Some((stem, rx, false));
+    let load = rig.restart(48_000, 1);
     assert_eq!(count(&mut rig), (1, 1, 2, 1, 1), "its own window closes, no other");
     load.send(Ok(again.clone())).unwrap();
-    assert_eq!(count(&mut rig), (1, 1, 2, 1, 1), "and stays closed");
-    rig.app.toggle_synth_gui(1);
-    assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "the GUI button reopens it");
+    assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "and opens again");
+    assert!(again.is_open() && !synth.is_open(), "on the new instance");
 
     let tracks = std::mem::replace(&mut rig.app.n_tracks, 1);
     assert_eq!(count(&mut rig), (2, 1, 0, 0, 0), "tracks hidden");
@@ -421,4 +427,147 @@ fn v2730_usage_says_what_closes_a_window() {
     assert_eq!(count(&mut rig), (1, 1, 1, 0, 1), "without its effects: the windows of the effects stay");
     rig.app.apply_load(&dir, &project, &LoadSel::all());
     assert_eq!(count(&mut rig), (0, 0, 0, 0, 0), "a whole project");
+}
+
+/// v2780 (card t_e6cfd1b4): an instrument's own window that was open when the
+/// audio server restarted opens again on the new instance, whatever the format.
+/// One the user closed stays closed, even if it closed a moment before.
+#[test]
+fn v2780_instrument_windows_come_back_after_a_restart() {
+    let mut rig = Rig::new("v2780");
+    let kinds = [("a.so", VstKind::V2), ("b.vst3", VstKind::V3), ("c.clap", VstKind::Clap)];
+    for (t, (file, kind)) in kinds.into_iter().enumerate() {
+        let w = 100 * (t as i32 + 1);
+        let [old, new, newer, last] = [w, w + 1, w + 2, w + 3].map(|w| rig.plugin(file, kind, w));
+        rig.bind_synth(t, &old);
+        rig.app.toggle_synth_gui(t);
+        assert_eq!(rig.open(), [(t, None, w)], "{}", rig.app.status);
+
+        let load = rig.restart(44_100, t);
+        assert!(rig.open().is_empty(), "{file}: closed while it loads");
+        assert!(!old.is_open());
+        load.send(Ok(new.clone())).unwrap();
+        assert_eq!(rig.open(), [(t, None, w + 1)], "{file}: {}", rig.app.status);
+
+        // The server goes again before the plugin is back.
+        let _loading = rig.restart(48_000, t);
+        assert!(rig.open().is_empty());
+        rig.restart(44_100, t).send(Ok(newer.clone())).unwrap();
+        assert_eq!(rig.open(), [(t, None, w + 2)], "{file}, twice: {}", rig.app.status);
+
+        // The user closes it; the restart comes before the next frame.
+        rig.app.toggle_synth_gui(t);
+        rig.restart(48_000, t).send(Ok(last.clone())).unwrap();
+        assert!(rig.open().is_empty(), "{file}: {:?}", rig.open());
+        rig.restart(44_100, t).send(Ok(last.clone())).unwrap();
+        assert!(rig.open().is_empty(), "{file}: {:?}", rig.open());
+        rig.app.set_track_synth_stem(t, "");
+    }
+}
+
+/// A window still on its way opens too: its plugin was loading, or its first
+/// window check was running and ends before or after the plugin is back.
+#[test]
+fn v2780_a_window_on_its_way_survives_a_restart() {
+    for check_first in [None, Some(true), Some(false)] {
+        let mut rig = Rig::new("v2780way");
+        let [old, new] = [101, 102].map(|w| rig.plugin("a.so", VstKind::V2, w));
+        rig.bind_synth(0, &old);
+        let mut check = None;
+        if check_first.is_some() {
+            check = Some(rig.checking(0, 0, &old));
+            rig.app.editor_probes[0].0 = GuiTarget::Synth(0);
+        } else {
+            let stem = rig.app.track_synth[0].clone().unwrap();
+            rig.app.set_track_synth_stem(0, &stem); // the user picks it
+        }
+        let load = rig.restart(44_100, 0);
+        if check_first == Some(true) {
+            check.take().unwrap().send(EditorProbe::Safe).unwrap();
+            assert!(rig.open().is_empty(), "nothing opens before the plugin is there");
+        }
+        load.send(Ok(new.clone())).unwrap();
+        rig.frames();
+        if let Some(check) = check {
+            assert!(rig.open().is_empty(), "nothing opens before the check is done");
+            check.send(EditorProbe::Safe).unwrap();
+        }
+        assert_eq!(rig.open(), [(0, None, 102)], "{check_first:?}: {}", rig.app.status);
+        assert!(!old.is_open());
+    }
+}
+
+/// Only the restart brings a window back: not a load that fails, nor a project
+/// or another instrument that arrives before the plugin does.
+#[test]
+fn v2780_nothing_else_reopens_the_window() {
+    let mut rig = Rig::new("v2780not");
+    let [old, new] = [101, 102].map(|w| rig.plugin("a.so", VstKind::V2, w));
+    for case in ["broken", "project", "other"] {
+        rig.bind_synth(0, &old);
+        rig.app.vst_synth_open[0] = None;
+        rig.app.toggle_synth_gui(0);
+        assert_eq!(rig.open(), [(0, None, 101)], "{case}: {}", rig.app.status);
+        let project = rig.app.build_project("v2780".into());
+        let load = rig.restart(44_100, 0);
+        match case {
+            "broken" => load.send(Err("broken".into())).unwrap(),
+            "project" => {
+                let dir = rig.dir.clone();
+                rig.app.apply_load(&dir, &project, &LoadSel::all());
+                let (tx, rx) = std::sync::mpsc::channel();
+                rig.app.vst_synth_open[0].as_mut().expect("the project loads it").1 = rx;
+                tx.send(Ok(new.clone())).unwrap();
+            }
+            _ => rig.app.set_track_synth_stem(0, "piano"),
+        }
+        assert!(rig.open().is_empty(), "{case}: {:?} {}", rig.open(), rig.app.status);
+    }
+}
+
+/// With a real plugin and window: the new window is up on the new instance, and
+/// a change the plugin never reported is not lost.
+#[cfg(unix)]
+#[test]
+#[ignore = "slow-tier: loads VST3 fixture and waits for X11 editor windows"]
+fn v2780_a_real_window_comes_back_with_its_patch() {
+    if !crate::vstedit::x11_available() {
+        eprintln!("skip: needs X11 (use xvfb-run locally)");
+        return;
+    }
+    let mut rig = Rig::new("v2780real");
+    let path = rig.dir.join("silent-vst3.so"); // a private copy has its own globals
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1590/silent-vst3.so");
+    std::fs::copy(fixture, &path).unwrap();
+    let lib = std::mem::ManuallyDrop::new(unsafe { libloading::Library::new(&path) }.unwrap());
+    let set_bank = unsafe { lib.get::<unsafe extern "C" fn(i32)>(b"FixtureSilentBank") }.unwrap();
+    let wait = |rig: &mut Rig, what: &str, done: &dyn Fn(&App) -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done(&rig.app) {
+            assert!(Instant::now() < end, "{what}: {}", rig.app.status);
+            rig.frames();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let up = |a: &App| a.vst_editors.get(&0).is_some_and(|w| w.painted() && !w.is_closed());
+    rig.app.set_track_synth_stem_opt(0, &vst_synth_encode(VstKind::V3, &path.to_string_lossy(), None), false);
+    wait(&mut rig, "load", &|a| a.target_entry(GuiTarget::Synth(0)).is_some());
+    let old = rig.app.target_entry(GuiTarget::Synth(0)).unwrap();
+    let mtime = App::plugin_mtime(&path.to_string_lossy()).unwrap();
+    rig.app.editor_probe.insert(App::entry_probe_key(&*old), (mtime, true));
+    rig.app.toggle_synth_gui(0);
+    wait(&mut rig, "open", &up);
+    let xid = rig.app.vst_editors[&0].xid();
+    unsafe { set_bank(7) };
+
+    rig.app.handle_evt(Evt::Ready { client_name: "slooper".into(), sample_rate: 44_100 });
+    unsafe { set_bank(3) }; // what a plugin without its saved patch would hold
+    // Before the new one is up: X gives it the id of the old one again.
+    wait(&mut rig, "the old window goes", &|_| crate::vstedit::container_is_viewable(xid) != Some(true));
+    wait(&mut rig, "back", &up);
+    eprintln!("v2780 ids: old {xid:#x} new {:#x}", rig.app.vst_editors[&0].xid());
+    let new = rig.app.target_entry(GuiTarget::Synth(0)).unwrap();
+    assert!(!Arc::ptr_eq(&old, &new), "a new instance");
+    let rt = new.as_any().downcast_ref::<crate::vsthost::RtStageEntry>().unwrap();
+    assert_eq!(rt.save_state().unwrap()[28..32], 7i32.to_le_bytes(), "with the patch of the old one");
 }
