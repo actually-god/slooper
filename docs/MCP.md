@@ -354,7 +354,7 @@ the index completes. File imports stay synchronous (decode is fast).
 | `path` | string | yes | file (.wav/.aiff/.flac/.mid/.slauto …) or folder path |
 
 #### `assets.remove`
-*write, destructive, not idempotent.* Delete by table id (`asset`: table-only removal, ids remap — the remove_asset_at seam) or by file `path` (the rack ✕ seam — deletes from disk, REFUSED unless the file sits inside a scanned rack folder: foreign files are never mutated).
+*write, destructive, not idempotent.* Delete by table id (`asset`: table-only removal, ids remap — the remove_asset_at seam) or by file `path` (the rack ✕ seam — deletes from disk, REFUSED unless the file sits inside a scanned rack folder: foreign files are never mutated). Either way its clips, sampler key-map slots and drum pad sounds go too.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |

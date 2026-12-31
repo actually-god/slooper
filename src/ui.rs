@@ -12857,23 +12857,24 @@ impl App {
     /// `remove_asset_at`) and the FILE is unlinked.
     fn rack_del(&mut self, path: &str) {
         let p = PathBuf::from(path);
-        if let Some(k) = self.assets.iter().position(|a| a.path == p) {
-            self.remove_asset_at(k);
-        }
+        let note = match self.assets.iter().position(|a| a.path == p) {
+            Some(k) => self.remove_asset_at(k),
+            None => String::new(),
+        };
         // v122: forget the path-keyed edit/source of the deleted file — a
         // stale key would silently RE-APPLY the old edit to any file that
         // later appears at this path (a re-recorded take).
         self.forget_path_state(path);
         if p.exists() {
             if let Err(e) = std::fs::remove_file(&p) {
-                self.status = format!("delete: {e}");
+                self.status = format!("delete: {e}{note}");
                 return;
             }
         }
         self.rack_prune_under(&p);
         self.rack_reindex_after_write(None);
         self.status = format!(
-            "deleted \u{201c}{}\u{201d}",
+            "deleted \u{201c}{}\u{201d}{note}",
             p.file_stem().unwrap_or_default().to_string_lossy()
         );
         self.push_project();
@@ -14184,7 +14185,9 @@ impl App {
         } else {
             crate::project::resolve_asset(stored, dirs)
         }?;
-        if self.assets.iter().any(|a| !a.dirty && a.path == found) {
+        // An unsaved edit counts: maps and pads play the first asset with the
+        // path, so a fresh copy beside it would never sound.
+        if self.assets.iter().any(|a| a.path == found) {
             return Some(found);
         }
         if self.smap_warm_bad.contains(&found) {
@@ -22619,11 +22622,60 @@ impl App {
         }
     }
 
-    /// Remove an asset from the project: its clips go with it, and the
-    /// index-keyed clip ids shift down to follow the table.
-    fn remove_asset_at(&mut self, k: usize) {
+    /// v2790: key maps and drum pads name their sample by file, and loading a
+    /// named file is what brings a removed one back. Once no asset is left for
+    /// `gone`, take its slots out of every track's map and silence its pads.
+    /// Returns what to add to the status line, "" when nothing used it.
+    fn drop_sample_refs(&mut self, gone: &Path) -> String {
+        // A recording not saved yet has no file; another copy still plays.
+        if gone.as_os_str().is_empty() || self.assets.iter().any(|a| a.path == gone) {
+            return String::new();
+        }
+        let dirs = self.rack_res_dirs();
+        // A moved file may still be named by its old place.
+        let names_it = |file: &str| {
+            Path::new(file) == gone || crate::project::resolve_asset(file, &dirs).is_some_and(|p| p == gone)
+        };
+        let mut slots = 0;
+        for t in 0..self.sampler_maps.len() {
+            let sel = self.smap_sel(t);
+            let Some(m) = self.sampler_maps[t].as_mut() else { continue };
+            let keep: Vec<bool> = m.slots.iter().map(|s| !names_it(&s.asset)).collect();
+            let dropped = keep.iter().filter(|k| !**k).count();
+            if dropped == 0 {
+                continue;
+            }
+            slots += dropped;
+            let mut it = keep.iter();
+            m.slots.retain(|_| *it.next().unwrap_or(&true));
+            // The selection stays on its slot, or ends with it.
+            let sel = sel.filter(|&i| keep.get(i) == Some(&true));
+            self.set_smap_sel(t, sel.map(|i| keep[..i].iter().filter(|k| **k).count()));
+        }
+        let mut pads = 0;
+        for p in self.drum_kits.iter_mut().flatten() {
+            if !p.asset_path.is_empty() && names_it(&p.asset_path) {
+                p.asset_path.clear();
+                p.asset = None;
+                pads += 1;
+            }
+        }
+        let mut note = String::new();
+        for (n, what, end) in [(slots, "key-map slot", "dropped"), (pads, "drum pad", "silenced")] {
+            if n > 0 {
+                note += &format!(" \u{b7} {n} {what}{} {end}", if n == 1 { "" } else { "s" });
+            }
+        }
+        note
+    }
+
+    /// Remove an asset from the project: its clips, key-map slots and drum pad
+    /// sounds go with it, and the index-keyed clip ids shift down to follow the
+    /// table. Returns the note of [`Self::drop_sample_refs`], for callers that
+    /// write their own status line.
+    fn remove_asset_at(&mut self, k: usize) -> String {
         if k >= self.assets.len() {
-            return;
+            return String::new();
         }
         self.cancel_grid_gestures(); // its arr.remove_asset drops clips
         // v377: asset ids ARE table indices — every stored snapshot's clip
@@ -22641,7 +22693,7 @@ impl App {
         }
         let keys: Vec<String> = self.assets.iter().enumerate().map(|(i, a)| a.edit_key(i)).collect();
         let slot_keyed = self.assets[k].dirty || self.assets[k].path.as_os_str().is_empty();
-        self.assets.remove(k);
+        let gone = self.assets.remove(k).path;
         // Edits stored by table slot go with the removed asset or move down.
         if slot_keyed {
             self.forget_path_state(&keys[k]);
@@ -22689,6 +22741,7 @@ impl App {
         // v51: asset ids ARE table indices — every live key map's packed
         // ids shift with this removal. Re-push all maps (paths are the
         // durable identity; the instance holds ids).
+        let note = self.drop_sample_refs(&gone);
         self.refresh_sampler_maps();
         self.wave.clear();
         self.sel_asset = None;
@@ -22743,16 +22796,18 @@ impl App {
         self.preview_playing = None;
         self.push_project();
         // After the publish: a held note reads the old table until then.
-        if repicked {
+        if repicked || !note.is_empty() {
             self.save_config();
         }
-        self.status = if mgr_closed {
-            "asset removed (its clips too); automation manager closed with it".into()
+        let what = if mgr_closed {
+            "asset removed (its clips too); automation manager closed with it"
         } else if roll_closed {
-            "asset removed (its clips too); piano roll closed with it".into()
+            "asset removed (its clips too); piano roll closed with it"
         } else {
-            "asset removed (its clips too)".into()
+            "asset removed (its clips too)"
         };
+        self.status = format!("{what}{note}");
+        note
     }
 
     // ---- projects --------------------------------------------------------
@@ -46480,10 +46535,10 @@ impl App {
         };
         let n = self.asset_clip_count(k);
         if n == 0 {
-            self.remove_asset_at(k);
+            let note = self.remove_asset_at(k);
             self.status = format!(
                 "asset \u{201c}{name}\u{201d} removed \u{2014} no clips \
-                 used it; the file stays on disk"
+                 used it; the file stays on disk{note}"
             );
             return;
         }
@@ -46663,10 +46718,10 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() {
                         let name = app.assets[asset].name.clone();
-                        app.remove_asset_at(asset);
+                        let note = app.remove_asset_at(asset);
                         app.status = format!(
                             "asset \u{201c}{name}\u{201d} removed \u{2014} its \
-                             clips are gone; the file stays on disk"
+                             clips are gone; the file stays on disk{note}"
                         );
                     }
                 }
