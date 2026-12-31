@@ -54,6 +54,66 @@ fn v2590_resetting_the_bindings_undoes() {
     assert_eq!((app.short_keys, app.midi_binds), (keys, midi), "{}", app.status);
 }
 
+/// Rest on the open dialog's `button`, read its hover, then press it unless
+/// the hover says there is no way back.
+fn v2830_accept(app: &mut App, ctx: &egui::Context, button: &str, is_final: bool) {
+    frame(app, ctx, vec![]);
+    let at = v170_click_target(app, ctx, button);
+    let hover = hover_until_tip(app, ctx, at, &["do it now"]);
+    let hover = hover.iter().find(|t| t.contains("do it now")).expect("the button's hover");
+    assert_eq!(hover.contains("cannot be undone"), is_final, "{button}: {hover}");
+    if !is_final {
+        click_pt(app, ctx, at);
+        assert!(app.pending_confirm.is_none(), "{button}: accepted");
+    }
+}
+
+/// v2830 (card t_7f6f484f): what a hover says about undo is what undo does.
+#[test]
+fn v2830_undo_hovers_match_what_undo_does() {
+    let (_, undo) = include_str!("main_toolbar.rs").split_once("        id: \"undo\",\n").expect("undo tool");
+    let help = undo.lines().find(|l| l.contains("help: ")).expect("its help");
+    assert!(help.contains("automation curves") && !help.contains("own undo"), "{help}");
+
+    // Reset to Defaults: the confirm button, then every table comes back.
+    let (mut app, ctx, _) = v377_rig("v2830reset");
+    let copy = MidiAction::idx(MidiAction::CopyClips);
+    app.short_keys[copy] = Some(KeyBind::ctrl(egui::Key::J));
+    app.midi_binds[copy] = Some(crate::midi::MidiBind { ty: 1, ch: 0, d1: 21 });
+    app.knob_cal[copy] = Some(crate::config::MidiAxisCal { slot: copy as u16, lo: 10, hi: 100 });
+    frame_keys(&mut app, &ctx, vec![]);
+    let before = (app.short_keys, app.midi_binds, app.knob_cal.clone());
+    app.show_settings = true;
+    app.sett_filter = "keyboard".into();
+    frame(&mut app, &ctx, vec![]);
+    let reset = v170_click_target(&mut app, &ctx, "Reset to Defaults");
+    click_pt(&mut app, &ctx, reset);
+    v2830_accept(&mut app, &ctx, "Reset", false);
+    assert_ne!(app.short_keys, before.0, "{}", app.status);
+    assert!(app.knob_cal.iter().all(Option::is_none));
+    app.show_settings = false;
+    frame_keys(&mut app, &ctx, vec![]);
+    v377_combo(&mut app, &ctx, egui::Key::Z, false);
+    assert!((app.short_keys, app.midi_binds, app.knob_cal.clone()) == before, "{}", app.status);
+
+    // Removing a child track.
+    let mut app = headless_app("v2830lane");
+    let ctx = egui::Context::default();
+    v170_lane_with_clip(&mut app);
+    frame_keys(&mut app, &ctx, vec![]);
+    let arr = app.arr.clone();
+    app.request_lane_removal(0);
+    v2830_accept(&mut app, &ctx, "Remove", false);
+    assert!(app.arr != arr, "{}", app.status);
+    frame_keys(&mut app, &ctx, vec![]);
+    v377_combo(&mut app, &ctx, egui::Key::Z, false);
+    assert!(app.arr == arr, "{}", app.status);
+
+    // Deleting a file still says so.
+    app.request_rack_delete("/nowhere/v2830.wav");
+    v2830_accept(&mut app, &ctx, "Delete", true);
+}
+
 /// The exclusions: each really changes something and leaves no step.
 #[test]
 fn v2590_what_usage_excludes_adds_no_step() {
