@@ -1106,9 +1106,13 @@ the note body, no separate lane to discover:
   playback, the roll preview, MIDI export, and every instrument kind —
   scripted synths, VSTi and CLAP alike. A two-point curve is exactly
   the old straight glide, to the bit.
-- **Known limitation**: hosted plugins receive a curve as MIDI pitch bend.
-  An instrument that uses the pitch wheel for something else does not
-  change pitch. Delay Lama, for example, changes its vowel.
+- **Known limitation**: in playback and previews, hosted plugins receive a
+  curve as MIDI pitch bend. An instrument that uses the pitch wheel for
+  something else does not change pitch. Delay Lama, for example, changes its
+  vowel. An **export** bends each note's sound instead, so it follows the curve
+  on these instruments too and can sound different from playback. If slooper
+  cannot open a second copy of the plugin for that, the note is exported
+  without its bend. <!-- Pins: v2380_*. -->
 - **Legacy glide strip**: glides drawn in the old separate lane
   migrate onto their notes automatically on load. The strip itself
   only appears for a recorded pitch wheel (below) and for projects that
