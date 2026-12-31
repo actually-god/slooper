@@ -450,7 +450,7 @@ fn v2780_instrument_windows_come_back_after_a_restart() {
         assert_eq!(rig.open(), [(t, None, w + 1)], "{file}: {}", rig.app.status);
 
         // The server goes again before the plugin is back.
-        rig.restart(48_000, t);
+        let _loading = rig.restart(48_000, t);
         assert!(rig.open().is_empty());
         rig.restart(44_100, t).send(Ok(newer.clone())).unwrap();
         assert_eq!(rig.open(), [(t, None, w + 2)], "{file}, twice: {}", rig.app.status);
@@ -562,8 +562,10 @@ fn v2780_a_real_window_comes_back_with_its_patch() {
 
     rig.app.handle_evt(Evt::Ready { client_name: "slooper".into(), sample_rate: 44_100 });
     unsafe { set_bank(3) }; // what a plugin without its saved patch would hold
+    // Before the new one is up: X gives it the id of the old one again.
+    wait(&mut rig, "the old window goes", &|_| crate::vstedit::container_is_viewable(xid) != Some(true));
     wait(&mut rig, "back", &up);
-    assert_ne!(crate::vstedit::container_is_viewable(xid), Some(true), "the old window is gone");
+    eprintln!("v2780 ids: old {xid:#x} new {:#x}", rig.app.vst_editors[&0].xid());
     let new = rig.app.target_entry(GuiTarget::Synth(0)).unwrap();
     assert!(!Arc::ptr_eq(&old, &new), "a new instance");
     let rt = new.as_any().downcast_ref::<crate::vsthost::RtStageEntry>().unwrap();
