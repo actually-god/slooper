@@ -1141,11 +1141,13 @@ pub struct Config {
     /// load bars.
     #[serde(default)]
     pub vel_edit_mode: u8,
-    /// v1117 (card t_fc0c5e07): the enabled header sample tools, as the
-    /// stable IDs of `ui::sample_header_tools::TOOLS` (never labels or
-    /// order). A UI preference shared across projects - never stored in a
-    /// project or asset. A missing key (older config) and `[]` both mean
-    /// "no optional tools"; unknown IDs are dropped on load.
+    /// v1117 (card t_fc0c5e07): the clip row's visible controls, as the
+    /// stable IDs of `ui::sample_header_tools` (never labels or order). A UI
+    /// preference shared across projects - never stored in a project or
+    /// asset. Sparse: an ID turns on a control that starts hidden, and
+    /// `hide:<ID>` hides one that starts visible. A missing key (older
+    /// config) and `[]` both mean the defaults; unknown IDs are dropped on
+    /// load.
     #[serde(default)]
     pub sample_header_tools: Vec<String>,
     /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —

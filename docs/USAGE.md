@@ -809,12 +809,18 @@ xf curve. Loop and trim settings travel with the project and apply at once.
 A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
 
-**Edit from the clip row.** With one audio clip selected, its property row
-also has a **sample** caption. Right-click it to choose which of the
-editor's controls to show there. The two fades are on to start with, beside
-gain, and can be hidden. The others are off: reverse, pitch, stretch, envelope,
-loop, trims, save as new asset and more. They change the same sample
-settings as the editor window, so every clip that uses the sample follows.
+**Edit from the clip row.** With one clip selected, right-click anywhere on
+the row above the timeline to choose its controls; the choice is saved. Hiding
+a control never changes its value. The name and **Edit sample** always stay.
+
+- **Clip controls** change only this clip: gain, clip fade in, clip fade out and
+  the **reset** button. The clip fades play on top of the sample's own fades.
+  They start hidden on audio clips; turn them on to edit fades saved in older
+  projects. MIDI clips have no sample, so theirs start visible.
+- **Sample tools** change the same settings as the editor window, so every clip
+  that uses the sample follows. The two sample fades are on to start with. The
+  others are off: reverse, pitch, stretch, envelope, loop, trims, save as new
+  asset and more.
 
 ### Sampler envelope (declick)
 

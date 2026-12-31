@@ -44183,6 +44183,8 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
+const STRIP_MENU_HINT: &str = "Right-click the row to choose its controls.";
+
 /// Exactly one clip selected: an inline property row under the toolbar —
 /// per-clip **gain** (dB), **fade in** / **fade out** (ms) and length. The
 /// fades are the sample's own for audio, the clip's for MIDI.
@@ -44215,7 +44217,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     // A numeric draft and bend popup belong to this asset, not the strip's
     // screen position. A new selection must not inherit the old interaction.
     let strip_id = egui::Id::new(("clip_props_asset", edit_key.as_deref()));
-    ui.scope_builder(egui::UiBuilder::new().id(strip_id), |ui| ui.horizontal_wrapped(|ui| {
+    let strip = ui.scope_builder(egui::UiBuilder::new().id(strip_id), |ui| ui.horizontal_wrapped(|ui| {
         ui.shrink_clip_rect(fence);
         // v514: every cell of the strip centres on ONE line — the row height is
         // fixed up front (the strip's tallest cell: the slider's value box).
@@ -44229,7 +44231,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
         )
         .on_hover_text(format!(
-            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n{}{}",
+            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n{}{}\n{STRIP_MENU_HINT}",
             span as f64 / sr,
             app.trk_phrase(t),
             k + 1,
@@ -44281,32 +44283,43 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let w = sp.slider_width + value_w + 2.0 * sp.item_spacing.x + width(label, &egui::TextStyle::Body);
             [w.max(crate::kit::CLIP_SLIDER_W), crate::kit::CLIP_SLIDER_H]
         };
-        let before_g = db;
-        let r = ui.add_sized(
-            slider_size(ui, "gain", "-59.5", db_unit),
-            crate::kit::filled_slider(&mut db, -60.0..=12.0)
-                .text("gain")
-                .suffix(db_unit)
-                .step_by(0.5),
-        );
-        r.clone().on_hover_text(
-            "This clip's own gain in dB \u{b7} other clips of the same asset keep their own \
-             \u{b7} commits when you release the slider",
-        );
-        if p_changed(&r, before_g, &mut db) {
-            if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
-                cl.gain = 10f32.powf(db / 20.0);
+        if sample_header_tools::is_enabled(app, sample_header_tools::GAIN) {
+            let before_g = db;
+            let r = ui.add_sized(
+                slider_size(ui, "gain", "-59.5", db_unit),
+                crate::kit::filled_slider(&mut db, -60.0..=12.0)
+                    .text("gain")
+                    .suffix(db_unit)
+                    .step_by(0.5)
+                    .max_decimals(1)
+                    // Showing a value must not round it.
+                    .clamping(egui::SliderClamping::Edits),
+            );
+            r.clone().on_hover_text(
+                "This clip's own gain in dB \u{b7} other clips of the same asset keep their own \
+                 \u{b7} commits when you release the slider",
+            );
+            if p_changed(&r, before_g, &mut db) {
+                if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
+                    cl.gain = 10f32.powf(db / 20.0);
+                }
+            }
+            if r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
+                app.status = format!("{name}: gain {db:+.1} dB");
+                app.push_project();
             }
         }
-        if r.drag_stopped() {
-            app.status = format!("{name}: gain {db:+.1} dB");
-            app.push_project();
+        if let Some(key) = &edit_key {
+            sample_header_tools::draw_fades(ui, app, cl.asset as usize, key);
         }
-        let fade_right = edit_key
-            .as_deref()
-            .is_some_and(|key| sample_header_tools::draw_fades(ui, app, cl.asset as usize, key));
-        let clip_fades = [("fade in", cl.fade_in, true), ("fade out", cl.fade_out, false)];
-        for (label, cur, is_in) in clip_fades.into_iter().filter(|_| !sample_fades) {
+        // v2740 (card t_4b242b68): the clip's own fades. Next to the sample's
+        // they start hidden, and their labels say whose they are.
+        let [id_in, id_out] = sample_header_tools::clip_fade_ids(sample_fades);
+        let [label_in, label_out] = if sample_fades { ["clip fade in", "clip fade out"] } else { ["fade in", "fade out"] };
+        for (id, label, cur, is_in) in [(id_in, label_in, cl.fade_in, true), (id_out, label_out, cl.fade_out, false)] {
+            if !sample_header_tools::is_enabled(app, id) {
+                continue;
+            }
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
@@ -44314,7 +44327,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
                     .text(label)
                     .suffix(ms_unit)
-                    .step_by(5.0),
+                    .step_by(5.0)
+                    .max_decimals(0)
+                    // An older project's fade stays exact, and may be longer.
+                    .clamping(egui::SliderClamping::Edits),
             );
             r.clone().on_hover_text(if is_in {
                 "Fade-IN over the first N milliseconds of this clip \u{b7} commits on release"
@@ -44331,12 +44347,13 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
             }
-            if r.drag_stopped() {
+            if r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
                 app.status = format!("{name}: {label} {ms:.0} ms");
                 app.push_project();
             }
         }
         if (cl.gain != 1.0 || cl.fade_in > 0 || cl.fade_out > 0)
+            && sample_header_tools::is_enabled(app, sample_header_tools::CLIP_RESET)
             && ui
                 .button("reset")
                 .on_hover_text(if sample_fades {
@@ -44358,22 +44375,23 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             app.push_project();
         }
         // v1105 (card t_f5effa73): the configurable sample-tool group, audio
-        // clips only. The caption is always present (the right-click anchor,
-        // so the checklist opens with zero tools enabled); right-clicking the
-        // caption or any enabled tool opens it. Wraps with the strip.
+        // clips only. Wraps with the strip.
         if let Some(key) = &edit_key {
-            let cap = crate::kit::caption(ui, "sample", false)
-                .interact(egui::Sense::click())
-                .on_hover_text(
-                    "Sample tool edits affect all clips that use this sample. \
-                     Right-click to choose which sample-editor controls show here.",
-                );
-            // Do not short-circuit the draw on a caption right-click: every
-            // selected tool keeps its slot even on the popup's opening frame.
-            let tool_right = sample_header_tools::draw_enabled(ui, app, cl.asset as usize, key, &name, fence);
-            sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right || fade_right);
+            crate::kit::caption(ui, "sample", false).on_hover_text(
+                "Sample tool edits affect all clips that use this sample. \
+                 Right-click to choose which sample-editor controls show here.",
+            );
+            sample_header_tools::draw_enabled(ui, app, cl.asset as usize, key, &name, fence);
         }
-    }));
+        // The row's unused end is strip too: a right-click there opens the menu.
+        let tail = ui.available_size_before_wrap().x;
+        if tail.is_finite() && tail > 0.0 {
+            ui.allocate_response(egui::vec2(tail, crate::kit::CLIP_ROW_H), egui::Sense::hover())
+                .on_hover_text(STRIP_MENU_HINT);
+        }
+    })).inner.response;
+    let over = ui.rect_contains_pointer(strip.rect.intersect(fence));
+    sample_header_tools::picker(app, &strip, over, sample_fades);
 }
 
 /// Seconds -> x within a strip starting at `x0`.
@@ -130866,6 +130884,7 @@ mod tests {
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v2290_strip_sample_fades_tests.rs");
+    include!("ui/v2740_strip_menu_tests.rs");
     include!("ui/v2560_sample_undo_tests.rs");
     include!("ui/v2600_fade_curvature_tests.rs");
     include!("ui/v2590_undo_docs_tests.rs");
