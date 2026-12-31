@@ -44346,6 +44346,26 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 ""
             },
         ));
+        // v2150 (card t_ab48180a): "Edit sample" comes right after the name
+        // and time; every other control follows it, also when the row wraps.
+        // One AUDIO clip only: this fn returns early for zero or multiple
+        // selections, and MIDI and automation assets have no `edit_key`.
+        // Same key as the clip menu's "Edit sample", so it opens THAT clip's
+        // asset. Independent of the optional sample tools (v1102).
+        if let Some(key) = &edit_key {
+            if ui
+                .button("Edit sample")
+                .on_hover_text(
+                    "Open this clip's asset in the sample editor \u{b7} reverse, ping-pong, \
+                     fades, pitch, bend, time stretch \u{b7} edits apply to this asset across \
+                     the project; save-as keeps the original",
+                )
+                .clicked()
+            {
+                app.sample_edit_win = Some(key.clone());
+                app.status = format!("{name}: sample editor open");
+            }
+        }
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
         // Budget the rail, padded value (including its unit), and label as
@@ -44454,27 +44474,6 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             // selected tool keeps its slot even on the popup's opening frame.
             let tool_right = sample_header_tools::draw_enabled(ui, app, cl.asset as usize, key, &name, fence);
             sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right || fade_right);
-        }
-        // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
-        // the selected-clip strip (after reset, so the strip's five existing cells keep
-        // their wrap line at narrow widths) — one AUDIO clip only (this fn returns early
-        // for zero/multiple selections; MIDI and automation assets get none).
-        // Same key + save-as default name as the clip menu's "Edit sample", so
-        // it opens THAT clip's asset in the existing editor. Always present for
-        // an audio clip, independent of any optional sample tools.
-        if let Some(key) = edit_key {
-            if ui
-                .button("Edit sample")
-                .on_hover_text(
-                    "Open this clip's asset in the sample editor \u{b7} reverse, ping-pong, \
-                     fades, pitch, bend, time stretch \u{b7} edits apply to this asset across \
-                     the project; save-as keeps the original",
-                )
-                .clicked()
-            {
-                app.sample_edit_win = Some(key);
-                app.status = format!("{name}: sample editor open");
-            }
         }
     }));
 }
