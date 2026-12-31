@@ -73,7 +73,7 @@ fn v513_status_label_tone_clears_3to1() {
 /// Needles are concat-split so this file never matches itself.
 #[test]
 fn v513_main_style_completeness_audit() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
     let active = |needle: &str| {
         prod.lines()

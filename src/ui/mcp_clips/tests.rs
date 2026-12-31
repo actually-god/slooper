@@ -7,7 +7,7 @@
 use serde_json::json;
 
 use crate::arrange::Clip;
-use crate::mcp::testkit::{call, is_error, structured};
+use crate::mcp::testkit::{is_error, structured};
 use crate::ui::{App, headless_app};
 
 /// An audio asset of `len` samples; returns its id.
@@ -68,30 +68,6 @@ fn v291_clips_table_registered() {
         assert_eq!(*r, read, "{name}: readOnlyHint flag");
         assert_eq!(*d, destr, "{name}: destructiveHint flag");
     }
-}
-
-#[test]
-fn v291_clips_read_only_latch_refuses_every_writer_not_the_reader() {
-    let mut app = headless_app("v291latch");
-    let a = add_audio(&mut app, "latch", 48_000);
-    app.arr.insert(0, 0, clip(a, 0, 1_000));
-    app.mcp_read_only = true;
-    for (name, args) in [
-        ("clips.move", json!({"track": 0, "lane": 0, "index": 0, "position": 5})),
-        ("clips.split", json!({"track": 0, "lane": 0, "index": 0, "position": 500})),
-        ("clips.delete", json!({"track": 0, "lane": 0, "index": 0})),
-        ("clips.trim", json!({"track": 0, "lane": 0, "index": 0, "end": 800})),
-    ] {
-        let r = call(&mut app, name, args);
-        assert_eq!(r["error"]["code"], -32003, "{name} refused while latched: {r}");
-    }
-    assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1, "nothing was touched");
-    assert_eq!(lane_positions(&app, 0, 0), vec![0]);
-    let s = structured(&mut app, "clips.list", json!({}));
-    assert_eq!(s["clip_count"], json!(1), "reads survive the latch");
-    app.mcp_read_only = false;
-    structured(&mut app, "clips.move", json!({"track": 0, "lane": 0, "index": 0, "position": 5}));
-    assert_eq!(lane_positions(&app, 0, 0), vec![5], "hot unlatch");
 }
 
 // ── clips.list ────────────────────────────────────────────────────────────
@@ -656,7 +632,7 @@ fn v291_clips_module_never_pokes_clip_fields_directly() {
 fn v291_clips_gui_paths_share_the_extracted_seams() {
     // The S key + Delete route through the extracted fns, and the
     // edge-resize drag calls apply_clip_edge instead of carrying its own math.
-    let ui = include_str!("../../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = ui.split("\nmod tests").next().expect("tests module boundary");
     let active = active_lines(prod).join("\n");
     for need in [

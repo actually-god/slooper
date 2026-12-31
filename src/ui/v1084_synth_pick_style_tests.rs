@@ -261,7 +261,7 @@ fn v1084_synth_pick_controls_share_one_style() {
 /// Needles are concat-split so this file's own literals cannot satisfy them.
 #[test]
 fn v1084_synth_pick_uses_the_kit_chrome() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
     let region = |a: &str, b: &str| {
         let i = prod.find(a).unwrap_or_else(|| panic!("{a} not found"));

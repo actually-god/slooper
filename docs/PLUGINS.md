@@ -108,7 +108,9 @@ load — custom synths, like custom effects, need rustc installed.
 To write one: copy a bundled script in that folder, rename it, edit.
 Your script `include!`s `synth_api.rs` and implements the entry points;
 the bundled `piano.rs` / `sampler.rs` are the reference
-implementations. The realtime rule is the effect rule — the render
+implementations. A param with a few fixed settings can be a dropdown of
+names instead of a slider: export `slooper_synth_meta`, as `tri_osc.rs`
+does. The realtime rule is the effect rule — the render
 callback must stay allocation-free. Step-by-step: the wiki's
 [Writing Plugins](https://github.com/actually-god/slooper/wiki/Writing-Plugins)
 page; the effect-script twin of this guide is
@@ -573,6 +575,30 @@ output is still dropped.
   state, because a pattern is in no parameter.
 
 Pins: `v1670_*`, fixture `tests/fixtures/v1670`.
+
+## Private copies play the live patch (v1890)
+
+Exports render on a private copy of each plugin. A preset change made inside a
+plugin reaches no host parameter cell, so `StageEntry::live_patch` asks the
+plugin itself:
+
+| Format | What the copy is opened with |
+|---|---|
+| VST2 | current program, then the bank chunk (`effGetChunk`, only if the plugin sets `effFlagsProgramChunks`), then parameter values |
+| CLAP | `clap.state`, then parameter values |
+| VST3 | parameter cells and the last known state, as before |
+
+* Parameter values are the plugin's own. A host edit it has not received yet
+  (`VstParams::pending`) wins over them.
+* The copy is written only the values its restored patch does not already have:
+  writing a preset selector, even with the same value, reloads the factory
+  version over the user's edits.
+* `effSetChunk` and `effSetProgram` answers are not trusted. JUCE answers 0
+  after loading a chunk, Delay Lama 0 after changing program. Delay Lama also
+  names none of its programs, so `programs()` is empty while it has some.
+
+Pins: `v1890_*`, fixtures `tests/fixtures/v1890`
+(`scripts/porting/v1890_build_fixtures.sh`).
 
 ---
 

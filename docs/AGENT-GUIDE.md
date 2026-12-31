@@ -17,7 +17,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   metronome-defined bar grid; asset-rack drag & drop; additive child lanes;
   audio takes **and MIDI takes (MREC)** → asset + auto-placed clip; clip
   edge trimming (cut / silent extension); a full piano-roll editor;
-  per-track **synths** (bundled recorded grand piano, sampler script, scanned VSTi);
+  per-track **synths** (bundled modelled piano, sampler script, scanned VSTi);
   one **mixer chain** per track mixing runtime-compiled Rust effect scripts
   with binary **VST2/VST3 plugins**; group editing + clipboard;
   metronome-based quantize/trim; `.slooper` project files; MIDI + keyboard
@@ -69,6 +69,12 @@ src/            application source (Rust 2021 edition)
                   multi-destination edges fed by the mono pre-chain,
                   post-trim tap (design authority: docs/MIXER-ROUTING.md,
                   § 4 as amended by v253)
+  audio/bent_note.rs
+                  v1930: one bent note rendered offline on a private plugin
+                  copy, without the pitch wheel (not connected yet; steps in
+                  docs/PITCH-BEND-DESIGN.md). v1950: `Shifter::pick` chooses per
+                  patch between tape and audio/voice_shift.rs, which keeps
+                  the vowel
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
                   — `play_len > avail` renders a silent extension);
@@ -91,8 +97,8 @@ src/            application source (Rust 2021 edition)
                   abort, loudly.
   synth.rs        scripted synth plugins (rust-script): ABI v1 + optional v2/v3
                 companion tables (bend; poly_at) + host
-                  vtable, global-Mutex compile cache, bundled piano (recorded
-                  physical model) + sampler seeded/updated-in-place in the
+                  vtable, global-Mutex compile cache, bundled piano (modelled
+                  strings, no samples) + sampler seeded/updated-in-place in the
                   synths folder (SLOOPER_SYNTHS_DIR override)
   synth_api.rs    the synth-script ABI contract — the ONE copy lives in
                   synths/ (compiled via #[path] + embedded via include_str!
@@ -163,11 +169,16 @@ src/            application source (Rust 2021 edition)
   paths.rs        SINGLE source of base dirs (W2): config_dir()/data_dir()/
                   cache_home() — XDG+HOME on Linux, %APPDATA%/%LOCALAPPDATA%
                   on Windows, SLOOPER_DATA_DIR/SLOOPER_CONFIG_DIR override;
-                  never memoized (tests swap HOME/XDG mid-suite). Also the
+                  never memoized (tests swap HOME/XDG mid-suite). A test
+                  binary that resolves the launch account's data/config
+                  folder gets a temp one instead (test_sandbox.rs), so
+                  unsandboxed tests cannot rewrite installed scripts. Also the
                   target-suffix helpers dylib_ext()/build_sidecar() (W3) —
                   fx.rs/synth.rs never hardcode `.so` for build artifacts
   fx.rs           effects scan/compile/cache/load, ABI validation, chains,
-                  hand-rolled user-preset JSON
+                  hand-rolled user-preset JSON. Unit tests share compiled
+                  effects (fx/shared_builds.rs); a test ABOUT compiling
+                  opens its registry with `.real_builds()`
   fxgui.rs        child editor windows (auto sliders or scripted GUIs)
   kit.rs          v54 design tokens — the single source for CHROME colors
                   (ACCENT, EDGE, KIT_BG, text/edge tokens; `Kit::of` gives
@@ -284,6 +295,69 @@ src/            application source (Rust 2021 edition)
                   picker), group selection + clipboard, piano-roll window,
                   settings, project prompt/browser, export, MIDI monitor)
   ui/             child modules of the `ui` mod (ui.rs + ui/ dir):
+  ui/auto_inner.rs
+                  v2770: the automation manager's body (`App::auto_inner`):
+                  target picker, config rows, curve canvas and node gestures;
+                  the window, focus and saving stay in ui.rs (`auto_pass`,
+                  `auto_scrolled`)
+  ui/roll_body.rs
+                  v2750: the piano roll's body (`App::roll_body`): toolbar,
+                  keys, note grid, lanes and their gestures; the window, focus
+                  and saving stay in ui.rs (`roll_pass`, `roll_inner`)
+  ui/sample_edit_window.rs
+                  v2760: the "Edit sample" window (`App::sample_edit_window`):
+                  canvas, trim and fade handles, controls; opening, commits
+                  and confirms stay in ui.rs (`se_commit`)
+  ui/ui_source.rs
+                  v2750, tests only: `ui_src()` is the ui.rs text that source
+                  pins scan, moved renderers put back in place. Scan it, not
+                  `include_str!("ui.rs")`
+  ui/chain_edits.rs
+                  v2170: add / remove / move / mute of an effect slot and
+                  their undo; reads a removed plugin's settings and reopens
+                  it on worker threads (docs/UNDO-DESIGN.md "Effect chains")
+  ui/fx_editors.rs
+                  v2520: the open built-in effect editors, one per chain
+                  slot: find, close, bring to front, place, follow chain edits
+  ui/synth_windows.rs
+                  v2630: the open windows of built-in synths, one per track:
+                  open, close, preset names and lists, target of a dropped file
+  ui/instrument_output.rs
+                  v2710: the live output plots of each synth window and of the
+                  drum machine; audio/synth_output.rs has a tap for every track,
+                  open only while its window paints the plots
+  ui/sampler_windows.rs
+                  v2660: what one sampler window owns: selected layer, name
+                  boxes, and the notes its keys preview
+  ui/instrument_undo.rs
+                  v2430: Ctrl+Z for choosing, swapping and removing a track's
+                  instrument (docs/UNDO-DESIGN.md "Track instruments")
+  ui/params_windows.rs
+                  v2670: the open PARAMETERS windows of hosted plugins, one
+                  per plugin: open, close, typed text, preset and program lists
+  ui/chain_windows.rs
+                  v2700: the open FX chain windows, one per track and one for
+                  MASTER: open, close, the note of each
+  ui/template_undo.rs
+                  v2440: loading a track template and its undo
+                  (docs/UNDO-DESIGN.md "Track templates")
+  ui/param_history.rs
+                  v2180/v2270: Ctrl+Z for plugin parameters, built-in and
+                  hosted; edits made in a plugin's own window are found by
+                  vstedit/knobs.rs (docs/UNDO-DESIGN.md "Hosted plugins")
+  ui/mixer_undo.rs v2200: Ctrl+Z for mixer controls; user seams wrap their
+                  setter call in `App::mix_edit`, MIDI/automation do not
+  ui/auto_history.rs
+                  v2490: Ctrl+Z for automation curves, in the editor and after
+                  saving (docs/UNDO-DESIGN.md "Automation curves")
+  ui/tempo_undo.rs v2450: Ctrl+Z for the first section's tempo; user seams call
+                  `App::tempo_edit` (docs/UNDO-DESIGN.md "Tempo")
+  ui/sample_undo.rs
+                  v2560: Ctrl+Z for sample-editor settings; `se_commit_now` and
+                  apply-to-all record them (docs/UNDO-DESIGN.md "Sample settings")
+  ui/sample_header_tools/fade_curves.rs
+                  v2640: fade curves saved by name, one JSON file each in
+                  `<data>/fade curves/`, and their part of the curve menu
   ui/mcp_mixer.rs v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a child
                   module of `ui` on purpose: every write rides the exact
                   setter seams the mouse path uses (`set_trk_vol/gain/
@@ -316,12 +390,16 @@ synths/         bundled synth scripts (piano, sampler, drums, granular,
                 pad, fm, additive, pluck, tri_osc — 9 scripts, all seeded
                 + updated in place)
                 + synth_api.rs
-                + THIRD-PARTY-NOTICES.md (piano model credits)
+                + THIRD-PARTY-NOTICES.md (piano model + font credits; ships
+                in every release artifact)
 effects/        effect-script authoring kit: template.rs (start here),
                 effect_api.rs (ABI) + the bundled native suite
                 (docs/EFFECT-SUITE.md is the roster: 23 shipping effects)
 vendor/vst2/    in-tree patched VST2 crate (see VENDOR-NOTES.md; keep the
                 entry-name + chunk patches when vendoring anything newer)
+vendor/winit/, vendor/smithay-clipboard/
+                patched window and Wayland clipboard crates; they share one
+                data device (see the VENDOR-NOTES.md of each)
 examples/       live dev probes run via `cargo run --example <name>`.
                 ROSTER — every file in examples/ MUST appear here AND be
                 named (`examples/<stem>`) from src/tests/docs/scripts:
@@ -372,7 +450,10 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
-                UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                UNDO-DESIGN.md (undo/redo: one history of snapshots + edits,
+                how to make a control undoable, scope, bound),
+                PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
+                wheel: design, probe results and what is built so far),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),
@@ -392,6 +473,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 | `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~26 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
+| `python3 scripts/changelog-fold.py --check` | validates `changelog.d/`. A user-facing PR adds one `changelog.d/<branch>.md` and does not edit `CHANGELOG.md`; release prep folds them with `python3 scripts/changelog-fold.py X.Y.Z` before the tag. Format and steps: [changelog.d/README.md](../changelog.d/README.md) |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
 | `cargo test --release` | the release suite is the clean reference — the DEBUG lib suite has a known intermittent glibc `corrupted size vs. prev_size` abort inside dlopen (~15–30 % of runs) unrelated to correctness; verify with `--release` before chasing |
 | `cargo clippy --all-targets` | repo standard: zero warnings (check with `... 2>&1 | grep -cE "^warning: \|^error"` = 0 — grepping just `^error` false-passes) |
@@ -473,7 +555,7 @@ so concurrent additions survive. Do not add new registrations or pin
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 110). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 116). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s
@@ -513,7 +595,9 @@ so concurrent additions survive. Do not add new registrations or pin
    tarball**; at a tag, `pkgver` must equal the `Cargo.toml` version. The
    in-repo copy keeps `sha256sums=('SKIP')`, because a file inside the tag
    cannot hold that tag's checksum. The copy for the AUR package repo carries
-   the real `sha256sums` of the pushed tag, plus `.SRCINFO`. Version bumps
+   the real `sha256sums` of the pushed tag, plus `.SRCINFO`. Start it from
+   the recipe inside that tag, so its license list matches what it builds.
+   Version bumps
    commit `Cargo.lock` in the same push (`--locked` builds). GitHub
    regenerates tag assets lazily — download and hash the live tarball to
    confirm before trusting a checksum. Never run `makepkg -C` inside a
@@ -570,7 +654,21 @@ so concurrent additions survive. Do not add new registrations or pin
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
    clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
-   sources, muted ones included.
+   sources, muted ones included. The playhead never matters (v2480): curves
+   write the live values only, and an export reads the value the user set, kept
+   beside each (`Engine::set_mix`, `set` in the param tables, `App::bpm_curve`).
+   User writes go through the plain setters, curve writes through `drive` /
+   `set_param_rt` / `set_param_norm`. Volume, gain, pan, mute and master curves
+   are in the file (v2510): `src/audio/export_curves.rs` reads the clips at
+   timeline positions, `Automation::in_clip` is the one clip rule for playback
+   and export. Instrument and effect parameter curves (v2540) go on the private
+   copies only: `ExportCurves::instrument` / `chain`, applied by `drive` every
+   `CURVE_STEP` samples for scripts and every `VST_BLOCK` for hosted plugins.
+   Tempo, signature and beat position (v2550) come from
+   `src/audio/export_clock.rs` by timeline position, on the same steps: it is
+   the export's twin of `Proc::sync_for` / `host_tp_for`; change them together.
+   A tempo curve never moves clips or notes. Playback reads it
+   (`Proc::curve_tempo`) before the instruments render.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,
@@ -647,7 +745,9 @@ so concurrent additions survive. Do not add new registrations or pin
   per-device `ChannelStrategy::Mpe` — zone 0 channel 1 is OMNI for
   non-MPE sources, zone 1+ own channels 2..16; expression rides the
   pattern lanes (per-note `press`, per-note `poly`, per-note channel
-  pitch-bend `bends`) and round-trips through SMF.
+  pitch-bend `bends`) and round-trips through SMF. `bends` is the recorded
+  wheel only; baked glides live in `glide_bends`, and playback reads both
+  through `Pattern::lane_bends`.
 - GL backend (v45, crash forensics attempt #4): `main()` forces
   `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe) by default — policy fn
   `gl_force_software`, pinned `v45_*` x3. WHY: Mesa 26.2.x `abort()`s the

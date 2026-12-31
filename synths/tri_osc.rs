@@ -11,8 +11,8 @@
 //
 // Params:
 //   gain     — output trim
-//   waveform — 0 sine, 1 triangle, 2 saw, 3 square (quantized in DSP)
-//   octave   — transpose in steps: -2, -1, 0, +1 (quantized)
+//   waveform — choice: sine, triangle, saw, square (see `mode_of`)
+//   octave   — choice: -2, -1, 0, +1 (see `octave_of`)
 //   sub      — sub-oscillator level (one octave below, sine)
 //   detune   — cents between main and twin (width / fatness)
 //   cutoff   — low-pass base cutoff in Hz
@@ -123,6 +123,30 @@ fn osc(p: f64, mode: i32) -> f64 {
             s * 4.0 / core::f64::consts::PI * 0.95
         }
     }
+}
+
+/// The waveform a param value plays: 0 sine, 1 triangle, 2 saw, 3 square.
+extern "C" fn mode_of(v: f32) -> u32 {
+    (v.clamp(0.0, 3.0) + 0.5) as u32
+}
+
+/// The param value that plays two octaves down.
+const TWO_DOWN: f32 = -1.997;
+
+/// The octave a param value plays. The slider this param used to be cut
+/// `v + 0.5` toward zero: -2 played one octave down, -1 played none, and
+/// nothing played two down. Saved projects and automation hold those values,
+/// so they keep their meaning and two down has a value of its own (0.1 % of
+/// the range, which the Set value box can show and type).
+fn octave_of(v: f32) -> i32 {
+    if (v - TWO_DOWN).abs() < 0.000_05 {
+        return -2;
+    }
+    (v.clamp(-2.0, 1.0) + 0.5) as i32
+}
+
+extern "C" fn octave_index(v: f32) -> u32 {
+    (octave_of(v) + 2) as u32
 }
 
 extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_void {
@@ -239,9 +263,8 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
     let sr = p.sr;
 
     let gain = unsafe { *params.add(0) }.clamp(0.0, 1.0) as f64;
-    let mode = (unsafe { *params.add(1) }.clamp(0.0, 3.0) + 0.5) as i32;
-    // Octave slider maps -2..1 to its four steps.
-    let oct = ((unsafe { *params.add(2) }.clamp(-2.0, 1.0) + 0.5) as i32) as f64;
+    let mode = mode_of(unsafe { *params.add(1) }) as i32;
+    let oct = octave_of(unsafe { *params.add(2) }) as f64;
     let oct_f = 2.0f64.powf(oct);
     let sub = unsafe { *params.add(3) }.clamp(0.0, 1.0) as f64;
     let detune = unsafe { *params.add(4) }.clamp(0.0, 50.0) as f64;
@@ -356,8 +379,8 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
 
 static PARAMS: [SynthParamV1; 11] = [
     SynthParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 1.0, default: 0.8 },
-    SynthParamV1 { label: c"waveform (0sine 1tri 2saw 3sqr)".as_ptr(), min: 0.0, max: 3.0, default: 2.0 },
-    SynthParamV1 { label: c"octave -2..+1".as_ptr(), min: -2.0, max: 1.0, default: 0.0 },
+    SynthParamV1 { label: c"waveform".as_ptr(), min: 0.0, max: 3.0, default: 2.0 },
+    SynthParamV1 { label: c"octave".as_ptr(), min: -2.0, max: 1.0, default: 0.0 },
     SynthParamV1 { label: c"sub".as_ptr(), min: 0.0, max: 1.0, default: 0.3 },
     SynthParamV1 { label: c"detune cents".as_ptr(), min: 0.0, max: 50.0, default: 12.0 },
     SynthParamV1 { label: c"cutoff Hz".as_ptr(), min: 40.0, max: 16000.0, default: 4000.0 },
@@ -367,6 +390,33 @@ static PARAMS: [SynthParamV1; 11] = [
     SynthParamV1 { label: c"release s".as_ptr(), min: 0.01, max: 6.0, default: 0.35 },
     SynthParamV1 { label: c"glide s".as_ptr(), min: 0.0, max: 0.5, default: 0.0 },
 ];
+
+static WAVEFORMS: [SynthChoiceV1; 4] = [
+    SynthChoiceV1 { label: c"sine".as_ptr(), value: 0.0 },
+    SynthChoiceV1 { label: c"triangle".as_ptr(), value: 1.0 },
+    SynthChoiceV1 { label: c"saw".as_ptr(), value: 2.0 },
+    SynthChoiceV1 { label: c"square".as_ptr(), value: 3.0 },
+];
+
+static OCTAVES: [SynthChoiceV1; 4] = [
+    SynthChoiceV1 { label: c"-2".as_ptr(), value: TWO_DOWN },
+    SynthChoiceV1 { label: c"-1".as_ptr(), value: -2.0 },
+    SynthChoiceV1 { label: c"0".as_ptr(), value: 0.0 },
+    SynthChoiceV1 { label: c"+1".as_ptr(), value: 1.0 },
+];
+
+static CHOICES: [SynthParamChoicesV1; 2] = [
+    SynthParamChoicesV1 { param: 1, n_choices: 4, choices: WAVEFORMS.as_ptr(), index_of: Some(mode_of) },
+    SynthParamChoicesV1 { param: 2, n_choices: 4, choices: OCTAVES.as_ptr(), index_of: Some(octave_index) },
+];
+
+static META: SynthMetaV1 =
+    SynthMetaV1 { abi: SLOOPER_SYNTH_META_ABI, n_params: 2, params: CHOICES.as_ptr() };
+
+#[no_mangle]
+pub extern "C" fn slooper_synth_meta() -> *const SynthMetaV1 {
+    &META
+}
 
 pub static DESC: SynthInfoV1 = SynthInfoV1 {
     abi: SLOOPER_SYNTH_ABI,

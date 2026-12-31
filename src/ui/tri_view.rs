@@ -1,11 +1,12 @@
 //! v1304: one cycle of `tri_osc`'s mixed oscillators, built from the live
-//! sliders the way `synths/tri_osc.rs` builds its mix.
+//! settings the way `synths/tri_osc.rs` builds its mix.
 use crate::{kit, synth};
 use std::f64::consts::{PI, TAU};
 
-/// (param index, label) of the sliders the mix depends on. A replaced
-/// `tri_osc.rs` with another layout gets no trace rather than a wrong one.
-const PARAMS: [(usize, &str); 3] = [(1, "waveform (0sine 1tri 2saw 3sqr)"), (3, "sub"), (4, "detune cents")];
+/// (param index, start of its label) of the controls the mix depends on. A
+/// replaced `tri_osc.rs` with another layout gets no trace rather than a wrong
+/// one; a copy from before the pickers ("waveform (0sine ...") still matches.
+const PARAMS: [(usize, &str); 3] = [(1, "waveform"), (3, "sub"), (4, "detune cents")];
 
 /// Mix level at the top of the bed: above the peak of any slider setting, so
 /// the trace grows with the sub level instead of being rescaled.
@@ -26,7 +27,7 @@ fn osc(p: f64, mode: i32) -> f64 {
 }
 
 pub(super) fn show(ui: &mut egui::Ui, desc: &synth::SynthDesc, values: &[f32]) {
-    if values.len() < desc.params.len() || PARAMS.iter().any(|&(k, l)| desc.params.get(k).is_none_or(|p| p.label != l)) {
+    if values.len() < desc.params.len() || PARAMS.iter().any(|&(k, l)| desc.params.get(k).is_none_or(|p| !p.label.starts_with(l))) {
         return;
     }
     let [waveform, sub, detune] = PARAMS.map(|(k, _)| values[k].clamp(desc.params[k].min, desc.params[k].max));

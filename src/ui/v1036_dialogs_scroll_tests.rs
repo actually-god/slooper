@@ -74,10 +74,10 @@ fn v1036_overflows(e: (egui::Vec2, egui::Vec2)) -> (bool, bool) {
     (e.0.x > e.1.x + 0.5, e.0.y > e.1.y + 0.5)
 }
 
-fn v1036_igraph_app(tag: &str, sz: egui::Vec2, degraded: bool) -> (App, egui::Context) {
-    let ctx = egui::Context::default();
-    let mut app = headless_app(tag);
-    v1009_isolate(&mut app);
+/// Open the routing window alone, in a new context.
+fn v1036_igraph_open(app: &mut App, sz: egui::Vec2, degraded: bool) -> egui::Context {
+    v1009_isolate(app);
+    let ctx = fresh_ctx(app);
     app.igraph_os_windows = degraded;
     app.win_backend = if degraded { "wasapi".into() } else { "jack".into() };
     app.handle_evt(crate::audio::Evt::Graph(super::igraph_view::tests::mock_snapshot()));
@@ -90,22 +90,27 @@ fn v1036_igraph_app(tag: &str, sz: egui::Vec2, degraded: bool) -> (App, egui::Co
     }];
     app.set_igraph_open(true);
     app.igraph_peers_at = Some(std::time::Instant::now());
-    let _ = v1036_frames(&mut app, &ctx, sz);
-    (app, ctx)
+    let _ = v1036_frames(app, &ctx, sz);
+    ctx
 }
 
-fn v1036_igraph(tag: &str, sz: egui::Vec2, degraded: bool) -> Option<(egui::Vec2, egui::Vec2)> {
-    let (_app, ctx) = v1036_igraph_app(tag, sz, degraded);
+fn v1036_igraph(app: &mut App, sz: egui::Vec2, degraded: bool) -> Option<(egui::Vec2, egui::Vec2)> {
+    let ctx = v1036_igraph_open(app, sz, degraded);
     v1036_extent(&ctx, if degraded { "igraph_degraded_extent" } else { "igraph_scroll_extent" })
 }
 
-fn v1036_palette(tag: &str, query: &str, sz: egui::Vec2) -> Option<(egui::Vec2, egui::Vec2)> {
-    let ctx = egui::Context::default();
-    let mut app = headless_app(tag);
-    v1009_isolate(&mut app);
+/// Open the command palette alone, in a new context.
+fn v1036_palette_open(app: &mut App, query: &str, sz: egui::Vec2) -> egui::Context {
+    v1009_isolate(app);
+    let ctx = fresh_ctx(app);
     app.palette = Some((query.to_string(), 0));
     app.palette_armed = true;
-    let _ = v1036_frames(&mut app, &ctx, sz);
+    let _ = v1036_frames(app, &ctx, sz);
+    ctx
+}
+
+fn v1036_palette(app: &mut App, query: &str, sz: egui::Vec2) -> Option<(egui::Vec2, egui::Vec2)> {
+    let ctx = v1036_palette_open(app, query, sz);
     v1036_extent(&ctx, "palette_scroll_extent")
 }
 
@@ -117,21 +122,23 @@ fn v1036_dialogs_scroll_extent_covers_content() {
     let sub = egui::vec2(560.0, 380.0);
     let short = egui::vec2(780.0, 200.0);
     let big = egui::vec2(1440.0, 853.0);
+    let mut app = v1009_app("v1036-small-dialogs");
 
     // ---- command palette: the list clips to the room under its cursor ----
     for (sl, sz) in [("floor", floor), ("sub", sub), ("short", short)] {
-        let e = v1036_palette(&format!("v1036p-{sl}"), "", sz).expect("palette scroll published");
+        let e = v1036_palette(&mut app, "", sz).expect("palette scroll published");
         assert!(e.0.y > 400.0, "palette @{sl}: content extent is the FULL list (got {:?})", e.0);
         assert!(e.1.y + 100.0 <= sz.y || sz.y < 300.0, "palette @{sl}: viewport {:?} fits on screen {sz:?}", e.1);
         assert!(e.1.y < e.0.y, "palette @{sl}: overflow -> vertical bar");
         assert!(!v1036_overflows(e).0, "palette @{sl}: width fits, no horizontal bar");
     }
-    let e = v1036_palette("v1036p-big", "", big).unwrap();
+    let e = v1036_palette(&mut app, "", big).unwrap();
     assert_eq!(e.1.y, 320.0, "palette @default keeps its 320 px cap (zero drift)");
-    let e = v1036_palette("v1036p-fit", "reload themes", big).unwrap();
+    let e = v1036_palette(&mut app, "reload themes", big).unwrap();
     assert_eq!(v1036_overflows(e), (false, false), "a filtered palette that fits shows no bar: {e:?}");
 
     // ---- window menu with every window docked (most rows) ----
+    // (an app of its own per size: docking changes where windows live)
     for (sl, sz, want_v) in [("floor", floor, false), ("short", short, true)] {
         let ctx = egui::Context::default();
         let mut app = headless_app(&format!("v1036w-{sl}"));
@@ -150,33 +157,28 @@ fn v1036_dialogs_scroll_extent_covers_content() {
     }
 
     // ---- Instance routing: canvas (both axes) and the WASAPI lists (vertical) ----
-    let e = v1036_igraph("v1036i-floor", floor, false).expect("igraph scroll published");
+    let e = v1036_igraph(&mut app, floor, false).expect("igraph scroll published");
     assert_eq!(v1036_overflows(e), (false, false), "routing @floor fits, no bar: {e:?}");
-    let e = v1036_igraph("v1036i-sub", sub, false).unwrap();
+    let e = v1036_igraph(&mut app, sub, false).unwrap();
     assert_eq!(e.0.x, 582.0, "routing canvas extent is the full 582 px");
     assert_eq!(v1036_overflows(e), (true, false), "routing @sub: horizontal bar only: {e:?}");
-    let e = v1036_igraph("v1036i-short", short, false).unwrap();
+    let e = v1036_igraph(&mut app, short, false).unwrap();
     assert!(v1036_overflows(e).1, "routing @short: vertical bar: {e:?}");
     assert!(e.0.y >= 128.0, "routing @short: extent covers the whole canvas: {e:?}");
-    let e = v1036_igraph("v1036d-floor", floor, true).expect("degraded scroll published");
+    let e = v1036_igraph(&mut app, floor, true).expect("degraded scroll published");
     assert_eq!(v1036_overflows(e), (false, false), "degraded @floor fits: {e:?}");
-    let e = v1036_igraph("v1036d-short", short, true).unwrap();
+    let e = v1036_igraph(&mut app, short, true).unwrap();
     assert_eq!(v1036_overflows(e), (false, true), "degraded @short: vertical bar only: {e:?}");
     assert!(e.0.y >= 215.0, "degraded @short: extent covers every list row: {e:?}");
     // the wheel must actually MOVE every overflowing area (clipped != reachable)
     {
-        let (mut app, ctx) = v1036_igraph_app("v1036d-wheel", short, true);
+        let ctx = v1036_igraph_open(&mut app, short, true);
         let off = v1036_wheel(&mut app, &ctx, short, "igraph_degraded_extent", 400.0);
         assert!(off.y > 20.0, "degraded @short: wheel scrolls the list (offset {off:?})");
-        let (mut app, ctx) = v1036_igraph_app("v1036i-wheel", short, false);
+        let ctx = v1036_igraph_open(&mut app, short, false);
         let off = v1036_wheel(&mut app, &ctx, short, "igraph_scroll_extent", 400.0);
         assert!(off.y > 5.0, "routing @short: wheel scrolls the canvas (offset {off:?})");
-        let ctx = egui::Context::default();
-        let mut app = headless_app("v1036p-wheel");
-        v1009_isolate(&mut app);
-        app.palette = Some((String::new(), 0));
-        app.palette_armed = true;
-        let _ = v1036_frames(&mut app, &ctx, floor);
+        let ctx = v1036_palette_open(&mut app, "", floor);
         let off = v1036_wheel(&mut app, &ctx, floor, "palette_scroll_extent", 400.0);
         assert!(off.y > 20.0, "palette @floor: wheel scrolls the list (offset {off:?})");
     }
@@ -213,7 +215,7 @@ fn v1036_dialogs_scroll_extent_covers_content() {
         ];
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, sz);
         for (label, seed, base) in cases {
-            let own = v1009_own(&format!("v1036-{label}"), sz, seed, base);
+            let own = v1009_own(&mut app, sz, seed, base);
             assert!(own.len() >= 3, "{label} @{sl}: ownership alive (got {})", own.len());
             for (s, r, _) in &own {
                 assert!(screen.contains_rect(r.shrink(0.5)), "{label} @{sl}: {s:?} {r:?} off screen {sz:?}");
@@ -233,7 +235,7 @@ fn v1036_scroll_surfaces_use_the_shared_helper() {
     let raw = concat!("egui::Scroll", "Area::");
     assert_eq!(prod.matches(raw).count(), 0, "routing view: no raw ScrollArea twin");
     assert_eq!(prod.matches(concat!("kit::floating_", "scroll(")).count(), 2, "routing view: canvas + degraded helper calls");
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let a = ui.find(concat!("fn palette_", "pass(")).unwrap();
     let b = ui.find(concat!("fn win_menu_", "pass(")).unwrap();
     let c = ui.find(concat!("fn draw_", "docked(")).unwrap();

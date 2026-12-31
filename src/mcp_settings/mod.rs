@@ -92,6 +92,8 @@ pub const LIVE: &[&str] = &[
     "auto_snap_on",
     "auto_snap_sub",
     "roll_vel_step",
+    // The piano roll's remembered note length, read at the next click.
+    "roll_note_ticks",
     // v271 (card t_e1e33b3c): velocity-lane view-window height — the
     // seam drag writes it per frame and the frame read clamps it to
     // 12..240 px; live is correct (the roll re-reads every frame).
@@ -212,6 +214,7 @@ pub const RESTART: &[&str] = &[
     "track_synth_params",
     "track_synth_states",
     "track_synth_programs",
+    "track_synth_samples",
     "drum_kits",
     "sampler_maps",
     "side_wins",
@@ -269,6 +272,10 @@ fn meta(name: &str) -> Value {
         "gui_scale" => meta(Some("x UI zoom"), None, None, None), // float clamp 0.7..1.6 in domain_check
         "latency_ms" => meta(Some("ms"), Some(0), Some(1000), None), // save_config clamp
         "roll_vel_step" => meta(Some("velocity pts/tick"), Some(1), Some(32), None), // save clamp
+        "roll_note_ticks" => meta(
+            Some("ticks (480 = quarter note)"), Some(1),
+            Some(i64::from(crate::midipat::MAX_NOTE_TICKS)), None,
+        ),
         // v271: lane view-window height; set_vel_lane_h clamps to this
         // domain and the frame read re-clamps (raw storage).
         "vel_lane_h" => meta(Some("px"), Some(12), Some(240), None),

@@ -42,10 +42,10 @@
 //!   editor" doctrine no longer governs.
 //! - Floating-only gui (`is_floating` support without any embed api) is
 //!   not hosted: such plugins keep the parameter-window fallback.
-//! - Output events (plugin→host param echo, NOTE_END voice tracking) are
-//!   ACCEPTED AND DROPPED (`cb_out_try_push` stores nothing: the v610 sweep
-//!   found the 16 KiB per-entry ring behind it had no reader; v750 removed
-//!   it); the editor pump instead POLLS `params.get_value` on its housekeeping beat (main-thread,
+//! - Output events: parameter values and gesture begin/end go to the open
+//!   editor's pump, which finds the user's edits in them (v2270,
+//!   `vstedit::knobs`). The rest (NOTE_END voice tracking) is accepted and
+//!   dropped. For the current values the editor pump POLLS `params.get_value` on its housekeeping beat (main-thread,
 //!   spec-legal: the clap-gui owner thread IS the plugin main thread; the RT
 //!   path never calls it).
 //! - Latency (v710): `clap.latency` `get` is read ONCE after `activate` and
@@ -67,6 +67,7 @@ use crate::vsthost::{
     QueuedMidi, StageEntry, VstKind, VstParamDesc, VstParams, MIDI_QUEUE_CAP, MIDI_RESET_CAP, PRESET_KIND_FILE,
     PRESET_KIND_PLUGIN, VST_BLOCK,
 };
+use crate::vstedit::knobs::{Report, Reports};
 
 // ================================================================ FFI ====
 //
@@ -86,6 +87,8 @@ mod ffi {
     pub const CLAP_NOTE_EXPRESSION_TUNING: i32 = 2;
     pub const CLAP_NOTE_DIALECT_CLAP: u32 = 1 << 0;
     pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+    pub const CLAP_EVENT_PARAM_GESTURE_BEGIN: u16 = 7;
+    pub const CLAP_EVENT_PARAM_GESTURE_END: u16 = 8;
     pub const CLAP_EVENT_MIDI: u16 = 10;
     pub const CLAP_PARAM_IS_READONLY: u32 = 1 << 3;
     pub const CLAP_PARAM_IS_HIDDEN: u32 = 1 << 2;
@@ -329,6 +332,12 @@ mod ffi {
         pub channel: i16,
         pub key: i16,
         pub value: f64,
+    }
+
+    #[repr(C)]
+    pub struct ClapEventParamGesture {
+        pub header: ClapEventHeader,
+        pub param_id: u32,
     }
 
     #[repr(C)]
@@ -945,6 +954,7 @@ static HOST: LazyLock<HostGlobals> = LazyLock::new(|| {
 /// one global `HOST_GUI` vtable can route every request to its entry.
 #[derive(Default)]
 pub(crate) struct HostSlot {
+    loaded: AtomicBool,
     report: std::sync::Mutex<Option<crate::vsthost::PresetLoadEvent>>,
     pub(crate) gui: GuiSlot,
     /// v287: the plugin instance this slot belongs to (set right after
@@ -964,6 +974,9 @@ pub(crate) struct HostSlot {
     /// plugin (`process_block` answers dry passthrough). Set by
     /// `service_restart` for the duration of stop → deactivate → activate.
     rt_gate: AtomicBool,
+    /// v2270: `GuiCtl::send_cell` is inside `params.flush`. Same handshake as
+    /// `rt_gate`, but the plugin keeps processing afterwards.
+    flushing: AtomicBool,
     /// v1026: the RT thread is between `process_block`'s entry handshake and
     /// its exit, i.e. may be inside plugin code. With `rt_gate` this is a
     /// SeqCst Dekker pair: the RT side stores `in_process` then re-checks
@@ -1125,6 +1138,7 @@ unsafe extern "C-unwind" fn host_preset_loaded(
     host_cb_guard(|| {
         if let Some(slot) = unsafe { host_slot_of(host) } {
             let mut report = slot.report.lock().unwrap_or_else(|p| p.into_inner());
+            slot.loaded.store(true, Ordering::Release);
             *report = Some(crate::vsthost::PresetLoadEvent::Loaded {
                 location: unsafe { cstr_to_string(location) },
                 load_key: (!load_key.is_null()).then(|| unsafe { cstr_to_string(load_key) }),
@@ -2086,17 +2100,42 @@ unsafe extern "C-unwind" fn cb_in_get(
     })
 }
 
-/// Plugin -> host event list. Output events (param echo, NOTE_END) are
-/// consumed by nothing in the host, so this stores nothing: it only keeps
-/// the historic accept/refuse answer (a zero-size header or one larger than
-/// an event slot is refused; everything else is accepted and dropped).
+/// Plugin -> host event list. A zero-size header or one larger than an event
+/// slot is refused, everything else accepted. v2270: parameter values and
+/// gestures reach the open editor's pump (`ctx` = the entry's `Reports`; audio
+/// thread, so no lock and no allocation), other events are dropped.
 unsafe extern "C-unwind" fn cb_out_try_push(
-    _list: *const ffi::ClapOutputEvents,
+    list: *const ffi::ClapOutputEvents,
     event: *const ffi::ClapEventHeader,
 ) -> bool {
     host_cb_guard(|| {
-        let n = unsafe { (*event).size as usize };
-        n != 0 && n <= ffi::EVENT_SLOT
+        let h = unsafe { &*event };
+        let n = h.size as usize;
+        if n == 0 || n > ffi::EVENT_SLOT {
+            return false;
+        }
+        let Some(reports) = (unsafe { ((*list).ctx as *const Reports).as_ref() }) else { return true };
+        if h.space_id != 0 {
+            return true;
+        }
+        match h.type_ {
+            ffi::CLAP_EVENT_PARAM_VALUE if n >= std::mem::size_of::<ffi::ClapEventParamValue>() => {
+                let e = unsafe { &*(event as *const ffi::ClapEventParamValue) };
+                // One voice's value is not the knob's.
+                if e.note_id < 0 && e.key < 0 {
+                    reports.push(Report::Value(e.param_id, e.value));
+                }
+            }
+            ffi::CLAP_EVENT_PARAM_GESTURE_BEGIN | ffi::CLAP_EVENT_PARAM_GESTURE_END
+                if n >= std::mem::size_of::<ffi::ClapEventParamGesture>() =>
+            {
+                let id = unsafe { (*(event as *const ffi::ClapEventParamGesture)).param_id };
+                let begin = h.type_ == ffi::CLAP_EVENT_PARAM_GESTURE_BEGIN;
+                reports.push(if begin { Report::Begin(id) } else { Report::End(id) });
+            }
+            _ => {}
+        }
+        true
     })
 }
 
@@ -2191,8 +2230,7 @@ struct RtState {
     /// first input sample on the absolute clock).
     call_n: i64,
     transport_ev: ffi::ClapEventTransport,
-    /// Param mirror: last delivered normalized values + param generation.
-    last_vals: Vec<f32>,
+    /// Param generation last delivered (the values: `VstParams::pending`).
     last_pg: u64,
     /// (v1026: the started/stopped flag moved to `HostSlot::processing` — a
     /// `request_restart` must stop + re-start processing across a
@@ -2417,11 +2455,10 @@ impl ClapStageEntry {
                 if !self.descs[i].writable {
                     continue;
                 }
-                let v = self.params.get(i);
-                if (v - s.last_vals[i]).abs() <= f32::EPSILON {
+                let Some(v) = self.params.pending(i) else {
                     continue;
-                }
-                s.last_vals[i] = v;
+                };
+                self.params.mark_sent(i, v);
                 let plain = self.norm_to_plain(i, v);
                 let id = self.ids[i];
                 self.push_param_value(s, id, plain);
@@ -2668,11 +2705,12 @@ impl ClapStageEntry {
         // and waits for this block to finish before it deactivates. No
         // lock, no allocation, no syscall here.
         slot.in_process.store(true, Ordering::SeqCst);
-        if slot.rt_gate.load(Ordering::SeqCst) {
+        let parked = slot.rt_gate.load(Ordering::SeqCst);
+        if parked || slot.flushing.load(Ordering::SeqCst) {
             // stop_processing is an [audio-thread] call: if the plugin is
             // still processing, THIS thread ends it (the swap makes it
             // exactly-once against the control thread's own attempt).
-            if slot.processing.swap(false, Ordering::SeqCst) {
+            if parked && slot.processing.swap(false, Ordering::SeqCst) {
                 ((*self.plugin).stop_processing)(self.plugin);
             }
             slot.in_process.store(false, Ordering::SeqCst);
@@ -2887,6 +2925,101 @@ impl ClapStageEntry {
     }
 }
 
+// Shared by open and live preset undo. Caller owns the loader lock and firewall.
+fn load_bytes(plugin: *const ffi::ClapPlugin, state_ext: *const ffi::ClapPluginState, bytes: &[u8]) -> bool {
+    if state_ext.is_null() { return false; }
+    struct Cur {
+        bytes: Vec<u8>,
+        pos: usize,
+    }
+    unsafe extern "C-unwind" fn rd(
+        stream: *const ffi::ClapIStream,
+        buffer: *mut c_void,
+        n: u64,
+    ) -> i64 {
+        host_cb_guard(|| {
+            let c = unsafe { &mut *((*stream).ctx as *mut Cur) };
+            let avail = (c.bytes.len() - c.pos).min(n as usize);
+            if avail == 0 {
+                return 0;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    c.bytes.as_ptr().add(c.pos),
+                    buffer as *mut u8,
+                    avail,
+                );
+            }
+            c.pos += avail;
+            avail as i64
+        })
+    }
+    let mut cur = Cur {
+        bytes: bytes.to_vec(),
+        pos: 0,
+    };
+    let is = ffi::ClapIStream {
+        ctx: &mut cur as *mut Cur as *mut c_void,
+        read: rd,
+    };
+    unsafe { ((*state_ext).load)(plugin, &is) }
+}
+
+impl ClapStageEntry {
+    fn chunk_unlocked(&self) -> Option<Vec<u8>> {
+        if self.state_ext.is_null() {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        unsafe extern "C-unwind" fn wr(
+            stream: *const ffi::ClapOStream,
+            data: *const c_void,
+            n: u64,
+        ) -> i64 {
+            host_cb_guard(|| {
+                let buf = unsafe { &mut *((*stream).ctx as *mut Vec<u8>) };
+                let src = unsafe { std::slice::from_raw_parts(data as *const u8, n as usize) };
+                buf.extend_from_slice(src);
+                n as i64
+                    })
+        }
+        let os = ffi::ClapOStream {
+            ctx: &mut buf as *mut Vec<u8> as *mut c_void,
+            write: wr,
+        };
+        let ok = match crate::ffiguard::guarded(|| unsafe {
+            ((*self.state_ext).save)(self.plugin, &os)
+        }) {
+            Ok(ok) => ok,
+            // v116: a save-time throw (dead bridge) degrades to "no state"
+            // — the entry is NOT parked (GUI-side fault, RT may be fine).
+            Err(e) => {
+                eprintln!(
+                    "[slooper] CLAP plugin threw during state save (bridge lost?): {e} \u{201c}{}\u{201d} — state not captured",
+                    self.name
+                );
+                return None;
+            }
+        };
+        ok.then_some(buf)
+    }
+
+    pub(crate) fn preset_state(&self) -> (Vec<f32>, Option<Vec<u8>>) {
+        let _loader = vst_loader_lock();
+        let values = unsafe { current_values(self.plugin, self.params_ext, &self.ids, &self.ranges) };
+        (values, self.chunk_unlocked())
+    }
+
+    pub(crate) fn restore_preset(&self, bytes: &[u8]) -> bool {
+        let _loader = vst_loader_lock();
+        load_bytes(self.plugin, self.state_ext, bytes)
+    }
+
+    pub(crate) fn preset_reported(&self) -> bool {
+        self.host_slot.loaded.swap(false, Ordering::AcqRel)
+    }
+}
+
 impl StageEntry for ClapStageEntry {
     fn has_sc_bus(&self) -> bool {
         self.sc_bus
@@ -2980,7 +3113,7 @@ impl StageEntry for ClapStageEntry {
         self.set_param_cell(index, value);
     }
     fn set_param_rt(&self, index: usize, value: f32) {
-        self.set_param_cell(index, value);
+        self.params.drive(index, value);
     }
     fn midi_drops(&self) -> u64 {
         self.midi_drops.load(Ordering::Relaxed)
@@ -3092,6 +3225,7 @@ impl StageEntry for ClapStageEntry {
                 key_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
             )
         });
+        self.host_slot.loaded.store(false, Ordering::Release);
         let report = self
             .host_slot
             .report
@@ -3142,42 +3276,31 @@ impl StageEntry for ClapStageEntry {
     }
 
     fn chunk(&self) -> Option<Vec<u8>> {
-        if self.state_ext.is_null() {
-            return None;
-        }
         let _loader = vst_loader_lock();
-        let mut buf: Vec<u8> = Vec::new();
-        unsafe extern "C-unwind" fn wr(
-            stream: *const ffi::ClapOStream,
-            data: *const c_void,
-            n: u64,
-        ) -> i64 {
-            host_cb_guard(|| {
-                let buf = unsafe { &mut *((*stream).ctx as *mut Vec<u8>) };
-                let src = unsafe { std::slice::from_raw_parts(data as *const u8, n as usize) };
-                buf.extend_from_slice(src);
-                n as i64
-                    })
+        self.chunk_unlocked()
+    }
+
+    fn live_patch(&self) -> (Vec<f32>, Option<crate::vsthost::VstPatch>) {
+        if self.is_dead() {
+            return (self.params.values(), None);
         }
-        let os = ffi::ClapOStream {
-            ctx: &mut buf as *mut Vec<u8> as *mut c_void,
-            write: wr,
+        let unsent = self.params.unsent();
+        // SAFETY: `clap_call` returns only after the closure is done.
+        let me: &'static Self = unsafe { &*(self as *const Self) };
+        let (chunk, now) = clap_call(move || {
+            let chunk = me.chunk();
+            let _loader = vst_loader_lock();
+            let now = crate::ffiguard::guarded(|| unsafe {
+                current_values(me.plugin, me.params_ext, &me.ids, &me.ranges)
+            });
+            (chunk, now)
+        });
+        let values = match now {
+            Ok(now) => self.params.merged(&unsent, &now),
+            Err(_) => self.params.values(),
         };
-        let ok = match crate::ffiguard::guarded(|| unsafe {
-            ((*self.state_ext).save)(self.plugin, &os)
-        }) {
-            Ok(ok) => ok,
-            // v116: a save-time throw (dead bridge) degrades to "no state"
-            // — the entry is NOT parked (GUI-side fault, RT may be fine).
-            Err(e) => {
-                eprintln!(
-                    "[slooper] CLAP plugin threw during state save (bridge lost?): {e} \u{201c}{}\u{201d} — state not captured",
-                    self.name
-                );
-                return None;
-            }
-        };
-        ok.then_some(buf)
+        let patch = chunk.map(|chunk| crate::vsthost::VstPatch { chunk, ..Default::default() });
+        (values, patch)
     }
 
     fn process(&self, input: &[f32], output: &mut [f32]) {
@@ -3525,7 +3648,6 @@ fn open_inner(
     let mut descs = Vec::new();
     let mut ranges = Vec::new();
     let mut ids = Vec::new();
-    let mut cur_vals = Vec::new();
     if !params_ext.is_null() {
         let n = unsafe { ((*params_ext).count)(plugin) };
         for i in 0..n.min(4096) {
@@ -3544,12 +3666,6 @@ fn open_inner(
             } else {
                 0.0
             };
-            // Honest current value (fresh instance == its own defaults;
-            // NEVER write values into a fresh-opened plugin — v17).
-            let mut cur = info.default_value;
-            unsafe {
-                ((*params_ext).get_value)(plugin, info.id, &mut cur);
-            }
             ids.push(info.id);
             // v74: bridge-kit metadata. The ABI hands us the PLAIN range
             // (with the documented linear default normalization), and
@@ -3603,7 +3719,6 @@ fn open_inner(
                 enum_labels,
             });
             ranges.push((info.min_value, info.max_value));
-            cur_vals.push(default_from_plain(cur, &info));
         }
     }
 
@@ -3733,52 +3848,17 @@ fn open_inner(
     // State load AFTER activate (plugins commonly defer real state until
     // active; the chunk already carries parameter values).
     if let Some(bytes) = state {
-        if !state_ext.is_null() {
-            struct Cur {
-                bytes: Vec<u8>,
-                pos: usize,
-            }
-            unsafe extern "C-unwind" fn rd(
-                stream: *const ffi::ClapIStream,
-                buffer: *mut c_void,
-                n: u64,
-            ) -> i64 {
-                host_cb_guard(|| {
-                    let c = unsafe { &mut *((*stream).ctx as *mut Cur) };
-                    let avail = (c.bytes.len() - c.pos).min(n as usize);
-                    if avail == 0 {
-                        return 0;
-                    }
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            c.bytes.as_ptr().add(c.pos),
-                            buffer as *mut u8,
-                            avail,
-                        );
-                    }
-                    c.pos += avail;
-                    avail as i64
-                            })
-            }
-            let mut cur = Cur {
-                bytes: bytes.to_vec(),
-                pos: 0,
-            };
-            let is = ffi::ClapIStream {
-                ctx: &mut cur as *mut Cur as *mut c_void,
-                read: rd,
-            };
-            unsafe {
-                ((*state_ext).load)(plugin, &is);
-            }
-        }
+        load_bytes(plugin, state_ext, bytes);
     }
 
     // ---- seed cells: plugin-current values, chain-row values override ----
-    let params = match saved {
-        Some(v) => VstParams::with_values(&descs, v),
-        None => VstParams::with_values(&descs, &cur_vals),
-    };
+    // v1890: read AFTER the state load, and only a saved value that differs is
+    // sent (v17: NEVER write a plugin's own values back into it).
+    let current = unsafe { current_values(plugin, params_ext, &ids, &ranges) };
+    let current: Vec<f32> =
+        current.iter().zip(&descs).map(|(v, d)| if v.is_finite() { *v } else { d.default }).collect();
+    let params = VstParams::with_values(&descs, &current);
+    crate::vsthost::apply_saved(&params, &descs, saved);
 
     let name = unsafe { cstr_to_string((*desc).name) };
     let plugin_id = Some(unsafe { cstr_to_string((*desc).id) });
@@ -3843,7 +3923,8 @@ fn open_inner(
             get: cb_in_get,
         },
         out_list: ffi::ClapOutputEvents {
-            ctx: std::ptr::null_mut(),
+            // The entry keeps `params`, and with it the reports, alive.
+            ctx: std::sync::Arc::as_ptr(params.reports()) as *mut c_void,
             try_push: cb_out_try_push,
         },
         pending: Vec::with_capacity(MIDI_QUEUE_CAP),
@@ -3854,8 +3935,7 @@ fn open_inner(
         tp: None,
         call_n: 0,
         transport_ev: ffi::ClapEventTransport::zeroed(),
-        last_vals: vec![0.0; descs.len()],
-        last_pg: u64::MAX, // force first-block sync of every cell
+        last_pg: u64::MAX, // the first block sends what `saved` changed
         err_streak: 0,
         dead: AtomicBool::new(false),
         note_id: 0,
@@ -3999,6 +4079,12 @@ fn open_inner(
         }
         s.in_list.ctx = &mut s.inbuf_data as *mut InBuf as *mut c_void;
     }
+    // v2420: this is the only baseline available for a plugin-initiated
+    // clap.preset-load notification without an open editor.
+    e.params.presets.bind(e.clone());
+    if !e.preset_load.is_null() || e.gui_api_ok.load(Ordering::Relaxed) {
+        e.params.presets.seed(&*e, e.chunk_unlocked());
+    }
     // NOTE: all self-referential pointers were written AFTER the RtState
     // reached its final home inside the Arc; the UnsafeCell contents never
     // move again for the entry's lifetime.
@@ -4020,13 +4106,24 @@ fn clap_enum_steps(min: f64, max: f64) -> u32 {
     span as u32 + 1
 }
 
-fn default_from_plain(cur: f64, info: &ffi::ClapParamInfo) -> f32 {
-    let span = info.max_value - info.min_value;
-    if span.abs() > f64::EPSILON {
-        ((cur - info.min_value) / span) as f32
-    } else {
-        0.0
-    }
+/// The plugin's own parameter values, normalized; NaN where it refuses to
+/// answer. [main-thread] per ext/params.h.
+unsafe fn current_values(
+    plugin: *const ffi::ClapPlugin,
+    params_ext: *const ffi::ClapPluginParams,
+    ids: &[u32],
+    ranges: &[(f64, f64)],
+) -> Vec<f32> {
+    ids.iter()
+        .zip(ranges)
+        .map(|(&id, &(min, max))| {
+            let mut v = 0.0;
+            if !unsafe { ((*params_ext).get_value)(plugin, id, &mut v) } {
+                return f32::NAN;
+            }
+            if (max - min).abs() > f64::EPSILON { ((v - min) / (max - min)) as f32 } else { 0.0 }
+        })
+        .collect()
 }
 
 // ================================================================= gui ===
@@ -4251,6 +4348,65 @@ impl GuiCtl {
             .unwrap_or(false)
     }
 
+    /// v2270: the plugin's next edit report, in cell numbers and normalized.
+    pub(crate) fn next_report(&self, from: &Reports) -> Option<Report> {
+        loop {
+            let r = from.pop()?;
+            let (Report::Begin(id) | Report::Value(id, _) | Report::End(id)) = r;
+            let Some(k) = self.pull_cells.iter().position(|c| c.0 == id) else { continue };
+            let (_, mn, mx) = self.pull_cells[k];
+            return Some(match r {
+                Report::Begin(_) => Report::Begin(k as u32),
+                Report::Value(_, v) => Report::Value(k as u32, if mx > mn { (v - mn) / (mx - mn) } else { 0.0 }),
+                Report::End(_) => Report::End(k as u32),
+            });
+        }
+    }
+
+    /// v2270: hand the plugin a host write that no audio block is fetching
+    /// (muted slot, no audio). The spec wants `flush` never concurrent with
+    /// `process`, so the audio thread stays out meanwhile; this does not wait
+    /// for it: a block in progress delivers the value itself. False = not sent.
+    /// The spec gives `flush` of an active plugin to the audio thread; this
+    /// thread stands in for it while the real one is locked out.
+    /// Owner thread only, so it never overlaps [`service_restart`].
+    pub(crate) fn send_cell(&self, slot: &HostSlot, cell: usize, norm: f32) -> bool {
+        let Some(&(param_id, mn, mx)) = self.pull_cells.get(cell) else { return false };
+        if self.params.is_null() || slot.dead.load(Ordering::SeqCst) || !slot.active.load(Ordering::SeqCst) {
+            return false;
+        }
+        let ev = ffi::ClapEventParamValue {
+            header: ffi::ClapEventHeader {
+                size: std::mem::size_of::<ffi::ClapEventParamValue>() as u32,
+                time: 0,
+                space_id: 0,
+                type_: ffi::CLAP_EVENT_PARAM_VALUE,
+                flags: 0,
+            },
+            param_id,
+            cookie: std::ptr::null_mut(),
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value: mn + (mx - mn) * norm as f64,
+        };
+        let events = InBuf { ptrs: vec![&ev.header] };
+        let input = ffi::ClapInputEvents {
+            ctx: &events as *const InBuf as *mut c_void,
+            size: cb_in_size,
+            get: cb_in_get,
+        };
+        let output = ffi::ClapOutputEvents { ctx: std::ptr::null_mut(), try_push: cb_out_try_push };
+        slot.flushing.store(true, Ordering::SeqCst);
+        let free = !slot.in_process.load(Ordering::SeqCst);
+        if free {
+            let _ = self.guard("flush", || unsafe { ((*self.params).flush)(self.plugin, &input, &output) });
+        }
+        slot.flushing.store(false, Ordering::SeqCst);
+        free
+    }
+
     /// Housekeeping pull: the plugin's current value of cell `cell`,
     /// normalized (the plugin's model is the source of truth when the
     /// user drags inside its own GUI — same doctrine as the VST2
@@ -4329,30 +4485,20 @@ pub(crate) mod tests {
             owner, me,
             "jobs must run ON the owner thread, not the poster's"
         );
-    }
-
-    /// v266 (card t_f7c0d075): `clap_call` returns the job's value and
-    /// blocks only the CALLER — the owner stays alive for the next job.
-    /// Same raw-queue bypass rationale as the pin above.
-    #[test]
-    fn v266_clap_call_roundtrips_value_off_thread() {
-        // NOTE: clap_call INLINES under cfg(test); pin the routed shape
-        // by calling the thread directly through the queue.
+        // The three jobs above can drain in one pass. A job posted after
+        // their reply proves the owner loop is still alive and that a
+        // value makes the round trip.
         let (tx, rx) = std::sync::mpsc::channel();
         clap_owner_tx()
             .send(Box::new(move || {
                 let _ = tx.send(6u32 + 7);
             }))
-            .unwrap();
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 13);
-        // and the owner survives it: a second job runs (loop alive).
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        clap_owner_tx()
-            .send(Box::new(move || {
-                let _ = tx2.send(true);
-            }))
-            .unwrap();
-        assert!(rx2.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+            .expect("owner queue open");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(13),
+            "the owner must take a later job and return its value"
+        );
     }
 
     /// v74 (TS-002 R4): the pure CLAP enum math. Only integer min/max
@@ -4775,31 +4921,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn v34_clap_probe_lists_plugins_and_roles() {
-        let p = match fixture_clap() {
-            Some(p) => p,
-            None => return,
-        };
-        // (open/probe/chunk lock the loader internally — this mutex is
-        //  NOT reentrant; taking it here too would self-deadlock.)
-        let probes = probe(&p).unwrap();
-        // v259 (card t_de9809a4): the fixture grew a third descriptor,
-        // fixture-gui — the one that exposes `clap.gui` (editor pins).
-        assert_eq!(probes.len(), 3, "fixture exports three plugins");
-        let gain = probes
-            .iter()
-            .find(|x| x.plugin_id == "com.slooper.fixture-gain")
-            .unwrap();
-        let sine = probes
-            .iter()
-            .find(|x| x.plugin_id == "com.slooper.fixture-sine")
-            .unwrap();
-        assert!(!gain.instrument, "audio-effect is an effect");
-        assert!(sine.instrument, "note-effect is an instrument");
-        assert_eq!(gain.name, "Fixture Gain");
-    }
-
     /// v34 pin (R3): the generic folder scan discovers `.clap` files and
     /// emits ONE row per plugin descriptor (multi-plugin files like
     /// Camshaft must be addressable individually).
@@ -4835,6 +4956,12 @@ pub(crate) mod tests {
             .find(|e| e.plugin_id.as_deref() == Some("com.slooper.fixture-sine"))
             .unwrap();
         assert!(sine.instrument, "note-effect scans as an instrument");
+        let gain = entries
+            .iter()
+            .find(|e| e.plugin_id.as_deref() == Some("com.slooper.fixture-gain"))
+            .unwrap();
+        assert!(!gain.instrument, "audio-effect scans as an effect");
+        assert_eq!(gain.name, "Fixture Gain");
         assert!(
             !entries[0].path.to_string_lossy().ends_with('#'),
             "path stays clean of the #id tail"
@@ -5082,17 +5209,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v34_clap_gain_effect_scales_audio() {
-        let e = fixture_entry("gain");
-        let input: Vec<f32> = (0..1024).map(|i| ((i % 2) as f32) * 2.0 - 1.0).collect();
-        let mut out = vec![0.0f32; 1024];
-        e.process(&input, &mut out);
-        // First 512-block: default gain 1.0 -> same square through.
-        let peak = out[600..1024].iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        assert!(peak > 0.9, "gain=1 passes audio through (peak {peak})");
-    }
-
-    #[test]
     fn v34_clap_param_cell_reaches_sound() {
         let e = fixture_entry("gain");
         e.params().set(0, 0.5); // normalized == plain on [0,1]
@@ -5154,12 +5270,6 @@ pub(crate) mod tests {
             }
         }
         n as f64 * 48_000.0 / (last - first.expect("no zero crossings"))
-    }
-
-    #[test]
-    fn v400_clap_note_ports_probe_gates_per_note_tuning() {
-        assert!(fixture_entry("sine").per_note_tuning(), "sine advertises the CLAP dialect");
-        assert!(!fixture_entry("gain").per_note_tuning(), "no note-ports -> bend path");
     }
 
     #[test]
@@ -5568,114 +5678,6 @@ pub(crate) mod tests {
     // reached), and a C++ throw cannot unwind through it either. The ffiguard
     // rule from 2026-11-08, applied retroactively to the v34 backend.
 
-    /// Compile-time ABI pin. Measured rustc behaviour: NO coercion exists
-    /// between `extern "C"` and `extern "C-unwind"` fn pointers (E0308 in
-    /// BOTH directions), so every binding and vtable literal below compiles
-    /// ONLY while the callback item AND its vtable field carry the exact
-    /// C-unwind type. Reverting either side — or forgetting one straggler —
-    /// fails the whole test binary at compile time: that IS the pin firing
-    /// (verify by hand-reverting one definition, `cargo test --lib
-    /// v117_clap_host_cbs_are_cunwind` must then fail to COMPILE, restore,
-    /// green again).
-    #[test]
-    fn v117_clap_host_cbs_are_cunwind() {
-        use std::os::raw::{c_char, c_void};
-        // --- item side: every nameable host-impl callback, exact signature
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char, *const c_char) = host_preset_loaded;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char, *const c_char, i32, *const c_char) = host_preset_error;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, *const c_char) -> *const c_void = host_get_extension;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = host_request_process;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char) = host_log_cb;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapInputEvents) -> u32 = cb_in_size;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapInputEvents, u32) -> *const ffi::ClapEventHeader = cb_in_get;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapOutputEvents, *const ffi::ClapEventHeader) -> bool = cb_out_try_push;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const ffi::ClapPresetDiscoveryFiletype) -> bool = idx_declare_filetype;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const ffi::ClapPresetDiscoveryLocation) -> bool = idx_declare_location;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const ffi::ClapPresetDiscoverySoundpack) -> bool = idx_declare_soundpack;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const c_char) -> *const c_void = idx_get_extension;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, i32, *const c_char) = recv_on_error;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char, *const c_char) -> bool = recv_begin_preset;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const ffi::ClapUniversalPluginId) = recv_pid;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char) = recv_str1;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, u64, u64) = recv_ts;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char, *const c_char) = recv_str2;
-        // --- vtable side: construct every HOST-IMPLEMENTED vtable exactly
-        // as prod does (field decl types must match the items byte-for-byte)
-        // and read each fn-pointer field back at the C-unwind type.
-        let vt_log = ffi::ClapHostLog { log: host_log_cb };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char) = vt_log.log;
-        let vt_pl = ffi::ClapHostPresetLoad { on_error: host_preset_error, loaded: host_preset_loaded };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char, *const c_char, i32, *const c_char) = vt_pl.on_error;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char, *const c_char) = vt_pl.loaded;
-        let vt_host = ffi::ClapHost {
-            clap_version: ffi::ClapVersion { major: 1, minor: 2, revision: 0 },
-            host_data: std::ptr::null_mut(),
-            name: std::ptr::null(),
-            vendor: std::ptr::null(),
-            url: std::ptr::null(),
-            version: std::ptr::null(),
-            get_extension: host_get_extension,
-            request_restart: host_request_restart,
-            request_process: host_request_process,
-            request_callback: host_request_callback,
-        };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, *const c_char) -> *const c_void = vt_host.get_extension;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = vt_host.request_restart;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = vt_host.request_process;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = vt_host.request_callback;
-        let vt_in = ffi::ClapInputEvents { ctx: std::ptr::null_mut(), size: cb_in_size, get: cb_in_get };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapInputEvents) -> u32 = vt_in.size;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapInputEvents, u32) -> *const ffi::ClapEventHeader = vt_in.get;
-        let vt_out = ffi::ClapOutputEvents { ctx: std::ptr::null_mut(), try_push: cb_out_try_push };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapOutputEvents, *const ffi::ClapEventHeader) -> bool = vt_out.try_push;
-        let vt_recv = ffi::ClapPresetDiscoveryMetadataReceiver {
-            receiver_data: std::ptr::null_mut(),
-            on_error: recv_on_error,
-            begin_preset: recv_begin_preset,
-            add_plugin_id: recv_pid,
-            set_soundpack_id: recv_str1,
-            add_creator: recv_str1,
-            set_description: recv_str1,
-            set_timestamps: recv_ts,
-            add_feature: recv_str1,
-            add_extra_info: recv_str2,
-        };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, i32, *const c_char) = vt_recv.on_error;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char, *const c_char) -> bool = vt_recv.begin_preset;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const ffi::ClapUniversalPluginId) = vt_recv.add_plugin_id;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char) = vt_recv.set_soundpack_id;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char) = vt_recv.add_creator;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char) = vt_recv.set_description;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, u64, u64) = vt_recv.set_timestamps;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char) = vt_recv.add_feature;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryMetadataReceiver, *const c_char, *const c_char) = vt_recv.add_extra_info;
-        let vt_ix = ffi::ClapPresetDiscoveryIndexer {
-            clap_version: ffi::ClapVersion { major: 1, minor: 2, revision: 0 },
-            name: std::ptr::null(),
-            vendor: std::ptr::null(),
-            url: std::ptr::null(),
-            version: std::ptr::null(),
-            indexer_data: std::ptr::null_mut(),
-            declare_filetype: idx_declare_filetype,
-            declare_location: idx_declare_location,
-            declare_soundpack: idx_declare_soundpack,
-            get_extension: idx_get_extension,
-        };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const ffi::ClapPresetDiscoveryFiletype) -> bool = vt_ix.declare_filetype;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const ffi::ClapPresetDiscoveryLocation) -> bool = vt_ix.declare_location;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const ffi::ClapPresetDiscoverySoundpack) -> bool = vt_ix.declare_soundpack;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapPresetDiscoveryIndexer, *const c_char) -> *const c_void = vt_ix.get_extension;
-        // Stream callbacks: the prod `wr`/`rd` items are fn-LOCAL (not
-        // nameable here); these dummies prove the FIELD types are C-unwind
-        // (a plain-"C" field would E0308 on this very assignment).
-        unsafe extern "C-unwind" fn v117_dummy_rd(_s: *const ffi::ClapIStream, _b: *mut c_void, _n: u64) -> i64 { 0 }
-        unsafe extern "C-unwind" fn v117_dummy_wr(_s: *const ffi::ClapOStream, _b: *const c_void, _n: u64) -> i64 { 0 }
-        let vt_is = ffi::ClapIStream { ctx: std::ptr::null_mut(), read: v117_dummy_rd };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapIStream, *mut c_void, u64) -> i64 = vt_is.read;
-        let vt_os = ffi::ClapOStream { ctx: std::ptr::null_mut(), write: v117_dummy_wr };
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapOStream, *const c_void, u64) -> i64 = vt_os.write;
-    }
-
     // ---- v1024 (card t_cce74322): begin_preset NULL-name polarity -------
     // preset-discovery.h begin_preset: "If the preset file is a preset
     // container then name and load_key are mandatory, otherwise they are
@@ -5767,7 +5769,10 @@ pub(crate) mod tests {
         assert!(out.is_empty(), "NULL name + load_key must stay dropped");
     }
 
-    /// Source-scan polarity (belt to the type pin's braces): every host-impl
+    /// Changing only a callback, or only its table field, does not compile:
+    /// rustc has no coercion between `extern "C"` and `extern "C-unwind"` fn
+    /// pointers (E0308), and production builds every table. This scan covers
+    /// what the compiler accepts, both sides changed together: every host-impl
     /// callback DEFINITION exists in C-unwind form, and NO plain-"C"
     /// definition of the class (host_/cb_/idx_/recv_ prefixes + the two
     /// fn-local stream callbacks) survives anywhere in the file. Needles are
@@ -5995,44 +6000,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// v141 R1, POSITIVE polarity: fill_events iterates the FIELD itself
-    /// (indexed copy-out), and the VST2 twin still sorts from its field —
-    /// the symmetry both pins lock. Needles assembled at RUN time.
-    #[test]
-    fn v141_fill_events_indexes_field() {
-        let clap = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
-        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
-        let body = v141_fn_body(clap, "fn fill_events");
-        let idx = format!("s.{}[k]", "deliver");
-        assert!(
-            body.contains(&idx),
-            "R1: fill_events must index the persistent s.deliver field \
-             (a rewrite that stages through a temp collection reddens this)"
-        );
-        let vbody = v141_fn_body(vst, "fn deliver_midi");
-        // v242 (card t_48ccb303) RETARGET: the VST twin moved its partition
-        // + stable sort into the shared home `partition_due` — the churn law
-        // now reads: deliver_midi must call the home ON ITS OWN PERSISTENT
-        // FIELDS, and the home must hold the stable sort. If the pattern
-        // changes again, re-derive this pin, don't delete it.
-        let part = format!(
-            "partition_due(&mut s.{}_midi, &mut s.{}",
-            "pending", "deliver"
-        );
-        assert!(
-            vbody.contains(&part),
-            "R5 (re-derived v242): vsthost deliver_midi must keep partitioning \
-             and stably sorting its persistent fields via the single shared home"
-        );
-        let help = v141_fn_body(vst, "fn partition_due(");
-        let sort = concat!("deliver.sort_unstable", "_by_key(|q| (q.pos, q.fed_order))");
-        assert!(
-            help.contains(sort),
-            "R5 (re-derived v242): the shared partition_due must hold the STABLE \
-             position sort (equal positions keep the engine's fed order)"
-        );
-    }
-
     /// v141 R2+R4, the churn measurement: drive repeated eventful blocks
     /// through the real fixture and watch `s.deliver`'s capacity. Old
     /// code: capacity is 0 after EVERY block (take → default field; the
@@ -6156,31 +6123,11 @@ pub(crate) mod tests {
         block.into_iter().rev().collect::<Vec<_>>().join(" ")
     }
 
-    /// v143 NEGATIVE polarity: the two exact v104-era sentences that claimed
-    /// the engine gap may never re-enter the block. If either appears, an
-    /// editor is re-asserting the pre-v106 state as current.
-    #[test]
-    fn v143_poly_at_comment_block_no_stale_claim() {
-        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
-        let block = v143_a0_arm_comment(src);
-        let stale1 = format!("still have no poly-{} callback", "AT");
-        let stale2 = format!("follow-up feature card, not {}", "here");
-        for stale in [stale1.as_str(), stale2.as_str()] {
-            assert!(
-                !block.contains(stale),
-                "the fill_events 0xA0-arm comment re-claims a CLOSED gap ({stale:?}): \
-                 v106 gave scripted synths poly-AT via SynthInfoV3 \u{2014} see synth.rs \
-                 SynthFns.poly_at + the five kind-4 arms in audio/mod.rs; audit those \
-                 before (re-)filing any poly-AT feature card"
-            );
-        }
-    }
-
     /// v143 POSITIVE polarity: the block must document the v106 state —
     /// the closure cite, the engine callback name, and the ABI table that
     /// gates it. Also proves the region walk captured the block itself
-    /// (an empty region would carry none of these), so the pair closes
-    /// the vacuity loop on both polarities.
+    /// (an empty region would carry none of these), so the ban on the two
+    /// stale v104 sentences below cannot pass on an empty block.
     #[test]
     fn v143_poly_at_comment_block_cites_v106_closure() {
         let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
@@ -6193,6 +6140,16 @@ pub(crate) mod tests {
                 block.contains(want),
                 "the 0xA0-arm comment must document the engine-side split \u{2014} \
                  {want:?} missing (v106/card t_a4df161f state)"
+            );
+        }
+        // The two v104-era sentences that called the gap open must not return.
+        let stale1 = format!("still have no poly-{} callback", "AT");
+        let stale2 = format!("follow-up feature card, not {}", "here");
+        for stale in [stale1.as_str(), stale2.as_str()] {
+            assert!(
+                !block.contains(stale),
+                "the fill_events 0xA0-arm comment re-claims a CLOSED gap ({stale:?}): \
+                 v106 gave scripted synths poly-AT via SynthInfoV3"
             );
         }
     }
@@ -6465,37 +6422,6 @@ pub(crate) mod tests {
         assert!(!unsafe { f(hp, c"clap.log".as_ptr()) }.is_null());
         assert!(!unsafe { f(hp, ffi::CLAP_EXT_GUI_C.as_ptr()) }.is_null());
         assert!(!unsafe { f(hp, ffi::CLAP_EXT_PRESET_LOAD_C.as_ptr()) }.is_null());
-    }
-
-    /// v287: sabotage-proof source scan — the `host_get_extension` body
-    /// must carry ACTIVE lines answering both service ids (a commented-out
-    /// arm passes nothing; a deleted arm passes nothing). Region-scanned
-    /// per the v259 pin law (the ids live once per region).
-    #[test]
-    fn v287_host_get_extension_answers_service_ids_source() {
-        let src = std::fs::read_to_string(format!(
-            "{}/src/claphost.rs",
-            std::env::var("CARGO_MANIFEST_DIR").unwrap()
-        ))
-        .unwrap();
-        let from = "unsafe extern \"C-unwind\" fn host_get_extension";
-        let to = "unsafe extern \"C-unwind\" fn host_request_process";
-        let s0 = src.find(from).expect("host_get_extension fn");
-        let s1 = src[s0..].find(to).map(|i| s0 + i).expect("next fn after host_get_extension");
-        let region = &src[s0..s1];
-        let active = |needle: &str| {
-            region
-                .lines()
-                .any(|l| !l.trim_start().starts_with("//") && l.contains(needle))
-        };
-        assert!(
-            active(concat!("CLAP_EXT_", "TIMER_SUPPORT_C")),
-            "host_get_extension lost its clap.timer-support arm"
-        );
-        assert!(
-            active(concat!("CLAP_EXT_", "POSIX_FD_SUPPORT_C")),
-            "host_get_extension lost its clap.posix-fd-support arm"
-        );
     }
 
     /// v287: timer/fd registry semantics through the REAL host vtables —

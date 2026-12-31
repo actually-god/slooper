@@ -31,25 +31,25 @@ pub(in crate::ui) fn v1142_click(app: &mut App, ctx: &egui::Context, label: &str
     frame(app, ctx, vec![]);
 }
 
-fn v1142_fields(app: &mut App, ctx: &egui::Context) -> [String; 4] {
+/// The painted box to the right of an envelope caption: its readout
+/// ("2.0 ms (auto)") and where to click it. egui paints number and suffix
+/// as adjacent texts.
+fn v1142_box(app: &mut App, ctx: &egui::Context, label: &str) -> (String, egui::Pos2) {
     let text = v1142_text(app, ctx, egui::vec2(1440.0, 853.0));
-    ["attack ", "decay ", "sustain ", "release "].map(|prefix| {
-        // DragValue paints three adjacent atoms (prefix, number, suffix).
-        // Anchor to the exact prefix, then recover the visible readout.
-        let (i, (_, pr, clip)) = text.iter().enumerate().rev()
-            .find(|(_, (s, r, clip))| s == prefix && clip.contains(r.center()))
-            .unwrap_or_else(|| panic!("missing {prefix:?} control"));
-        let adjacent = |left: egui::Rect, right: egui::Rect| {
-            (left.max.x - right.min.x).abs() <= 2.0
-                && (left.center().y - right.center().y).abs() <= 2.0
-                && clip.contains(right.center())
-        };
-        let (value, vr, _) = &text[i + 1];
-        assert!(adjacent(*pr, *vr) && value.parse::<f32>().is_ok(), "{prefix}: expected adjacent number, got {value:?}");
-        let suffix = text.get(i + 2).filter(|(_, sr, _)| adjacent(*vr, *sr))
-            .map_or("", |(s, _, _)| s.as_str());
-        format!("{prefix}{value}{suffix}")
-    })
+    let (_, cap, clip) = text.iter().rev().find(|(s, r, clip)| s == label && clip.contains(r.center()))
+        .unwrap_or_else(|| panic!("missing {label:?} control"));
+    let mut row: Vec<_> = text.iter()
+        .filter(|(_, r, c)| c == clip && r.min.x > cap.max.x && (r.center().y - cap.center().y).abs() <= 4.0)
+        .collect();
+    row.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
+    let (value, vr, _) = row.first().unwrap_or_else(|| panic!("{label}: no number box"));
+    assert!(value.parse::<f32>().is_ok(), "{label}: expected a number, got {value:?}");
+    let suffix = row.get(1).filter(|(_, r, _)| (r.min.x - vr.max.x).abs() <= 2.0).map_or("", |(s, _, _)| s.as_str());
+    (format!("{value}{suffix}"), vr.center())
+}
+
+fn v1142_fields(app: &mut App, ctx: &egui::Context) -> [String; 4] {
+    ["attack", "decay", "sustain", "release"].map(|label| v1142_box(app, ctx, label).0)
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn v1142_header_envelope_shares_values_and_restores_inherited_defaults() {
         v1142_click(&mut app, &ctx, label);
         assert!(app.status.contains(&format!("{label} shown")), "independent picker entry: {}", app.status);
     }
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
     assert_eq!(v1079_five(&app.sample_edits[&key]), (None, None, None, None, None));
     assert_eq!(crate::config::Config::load().sample_header_tools, ["envelope_adsr", "envelope_auto", "envelope_curve"]);
@@ -84,10 +84,10 @@ fn v1142_header_envelope_shares_values_and_restores_inherited_defaults() {
     let inherited = v1142_fields(&mut app, &ctx);
     assert!(inherited.iter().all(|s| s.ends_with("(auto)")), "{inherited:?}");
     for (text, wanted) in inherited.iter().zip([2.0, 0.0, 1.0, 3.0]) {
-        assert_eq!(text.split_whitespace().nth(1).unwrap().parse::<f32>().unwrap(), wanted, "{text}");
+        assert_eq!(text.split_whitespace().next().unwrap().parse::<f32>().unwrap(), wanted, "{text}");
     }
-    for (label, val) in [("attack ", "3.5"), ("decay ", "40"), ("sustain ", "0.5"), ("release ", "12")] {
-        let (_, p) = v1142_hit(&mut app, &ctx, label, false);
+    for (label, val) in [("attack", "3.5"), ("decay", "40"), ("sustain", "0.5"), ("release", "12")] {
+        let (_, p) = v1142_box(&mut app, &ctx, label);
         click_pt(&mut app, &ctx, p);
         // DragValue selects its text on focus, so a text event replaces it.
         frame(&mut app, &ctx, vec![egui::Event::Text(val.into())]);

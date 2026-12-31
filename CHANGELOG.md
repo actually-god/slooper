@@ -4,6 +4,109 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
+## [0.26.0] — 2026-12-31
+
+One undo for the whole project, any number of synth and effect windows at once,
+exports that play your automation, and working startup and sound on more
+Windows PCs.
+
+### Before you update
+
+- **The default piano sounds different**, also in existing projects. It is now
+  synthesized instead of played from recordings, held notes ring longer, and it
+  follows your **A4 reference**.
+- **Fades in the clip row are now the sample's fades.** Changing one affects
+  every clip that uses the sample. Clip fades in older projects still play, and
+  MIDI clips keep their own.
+- **Exports can sound different from 0.25.0.** They now include automation and
+  the pitch curves you drew for plugin instruments.
+- **Your own key for copy, paste or another edit action** now replaces the
+  standard one instead of adding to it.
+
+### Added
+
+- **One undo for the whole project.** `Ctrl+Z` takes back the latest change,
+  whichever window you made it in: notes, automation curves, mixer, tempo,
+  sample edits, effect chains, instruments, track templates, and the knobs and
+  presets of built-in and VST2, VST3 or CLAP plugins. It works inside a plugin's
+  own window too. Moves from a MIDI controller are not recorded.
+  [What it covers](docs/USAGE.md#undo-and-redo)
+- **Any number of windows at once.** Synths, effect editors, plugin
+  **PARAMETERS** and FX chains no longer close each other, and each synth window
+  shows its own live waveform and spectrum.
+  [What closes one](docs/USAGE.md#synth-effect-and-chain-windows)
+- **Shortcuts with Ctrl and Shift.** Give any action a key such as `Ctrl+J`.
+  Copy, cut, paste, duplicate, merge, select all, delete, save, rack search,
+  zoom and the command palette can now be changed too, and hints show your keys.
+- **Choose what the clip row shows.** Right-click the row above the timeline.
+  **Edit sample** now comes first.
+- **Sample fades of any shape.** Drag the dot on a fade curve to bend it, and
+  save curves by name. The sample editor's numbers have sliders too.
+- **Granular** has a *start %* slider, much wider ranges, and dots to drag on the
+  waveform. Existing automation and MIDI bindings keep the *(old range)*.
+
+### Changed
+
+- **Dropdowns with names replace number sliders** for the tri-osc waveform and
+  octave, the Pitch shifter mode, Convolver impulses, and choices in Auto Pan,
+  Stereo Spread, Chorus and Flanger. Tri-osc octave *-2* now plays two octaves
+  down; saved sounds stay as they were, so an old -2 shows as *-1*.
+- **Piano roll:** a click places a note as long as your last one, and dragging
+  the edge of a selected note resizes the whole selection.
+- **Parametric EQ** opens zoomed all the way out.
+- **Track count:** a number typed in **tracks:** counts when you press Enter or
+  leave the field, not after each digit.
+- **Piano license.** The new piano is MIT-licensed, adapted from
+  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis),
+  and replaces the GPL-2 samples.
+
+### Fixed
+
+- **Windows:** slooper starts on PCs without OpenGL 2.0, such as virtual
+  machines, WASAPI audio plays, and no console windows open while effects are
+  built. If slooper cannot start, it now says why.
+- **Exports** play volume, gain, pan, mute, plugin and tempo automation. They no
+  longer depend on where the playhead is, they use the preset you picked in a
+  VST2 or CLAP plugin, and plugin effects keep their place in the song.
+- **Dropping files** from a file manager works on Wayland, GNOME included, and
+  the file goes to the window under the pointer.
+- **Clips and timeline:** a dragged clip stays under the point you grabbed and
+  no longer slips to another track, you can trim a clip without selecting it
+  first, the playhead drags back to the start easily,
+  the ruler's tempo marker keeps a tempo you typed, merged MIDI clips keep their
+  pitch curves, and selecting a clip no longer rounds its gain or fades.
+- **Samples:** a project with a missing sample can be saved, and a file that
+  cannot be read no longer makes later clips play the wrong one. A removed sample
+  stays removed and no longer changes what other synths play. An edited sample
+  is not loaded twice, clips merged before saving keep separate edits, and
+  **Trim** or **Quantize** on an edited sample survives the next change to it.
+- **Pitch:** a recorded pitch wheel survives saving and reloading, and a saved
+  pitch curve no longer leaves a wheel message after its note.
+- **Effects:** those past the eighth slot of a chain play and open, a selected
+  track with a live input no longer hums during playback, and clicks on a window
+  no longer reach the effect graph behind it. During a preview bounce (**p**) you
+  hear your input without that track's effects.
+- **Piano-roll previews** of Granular and sampler notes no longer stall on long
+  samples, end without a click, and keep sounding on a track whose play button
+  is off.
+- **Plugins and synths:** every plugin you add opens its window, instrument
+  windows come back after a JACK restart, hidden tracks close theirs, and
+  sampler windows no longer share selections or cut off each other's previews.
+  The Granular window has its gain and presets back, instrument plugins follow a
+  tempo curve on time, and a reopened CLAP plugin keeps its saved knob values.
+- **Undo hints:** **Reset to Defaults** in Settings, its confirm button and the
+  one for removing a child track no longer say that you cannot undo them.
+  `Ctrl+Z` brings both back.
+- **After a power cut,** damaged effects and instruments are built again instead
+  of staying unavailable or crashing slooper.
+
+### Known limitations
+
+- **Pitch curves on some plugin instruments.** Playback and previews still send
+  a curve as MIDI pitch bend. An instrument that uses the wheel for something
+  else does not change pitch: Delay Lama changes its vowel. Exports follow the
+  curve.
+
 ## [0.25.0] — 2026-12-28
 
 The **mixing and arranging release**: route any track anywhere, key

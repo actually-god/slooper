@@ -517,14 +517,15 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 //             (api.set_param)(c, 3, v);
 //         }
 //
-//         // The enum param as a checkbox (two-value picker): quantize the
-//         // way `shape` is quantized in wob().
-//         let mut sh = (api.get_param)(c, 2);
-//         if (api.checkbox)(c, 26.0, 122.0, c"tri LFO".as_ptr(), &mut sh) == 1 {
-//             (api.set_param)(c, 2, if sh > 0.5 { 1.0 } else { 0.0 });
+//         // Reuse the enum names and the threshold from wob(). A host
+//         // without a picker shows a slider over the choices instead.
+//         let sh = ((api.get_param)(c, 2) > 0.5) as u32;
+//         let slot = [26.0, 122.0, 150.0, 20.0];
+//         if let Some(i) = unsafe { gui_picker(api, slot, c"shape", &SHAPE_LABELS.0, sh) } {
+//             (api.set_param)(c, 2, i as f32);
 //         }
 //
-//         if (api.button)(c, 150.0, 120.0, 94.0, c"defaults".as_ptr()) == 1 {
+//         if (api.button)(c, 184.0, 120.0, 94.0, c"defaults".as_ptr()) == 1 {
 //             (api.set_param)(c, 0, 25.0);
 //             (api.set_param)(c, 1, 4.0);
 //             (api.set_param)(c, 2, 0.0);
@@ -532,7 +533,7 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 //             gs.flash = fr.time;
 //         }
 //         if fr.time - gs.flash < 0.6 {
-//             (api.text)(c, 250.0, 126.0, 11.0, 0, 0.40, 0.90, 0.55, 1.0,
+//             (api.text)(c, 284.0, 126.0, 11.0, 0, 0.40, 0.90, 0.55, 1.0,
 //                 c"reset".as_ptr());
 //         }
 //     }

@@ -99,7 +99,7 @@ fn v1116_redo_icon_replays_the_latest_undone_edit() {
 fn v1116_redo_icon_hover_names_the_live_binding() {
     let (mut app, ctx) = v1116_app("v1116-hover");
     // Rebind FIRST: a binding edit is a project edit and would fork the redo stack.
-    app.short_keys[MidiAction::idx(MidiAction::Redo)] = Some(egui::Key::U);
+    app.short_keys[MidiAction::idx(MidiAction::Redo)] = Some(KeyBind::ctrl(egui::Key::U));
     frame_keys(&mut app, &ctx, vec![]);
     v1116_add_clip_then_undo(&mut app, &ctx);
     let (r, _, _) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon");
@@ -133,27 +133,26 @@ fn v1116_redo_picker_hides_the_icon_but_not_the_command() {
 }
 
 #[test]
-fn v1116_redo_icon_never_steps_the_rolls_own_stack() {
-    // A project redo step AND a roll with its own history: the icon is the
-    // PROJECT command, so only the project stack moves.
+fn v1116_redo_icon_steps_roll_edits_too() {
+    // v2240: one history. The note edit was undone first, so it returns last.
     let (mut app, ctx) = v1116_app("v1116-roll");
+    app.roll_toolbar_visibility.insert("redo_notes".into(), false); // leave one "Redo" on screen
     v1116_add_clip_then_undo(&mut app, &ctx);
-    let mut roll = v166_roll_rig();
-    roll.hist.commit(roll.pat.clone());
-    roll.hist.commit(roll.pat.clone());
-    roll.hist.undo();
-    app.piano_roll = Some(Box::new(roll));
+    app.redo_project();
+    app.piano_roll = Some(Box::new(v166_roll_rig()));
     for w in 0..win_count(&app) {
         set_visible(&mut app, w, false);
     }
     frame_keys(&mut app, &ctx, vec![]);
-    let roll_redo = app.piano_roll.as_ref().unwrap().hist.redo_len();
-    assert!(roll_redo >= 1 && app.hist.redo_len() >= 1, "fixture: both redo stacks populated");
-    let (r, disabled, _) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon");
-    assert!(!disabled);
-    v1116_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
-    assert_eq!(n_clips(&app), 1, "project edit redone: {}", app.status);
-    assert_eq!(app.hist.redo_len(), 0);
-    assert_eq!(app.piano_roll.as_ref().unwrap().hist.redo_len(), roll_redo,
-               "the roll's own redo stack is untouched");
+    app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 0, 240));
+    frame_keys(&mut app, &ctx, vec![]);
+    app.undo_project();
+    app.undo_project();
+    for (notes, clips) in [(0, 1), (1, 1)] {
+        let (r, disabled, _) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon");
+        assert!(!disabled);
+        v1116_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
+        let now = (app.piano_roll.as_ref().unwrap().pat.notes.len(), n_clips(&app));
+        assert_eq!(now, (notes, clips), "{}", app.status);
+    }
 }

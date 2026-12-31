@@ -37,7 +37,7 @@ fn v1770_same_as_key(
         app.status.clear();
         frame(app, ctx, vec![]);
         let before = v1770_state(app).0;
-        let undo = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo = app.hist.undo_len();
         let status = if by_key {
             frame_keys(app, ctx, press.clone());
             let status = app.status.clone();
@@ -48,11 +48,11 @@ fn v1770_same_as_key(
         };
         let after = v1770_state(app);
         assert_ne!(after.0, before, "{label}: the pattern changed");
-        let undo_len = |app: &App| app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let undo_len = |app: &App| app.hist.undo_len();
         assert_eq!(undo_len(app), undo + 1, "{label}: one undo step");
         v377_combo(app, ctx, egui::Key::Z, false);
         let undone = v1770_state(app).0;
-        assert_eq!((&undone.notes, &undone.bend_segs, &undone.bends), (&before.notes, &before.bend_segs, &before.bends));
+        assert_eq!((&undone.notes, &undone.bend_segs, &undone.glide_bends), (&before.notes, &before.bend_segs, &before.glide_bends));
         assert_eq!(undo_len(app), undo, "{label}: one Ctrl+Z restores the pattern");
         (after, status)
     };
@@ -188,7 +188,7 @@ fn v1770_buttons_are_disabled_with_a_reason_when_they_have_nothing_to_act_on() {
         r.sel_bend = Some(0); // stale: this pattern has no glides
     }
     let before = v1770_state(&app);
-    let undo = app.piano_roll.as_ref().unwrap().hist.undo_len();
+    let undo = app.hist.undo_len();
     for (label, key, reason) in [
         ("Paste notes", "Ctrl+V", "note clipboard is empty"),
         ("Duplicate notes", "Ctrl+D", "no notes selected"),
@@ -203,5 +203,5 @@ fn v1770_buttons_are_disabled_with_a_reason_when_they_have_nothing_to_act_on() {
         frame(&mut app, &ctx, vec![]);
         assert_eq!((v1770_state(&app), app.status.as_str()), (before.clone(), ""), "{label}: a disabled click does nothing");
     }
-    assert_eq!(app.piano_roll.as_ref().unwrap().hist.undo_len(), undo);
+    assert_eq!(app.hist.undo_len(), undo);
 }

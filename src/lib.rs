@@ -59,6 +59,7 @@ pub mod scriptbuild;
 pub mod synth;
 pub mod hosttransport;
 pub mod tempo;
+mod test_sandbox;
 pub mod theme;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
 pub mod tune;
@@ -181,6 +182,44 @@ pub fn test_real_home() -> String {
     .clone()
 }
 
+/// Test helper: the app binary, for tests that start it as a child process.
+/// A staged path wins (`SLOOPER_PROBE_EXE` in Windows CI,
+/// `CARGO_BIN_EXE_slooper` in Linux CI), then the one cargo built in this
+/// test's own profile folder. Never the test binary, which would run the
+/// suite again, and never build.rs's `SLOOPER_EXE_PATH`, which names
+/// `release/` for every optimised profile. `None` when no app is built.
+#[cfg(test)]
+pub(crate) fn test_app_exe() -> Option<std::path::PathBuf> {
+    ["SLOOPER_PROBE_EXE", "CARGO_BIN_EXE_slooper"]
+        .iter()
+        .find_map(|var| std::env::var_os(var).filter(|p| !p.is_empty()))
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let app = profile_dir(&std::env::current_exe().ok()?)?
+                .join(format!("slooper{}", std::env::consts::EXE_SUFFIX));
+            app.is_file().then_some(app)
+        })
+}
+
+/// `target/<profile>` of a test binary. Cargo puts those in `deps/`, or
+/// since 1.101 in `build/<package>/<hash>/out/`.
+#[cfg(test)]
+fn profile_dir(test_exe: &std::path::Path) -> Option<&std::path::Path> {
+    test_exe
+        .ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n == "deps" || n == "build"))?
+        .parent()
+}
+
+#[cfg(test)]
+#[test]
+fn v2850_profile_dir_in_both_cargo_layouts() {
+    let dir = std::path::Path::new("build/t/citest");
+    for exe in ["deps/slooper-1eb11f5f48bab1c2", "build/slooper/3a34ee59187603d0/out/slooper-3a34ee59187603d0"] {
+        assert_eq!(profile_dir(&dir.join(exe)), Some(dir), "{exe}");
+    }
+}
+
 /// Doc-lock for the AGENT-LOCKED README human header (v159, t_b0616ef0):
 /// the block must stay byte-identical to its committed golden copy.
 #[cfg(test)]
@@ -192,6 +231,10 @@ mod readme;
 /// user, audio v560 the second).
 #[cfg(test)]
 mod testing_alloc;
+
+/// v2690: files dragged onto the native Wayland window (vendor/winit).
+#[cfg(all(test, target_os = "linux"))]
+mod v2690_wayland_file_drop_tests;
 
 /// Repo-hygiene pins (vNN series). These walk the checkout on disk — keep
 /// them cheap: bounded dirs, nothing inside `target/` or `.git/`.
@@ -358,6 +401,18 @@ mod hygiene_tests {
             "vendored winit lost its SLOOPER PATCH markers (FocusIn/FocusOut IM handlers) \
              — a blind re-vendor reverted the v11 fix"
         );
+        // v2660: both drop paths report where the pointer is.
+        let win = std::fs::read_to_string(
+            root.join("vendor/winit/src/platform_impl/windows/drop_handler.rs"),
+        )
+        .expect("vendored Windows drop_handler.rs vanished");
+        let sent = |src: &str, needle: &str| {
+            src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count()
+        };
+        let xdnd = ep.split_once("atoms[XdndPosition]").expect("XDND handler").1;
+        let xdnd = xdnd.split_once("atoms[XdndDrop]").expect("XDND drop").0;
+        assert_eq!(sent(xdnd, "WindowEvent::CursorMoved"), 1, "X11 drags lost their pointer");
+        assert_eq!(sent(&win, "drop_handler.send_cursor()"), 2, "Windows drags lost their pointer");
     }
 
     /// v369: the package manifest must carry the clip-based DAW positioning

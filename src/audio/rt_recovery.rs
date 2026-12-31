@@ -336,21 +336,6 @@ mod tests {
         assert_eq!((FAULT_NONE, FAULT_STREAM, FAULT_DEVICE), (0, 1, 2));
     }
 
-    // ---- v118: JACK server-loss table (card t_0bba9aaa) ----
-
-    #[test]
-    fn v118_jack_liveness_rule_window() {
-        // Counter MOVED: alive, however long the previous silence was —
-        // the glue re-seeds prev_ms exactly on this condition.
-        assert!(jack_alive(10, 11, 0, 999_999));
-        // Frozen counter INSIDE the stale window: still alive (a server
-        // under a graph rebuild may skip a couple of cycles).
-        assert!(jack_alive(10, 10, 5_000, 5_000 + JACK_STALE_MS - 1));
-        // Frozen AT/PAST the window: declared lost. Boundary inclusive.
-        assert!(!jack_alive(10, 10, 5_000, 5_000 + JACK_STALE_MS));
-        assert!(!jack_alive(10, 10, 5_000, 9_999_999));
-    }
-
     // ---- v1550: a blocked process callback is not a dead server ----
 
     /// Manager idle cadence, in ms.
@@ -398,6 +383,10 @@ mod tests {
             JackBeat::Alive
         );
         assert_eq!(jack_beat(&mut l, 40, 250 + JACK_STALE_MS), JackBeat::Lost);
+        assert_eq!(jack_beat(&mut l, 40, 9_999_998), JackBeat::Lost);
+        // A counter that moved is alive, however long the silence was.
+        assert!(jack_alive(40, 42, 0, 999_999));
+        assert_eq!(jack_beat(&mut l, 42, 9_999_998), JackBeat::Alive);
     }
 
     #[test]
@@ -411,6 +400,8 @@ mod tests {
         assert_eq!(after.last(), Some(&JackBeat::Lost));
         assert_eq!(after.iter().filter(|b| **b == JackBeat::Lost).count(), 1);
     }
+
+    // ---- v118: JACK server-loss table (card t_0bba9aaa) ----
 
     #[test]
     fn v118_jack_loss_pacing() {

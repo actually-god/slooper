@@ -66,7 +66,7 @@ fn open(app: &mut App, ctx: &egui::Context, stem: &str) -> usize {
     app.add_fx_script(0, stem);
     let slot = app.fx_rows[0].len() - 1;
     app.open_fx_editor(0, slot);
-    assert!(app.fx_editor.is_some(), "failed to open script {stem}: {:?}",
+    assert!(!app.fx_editors.is_empty(), "failed to open script {stem}: {:?}",
         app.fx_registry.items().iter().find(|e| e.stem == stem).and_then(|e| e.error.as_deref()));
     for _ in 0..4 {
         frame(app, ctx, vec![]);
@@ -126,7 +126,7 @@ fn v1212_native_fx_visualizer_keeps_live_auto_controls() {
     click(&mut app, &ctx, mode, egui::PointerButton::Primary);
     let pick = text(&paint(&mut app, &ctx), "Viz Test High").expect("enum popup choice");
     click(&mut app, &ctx, pick, egui::PointerButton::Primary);
-    assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(0), 1.0);
+    assert_eq!(app.fx_editors.last().unwrap().inst.param(0), 1.0);
     assert!(matches!(&app.fx_rows[0][0], ChainRow::Script { params, .. } if params.first() == Some(&1.0)));
 
     crate::fxgui::KIT_PROBE.lock().unwrap().borrow_mut().clear();
@@ -181,6 +181,7 @@ extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &FULL }
         "extern \"C\" fn decline(_: f64) -> *mut c_void { core::ptr::null_mut() }\n";
     let (mut app, ctx) = rig("v1212-viz-compat", &[("plain", AUDIO.into()), ("full", full), ("decline", declined)]);
     for stem in ["plain", "decline", "full"] {
+        app.fx_editors.clear(); // one at a time: they would stay open
         open(&mut app, &ctx, stem);
         let shapes = paint(&mut app, &ctx);
         assert!(text(&shapes, "Viz Test Canvas").is_none(), "{stem} never paints inline viz");
@@ -202,7 +203,7 @@ fn v1212_native_fx_visualizer_uses_the_live_image_after_rescan() {
     app.rescan_fx();
     assert_eq!(app.fx_registry.desc("viz").unwrap().params[0].labels[0], "Viz Rescanned Low");
     app.open_fx_editor(FX_MASTER, 0);
-    assert!(std::sync::Arc::ptr_eq(&app.fx_editor.as_ref().unwrap().inst, &inst));
+    assert!(std::sync::Arc::ptr_eq(&app.fx_editors.last().unwrap().inst, &inst));
     for _ in 0..4 {
         frame(&mut app, &ctx, vec![]);
     }

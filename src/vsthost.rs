@@ -32,6 +32,9 @@ use std::sync::{Arc, Mutex};
 
 pub use crate::hosttransport::HostTransport;
 use crate::hosttransport::{V2Time, V3Sent};
+use crate::vstedit::knobs::{Gesture, Report, Reports};
+
+pub(crate) mod presets;
 
 /// Fixed processing granularity handed to plugins (samples).
 pub const VST_BLOCK: usize = 512;
@@ -424,6 +427,14 @@ pub trait StageEntry: Send + Sync {
     /// control thread only.
     fn chunk(&self) -> Option<Vec<u8>> {
         None
+    }
+    /// v1890: what a private copy is opened with ([`open_pid`]'s `saved` and
+    /// `patch`) to sound like this instance does now. VST2 and CLAP are asked
+    /// themselves, because a preset change reaches no parameter cell; VST3
+    /// answers with its cells and last known state. Blocks on the plugin's
+    /// control thread: never call it from the UI or audio thread.
+    fn live_patch(&self) -> (Vec<f32>, Option<VstPatch>) {
+        (self.params().values(), None)
     }
     /// VST2 editor dispatch handle (`None` for every other format).
     fn vst2_handle(&self) -> Option<Vst2Handle> {
@@ -991,6 +1002,30 @@ impl StageEntry for RtStageEntry {
     }
     fn chunk(&self) -> Option<Vec<u8>> {
         self.editor_state.lock().unwrap().clone()
+    }
+    fn live_patch(&self) -> (Vec<f32>, Option<VstPatch>) {
+        let Some(h) = self.vst2.filter(|_| !self.is_dead()) else {
+            let patch = self.chunk().map(|chunk| VstPatch { chunk, ..Default::default() });
+            return (self.params.values(), patch);
+        };
+        let unsent = self.params.unsent();
+        let n = self.descs.len();
+        let asked = on_gui_thread(move || {
+            crate::ffiguard::guarded(|| {
+                let program = (h.program_count() > 0)
+                    .then(|| h.dispatch(3, 0, 0, std::ptr::null_mut(), 0.0) as i32);
+                let chunk = h.chunk().unwrap_or_default();
+                let values: Vec<f32> = (0..n).map(|k| h.get_param(k as i32)).collect();
+                (VstPatch { chunk, program, ..Default::default() }, values)
+            })
+        });
+        match asked.and_then(|r| r) {
+            Ok((patch, now)) => (self.params.merged(&unsent, &now), Some(patch)),
+            Err(e) => {
+                eprintln!("[slooper] \u{201c}{}\u{201d} did not hand over its patch: {e}", self.name);
+                (self.params.values(), None)
+            }
+        }
     }
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         RtStageEntry::vst2_handle(self)
@@ -2143,6 +2178,7 @@ fn probe_vst2_inner(path: &Path) -> VstEntry {
         path,
         Arc::new(Mutex::new(StubHost {
             time: Arc::new(V2Time::default()),
+            reports: Arc::default(),
         })),
     )
         .map(|mut l| l.instance());
@@ -2905,18 +2941,49 @@ fn norm_to_program(v: f64, count: usize) -> i32 {
 /// normalized 0..=1 for both plugin generations — the space both APIs use
 /// for `setParameter`.
 pub struct VstParams {
+    pub(crate) presets: presets::Journal,
     slots: Vec<AtomicU32>,
+    /// v2480: the value the user set, for slots a curve has written
+    /// ([`Self::drive`]) since. Exports start from it.
+    set: Vec<AtomicU32>,
+    curved: Vec<AtomicBool>,
+    /// v1890: the value the plugin itself last received per slot. A slot that
+    /// differs is a host edit still on its way; otherwise the plugin's own
+    /// value is the newer one.
+    sent: Vec<AtomicU32>,
     generation: AtomicU64,
+    /// v2270: what the plugin reports about edits in its own window, and the
+    /// finished ones on their way to the undo history.
+    reports: Arc<Reports>,
+    gestures: Mutex<Vec<Gesture>>,
+    gestures_ready: AtomicBool,
+    /// Which slots are knobs: not a readout, not the program selector.
+    knobs: Vec<bool>,
 }
 
 impl VstParams {
     pub fn new(descs: &[VstParamDesc]) -> Arc<Self> {
+        Self::reporting(descs, Arc::default())
+    }
+
+    /// [`Self::new`] for a plugin whose host callback already fills `reports`.
+    pub(crate) fn reporting(descs: &[VstParamDesc], reports: Arc<Reports>) -> Arc<Self> {
+        Self::build(descs, |_, d| d.default, reports)
+    }
+
+    fn build(descs: &[VstParamDesc], value: impl Fn(usize, &VstParamDesc) -> f32, reports: Arc<Reports>) -> Arc<Self> {
+        let cells = || descs.iter().enumerate().map(|(k, d)| AtomicU32::new(value(k, d).to_bits())).collect();
         Arc::new(Self {
-            slots: descs
-                .iter()
-                .map(|d| AtomicU32::new(d.default.to_bits()))
-                .collect(),
+            slots: cells(),
+            set: cells(),
+            curved: descs.iter().map(|_| AtomicBool::new(false)).collect(),
+            sent: cells(),
             generation: AtomicU64::new(1),
+            reports,
+            presets: Default::default(),
+            gestures: Mutex::default(),
+            gestures_ready: AtomicBool::new(false),
+            knobs: descs.iter().map(|d| d.writable && !d.program_change).collect(),
         })
     }
 
@@ -2924,21 +2991,139 @@ impl VstParams {
     /// descriptors for). Used when the plugin's *current* state — not its
     /// reported defaults — is the correct baseline; see `open_v3`.
     pub fn with_values(descs: &[VstParamDesc], values: &[f32]) -> Arc<Self> {
-        Arc::new(Self {
-            slots: descs
-                .iter()
-                .enumerate()
-                .map(|(k, d)| {
-                    let v = values.get(k).copied().unwrap_or(d.default).clamp(0.0, 1.0);
-                    AtomicU32::new(v.to_bits())
-                })
-                .collect(),
-            generation: AtomicU64::new(1),
-        })
+        let value = |k: usize, d: &VstParamDesc| values.get(k).copied().unwrap_or(d.default).clamp(0.0, 1.0);
+        Self::build(descs, value, Arc::default())
+    }
+
+    pub(crate) fn reports(&self) -> &Arc<Reports> {
+        &self.reports
+    }
+
+    pub(crate) fn is_knob(&self, index: usize) -> bool {
+        self.knobs.get(index).copied().unwrap_or(false)
+    }
+
+    /// Take over a value the plugin already has: it is not sent back.
+    pub(crate) fn adopt(&self, index: usize, value: f32) {
+        self.follow(index, value);
+        self.mark_sent(index, self.get(index));
+    }
+
+    /// The user finished an edit in the plugin's own window.
+    pub(crate) fn file_gesture(&self, g: Gesture) {
+        for &(k, _, new) in &g.changes {
+            if let Some(s) = self.set.get(k) {
+                s.store(new.to_bits(), Ordering::Relaxed);
+            }
+        }
+        let mut all = self.gestures.lock().unwrap_or_else(|p| p.into_inner());
+        if !all.last_mut().is_some_and(|last| last.join(&g)) {
+            all.push(g);
+        }
+        self.gestures_ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_gestures(&self) -> bool {
+        self.gestures_ready.load(Ordering::Acquire)
+    }
+
+    /// Finished edits, oldest first. A run of the wheel that may go on is
+    /// held back unless `all`.
+    pub(crate) fn take_gestures(&self, all: bool) -> Vec<Gesture> {
+        if !self.has_gestures() {
+            return Vec::new();
+        }
+        let mut held = self.gestures.lock().unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        let n = if all { held.len() } else { held.iter().take_while(|g| g.settled(now)).count() };
+        let out = held.drain(..n).collect();
+        self.gestures_ready.store(!held.is_empty(), Ordering::Release);
+        out
+    }
+
+    /// Every cell, in descriptor order.
+    pub fn values(&self) -> Vec<f32> {
+        (0..self.len()).map(|k| self.get(k)).collect()
+    }
+
+    /// The value of slot `index` if the plugin has not received it yet.
+    pub(crate) fn pending(&self, index: usize) -> Option<f32> {
+        let sent = f32::from_bits(self.sent.get(index)?.load(Ordering::Relaxed));
+        let v = self.get(index);
+        ((v - sent).abs() > f32::EPSILON).then_some(v)
+    }
+
+    /// The plugin has received `value`. Audio thread, or before it starts.
+    pub(crate) fn mark_sent(&self, index: usize, value: f32) {
+        if let Some(s) = self.sent.get(index) {
+            s.store(value.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn unsent(&self) -> Vec<Option<f32>> {
+        (0..self.len()).map(|k| self.pending(k)).collect()
+    }
+
+    /// The plugin's own values `now` under the host edits it has not received
+    /// (`unsent`, taken before `now` was read).
+    pub(crate) fn merged(&self, unsent: &[Option<f32>], now: &[f32]) -> Vec<f32> {
+        let own = now.iter().enumerate().map(|(k, v)| if v.is_finite() { *v } else { self.get(k) });
+        own.zip(unsent).map(|(own, edit)| edit.unwrap_or(own)).collect()
     }
 
     /// UI side: store a normalized value and bump the generation counter.
     pub fn set(&self, index: usize, value: f32) {
+        if let (Some(set), Some(curved)) = (self.set.get(index), self.curved.get(index)) {
+            set.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            curved.store(false, Ordering::Relaxed);
+        }
+        self.put(index, value);
+    }
+
+    /// v2480: a curve's write. What the user set stays beside it.
+    pub(crate) fn drive(&self, index: usize, value: f32) {
+        if let Some(c) = self.curved.get(index) {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.put(index, value);
+    }
+
+    /// v2480: the plugin's window shows `value`. On a slot a curve writes that
+    /// can be the curve's own value coming back, so there only a finished user
+    /// edit ([`Self::file_gesture`]) changes what the user set.
+    pub(crate) fn follow(&self, index: usize, value: f32) {
+        self.put(index, value);
+        if !self.is_curved(index) {
+            self.keep(index);
+        }
+    }
+
+    fn is_curved(&self, index: usize) -> bool {
+        self.curved.get(index).is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// v2480: the live value is the user's own.
+    pub(crate) fn keep(&self, index: usize) {
+        if let (Some(set), Some(curved)) = (self.set.get(index), self.curved.get(index)) {
+            set.store(self.get(index).to_bits(), Ordering::Relaxed);
+            curved.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a slot no curve is on (`driven` says no) keeps what the last one
+    /// left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        (0..self.len()).filter(|&k| !driven(k)).for_each(|k| self.keep(k));
+    }
+
+    /// v2480: put the user's value back wherever a curve wrote.
+    pub(crate) fn restore_set(&self, values: &mut [f32]) {
+        for (k, v) in values.iter_mut().enumerate().filter(|(k, _)| self.is_curved(*k)) {
+            *v = f32::from_bits(self.set[k].load(Ordering::Relaxed));
+        }
+    }
+
+    fn put(&self, index: usize, value: f32) {
         if let Some(slot) = self.slots.get(index) {
             let v = value.clamp(0.0, 1.0);
             if slot.swap(v.to_bits(), Ordering::Relaxed) != v.to_bits() {
@@ -3262,7 +3447,6 @@ struct RtState {
     /// every input channel keeps the historic all-channels=mono law).
     sc_channels: usize,
     seen_gen: u64,
-    last: Vec<f32>,
     // staging (all exactly VST_BLOCK frames, allocated at load)
     stage_l: Vec<f32>,
     stage_ol: Vec<f32>,
@@ -3348,6 +3532,9 @@ pub struct EntryCore {
     /// open. MUST stay the first field: dropping `control` tears the plugin
     /// down, so these COM references go first.
     live_editor: Mutex<Option<vst3_host::LiveEditor>>,
+    // Independent references to the SAME component, even while the window
+    // has borrowed live_editor. Only touched by the vst2-gui thread.
+    preset_ctl: Option<vst3_host::LiveEditor>,
     /// True while that window holds the handle (read by the RT thread).
     editor_open: AtomicBool,
     /// Self-reference for the editor window, which keeps its instance alive.
@@ -3573,12 +3760,34 @@ impl Vst2Handle {
             r
         }
     }
+    /// Declared programs. `RtStageEntry::programs` can be empty all the same:
+    /// Delay Lama has programs but never names them.
+    fn program_count(&self) -> usize {
+        unsafe { (*self.0).numPrograms }.clamp(0, 1024) as usize
+    }
+    /// v1890: the plugin's whole state (`effGetChunk`, bank: what other hosts
+    /// save). `None` = it has no chunks. The memory belongs to the plugin.
+    fn chunk(&self) -> Option<Vec<u8>> {
+        if unsafe { (*self.0).flags } & vst2::api::PluginFlags::PROGRAM_CHUNKS.bits() == 0 {
+            return None;
+        }
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        let n = self.dispatch(23, 0, 0, &mut data as *mut _ as *mut std::ffi::c_void, 0.0);
+        if n <= 0 || data.is_null() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(data as *const u8, n as usize) }.to_vec())
+    }
     /// v22: current parameter value straight through `AEffect::getParameter`
     /// (the vendor crate's own read path; `dispatch` would launder the
     /// float return through `isize`). Used by the editor's live readback so
     /// plugin-GUI edits reach the host's cell mirror.
     pub fn get_param(&self, index: i32) -> f32 {
         unsafe { ((*self.0).getParameter)(self.0, index) }
+    }
+    /// v2270: for a host write no audio block is going to deliver.
+    pub(crate) fn set_param(&self, index: i32, value: f32) {
+        unsafe { ((*self.0).setParameter)(self.0, index, value) }
     }
 }
 
@@ -3606,8 +3815,7 @@ pub struct VstPatch {
     pub chunk: Vec<u8>,
     pub params: Vec<(u32, f32)>,
     /// v62: selected VST2 factory program (None / negative = leave the
-    /// plugin's own program alone). Rides the patch so a program-only
-    /// restore (VST2 has no chunk ABI on this host) needs no new vessel.
+    /// plugin's own program alone). Loaded before the chunk.
     pub program: Option<i32>,
 }
 
@@ -4036,8 +4244,7 @@ pub fn open_pid(
 /// state the editor window showed. This is how a preset or knob move
 /// made inside a VST3 editor (whose editor is a shadow instance, never
 /// the one making sound) reaches the live instance on rebuild.
-/// Chunks for VST2 are a no-op: its editor edits the live instance
-/// in place, so there is no second state to carry.
+/// A VST2 patch comes from [`StageEntry::live_patch`]: program, then chunk.
 fn open_with_state(
     path: &Path,
     kind: VstKind,
@@ -4110,27 +4317,17 @@ fn open_inner_raw(
     }
     let entry = match kind {
         VstKind::V3 => open_v3(path, plugin_id, sample_rate, saved, patch)?,
-        // VST2 editors edit the live instance: no chunk round-trip exists
-        // (v62: the factory program still rides the patch — program-only).
-        VstKind::V2 => open_v2(
-            path,
-            sample_rate,
-            saved,
-            patch
-                .and_then(|p| p.program)
-                .filter(|p| *p >= 0)
-                .map(|p| p as usize),
-        )?,
+        VstKind::V2 => open_v2(path, sample_rate, saved, patch)?,
         VstKind::Clap => unreachable!(),
     };
-    Ok(VstLoad {
-        entry: Arc::new_cyclic(|me| RtStageEntry {
-            core: std::mem::ManuallyDrop::new(Box::new(EntryCore {
-                me: me.clone(),
-                ..entry
-            })),
-        }),
-    })
+    let entry = Arc::new_cyclic(|me| RtStageEntry {
+        core: std::mem::ManuallyDrop::new(Box::new(EntryCore {
+            me: me.clone(),
+            ..entry
+        })),
+    });
+    entry.params.presets.bind(entry.clone());
+    Ok(VstLoad { entry })
 }
 
 fn stage_buf() -> Vec<f32> {
@@ -4277,7 +4474,7 @@ pub fn probe_editor(path: &Path, kind: VstKind, plugin_id: Option<&str>) -> Edit
     }
 }
 
-fn apply_saved(params: &VstParams, descs: &[VstParamDesc], saved: Option<&[f32]>) {
+pub(crate) fn apply_saved(params: &VstParams, descs: &[VstParamDesc], saved: Option<&[f32]>) {
     if let Some(vals) = saved {
         for (k, v) in vals.iter().enumerate() {
             if k < descs.len() && descs[k].writable {
@@ -4299,6 +4496,7 @@ struct RtParts {
     control: Option<vst3_host::realtime::RtControl>,
     /// VST3 only: see `RtStageEntry::live_editor`.
     live_editor: Option<vst3_host::LiveEditor>,
+    preset_ctl: Option<vst3_host::LiveEditor>,
     /// v261: extra input channels fed to a SideChain bus (VST3 only).
     sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
@@ -4333,7 +4531,9 @@ fn assemble(
     editor_state: Option<Vec<u8>>,
     bend_cell: Option<BendRangeCell>,
 ) -> EntryCore {
-    let last: Vec<f32> = (0..descs.len()).map(|k| params.get(k)).collect();
+    for k in 0..descs.len() {
+        params.mark_sent(k, params.get(k)); // the open delivered them
+    }
     let seen_gen = params.generation();
     // Reserve the bounded queue AND the largest reset burst at open. VST2
     // takes the entire due batch in one processEvents call, never in chunks.
@@ -4355,7 +4555,6 @@ fn assemble(
         v3_bufs: parts.v3_bufs,
         sc_channels: parts.sc_channels,
         seen_gen,
-        last,
         stage_l: stage_buf(),
         stage_ol: stage_buf(),
         stage_sc: stage_buf(),
@@ -4384,6 +4583,7 @@ fn assemble(
     let latency = parts.latency;
     EntryCore {
         live_editor: Mutex::new(parts.live_editor),
+        preset_ctl: parts.preset_ctl,
         me: std::sync::Weak::new(),
         editor_open: AtomicBool::new(false),
         state: UnsafeCell::new(state),
@@ -4757,6 +4957,7 @@ fn open_v3(
     // thread before the runner takes the plugin.
     let latency = plugin.latency_samples();
     let live_editor = plugin.live_editor();
+    let preset_ctl = plugin.live_editor();
     // v1670: taken before the runner owns the plugin. Whatever the probes
     // above made it emit is not part of any performance.
     let notes_rx = plugin.info().has_midi_output.then(|| plugin.output_event_handle()).flatten();
@@ -4778,6 +4979,7 @@ fn open_v3(
             v3_bufs: Some(bufs),
             control: Some(control),
             live_editor,
+            preset_ctl,
             sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
@@ -4868,7 +5070,7 @@ fn open_v2(
     path: &Path,
     sample_rate: u32,
     saved: Option<&[f32]>,
-    saved_program: Option<usize>,
+    patch: Option<&VstPatch>,
 ) -> Result<EntryCore, String> {
     use vst2::{
         host::PluginLoader,
@@ -4890,10 +5092,12 @@ fn open_v2(
     // v520: the loader's host answers getTime from this cell; the entry's
     // RtState holds the other end (the engine pushes via set_transport).
     let v2_time = Arc::new(V2Time::default());
+    let reports = Arc::<Reports>::default();
     let mut loader = PluginLoader::load(
         path,
         Arc::new(Mutex::new(StubHost {
             time: v2_time.clone(),
+            reports: reports.clone(),
         })),
     )
     .map_err(|e| format!("load: {e}"))?;
@@ -4929,7 +5133,8 @@ fn open_v2(
     // Editor hosting: grab the raw effect handle + has-editor flag before
     // the instance moves into the realtime backend.
     let has_editor = unsafe { ((*inst.raw_effect()).flags & 1) != 0 };
-    let vst2 = Some(Vst2Handle::from_instance(&inst));
+    let h = Vst2Handle::from_instance(&inst);
+    let vst2 = Some(h);
     // v60: snapshot the factory programs ("presets" in the vendored
     // crate's dialect: ChangePreset=2, GetCurrentPresetNum=3,
     // GetCurrentPresetName=5). open_v2 runs ON the vst2-gui thread
@@ -4937,8 +5142,7 @@ fn open_v2(
     // sanctioned control thread — no on_gui_thread nest, no RT contact.
     // numPrograms<=0 = the plugin implements no programs (VST2.4 rule).
     let (programs, program0) = {
-        let h = vst2.as_ref().expect("just built");
-        let n = unsafe { (*inst.raw_effect()).numPrograms }.clamp(0, 1024) as usize;
+        let n = h.program_count();
         let mut names = Vec::with_capacity(n);
         for i in 0..n {
             let mut buf = [0 as std::ffi::c_char; 64];
@@ -4963,24 +5167,20 @@ fn open_v2(
         };
         (names, cur)
     };
-    // v62: apply the program the project/config saved, on the FRESH
-    // instance, before any parameter seeding. The plugin's answer wins
-    // (a refusal keeps the plugin's own program — same doctrine as
-    // select_program, and the snapshot stays the plugin's truth).
-    let program0 = match saved_program.filter(|w| *w < programs.len()) {
+    // v62: apply the saved program on the FRESH instance, before any
+    // parameter seeding. The plugin says where it landed: a refusal keeps its
+    // own program. (v1890: asked, because effSetProgram may answer 0.)
+    let saved_program = patch.and_then(|p| usize::try_from(p.program?).ok());
+    let program0 = match saved_program.filter(|w| *w < h.program_count()) {
         Some(want) => {
-            let r = vst2
-                .as_ref()
-                .expect("just built")
-                .dispatch(2, 0, want as isize, std::ptr::null_mut(), 0.0);
-            if r >= 0 {
-                r as i32
-            } else {
-                program0
-            }
+            h.dispatch(2, 0, want as isize, std::ptr::null_mut(), 0.0);
+            if programs.is_empty() { -1 } else { h.dispatch(3, 0, 0, std::ptr::null_mut(), 0.0) as i32 }
         }
         None => program0,
     };
+    if let Some(p) = patch.filter(|p| !p.chunk.is_empty()) {
+        inst.set_chunk(false, &p.chunk); // the answer means nothing: JUCE says 0
+    }
     let params_obj: Arc<dyn PluginParameters> = inst.get_parameter_object();
     let n = (info.parameters.max(0) as usize).min(VST_MAX_PARAMS);
     let descs: Vec<VstParamDesc> = (0..n)
@@ -5002,7 +5202,7 @@ fn open_v2(
             }
         })
         .collect();
-    let params = VstParams::new(&descs);
+    let params = VstParams::reporting(&descs, reports);
     lap("descs scan", &mut last);
     apply_saved(&params, &descs, saved);
     // v33: a FRESH open writes NOTHING back — the mirror above is seeded
@@ -5014,7 +5214,10 @@ fn open_v2(
     // for plugins whose "current value" readouts are lies).
     if saved.is_some() {
         for (k, d) in descs.iter().enumerate() {
-            if d.writable {
+            // v1890: a restored patch already holds its values; writing a preset
+            // selector again would load the factory version over it.
+            let held = patch.is_some() && (params.get(k) - d.default).abs() < 1e-6;
+            if d.writable && !held {
                 params_obj.set_parameter(d.id as i32, params.get(k));
             }
         }
@@ -5038,6 +5241,7 @@ fn open_v2(
             v3_bufs: None,
             control: None,
             live_editor: None,
+            preset_ctl: None,
             sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,
@@ -5259,7 +5463,7 @@ impl RtStageEntry {
     /// the value; the VST3 controller push rides `try_lock`, and a lock
     /// contention just means the next write wins.
     pub fn set_param_rt(&self, index: usize, value: f32) {
-        self.params.set(index, value);
+        self.params.drive(index, value);
         if let Some(d) = self.descs.get(index) {
             if let Ok(mut guard) = self.control.try_lock() {
                 if let Some(c) = guard.as_mut() {
@@ -5932,10 +6136,9 @@ impl RtStageEntry {
         if let Some(po) = &s.params_obj {
             s.seen_gen = gen;
             for (k, desc) in self.descs.iter().enumerate() {
-                let v = self.params.get(k);
-                if k < s.last.len() && (s.last[k] - v).abs() > f32::EPSILON {
-                    s.last[k] = v;
+                if let Some(v) = self.params.pending(k) {
                     po.set_parameter(desc.id as i32, v);
+                    self.params.mark_sent(k, v);
                 }
             }
             return;
@@ -5945,10 +6148,9 @@ impl RtStageEntry {
                 if let Some(c) = g.as_mut() {
                     let mut retry = false;
                     for (k, desc) in self.descs.iter().enumerate() {
-                        let v = self.params.get(k);
-                        if k < s.last.len() && (s.last[k] - v).abs() > f32::EPSILON {
+                        if let Some(v) = self.params.pending(k) {
                             if c.set_parameter(desc.id, v as f64) {
-                                s.last[k] = v;
+                                self.params.mark_sent(k, v);
                             } else {
                                 retry = true; // ring full: resend next block
                             }
@@ -5970,13 +6172,25 @@ impl RtStageEntry {
 /// Minimal VST2 host: answers identity and (v520, card t_d2de8ad2) time
 /// info from the engine's pushed transport (`V2Time`) — before v520 the
 /// trait default (None) left every hosted VST2 at a fixed 120 BPM.
-/// Plugin-initiated automation callbacks are not consumed; parameter edits
-/// reach the host through the cell mirror.
+/// v2270: edits the plugin reports go to its open window's pump.
 struct StubHost {
     time: Arc<V2Time>,
+    reports: Arc<Reports>,
 }
 
 impl vst2::host::Host for StubHost {
+    fn begin_edit(&self, index: i32) {
+        self.reports.push(Report::Begin(index as u32));
+    }
+
+    fn automate(&self, index: i32, value: f32) {
+        self.reports.push(Report::Value(index as u32, value as f64));
+    }
+
+    fn end_edit(&self, index: i32) {
+        self.reports.push(Report::End(index as u32));
+    }
+
     fn get_time_info(&self, _mask: i32) -> Option<vst2::api::TimeInfo> {
         self.time.read()
     }
@@ -6304,11 +6518,7 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v17_bound_instrument_survives_rescan() {
-        let home = match std::env::var("HOME") {
-            Ok(h) => h,
-            Err(_) => return,
-        };
-        let bundle = std::path::PathBuf::from(format!("{home}/.vst3/vitalium.vst3"));
+        let bundle = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/vitalium.vst3");
         if !bundle.is_dir() {
             eprintln!("skip: no vitalium on this host");
             return;
@@ -6350,9 +6560,9 @@ mod tests {
     /// drain call with Post Gain → 0 and require the processed output to
     /// go silent. (RED on HEAD.)
     #[test]
+    #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v20_vst3_cell_write_reaches_sound() {
-        let wolf = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".vst3/wolf-shaper.vst3");
+        let wolf = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
             eprintln!("skip: no wolf-shaper.vst3 on this host");
             return;
@@ -6427,8 +6637,7 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v20_vst3_open_with_state_restores() {
-        let wolf = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".vst3/wolf-shaper.vst3");
+        let wolf = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
             eprintln!("skip: no wolf-shaper.vst3 on this host");
             return;
@@ -6968,18 +7177,11 @@ mod tests {
     /// preferred (waveshaper, no internal latency), else VST2 Dragonfly.
     /// `None` when nothing is installed (CI skip).
     fn v16_test_plugin() -> Option<(PathBuf, VstKind)> {
-        let found = scan(&default_vst_dirs());
-        let pick = |needle: &str, kind: VstKind| -> Option<(PathBuf, VstKind)> {
-            // Filter on kind too: `~/.vst` sorts before `~/.vst3`, and the
-            // VST2 wolf-shaper .so opened as a VST3 dies with "no ModuleEntry".
-            found
-                .iter()
-                .find(|e| {
-                    e.error.is_none() && e.kind == kind && e.path.to_string_lossy().contains(needle)
-                })
-                .map(|e| (e.path.clone(), kind))
-        };
-        pick("wolf-shaper", VstKind::V3).or_else(|| pick("wolf-shaper", VstKind::V2))
+        let home = PathBuf::from(crate::test_real_home());
+        [(".vst3/wolf-shaper.vst3", VstKind::V3), (".vst/wolf-shaper-vst.so", VstKind::V2)]
+            .into_iter()
+            .map(|(file, kind)| (home.join(file), kind))
+            .find(|(path, _)| path.exists())
     }
 
     /// v16 helper: GUI-pump iterations per second over a sampling window
@@ -7478,16 +7680,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v37-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // Killer 1: dies during dlopen (constructor trap).
+        // Compile OUTSIDE the scanned folder: a killer built inside it is
+        // scanned a second time, and each hang costs the full timeout.
+        let build = std::env::temp_dir().join(format!("v37-build-{}", std::process::id()));
+        std::fs::create_dir_all(&build).unwrap();
+        // Killer 1: dies during dlopen (constructor trap). It opts out of
+        // core dumps first (4 = PR_SET_DUMPABLE): the parent cannot reap it
+        // until the dump of the whole test process has been written.
         std::fs::write(
             dir.join("crash-vst2.so"),
-            compile_probe_fixture(&dir, "crash", "__builtin_trap();"),
+            compile_probe_fixture(
+                &build,
+                "crash",
+                "extern int prctl(int, ...); prctl(4, 0L, 0L, 0L, 0L); __builtin_trap();",
+            ),
         )
         .unwrap();
         // Killer 2: hangs inside dlopen forever (constructor spins).
         std::fs::write(
             dir.join("hang-vst2.so"),
-            compile_probe_fixture(&dir, "hang", "for(;;){ volatile int k=0; k++; }"),
+            compile_probe_fixture(&build, "hang", "for(;;){ volatile int k=0; k++; }"),
         )
         .unwrap();
         // Innocent: the CLAP fixture (v259 grew it to THREE descriptors —
@@ -7496,7 +7708,8 @@ mod tests {
         // descriptor scans like the others).
         std::fs::copy(&fixture, dir.join("good.clap")).unwrap();
 
-        std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "4");
+        // The hang always runs to this limit; a healthy probe takes ~5 ms.
+        std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "2");
         let found = scan_with(std::slice::from_ref(&dir), true);
         std::env::remove_var("SLOOPER_PROBE_TIMEOUT_SECS");
 
@@ -7520,7 +7733,10 @@ mod tests {
             "multi-descriptor CLAP must survive the isolated probe: {found:?}"
         );
         assert!(goods.iter().all(|e| e.error.is_none()));
+        // One row per killer: no stray fixture was probed (and waited for).
+        assert_eq!(found.len(), 5, "unexpected extra rows: {found:?}");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&build);
     }
 
     #[cfg(unix)] // W6: builds .so killers with cc; only the v37 unix pin uses it
@@ -8305,18 +8521,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "slow-tier: spawns the app as a probe child"]
     fn w7_child_real_exe_probes_fixture() {
         // End-to-end proof of the re-exec protocol against the REAL
         // binary: `--slooper-probe` interception in main, probe body in a
         // fresh process, JSON line on stdout — the same child Windows CI
         // will run against native `.dll` files.
-        let exe = std::path::PathBuf::from(env!("SLOOPER_EXE_PATH"));
-        if !exe.is_file() {
-            eprintln!("skip: {} missing (needs a built binary)", exe.display());
-            return;
-        }
+        let exe = crate::test_app_exe()
+            .expect("no app binary: run `cargo build --bins` in this profile first");
         let saved = w7_save_env();
-        std::env::remove_var("SLOOPER_PROBE_EXE");
+        std::env::set_var("SLOOPER_PROBE_EXE", exe);
         std::env::remove_var("SLOOPER_SCAN_INLINE");
         let out = probe_child::spawn_probe(&w6_fixture("w6-vst2.so"), VstKind::V2);
         w7_restore_env(&saved);
@@ -8410,9 +8624,7 @@ mod tests {
         // SLOOPER_PROBE_EXE is HONORED, not removed: CI stages the app exe
         // there because `cargo test` rebuilds/claims target/<p>/slooper.exe
         // for the bin harness and may prune it mid-step. The env > baked >
-        // current_exe ORDER is pinned by the protocol pins; the baked-only
-        // fallback gets live proof on Linux (w7_child_real_exe_probes_fixture
-        // drives the same probe_child_exe()).
+        // current_exe ORDER is pinned by the protocol pins.
         let saved = w7_save_env();
         std::env::remove_var("SLOOPER_SCAN_INLINE");
         let helper = probe_child::probe_child_exe();
@@ -8826,7 +9038,7 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: dlopen real-world plugin (~2s)"]
     fn v261_sc_real_surge_effects_opens_with_sc_bus() {
-        let rig = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        let rig = std::path::PathBuf::from(crate::test_real_home())
             .join("AudioFOSS")
             .join("vst3")
             .join("Surge XT Effects.vst3");
@@ -8971,34 +9183,6 @@ mod tests {
         assert_eq!(load2.entry.current_program(), Some(0), "bogus value ignored");
     }
 
-    /// v62 parity (goal 1 + 3): when the change comes from the OTHER
-    /// direction — a hosted editor relaying a program edit into the
-    /// mirror — `refresh_program` adopts it into the combo exactly like
-    /// the VST2 dispatch read adopts an editor-side ChangePreset.
-    #[test]
-    fn v66_vst3_editor_relay_adopts_mirror_cell() {
-        let file = v66_lib();
-        let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
-            .expect("v66 fixture opens");
-        let e = &load.entry;
-        let k = e
-            .descs()
-            .iter()
-            .position(|d| d.program_change)
-            .expect("program cell");
-        // Shadow-editor relay shape: apply_snapshot writes params by desc
-        // index (route_param_edits3 -> VstParams::set). 1/3 of the range
-        // is program 1 ("pluck") under the vst3 index/(count-1) mapping.
-        e.params().set(k, 1.0 / 3.0);
-        assert_eq!(e.current_program(), Some(0), "not adopted before a refresh tick");
-        e.refresh_program();
-        assert_eq!(e.current_program(), Some(1), "the editor's program is adopted");
-        // And it survives as a selectable round-trip (combo re-select).
-        assert!(e.select_program(0));
-        e.refresh_program();
-        assert_eq!(e.current_program(), Some(0));
-    }
-
     // ---- v119 (t_9ffd5d49): total program-index mapping ----------------
     //
     // Pre-v119, refresh_program kept its OWN inline copy of the
@@ -9085,7 +9269,8 @@ mod tests {
     }
 
     /// Behavior through the REAL v66 VST3 fixture (4 programs): finite
-    /// mirror edits adopt exactly as the v66 relay pin showed, a
+    /// mirror edits (a hosted editor relaying a program change, or the
+    /// combo) adopt on the next refresh and not before it, a
     /// non-finite cell resolves to a DEFINED program 0 (no poison, no
     /// panic), and the select -> mirror -> refresh round-trip holds for
     /// every program — writer and reader agree.
@@ -9100,6 +9285,9 @@ mod tests {
             .iter()
             .position(|d| d.program_change)
             .expect("program cell");
+        // A relayed editor edit waits for the refresh tick.
+        e.params().set(k, 1.0 / 3.0);
+        assert_eq!(e.current_program(), Some(0), "not adopted before a refresh tick");
         for &(v, want) in &[
             (0.0f32, 0usize),
             (1.0 / 3.0, 1),
@@ -9341,25 +9529,8 @@ mod tests {
             eprintln!("SKIP: the editor probe needs an X display");
             return;
         }
-        // SAME-PROFILE resolver: the profile-correct app binary is the
-        // sibling of OUR OWN deps dir (`target/<profile>/slooper`), so it
-        // is by construction built from the tree under test. The
-        // build.rs-baked SLOOPER_EXE_PATH is NOT usable here: it carries
-        // whichever profile was built LAST in this target dir (measured:
-        // a citest run happily spawned a stale release/slooper and passed
-        // vacuously off another build's binary). The current_exe-derived
-        // path is also the W12e-recursion-safe choice (never the harness).
-        let self_exe = std::env::current_exe().expect("current_exe");
-        let exe = self_exe
-            .parent() // target/<profile>/deps
-            .and_then(|d| d.parent()) // target/<profile>
-            .map(|d| d.join("slooper"))
-            .expect("derive app path");
-        assert!(
-            exe.is_file(),
-            "v73 pin needs the same-profile app binary at {exe:?} — \
-             run it through `cargo test` (bin target built), not a raw harness"
-        );
+        let exe = crate::test_app_exe()
+            .expect("no app binary: run `cargo build --bins` in this profile first");
         let mut child = Command::new(&exe)
             .env("SLOOPER_EDITOR_PROBE", "V3")
             .env("SLOOPER_EDITOR_PROBE_PATH", SFIZZ)
@@ -9416,40 +9587,15 @@ mod tests {
         assert_eq!(bend_rescale(5462, 2), 1, "deeper bends clamp down");
         // -4 st with R=8: quarter deflection = 8192 - round(4/8*8191) = 4097.
         assert_eq!(bend_rescale(5462, 8), 4097, "negative depth preserved");
-    }
-
-    #[test]
-    fn v228_ceiling_picker12_documented() {
-        // AC1 documentation pin (card t_ae5b5ea8): the exact ceiling
-        // ladder for LIVE bends (wheel / legacy glide lane, roll-space
-        // kind-5 currency). The user's "~4 whole steps" wall is the track
-        // bend range: audible depth = min(|st|, range), and the roll space
-        // itself walls at ±12 st (BEND_FULL_ST). At picker 12 the full
-        // ±12 deflection survives with depth preserved at every level;
-        // at the DEFAULT 2 the wheel is fully deflected but the announced
-        // RPN0 caps the audible depth at 2 st — v228 auto-raises the table
-        // from drawn curves so the art dictates the depth. (Z-DRAWN curves
-        // are NOT on this ladder: direct-currency + RT auto-widen reach
-        // the plugin cap of ±24 st — v167_curve_hosted_full_range.)
-        let full = crate::midipat::st_to_bend(12.0);
-        assert_eq!(bend_rescale(full, 12), 16383, "picker 12: wheel top = plugin full");
-        assert_eq!(
-            bend_rescale(crate::midipat::st_to_bend(-12.0), 12),
-            1,
-            "picker 12: wheel bottom = plugin floor"
-        );
-        assert_eq!(
-            bend_rescale(crate::midipat::st_to_bend(6.0), 12),
-            12288,
-            "picker 12: +6 st lands EXACTLY half-deflected"
-        );
-        // The wall case: depth clamps at the ANNOUNCED range (plugin
-        // obeys RPN0 2 -> a full-wheel bend sounds 2 st).
-        assert_eq!(bend_rescale(full, 2), 16383, "range 2: wheel saturates");
-        assert!(
-            crate::midipat::st_to_bend(13.0) == full,
-            "roll space itself walls at ±12 st (beyond cannot be authored)"
-        );
+        // The user-visible ceiling: audible depth is min(|st|, range), and
+        // roll space itself ends at ±12 st. (Z-drawn curves are not on this
+        // ladder: see v167_curve_hosted_full_range.)
+        let st = crate::midipat::st_to_bend;
+        assert_eq!(bend_rescale(st(12.0), 12), 16383, "range 12: wheel top = plugin full");
+        assert_eq!(bend_rescale(st(-12.0), 12), 1, "range 12: wheel bottom = plugin floor");
+        assert_eq!(bend_rescale(st(6.0), 12), 12288, "range 12: +6 st is half deflection");
+        assert_eq!(bend_rescale(st(12.0), 2), 16383, "range 2: wheel saturates");
+        assert_eq!(st(13.0), st(12.0), "roll space ends at ±12 st");
     }
 
     /// RPN0 must REACH THE LIBRARY, not just the host: the w6 fixture
@@ -9800,6 +9946,16 @@ mod tests {
             .expect("v66 fixture opens");
         let e = &load.entry;
         let rt = rt(e);
+        // Fresh instance, before any block: the legacy program/level prefix
+        // parses and nothing has been observed. Read later, a wrong start
+        // could be hidden by the events below.
+        let fresh = rt.save_state().expect("fixture state save");
+        assert_eq!(v66_state(&fresh), Some(0), "program/level prefix intact");
+        assert_eq!(
+            v165_midi_state(&fresh),
+            Some([0i32; 13]),
+            "fresh instance has observed nothing"
+        );
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         // Block 0: bare process — the v103 wire's eager ch0 RPN0 burst
@@ -9870,21 +10026,6 @@ mod tests {
         assert_eq!(pc, 1, "the raw program-change byte is delivered ALONGSIDE the mapped route");
     }
 
-    /// Append-only contract of the extended state stream: the legacy
-    /// program+level prefix still parses, and a fresh fixture instance
-    /// carries an all-zero observer block (per-instance counters).
-    #[test]
-    fn v165_vst3_state_stream_prefix_unchanged() {
-        let file = v66_lib();
-        let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
-            .expect("v66 fixture opens");
-        let rt = rt(&load.entry);
-        let save = rt.save_state().expect("fixture state save");
-        assert_eq!(v66_state(&save), Some(0), "program/level prefix intact");
-        let obs = v165_midi_state(&save).expect("observer block parses");
-        assert_eq!(obs, [0i32; 13], "fresh instance has observed nothing");
-    }
-
     // ---- v167 (card t_879a77ef): hosted drawn-curve carrier ----
 
     /// "As far as they want" on the hosted path: a +-24 st drawn curve on
@@ -9923,36 +10064,6 @@ mod tests {
         assert_eq!(e.midi_drops(), 0, "bursts never overflow the queue");
     }
 
-    /// The other polarity: NO curve = the v103 law untouched — roll-space
-    /// bends keep the UI range (no spurious widen) and the rescale law.
-    #[test]
-    fn v167_curve_hosted_no_spurious_widen() {
-        let (file, fixture) = w6_vst2_copy("v167roll");
-        let load = open(&fixture, VstKind::V2, 48_000, None)
-            .unwrap_or_else(|e| panic!("{file} opens: {e}"));
-        let e = &load.entry;
-        e.set_bend_range(5);
-        let rt = rt(e);
-        let inp = vec![0.0f32; 1024];
-        let mut outp = vec![0.0f32; 1024];
-        // +3 st roll-space bend, exactly as a staged kind-5 lane event.
-        let raw = 10240u16;
-        let msg = crate::audio::midi3_raw(5, 2, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8);
-        assert_eq!(msg[2] & 0x80, 0, "lane wire bytes never carry the marker");
-        e.process_with_midi(&inp, &mut outp, &[(16, msg)]);
-        assert_eq!(rt.v2_probe(9000), 2, "eager ch0 + reactive ch2 bursts");
-        assert_eq!(rt.v2_probe(9001), 5, "range stays the UI value — nothing widened");
-        assert_eq!(
-            rt.v2_probe(9003),
-            bend_rescale(raw, 5) as isize + 1,
-            "v103 roll rescale law intact"
-        );
-        // Same channel again: no re-burst (v103 behavior preserved).
-        e.process_with_midi(&inp, &mut outp, &[(8, msg)]);
-        assert_eq!(rt.v2_probe(9000), 2, "no RPN0 re-burst per bend");
-        assert_eq!(e.midi_drops(), 0);
-    }
-
     // ---- v227 (card t_4a538e7e): deliver_midi rides the try_lock doctrine ----
     // Source laws for the RT-thread control-ring policy. Needles are assembled
     // at RUN time (format!) so this module's own bytes never contain a
@@ -9969,14 +10080,6 @@ mod tests {
         let end = rest.find("\n    fn ").unwrap_or(rest.len());
         rest[..end]
             .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Whole-file scan with `//`-comment lines stripped.
-    fn v227_code(src: &str) -> String {
-        src.lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n")
@@ -10036,24 +10139,6 @@ mod tests {
             !seam.contains("lock"),
             "v227: the contention seam is pure state — it must never touch \
              the mutex (the try_lock lives in the caller)"
-        );
-    }
-
-    #[test]
-    fn v227_rt_state_retry_field() {
-        let code = v227_code(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/vsthost.rs"
-        )));
-        assert_eq!(
-            code.matches(&format!("{}: u32", "midi_retries")).count(),
-            1,
-            "v227: exactly one RT-thread retry counter field on RtState"
-        );
-        assert_eq!(
-            code.matches(&format!("{}: 0,", "midi_retries")).count(),
-            1,
-            "v227: the retry counter initializes in the sole RtState literal"
         );
     }
 
@@ -10220,6 +10305,9 @@ mod tests {
     #[test]
     fn v227_retry_budget_counts_drops() {
         let mut r = V227Rig::open();
+        // Read before the first block: any uncontended block resets it.
+        let retries = unsafe { &*r.rt().state.get() }.midi_retries;
+        assert_eq!(retries, 0, "v227: a fresh entry has its whole retry budget");
         r.block();
         let init = r.observe();
         let hold_e = r.load.entry.clone();

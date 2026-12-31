@@ -86,7 +86,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       `nodes`: [{t samples, v native unit, c curvature -1..1 optional}] \
                       (>= 2, strictly increasing t within 0..length). `target`: track.vol | \
                       track.gain | track.pan | track.mute | master.vol | master.tempo | \
-                      synth:<param> | fx:<row>:<param>; node values must sit inside the \
+                      synth:<param> | fx:<row>:<param>. On Granular's grain, density, spray, \
+                      pitch, scatter and scan, synth:<param> spans the older, smaller range; add \
+                      `:full` (synth:<param>:full) for all of it (logarithmic for grain, density and spray). Node values must sit inside the \
                       target's range (vol 0..2, gain 0..3.162, pan -1..1, mute 0..1, tempo \
                       20..300, plugin params 0..1). Length: `len_samples` | `len_seconds` | \
                       `len_bars`. Everything is validated BEFORE anything is written; the ack \
@@ -168,7 +170,7 @@ fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
 }
 
 /// Target id grammar: the six core controls, or `synth:<n>` /
-/// `fx:<row>:<n>` with integer indices.
+/// `synth:<n>:full` / `fx:<row>:<n>` with integer indices.
 fn valid_target(t: &str) -> bool {
     match t {
         au::TARGET_TRACK_VOL
@@ -180,7 +182,7 @@ fn valid_target(t: &str) -> bool {
         _ => {
             let ints = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
             if let Some(n) = t.strip_prefix("synth:") {
-                ints(n)
+                ints(n.strip_suffix(":full").unwrap_or(n))
             } else if let Some(r) = t.strip_prefix("fx:") {
                 r.split_once(':').is_some_and(|(a, b)| ints(a) && ints(b))
             } else {
@@ -426,7 +428,14 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
         .map_err(|e| ToolError::invalid(format!("curve does not serialize: {e}")))?;
     let (k, said) = match (over, create) {
         (Some(k), _) => {
-            let Some(nm) = app.write_auto_asset_over(k, &auto, &json) else {
+            // v2490: one undo step, like a curve saved in the manager.
+            let written = app.own_step(|app| {
+                let old = app.assets[k].automation.clone();
+                let name = app.write_auto_asset_over(k, &auto, &json)?;
+                app.record_asset_curve(k, old);
+                Some(name)
+            });
+            let Some(nm) = written else {
                 return Err(ToolError::invalid(format!(
                     "the .slauto file could not be written \u{2014} {}",
                     app.assets[k].path.display()

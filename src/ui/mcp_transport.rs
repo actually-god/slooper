@@ -281,13 +281,15 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
     // ── apply: tempo, loop, metronome, position, playing ──
     let mut did: Vec<String> = Vec::new();
     if bpm.is_some() || beats.is_some() {
-        if let Some(b) = bpm {
-            app.metro_bpm = b.to_string();
-        }
-        if let Some(n) = beats {
-            app.metro_num = n.to_string();
-        }
-        app.commit_grid_tempo();
+        app.tempo_edit(|app| {
+            if let Some(b) = bpm {
+                app.set_bpm_box(b.to_string());
+            }
+            if let Some(n) = beats {
+                app.metro_num = n.to_string();
+            }
+            app.commit_grid_tempo();
+        });
         did.push(format!(
             "tempo {} bpm \u{b7} {} beats",
             app.metro_bpm_parsed(),

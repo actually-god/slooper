@@ -818,8 +818,7 @@ fn v128_mcp_socket_plugins_surface_e2e() {
     let mut app = headless_app("mcp05sock");
     app.mcp05_test_set_sr(48000);
     let ctx = egui::Context::default();
-    let (port, token) = testkit::start_mcp_socket(
-        &mut app, &ctx, Some(std::time::Duration::from_millis(600)));
+    let (port, token) = testkit::start_mcp_socket(&mut app, &ctx, None);
     app.mcp05_add_fx_script(0, "delay"); // UI-thread chain build (before wire)
     app.mcp05_set_track_synth(0, "sampler"); // track gate must pass for the sampler error probe
 

@@ -4,7 +4,7 @@ use super::*;
 
 fn open(app: &mut App, ctx: &egui::Context, track: usize, slot: usize) {
     app.open_fx_editor(track, slot);
-    assert!(app.fx_editor.is_some(), "missing live script at {track}/{slot}");
+    assert!(!app.fx_editors.is_empty(), "missing live script at {track}/{slot}");
     for _ in 0..5 {
         frame(app, ctx, vec![]);
     }
@@ -41,8 +41,9 @@ fn v1234_native_fx_sidechain_scopes() {
     app.sc_send[0] = 0;
     assert!(galley_at_last(&mut app, &ctx, "no source, pick in mixer SC").is_some());
     open(&mut app, &ctx, 0, 1);
-    assert!(app.fx_editor.as_ref().unwrap().is_custom());
+    assert!(app.fx_editors.last().unwrap().is_custom());
     assert!(galley_at_last(&mut app, &ctx, "own picks: T4").is_some());
+    app.fx_editors.clear(); // the track editors show the row
     open(&mut app, &ctx, FX_MASTER, 0);
     assert!(galley_at_last(&mut app, &ctx, "Sidechain off").is_none());
     assert!(galley_at_last(&mut app, &ctx, "Sidechain on").is_none());
@@ -162,7 +163,7 @@ fn v1234_native_fx_sidechain_row_keeps_custom_canvas_height() {
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         open(&mut app, &ctx, track, 0);
-        if !app.fx_editor.as_ref().unwrap().is_custom() {
+        if !app.fx_editors.last().unwrap().is_custom() {
             return None;
         }
         let raw = egui::RawInput {

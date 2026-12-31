@@ -47,7 +47,7 @@ pub(super) fn rig(tag: &str, kind: Kind) -> (App, egui::Context, usize) {
             for _ in 0..3 {
                 run(&mut app, &ctx, vec![]);
             }
-            app.synth_win = Some(0);
+            app.open_synth_window(0);
         }
         Kind::Drums => app.show_drums = true,
     }
@@ -216,7 +216,7 @@ fn v1093_native_instrument_default_windows_show_no_bar() {
 /// Needles are concat-split so this file's own literals cannot satisfy them.
 #[test]
 fn v1093_native_instrument_scroll_uses_the_shared_helper() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
     let region = |start: &str, end: &str| {
         let a = prod.find(start).unwrap_or_else(|| panic!("missing {start}"));

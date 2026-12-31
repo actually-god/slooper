@@ -225,7 +225,7 @@ fn v1223_multiband_key_reduction_before_mix_and_empty_reopen() {
         let db = 40.0 * r.height() / span;
         assert!((db - want).abs() < 0.35, "expected {want:.2} dB of actual keyed attenuation, got {db:.2}");
     }
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     rig.feed(800.0, 0.5, 1.0, 8, Some(&twin));
     let reopened = rig.open();
     assert!(bars(&reopened, LEVEL).is_empty() && bars(&reopened, GR).is_empty());

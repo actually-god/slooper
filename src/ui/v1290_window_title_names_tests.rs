@@ -28,13 +28,13 @@ fn v1290_shows(app: &mut App, ctx: &egui::Context, needle: &str) -> bool {
 #[test]
 fn v1290_chain_and_picker_windows_follow_a_rename_even_when_closed() {
     let (mut app, ctx) = v1290_app("v1290chain");
-    app.fx_window = Some(1);
+    app.open_chain_window(1);
     assert!(v1290_shows(&mut app, &ctx, "MIXER CHAIN — track 2"));
     app.arr.set_track_name(1, "Bass");
     assert!(v1290_shows(&mut app, &ctx, "MIXER CHAIN — Bass"));
 
     // A closed window stays listed; its row must not keep the old name.
-    app.fx_window = None;
+    app.chain_wins.clear();
     frame(&mut app, &ctx, vec![]);
     app.arr.set_track_name(1, "Sub");
     assert_eq!(v1290_title(&app, DynKind::Chain(1)), "MIXER CHAIN — Sub");
@@ -48,10 +48,10 @@ fn v1290_chain_and_picker_windows_follow_a_rename_even_when_closed() {
 #[test]
 fn v1290_long_name_does_not_resize_the_floating_windows() {
     let (mut app, ctx) = v1290_app("v1290long");
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     app.synth_pick = Some(1);
     app.set_track_synth_stem(2, "piano");
-    app.synth_win = Some(2);
+    app.open_synth_window(2);
     let sizes = |app: &mut App, ctx: &egui::Context| {
         for _ in 0..6 {
             frame(app, ctx, vec![]);
@@ -90,7 +90,7 @@ fn v1290_synth_window_title_shows_the_name() {
     let (mut app, ctx) = v1290_app("v1290synth");
     app.arr.set_track_name(0, "Keys");
     app.set_track_synth_stem(0, "piano");
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     assert!(v1290_shows(&mut app, &ctx, "\u{266a} piano \u{b7} Keys"));
     assert_eq!(v1290_title(&app, DynKind::Synth(0)), "\u{266a} piano \u{b7} Keys");
 }
@@ -158,7 +158,7 @@ fn v1290_roll_picker_and_native_identity_use_the_name() {
 
 #[test]
 fn v1290_window_title_sites_hold_no_local_track_number_format() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests module")];
     for needle in [
         concat!("MIXER CHAIN — track ", "{}"),

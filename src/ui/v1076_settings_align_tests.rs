@@ -11,7 +11,7 @@
 //             caption + spacing (kit::dialog_label_col / dialog_label).
 //   TUNING    EDO DragValue 147.1 / root combo 74.3 / A4 DragValue 94.3 /
 //             font-pack combo 126.3 (72.8 px ragged) -> ONE x.
-//   BINDINGS  36 rows (12 global + Track combo + 5 per-track + 18 editing):
+//   BINDINGS  42 rows (18 global + Track combo + 5 per-track + 18 editing):
 //             MIDI cell x ranged 46.7 .. 224.8 (178 px ragged) -> ONE x.
 //   unchanged single-row groups (caption cy vs control cy <= 0.6 px):
 //             latency / preview length / folder / port.
@@ -87,7 +87,7 @@ fn v1076_settings_row_groups_share_label_and_control_columns() {
             caps.push(a.label());
         }
         caps.push("Track".to_string());
-        assert_eq!(caps.len(), 12 + 18 + 5 + 1, "the whole bindings group is measured");
+        assert_eq!(caps.len(), 18 + 18 + 5 + 1, "the whole bindings group is measured");
         v1076_group(&run, &format!("{tag}/BINDINGS"), &caps);
         // no new growth: the root-note hint rode the combo's row and made it
         // the widest row (panel 515.06 px; 588 px once the combo moved to the

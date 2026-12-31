@@ -477,7 +477,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_COL_FH_TOP: f32 = 82.0;", 1), // v184 top home; v215 (t_0a148554) 60->82: one SOLO cell row joins the mix-page row stack (uniform with the dock strips' v109 stack — the v184 probe law keeps the fader height viewport-invariant)
     ("ui.rs", "const MIX_COL_FH_RESERVE: f32 = 180.0;", 1), // v204 card t_fa57df56: +22 SC row (sidechain popup joins the parity row family); v197 card t_ccd5ffbe: v184 reserve 140 + 18px Route row under the column fader (mix page parity row); v184 card t_ef31d00d
     ("ui.rs", "const MIX_COL_FADER_H: f32 = 100.0;", 1), // v327 card t_ef7c20a4 FIXED-INTERACTABLES: the mix-column fader's FIXED flow reserve = the length egui paints a vertical slider at (Spacing::slider_width; never overridden by app or themes — the add_sized box never controlled the drawn fader). The pre-v327 56.0 reserve floor left the 100pt fader overlapping the rows below on pages shorter than ~362px; freezing at the drawn length keeps the rows below at constant position and makes MIX_COL_MIN_H (82+100+180=362) the honest content minimum. Proportional path survives behind layout.scale_interactables
-    ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui/roll_body.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const BOT_DB: f32 = -60.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const BEZIER_SUBDIV: usize = 8;", 1), // v329 card t_b8e71eeb: LINE-curve batching — Bézier samples per curve segment (the tessellation density of the batched spectrum trace; NOT layout geometry — the v176 scan is mechanical over EVERY local ui.rs const). Fixed by design: the batched mesh layout the v329_* law pins extract against is a compile-time constant; 8 keeps the sampled polyline sub-pixel even at the sharpest spectrum spike.
     ("theme/overlay.rs", "pub const SKIN_PRIM_CAP: usize = 12;", 1), // v392 ANALOG-S3 (card t_f733530f): the per-kind cap on `skins.<kind>.paint` primitives - an overlay budget/validation constant (design 11.5 family, sibling of MAX_PRIMS_PER_ELEMENT), NOT layout geometry; a skin paints once per control so the worst frame is 64 strips x 6 controls x 12 prims; over the cap that skin is dropped with a stated warning; pinned by v392_skin_prim_cap_and_budget (cap + < FRAME_BUDGET_MS DIAG).
@@ -490,7 +490,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("theme/overlay.rs", "const LABEL_PAD_Y: f32 = 1.0;", 1), // v383 (card t_def61be0): cable-label plate vertical padding (pt) — see LABEL_PAD_X.
     ("theme/overlay.rs", "const LABEL_GAP: f32 = 2.0;", 1), // v383 (card t_def61be0): minimum gap (pt) the label declutter keeps between two placed label plates — overlay declutter rule, NOT layout geometry; pinned by v383_labels_name_every_cable_declutter_hot_first_and_never_overprint.
     ("theme/overlay.rs", "pub const ANCHOR_KC_CAP: f32 = 1.5;", 1), // v383 (card t_def61be0): the cap of the precomputed `$a[i].kc` cross-size factor (plug radius / halo ring / plate thickness grow with the jack plate but never past 1.5x) — an overlay binding constant (design § 11.5 family), NOT layout geometry; precomputed so the theme carries no `min()` nodes (v358_cables_density_fallback_and_budget priced them at +37% on the Windows runner); pinned by v383_cables_scale_with_track_height (plug radius = 4.5 x kc).
-    ("theme/overlay.rs", "const LABEL_ATTEMPT_CAP: usize = 24;", 1), // v383 (card t_def61be0): the per-frame cap on cable labels LAID OUT (text layout is the one per-label cost; hot-first, the rest drop like overlaps) — an overlay frame-budget constant (design § 11.5 family), NOT layout geometry; keeps the 64-track dense frame inside FRAME_BUDGET_MS on the slow Windows runner; pinned by v383_label_work_is_capped_and_accounted + v358_cables_density_fallback_and_budget.
+    ("theme/overlay.rs", "const LABEL_ATTEMPT_CAP: usize = 24;", 1), // v383 (card t_def61be0): the per-frame cap on cable labels LAID OUT (text layout is the one per-label cost; hot-first, the rest drop like overlaps) — an overlay frame-budget constant (design § 11.5 family), NOT layout geometry; keeps the 64-track dense frame inside FRAME_BUDGET_MS on the slow Windows runner; pinned by v358_cables_density_fallback_and_budget.
     ("theme/overlay.rs", "const DENSE_LABEL_MAX_HOT: usize = 12;", 1), // v383 (card t_def61be0): in a DENSE frame (hot-only cables) cable labels draw only while the hot set is <= 12 cables — past it the labels would rebuild the hairball the density fallback removes; an overlay declutter/budget constant (design § 11.5 family), NOT layout geometry; pinned by v383_dense_frames_label_only_a_small_hot_set + v358_cables_density_fallback_and_budget.
     ("theme/overlay.rs", "pub const FRAME_BUDGET_MS: f32 = 2.0;", 1), // v331 THEME-7 (card t_943c0c14): T4 overlay budget/validation constant (design § 11.5) — NOT layout geometry; the v176 scan is mechanical over EVERY local const, theme files included.
     ("theme/overlay.rs", "pub const MAX_BIND_NODES: usize = 256;", 1), // v331 THEME-7 (card t_943c0c14): T4 overlay budget/validation constant (design § 11.5) — NOT layout geometry; the v176 scan is mechanical over EVERY local const, theme files included.
@@ -548,7 +548,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/win32.rs", "const IDM_CLOSE: usize = 0x5102;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const IDM_REDOCK: usize = 0x5101;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/x11.rs", "const IS_VIEWABLE: i32 = 2;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
-    ("ui.rs", "const KEYS_W: f32 = 58.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui/roll_body.rs", "const KEYS_W: f32 = 58.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("meter.rs", "const LUFS_OFFSET: f64 = -0.691;", 1), // non-UI file meter.rs: ABI/plumbing const
@@ -579,7 +579,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOOLBAR_NATURAL_W: f32 = 1256.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - natural row width (pinned >= measured content by v512), below it the row scrolls on kit::floating_scroll
     ("ui.rs", "const TOOLBAR_ROW_H: f32 = 19.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - one row height (pinned by v512), the scroll slot's constant height
     ("ui.rs", "const SE_WIN_W: f32 = 680.0;", 1), // v596 t_cc74bcbb: Edit-sample window single home - natural outer width (the historical default; a filling ScrollArea replaces the auto-sized window's content-min expand, same recipe as v512 TOOLBAR_NATURAL_W)
-    ("ui.rs", "const SE_WIN_H: f32 = 652.0;", 1), // v1103 t_7f7172cb: reserve room for the labeled bend preview; preserve v596's no-scroll default and scrolling on smaller screens.
+    ("ui.rs", "const SE_WIN_H: f32 = 700.0;", 1), // v2010 t_9458ec46: two more rows (bend curve, envelope) now that each number has a slider and a box; was 652 (v1103 t_7f7172cb). Preserves v596's no-scroll default and scrolling on smaller screens.
     ("ui.rs", "const PALETTE_BOTTOM_PAD: f32 = 16.0;", 1), // v1036 t_433f7af3: command-palette list single home - room kept under the scroll list for the window frame (the list clips to the viewport minus this; below the 320 px cap it scrolls on kit::floating_scroll)
     ("ui.rs", "const PALETTE_MIN_LIST_H: f32 = 60.0;", 1), // v1036 t_433f7af3: command-palette list floor (also the window-menu max-height floor) - never collapses below ~3 rows
     ("ui.rs", "const WIN_MENU_CHROME_H: f32 = 48.0;", 1), // v1036 t_433f7af3: window-menu single home - title bar + frame subtracted from the viewport for the scroll max-height
@@ -589,6 +589,16 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("audio/note_route.rs", "pub(super) const NOTES_PER_BLOCK: usize = 4096;", 1), // v1670 (t_5f102ac3): preallocated audio-thread note buffer, not geometry
+    ("audio/bent_note.rs", "const TAIL_S: usize = 10;", 1), // v1930 (t_410c0abd): longest rendered release in seconds, not geometry
+    ("audio/bent_note.rs", "const SILENCE: f32 = 1e-5;", 1), // v1930 (t_410c0abd): peak level that ends a render, not geometry
+    ("audio/bent_note.rs", "const BEFORE_PER_BLOCK: usize = 256;", 1), // v1930 (t_410c0abd): MIDI messages per plugin block, not geometry
+    ("audio/bent_note.rs", "const TAPS: usize = 16;", 1), // v1930 (t_410c0abd): read filter half width in samples, not geometry
+    ("audio/bent_note.rs", "const STEPS: usize = 512;", 1), // v1930 (t_410c0abd): read filter table resolution, not geometry
+    ("audio/voice_shift.rs", "pub(super) const UNCLEAR: f32 = 0.4;", 1), // v1950 (t_492f8f04): pitch detection threshold, not geometry
+    ("audio/voice_shift.rs", "const QUIET: f32 = 1e-4;", 1), // v1950 (t_492f8f04): peak level without a pitch, not geometry
+    ("audio/voice_shift.rs", "const FRAMES: usize = 375;", 1), // v1950 (t_492f8f04): level measurements per second, not geometry
+    ("audio/voice_shift.rs", "const BLUR: f64 = 0.046;", 1), // v2051 (t_492f8f04): extra smoothing limit in seconds, not geometry
+    ("audio/voice_shift.rs", "const FLOOR: f32 = 1e-8;", 1), // v1950 (t_492f8f04): lowest harmonic power, not geometry
     ("vsthost.rs", "const NOTE_OUT_CAP: usize = 4096;", 1), // v1670 (t_5f102ac3): preallocated audio-thread note queue, not geometry
     ("vsthost.rs", "const RING_CAP: usize = 1 << 16;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "const MAX_PINS: i32 = 256;", 1), // v1561 (t_550a3711): VST2 AEffect channel allocation bound, not geometry
@@ -632,7 +642,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const VEL_REF_LABEL_MIN_GAP: f32 = 6.0;", 1),
     ("ui.rs", "const EDO_INTERMEDIATE_MIN_ROW_H: f32 = 9.0;", 1),
     ("ui.rs", "const VEL_LANE_MAX_H: f32 = 240.0;", 1),
-    ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui/roll_body.rs", "const VEL_PAD: f32 = 2.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry
     ("ui.rs", "const WIN_BTN_STRIP: f32 = 64.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_DOCK_BTN_W: f32 = 22.0;", 1), // geometry single-home declaration
@@ -679,7 +689,6 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("synth.rs", "pub const MAP_EXISTS: u32 = 0x8000_0000;", 1), // non-UI file synth.rs: ABI/plumbing const
     ("synth.rs", "pub const MIN_LOOP_FRAMES: f64 = 32.0;", 1), // non-UI file synth.rs: v187 SAMP-LP-1 loop region floor (DSP plumbing const, single home clamps host_load_loop; pinned by v187_host_loop_ms_to_frames_and_clamps)
     ("mcp/http.rs", "pub const MAX_BODY: usize = 1_000_000;", 1), // non-UI file mcp/http.rs: ABI/plumbing const
-    ("fx.rs", "pub const MAX_FX_PER_TRACK: usize = 8;", 1), // non-UI file fx.rs: ABI/plumbing const
     ("xfcurve.rs", "pub const XF_MAX_NODES: usize = 32;", 1), // non-UI file xfcurve.rs: v193 SAMP-XF-3 custom-curve node cap (docs/SAMPLER-XFADE.md § 5 law, single home enforced by normalize; pinned by v193_normalize_endpoint_dedup_and_cap)
     ("audio/mod.rs", "pub const MAX_LOOPS: usize = 128;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("synth.rs", "pub const MAX_MAP_SLOTS: usize = 64;", 1), // non-UI file synth.rs: ABI/plumbing const
@@ -687,6 +696,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("midipat.rs", "const NB_MIN_DT: f32 = 1.001e-3;", 1), // v1810 (t_4a9e8844): time step the file stores for a note curve point, not geometry
     ("midipat.rs", "pub const NB_MAX_C: f32 = 2.0;", 1), // non-UI file midipat.rs: curvature range of a note curve (v1681), not a layout size
     ("midipat.rs", "pub const NB_MAX_CENTS: f32 = 2400.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
+    ("midipat.rs", "pub const MAX_NOTE_TICKS: u32 = 1024 * 4 * PPQ as u32;", 1), // v2000 (t_421b9efa): cap in ticks on the note length saved in the config, not geometry
     ("midipat.rs", "pub const NB_MAX_PTS: usize = 16;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_FILE: u32 = 0;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_PLUGIN: u32 = 1;", 1), // non-UI file vsthost.rs: ABI/plumbing const
@@ -696,6 +706,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("meter.rs", "pub const SPEC_INTEGRATION_S: f32 = 0.25;", 1), // non-UI file meter.rs: v294 (card t_6975b887) DSP plumbing const — common spectrum integration time in SECONDS, zero geometry; single home read by SpecBand::new (tau law, pinned by v294_band_tau_tops_short_windows_up_to_the_common_target)
     ("meter.rs", "pub const SPEC_F_MIN: f32 = 30.0;", 1), // non-UI file meter.rs: ABI/plumbing const
     ("audio/mod.rs", "const SILENT_TAKE_FLOOR: f32 = 1e-5;", 1), // non-UI file audio/mod.rs: v199 take-capture silence floor (DSP plumbing const, single home read by take_captured in ship_take; pinned by v199_silent_floor_law)
+    ("audio/export_curves.rs", "pub(super) const CURVE_STEP: usize = 256;", 1), // v2510 (card t_b3ffa7af): samples between two readings of an automation curve in an export (audio plumbing, zero geometry), single home read by Level::ride and, v2540, by the script instrument and effect passes; card comment on t_2076e182
+    ("ui/v2540_export_plugin_curves_tests.rs", "const HAND: f32 = 0.4;", 1), // v2540 (card t_9ad74c84): test-only parameter value set by hand before the first curve (zero geometry); card comment on t_2076e182
+    ("ui/v2550_export_tempo_curve_tests.rs", "const RATE: f64 = 4.0;", 1), // v2550 (card t_2a9d072e): test-only gate cycles per beat of the bundled gater (zero geometry); card comment on t_2076e182
     ("audio/mod.rs", "const MAX_XF_R: usize = 4;", 1), // non-UI file audio/mod.rs: v219 per-entry inline overlap-ramp slots cap (RT plumbing const, read only by collect_clips attach / ClipEntry / clip_xf_gain; pinned by v219_rt_ramp_gain_matches_the_offline_law; card comment on t_2076e182)
     ("midiin.rs", "pub const STALL_SKIP: u32 = 256;", 1), // non-UI file midiin.rs: ABI/plumbing const
     ("quantize.rs", "pub const TRIM_FLOOR_DB: f32 = -60.0;", 1), // non-UI file quantize.rs: ABI/plumbing const
@@ -752,6 +765,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("arrange.rs", "const TRACK_TAG_MAX: usize = 8;", 1), // v1282 (card t_85e7efc6): compact track-label length in characters (text, not points), single home read by Arrangement::track_label; card comment on t_85e7efc6
     ("arrange.rs", "const TRACK_PHRASE_MAX: usize = 24;", 1), // v1294 (card t_1c71cfa5): track-name length inside a status/hover sentence, in characters (text, not points), single home read by Arrangement::track_label; card comment on t_1c71cfa5
     ("sample_edit.rs", "const BEND_SHAPE_STEPS: usize = 512;", 1), // v1095 (card t_e234e528): pitch-bend rate-table resolution — DSP bound (zero geometry), single home read only by render_shaped_bend + pinned in v1095_bend_shape_*; card comment on t_e234e528
+    ("vstedit/knobs.rs", "const MAX_LOOSE: usize = 8;", 1), // v2270 (card t_557e2632): more unannounced parameters changing in one mouse press than this is a preset load, not a knob; zero geometry, single home read only by KnobWatch::finish; pinned by v2270_hosted_a_preset_click_is_not_a_knob
     ("tempo.rs", "pub const MAX_SECTIONS: usize = 64;", 1), // v407 (card t_f9fc30c5): cap on tempo-map sections — persistence/lookup bound (zero geometry), single home read by TempoMap edit fns + from_sections; pinned in v407_tempo_edit_ops_and_repair
     ("ui.rs", "const RACK_BADGE_RESERVE: f32 = 72.0;", 1), // v1032 (card t_60f958bf): name budget keeps kind badges clear; retained with leading labels in v1099; pinned by v1032_asset_rack_overlap_sweep
     ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read by snap_selector_body + snap_popup_h; card comment on t_d91d2384
@@ -759,6 +773,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "const EDO_RES_EPS: f32 = 1e-4;", 1), // v416 (card t_12453b40): NOT geometry - two EDO residuals closer than 0.01 cent are one pitch (may share a channel wheel); single home read only by EdoRes::pick_wire; pinned by v416_mono_and_in_tune_chords_stay_on_the_source_channel
     ("synth.rs", "pub const ENV_MAX_MS: f32 = 5000.0;", 1), // v442 (card t_64880107): NOT geometry - upper clamp (ms) of the per-recording sampler envelope times, caught by the mechanical const scan; single home read only by synth::env_params
     ("ui/tri_view.rs", "const FULL: f64 = 3.2;", 1), // v1304 (card t_23daf7c3): NOT geometry - oscillator-mix level mapped to the top of the tri_osc trace bed (peak of any slider setting is below it); read only by tri_view::show, pinned by v1304_mix_trace_matches_the_rendered_oscillators
+    ("ui/instrument_output.rs", "const SPECTRA_PER_FRAME: usize = 4;", 1), // v2710 (card t_acf67ba9): NOT geometry - how many synth windows may run their spectrum analysis in one frame; read only by InstrumentOutput::take_turns, pinned by v2710_many_windows_take_turns_to_analyze
     ("intro.rs", "const INTRO_END: f32 = 3.1;", 1), // v1450 (card t_bd76de3b): NOT geometry - art timing: last line arrival (s), frozen from the user's Manim intro (slooper-intro/script.py END)
     ("intro.rs", "const INTRO_HOLD: f32 = 0.6;", 1), // v1450: NOT geometry - art timing: hold on the final frame (script.py HOLD)
     ("intro.rs", "const INTRO_FADE_IN: f32 = 0.4;", 1), // v1450: NOT geometry - art timing: per-line fade-in while moving (script.py FADE_IN)
@@ -897,7 +912,7 @@ fn v432_sc_ruling_doc_and_persistence_contract() {
         assert!(cfg.contains(needle), "persisted field gone ({why}): {needle}");
     }
     // The ONE surviving selection surface still exists in code.
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let cd = include_str!("cable_drag.rs");
     for (hay, needle) in [
         (ui, concat!("fn sc_row_", "in(")),
@@ -920,7 +935,7 @@ fn v540_audit_drift_rows_drained() {
     for needle in [concat!("drift ", "filed"), concat!("(filed ", "to ts-"), concat!("(filed ", "to v174")] {
         assert_eq!(me.matches(needle).count(), 0, "stale follow-up wording `{needle}` is back in the baseline");
     }
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
     // (a) each drained home keeps its historical literal verbatim ...
     let homes: &[(&str, &str)] = &[

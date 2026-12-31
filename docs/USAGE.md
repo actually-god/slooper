@@ -26,6 +26,7 @@ run live and in export.
 - [Projects: save & load](#projects-save--load)
 - [Master out & loudness](#master-out--loudness)
 - [Export](#export)
+- [Undo and redo](#undo-and-redo)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [MIDI control](#midi-control)
 - [Track effects & plugins](#track-effects--plugins)
@@ -61,7 +62,10 @@ run live and in export.
 5. Live input **monitoring** rides every *selected* track's chain: each
    track's gain × volume × effects × pan shape its own copy of the
    pass-through, so you hear exactly what those tracks will do to your
-   signal. Ctrl- or Shift-click selects more than one. Takes always capture the raw,
+   signal. Ctrl- or Shift-click selects more than one. While a track plays,
+   your input and its clips share one pass through its effects. During a
+   preview bounce (**p**) the input skips that track's effects, so it never
+   ends up in the bounce. Takes always capture the raw,
    unprocessed input. Switch the pass-through off entirely in the settings
    panel (**MONITORING → live input monitoring**, default on) — levels,
    recording and playback keep working.
@@ -290,6 +294,36 @@ either **docked** into a screen edge or a **free-floating** window:
   below it. Type (e.g. `theme`) or tap a chip to filter; click **all** to
   clear the filter.
 
+#### Synth, effect and chain windows
+
+Any number of these can be open at once, for the same track or different ones.
+Opening one never closes another. Each stays open until you close it, or until
+what it shows is removed or replaced:
+
+| Window | Closes by itself when |
+| --- | --- |
+| Built-in synth, sampler included | its instrument is removed or swapped for a plugin. Another built-in synth takes over the open window |
+| Built-in effect editor | its effect is removed, its script is gone, or a track template replaces the chain |
+| A plugin's own window, or its **PARAMETERS** | the plugin is removed or replaced |
+| **FX chain** | a project with its own effects is loaded. Removing the last effect leaves it open |
+
+- Adding, moving or muting other effects closes nothing: each window stays with
+  its own effect.
+- Loading a project replaces the tracks with their instruments and effects, so
+  all these windows close. If you untick **Effects setup** when you import it,
+  your effects and their windows stay.
+- There is no command that removes a single track. Lowering **tracks:** in
+  Settings only hides tracks. All their windows close; their instruments and
+  effects keep their settings. MASTER's windows stay.
+- If the JACK server restarts, instrument plugins load again. Their own windows
+  close while they load and then open again. One you had closed stays closed.
+- Applying a layout template reopens the synth and chain windows saved in it
+  and can close others.
+- Asking for a window that is already open brings it to the front. For a
+  plugin's own window, the same click closes it.
+
+<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730, v2780, v2820. -->
+
 <!-- UI sweep: #611 (v593), #615 (v594), #724 (v1036), #737 (v1028), #822 (v1083). -->
 
 **Custom themes** sit in the same GUI section: the **ui theme** combo picks
@@ -431,7 +465,7 @@ on the clip). Three buttons then act on the selected asset:
 | --- | --- |
 | **Quantize** | snaps the asset's content start/end onto the current quantize subdivision grid (see [Quantize & trim](#quantize--trim)) |
 | **Trim** | clips silence off the start and end (short edge fades prevent clicks) |
-| **Remove** | drops the asset **and every clip that references it** (the file on disk is untouched) |
+| **Remove** | drops the asset **and every clip that references it**, takes its slots out of every sampler key map and silences the drum pads that play it (the file on disk is untouched) |
 
 - **Merge two assets**: click one asset to select it, then right-click
   another of the SAME kind and pick **merge into "…"**. Audio assets are
@@ -476,8 +510,9 @@ on the clip). Three buttons then act on the selected asset:
 
 - **Place**: drag an asset from the rack; a ghost outline shows the landing
   spot. It snaps to the **snap subdivision** grid (grid toolbar).
-- **Move**: drag a placed clip along its lane (same snap); drag it **over
-  the lane lines** to move it to another lane. Clips on a track in
+- **Move**: drag a placed clip along its lane (same snap); it stays under the
+  point you grabbed. Drag it **over the lane lines** to move it to another
+  lane; straight up or down keeps its time. Clips on a track in
   different lanes **add together**, and child lanes always stack additively.
   Two clips that overlap on the same lane **crossfade** across the overlap
   instead of hard-summing: right-click the track head → **Clip crossfade**
@@ -517,7 +552,8 @@ on the clip). Three buttons then act on the selected asset:
   asset), then `Ctrl+V` — the whole group lands on the **nearest track to
   your last click** at the playhead, snapped, trims and relative offsets
   intact, opening child lanes where needed, and the view **scrolls to the
-  pasted clips**. `Ctrl+D` duplicates the selection in place.
+  pasted clips**. `Ctrl+D` does both in one step: it
+  puts a copy of the selection at the playhead.
 - **Clear**: press `C` on the selected track, or right-click a lane and choose
   **Clear this track's clips**. Your rack assets stay untouched and
   `Ctrl+Z` brings the clips back.
@@ -623,10 +659,11 @@ instrument at once (Ctrl- or Shift-click selects more than one), plus any track
 armed with **MREC**. A release, sustain pedal or wheel returning to rest follows
 its key to the tracks it started on, even if you change the selection first:
 
-- **default (piano)** — a bundled **recorded grand piano**: a multisample
-  instrument (loop-aware zones across the full keyboard, real hammer and
-  damper behaviour) built from the open TimGM6mb soundfont — not a synthetic
-  model; any track without an explicit binding falls back to it.
+- **default (piano)** — a bundled **modelled piano**. It computes the sound of
+  struck strings across the full keyboard and uses no recorded samples. Harder
+  hits are brighter as well as louder, held notes fade out on their own, and
+  the damper and sustain pedal work as on a real piano. **tone** goes from soft
+  to bright. Any track without an explicit binding falls back to it.
 - **drums** — a bundled analog drum kit driven straight from MIDI keys:
   kick (C1), snare (D1), closed/open hats (F#1/G#1, the open hat chokes on
   note-off), tom, crash, clap, ride, and a pitched tom on any other key.
@@ -657,6 +694,14 @@ its key to the tracks it started on, even if you change the selection first:
   out, or a custom curve you save as a named preset; a live shape preview
   sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
   trim controls for one sample live in [Editing samples](#editing-samples).
+- **granular** — plays clouds of short grains from one rack sample, chosen or
+  dropped like the sampler's. It has no key map: the key you play picks where in
+  the sample the grains start. Loading a preset keeps the sample you picked.
+  In the waveform, drag the dots to set *start %* (middle), *spray ms* (top) and
+  *grain ms* (bottom); the lines and edges beside them work too.
+  *scan speed* below 0 moves held notes backwards through the sample. With
+  grains over 200 ms or density over 120 Hz, dense clouds are turned down and
+  about 512 grains sound at once at most, shared by the notes you hold.
 - **Other script synths** — use **Rescan scripts** in **SYNTHS** after
   adding a Rust script to the configured synth folder. They compile on
   first load and share the preset and parameter controls of effect scripts.
@@ -690,10 +735,19 @@ the plugin's OWN window — every hosted generation, VST2, VST3 and CLAP
 alike (requires an X11 display on Linux; XWayland counts). Plugins without
 a drawable editor say so in the status line (a CLAP without a GUI opens its
 automatic parameter window); script synths keep the **sliders**
-window. In **PARAMETERS**, the filter, result count and help text share
+window. Any number of these can be open at once
+([what closes one](#synth-effect-and-chain-windows)). Each plugin has its own
+**PARAMETERS** window, with its own filter, preset name and program list. In
+one, the filter, result count and help text share
 one row above the parameter list and wrap if needed. On Windows, an embedded plugin editor can
 scroll if it is larger than its slot. On Linux, an X11 plugin editor is
 its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
+
+Turn a knob in the plugin window and press `Ctrl+Z` there to undo it.
+Undo, redo, copy, cut and paste use your shortcuts from Settings, even in a
+plugin text box. They act on the project, not on the plugin's own clipboard
+or undo history (see [Undo and redo](#undo-and-redo)). Other keys go to the plugin. Separate dialogs keep their
+keys, and a menu that grabs the keyboard can keep them too.
 
 <!-- UI sweep: #690 (v1011), #495 (v456). -->
 
@@ -723,11 +777,21 @@ nothing is modified.
 
 Click exactly **one clip** and a property row appears under the grid
 toolbar: **gain** (dB; scales the clip — audio samples and MIDI note
-velocities alike), **fade in** / **fade out** (ms; linear ramps applied
-sample-accurately in playback, bounce and export), plus clip length. A
-dark triangle drawn into the clip corner previews each fade; **reset**
-returns the clip to unity, no fades. Fades live on the clip, not the
-asset — the same take can fade differently in two places.
+velocities alike), **fade in** / **fade out** (ms), plus clip length.
+**reset** returns the clip to unity gain and no clip fades.
+The row appears, changes or goes when you let go of the mouse button, so the
+grid stays put while you click or drag in it.
+
+On an audio clip, fade in and fade out are the **sample's** fades: the same
+values, with the same curve pickers, as in the sample editor. A change in one
+shows at once in the other, and it affects every clip that uses the sample.
+`Ctrl+Z` takes back a fade change like any other edit.
+
+A MIDI clip has no sample, so its fades belong to the clip: linear ramps,
+applied sample-accurately in playback, bounce and export. Fades that an older
+project saved on an audio clip still play the same way, on top of the
+sample's fades. A dark triangle in the clip corner shows a clip fade, and
+**reset** clears it.
 
 **Split** (toolbar icon) or **`S`** cuts every selected clip at the
 playhead into two halves that keep playing seamlessly (the right half
@@ -739,18 +803,33 @@ child lanes, or fade the halves around a cut.
 
 ## Editing samples
 
-Select one clip (or an asset in the rack) and press **Edit sample** — a
+Select one audio clip and press **Edit sample**, right after its name and
+length in the row above the timeline (or right-click a sample in the rack) — a
 sample-properties window for that asset: **reverse**, **ping-pong**,
 **fade in / fade out**, **pitch** and **bend**, and **time stretch**.
 The audition button is next to the sample information at the top. In a
 short window, scroll the body to reach the loop and save-as controls.
 
+Every number has a slider and a box. Drag the slider for a quick change, or
+click the box and type. The fade, skip and cut sliders end at the length of
+the sample; the box accepts up to 60000 ms.
+
+A fade's **curve** menu has seven presets. For any shape in between, drag the
+dot on the curve in the waveform up or down: the curve follows the pointer, you
+hear it as drawn, and the menu reads **custom**. Pick a preset to go back to it.
+The small picture beside the menu shows the curve, here and in the clip row.
+
+To use a custom curve again, type a name at the bottom of the menu and press
+**save curve**. Saved curves are listed under the presets for fade in and fade
+out, on every sample and in every project. A name that is already in the menu is
+refused, never overwritten. Right-click a saved curve to delete it; samples that
+use it keep their shape.
+
 <!-- UI sweep: #602 (v589), train #639 (v596). -->
 
 Sample edits are saved with the project. If two clips use the same asset,
-both play the edited audio. Each clip keeps its own gain and clip fades;
-changing those controls affects only that clip. The original audio file
-on disk is unchanged.
+both play the edited audio. Each clip keeps its own gain; changing it
+affects only that clip. The original audio file on disk is unchanged.
 
 A **loop** switch makes the sample loop, and the window then carries the
 loop controls: **attack skip** and **tail cut** in milliseconds (sampler
@@ -760,11 +839,18 @@ xf curve. Loop and trim settings travel with the project and apply at once.
 A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
 
-**Edit from the clip row.** With one audio clip selected, its property row
-also has a **sample** caption. Right-click it to choose which of the
-editor's controls to show there: reverse, pitch, stretch, fades, envelope,
-loop, trims, save as new asset and more. They change the same sample
-settings as the editor window, so every clip that uses the sample follows.
+**Edit from the clip row.** With one clip selected, right-click anywhere on
+the row above the timeline to choose its controls; the choice is saved. Hiding
+a control never changes its value. The name and **Edit sample** always stay.
+
+- **Clip controls** change only this clip: gain, clip fade in, clip fade out and
+  the **reset** button. The clip fades play on top of the sample's own fades.
+  They start hidden on audio clips; turn them on to edit fades saved in older
+  projects. MIDI clips have no sample, so theirs start visible.
+- **Sample tools** change the same settings as the editor window, so every clip
+  that uses the sample follows. The two sample fades are on to start with. The
+  others are off: reverse, pitch, stretch, envelope, loop, trims, save as new
+  asset and more.
 
 ### Sampler envelope (declick)
 
@@ -797,9 +883,8 @@ sets that one value; the **auto** button returns all five to automatic.
 auto) onto every other recording in the project, overwriting their own
 envelope settings; their fades, pitch, loop and trims are untouched. It asks
 first — the confirmation names how many recordings it will change and the
-values it will copy. `Ctrl+Z` does not cover sample edits, so use a
-recording's own **auto** button to put it back. The button is greyed out
-when the project has only one recording.
+values it will copy. One `Ctrl+Z` puts every recording's envelope back. The
+button is greyed out when the project has only one recording.
 
 ## Piano roll
 
@@ -817,6 +902,16 @@ new asset:
   marquee box to select, **Ctrl/Cmd**-click for groups, **Ctrl + A / C / V**,
   Delete removes. Note placement follows the grid-toolbar **snap** setting
   (off = any sample).
+- **Note length** — a click places a note as long as the last one you placed,
+  with snap on or off, and also after a restart. Drag sideways while drawing,
+  or drag a note's edge later, to set a new length. Before you have placed
+  anything, a note is one snap step long, or a quarter note with snap off. A
+  clicked note stops early where the next note on the same pitch starts.
+- **Resize several notes** — select them, then drag the start or end of one.
+  Every selected note gets longer or shorter by the same amount. They all stop
+  when one of them reaches the shortest length (one snap step) or the start of
+  the pattern. Dragging the edge of a note that is not selected changes only
+  that note.
 - **Paint a line of notes** — hold **Shift** and drag with the left button,
   or click the **Paint notes** pencil on the piano roll's own toolbar, the
   icon row above its controls (right-click that row to show or hide its
@@ -939,8 +1034,8 @@ Shown by default:
 | **Paste notes** | `Ctrl+V` | paste the note clipboard at the roll's playhead, in any track's roll |
 | **Duplicate notes** | `Ctrl+D` | place a copy of the selected notes right after them |
 | **Delete notes** | `Delete` | delete the selected notes, or the selected legacy glide. A selected pitch-curve point goes first |
-| **Undo note edit** | `Ctrl+Z` | undo the last edit in this roll. The project keeps its own history |
-| **Redo note edit** | `Ctrl+Y` | redo the last undone edit in this roll |
+| **Undo** | `Ctrl+Z` | undo the latest change, whichever window it was made in: [what it covers](#undo-and-redo) |
+| **Redo** | `Ctrl+Y` | redo the latest undone change |
 | **Select all notes** | `Ctrl+A` | select every note |
 | **Deselect notes** | `Esc` | clear the selection. The button leaves an active mode on; `Esc` turns the mode off first |
 | **Quantize notes** | – | snap every note's start to the nearest line of the grid toolbar's **quantize** setting (ties round up), and its length to the nearest step, never below one |
@@ -962,9 +1057,13 @@ Hidden by default:
 | **Legato** | – | make each selected note, or every note when none is selected, end where the next one starts, or at an unselected note of the same pitch if that comes first. The last notes keep their length |
 | **Zoom to fit** | – | zoom and scroll to the selected notes, or to all of them. Changes no notes |
 
+Note edits can be undone after you close the roll, as long as you saved them:
+undo then changes the saved pattern. Closing the roll without saving discards
+the edits made since the last save, along with their undo steps.
+
 The roll's playhead is the start marker while stopped, and the moving bar
-during a preview. The Undo, Redo and arrow keys are defaults; you can change
-them in Settings.
+during a preview. The keys in both tables are defaults you can change in
+Settings, except `Esc`, `PageUp` and `PageDown`.
 
 ### Pitch curves on the notes
 
@@ -990,7 +1089,7 @@ the note body, no separate lane to discover:
   at that time, ready to drag; a note without a curve gets a flat one.
 - **Remove a point**: **right-click** its dot, or click the dot and press
   **Delete** (or Backspace). The note stays. The first and last points
-  can't be removed; clear the curve instead. `Ctrl + Z` in the roll undoes
+  can't be removed; clear the curve instead. `Ctrl + Z` undoes
   either change.
 - **Shape a segment**: grab a dot and a **curve type** selector (straight /
   settle / rush) pops up in the roll's toolbar row. The
@@ -1007,16 +1106,27 @@ the note body, no separate lane to discover:
   playback, the roll preview, MIDI export, and every instrument kind —
   scripted synths, VSTi and CLAP alike. A two-point curve is exactly
   the old straight glide, to the bit.
-- **Known limitation**: hosted plugins receive a curve as MIDI pitch bend.
-  An instrument that uses the pitch wheel for something else does not
-  change pitch. Delay Lama, for example, changes its vowel.
+- **Known limitation**: in playback and previews, hosted plugins receive a
+  curve as MIDI pitch bend. An instrument that uses the pitch wheel for
+  something else does not change pitch. Delay Lama, for example, changes its
+  vowel. An **export** bends each note's sound instead, so it follows the curve
+  on these instruments too and can sound different from playback. If slooper
+  cannot open a second copy of the plugin for that, the note is exported
+  without its bend. <!-- Pins: v2380_*. -->
 - **Legacy glide strip**: glides drawn in the old separate lane
   migrate onto their notes automatically on load. The strip itself
-  only appears for projects that still hold glides drawn in *gaps*
-  (no owning note) — those keep baking and playing exactly as before,
-  never silently rewritten. Select a legacy glide to see its numeric
+  only appears for a recorded pitch wheel (below) and for projects that
+  still hold glides drawn in *gaps* (no owning note) or in chains — those
+  keep baking and playing exactly as before, never silently rewritten.
+  Select a legacy glide to see its numeric
   controls in the toolbar. Press **Delete** with the glide selected and
   no notes selected, or **Shift + right-click** the glide to remove it.
+- **Recorded pitch wheel**: a wheel ride from a MIDI take or an imported
+  file shows in the same strip, labelled *recorded pitch wheel*. It plays and
+  saves exactly as recorded, separate from the curves on the notes. Inside a
+  note that has its own curve, the curve plays instead. Drag a dot to turn the
+  whole ride into glides you can edit. **Shift + right-click** the line to
+  delete it. A ride on several MIDI channels (MPE) plays but is not shown.
 
 <!-- UI sweep: #481 (v447), #486 (v452), #496 (v463), #508 (v505). -->
 
@@ -1080,6 +1190,9 @@ click its volume fader in the picker.
 - **Draw a curve**: hold **Z** and drag across the canvas. **draw mode**
   decides what the stroke becomes: *simple* is one curve point, *continuous*
   is a multi-point curve that follows it. `Ctrl+Z` undoes the stroke.
+- **Undo** works on curves as on everything else: `Ctrl+Z` takes back the latest
+  change, wherever the pointer is. Saved curve edits can still be undone after
+  you close the window. Closing without saving discards the edits.
 - **Curve type & amount per node**: select a node (node 2 or later) and
   a **curve type** strip pops up at the bottom of the window —
   **straight / settle / rush** presets for the segment arriving at that
@@ -1115,6 +1228,12 @@ click its volume fader in the picker.
   follows. The red line + position readout
   (`bar.beat`, following the project's time sections) always show where you
   are, running or not.
+- **Back to the start:** drag along the ruler past its left edge. The
+  playhead stops at that edge, which is the start of the project unless the
+  timeline is scrolled. With **snap** on, less than a 32nd note from the start
+  (at the tempo there) also counts as the start. Anywhere else the playhead
+  stays exactly where you drop it. `Home` also jumps to the start when no clip
+  is selected and looping is off.
 - **FOLLOW** (top bar) scrolls the timeline to keep the playhead in view
   during playback. Turn it off to pan freely.
 - **Looping** (grid toolbar): the **loop** toggle plus a mode dropdown,
@@ -1159,7 +1278,8 @@ click its volume fader in the picker.
 
 The metronome **defines the project grid**: **bpm** (20–300, default 120),
 **beats/measure** (1–16), and **subdivision** all come from the transport
-bar (both numbers are editable text boxes — type and press Enter), and the
+bar (both numbers are editable text boxes — type and press Enter; `Ctrl+Z`
+takes the edit back), and the
 ruler/bar numbers/quantize/snap grids all derive from them. Click **METRO**
 to start the click (the button lights up while running; click again to
 stop).
@@ -1241,7 +1361,9 @@ the surrounding grid: the cut snaps to the nearest subdivision multiple,
 refined to the nearest zero crossing (±5 ms) with a short seam crossfade so
 it stays click-free. **Trim** finds the first/last sample above a small
 threshold and cuts the silence off both ends (with tiny fades). Both edit
-the asset in place, so every clip referencing it follows. (Per-*placement*
+the asset in place, so every clip referencing it follows, and `Ctrl+Z` takes
+either one back. The settings already heard in the result (reverse, pitch,
+stretch, fades) go back to their defaults; loop, trims and envelope stay. (Per-*placement*
 windowing lives on the clip — see [Clip trimming](#clip-trimming).)
 
 ## Projects: save & load
@@ -1281,6 +1403,10 @@ windowing lives on the clip — see [Clip trimming](#clip-trimming).)
   `<projects folder>/<name> audio/`, and a moved or renamed file is
   re-found by file name inside the project's audio folder or the rack
   folders when loading.
+- If a file is **missing or cannot be read**, its clips stay in place but are
+  silent, and the status line names it on load and on save. The project still
+  saves and remembers the file: put it back and load the project again to hear
+  it.
 
 <!-- UI sweep: #647 (v988), #730 (v1038). -->
 
@@ -1328,8 +1454,8 @@ vol × gain × chain × pan), **every track** (one file per track — pick a
 destination *folder*; each track with clips becomes `track-<N>` at the
 full project length, empty tracks skipped), the **whole project** (every
 track summed through its chain, then through the master channel's chain —
-the exact signal the speakers get; per-track and selection exports stay
-master-free), or the **current selection** — just the
+the exact signal the speakers get; per-track and selection exports skip
+that chain), or the **current selection** — just the
 selected clips, bounced **time-aligned** with the first clip at sample 0
 — as:
 
@@ -1338,6 +1464,17 @@ Rendering follows the live signal path exactly: a track's clips sum
 — delay/reverb tails ring through gaps and past the last clip, sidechain
 sends duck like in the preview — and the result is panned into the mix. A
 selection export cuts at the selection edges.
+
+Automation clips for track volume, gain, pan and mute, for the master volume,
+and for instrument and effect parameters play in every export as they do in playback: from the clip's start,
+repeating inside a longer clip, and holding the last value after it. Before the
+first clip of a control, the value you set by hand applies. A selection export
+uses only the automation clips you selected. The master fader itself is in the
+file only when an automation clip drives it.
+
+A tempo curve also plays in exports as it does in playback: synced effects and
+plugins follow its tempo. Clips and notes stay where they are on the timeline,
+so the file is as long as without the curve.
 
 | Format | Notes |
 | --- | --- |
@@ -1353,10 +1490,76 @@ click the title-bar **X**.
 
 <!-- UI sweep (file dialogs): #647 (v988), #721 (v1031), #730 (v1038). -->
 
+## Undo and redo
+
+`Ctrl+Z` takes back the latest change, whichever window it was made in.
+`Ctrl+Y` or `Ctrl+Shift+Z` brings it back. There is one history for the whole
+project, and it works from the main window, the piano roll and a plugin's own
+window. A drag, a typed value or a preset load is one step. slooper keeps the
+last 100 steps.
+
+**Undo covers:**
+
+- **Clips and tracks**: every clip edit, child lanes, clearing a track, track
+  names and colors.
+- **Notes and curves**: piano-roll notes and automation curves. Closing either
+  editor without saving discards its unsaved edits and their steps.
+- **Mixer**: volume, gain, pan, mute, solo, sidechain, routing and master volume.
+- **Effects and instruments**: adding, removing, moving or muting an effect,
+  turning a whole chain on or off, choosing or removing an instrument, and
+  loading a track template. A plugin that comes back has its settings, but its
+  window stays closed.
+- **Knobs and presets**: those of built-in effects and instruments, and of VST2,
+  VST3 and CLAP plugins, also when you turn them in the plugin's own window.
+- **Samples**: every sample-editor setting, sample reset, **apply to all**, and
+  **Trim** and **Quantize** on a rack asset.
+- **Tempo and time signature**, in every time section.
+- **Shortcuts and MIDI bindings**, including **Reset to Defaults**.
+
+**Undo does not cover:**
+
+- Controls moved by a MIDI controller or by automation.
+- The sample a sampler or granular track plays, the sampler key map, the drum
+  kit and drum grid, a track's clip crossfade curve and its pitch-bend range.
+- Loop, snap, the metronome, the number of tracks, window layout and other
+  settings.
+- Renaming, moving or deleting files in the asset rack.
+- A change inside a plugin that the plugin does not report to slooper.
+
+Loading a project or removing an asset from it clears the history. The history
+is not saved with the project.
+
+### Edit keys
+
+Each of these has a row in Settings → **MIDI + KEYBOARD BINDINGS**, under
+*editing*. Click its key cell and press the new key; the old one then stops
+working. Undo, redo, copy, cut and paste use the same keys in plugin windows.
+
+| Settings row | Default |
+| --- | --- |
+| undo | `Ctrl+Z` |
+| redo | `Ctrl+Y` |
+| copy selection | `Ctrl+C` |
+| cut selection | `Ctrl+X` |
+| paste at playhead | `Ctrl+V` |
+| duplicate selection | `Ctrl+D` |
+| merge selection | `Ctrl+M` |
+| select all clips | `Ctrl+A` |
+| delete selected clips | `Delete` |
+| split clips at playhead | `S` |
+
+`Shift` with the undo key also redoes, unless you gave that combination to
+another row. `Backspace` always deletes. While you type in a text box, these
+keys go to the text. An open dialog blocks them, except that undo and redo still
+work in the track template window.
+
 ## Keyboard shortcuts
 
-Defaults (every one rebindable in settings; keys are ignored while you type
-in **any** text box; auto-repeat never re-fires an action, except the arrow nudges, which repeat while held):
+These are the defaults. You can change them in Settings → **MIDI + KEYBOARD
+BINDINGS**, except `Backspace`, `Esc`, `F9`, `PageUp` / `PageDown` and the
+`Ctrl+Shift+Z` redo. Most keys are ignored while you type in a text box; save,
+save as, the command palette and the rack search still work there. Holding undo,
+redo, a zoom key or an arrow key repeats it; plain keys such as `Space` act once.
 
 | Key | Action |
 | --- | --- |
@@ -1368,20 +1571,23 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `1`–`4` | select track 1–4 (5–16 via the action list) |
 | `Home` | playhead to the start of the selection (loop / project start when nothing is selected) |
 | `End` | playhead to the end of the selection (loop / project end when nothing is selected) |
-| `Ctrl+S` | save project (name prompt on first save) |
+| `Ctrl+S` | save project (name prompt on first save). Save, save as, the rack search and the three zoom keys are rebindable rows under Settings ▸ global |
 | `Ctrl+Shift+S` | save under a new name |
-| `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Backspace does the same, and neither key acts while a text field has focus |
-| `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
-| `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
+| `Delete` or `Backspace` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Neither key acts while a text field has focus. *Delete* is a rebindable row under Settings ▸ editing; Backspace always deletes |
+| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, automation curves, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, color, sidechain, routing, master volume; not moves from a MIDI controller), the tempo and time signature (not moves from a MIDI controller or a tempo curve), choosing, swapping or removing a track's instrument, loading a track template, sample-editor settings (fades, pitch, stretch, loop, trims, envelope, sample reset), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
+| `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
-| `Ctrl+C` | copy the selection (or the selected rack asset) |
+| `Ctrl+C` | copy the selection (or the selected rack asset). Copy, cut and paste are rebindable rows under Settings ▸ editing; a text field always keeps the system's own copy and paste keys |
+| `Ctrl+X` | cut the selected clips |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |
 | `Ctrl+D` | duplicate the selection at the playhead (piano roll: the selected notes, placed right after the selection; automation canvas: the selected node, one snap unit later) |
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `Ctrl+F` | search the asset rack (also the rack's magnifier button): shows the rack and filters its rows by name or sub-folder as you type, opening collapsed groups that match. `Esc` clears and closes |
+| `Ctrl+=` / `Ctrl+-` | make the whole interface 10 % larger / smaller, from 70 % to 160 % (`Ctrl++` also zooms in). Same value as the scale slider in Settings ▸ GUI |
+| `Ctrl+0` | interface back to 100 % |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
 | `F9` | flip the mixer window between its strip and column layouts ([mixer layouts](#the-mixer-layouts-f9)) — the grid is never touched (fixed alias; the flip also has a rebindable binding row) |
 | `ArrowLeft` / `ArrowRight` | nudge the selection one snap unit earlier / later — selected grid clips (snap off = one sample), the focused piano roll's notes, or the automation curve's selected node while the pointer is over the canvas; **Shift** = one bar (a beat in the roll). Holding the key repeats; the group clamps together at the start (rebindable: *nudge …* rows under editing) |
@@ -1390,8 +1596,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
 instead (with a pitch-curve point selected, `Delete` removes that point) —
 `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
-answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
-edits (the roll keeps its own history, separate from the project's). `Space` stays
+answers in the status line). `Ctrl+Z` / `Ctrl+Shift+Z` are the same undo and redo
+as everywhere else. `Space` stays
 the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still
 move the playhead. The [piano-roll toolbar](#piano-roll-toolbar) lists each
 button with its key.
@@ -1443,13 +1649,16 @@ lives (lock min, lock max; backwards travel is inverted automatically).
 
 **All bindable actions**: per-track **record**, **MIDI record (MREC)**,
 **clear**, **play gate** (×16 each), track select 1–16 (the per-track actions cover the first 16 tracks), select
-next/prev (clamped), **play all**, **stop all**, **export**, **metronome**, **go to
-start**, **go to end** (the skip buttons' keys), and the editing family —
+next/prev (clamped), **play all**, **stop all**, **save**, **save as**, **export**,
+**metronome**, **go to start**, **go to end** (the skip buttons' keys), **rack
+search**, **interface zoom** in / out / 100 %, and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
-**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**
-(v210: everything that used to ship only with a fixed Ctrl/F9 key now has
-a slot row; the convention keys stay exactly as advertised below, the
-rows add a second trigger). The per-track volume / gain / pan KNOBS bind
+**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**.
+Each runs only from the key in its row, and one key serves clips, piano-roll
+notes and automation nodes. Two fixed keys stay as well: `Backspace` always
+deletes and `F9` always flips the mixer layout. The keys of the command palette,
+save, save as and the rack search also work while you type, unless text fields
+use that key themselves, such as a plain letter. The per-track volume / gain / pan KNOBS bind
 in the **MIDI bindings** window (below) — those bindings travel with the
 project; master volume is the one standard knob that binds HERE, in the
 app-global group. Overdub, per-track import and dependent-mode
@@ -1460,7 +1669,11 @@ Messages that are **not bound to anything** are the ones
 [MREC](#midi-recording-mrec) records.
 
 - Click the cell again or press `Esc` to cancel; `Del` while a cell listens
-  clears that binding.
+  clears that binding. No cell can learn `Del`, so once the *delete* row is
+  changed, only **Reset to Defaults** gives it `Del` back.
+- The key column takes a key alone or with **Ctrl** (Cmd on a Mac) and/or
+  **Shift**: `J`, `Ctrl+J` and `Ctrl+Shift+J` can each run a different action.
+  A combo that is already bound is refused, and so is `F9`. *Undo* and *redo* always include `Ctrl`.
 - **Reset to Defaults** (asks first) restores every shortcut AND clears the
   app-global MIDI bindings and knob calibrations — per-project bindings in
   the MIDI bindings window are untouched.
@@ -1490,7 +1703,9 @@ by default — classic single-channel setups are byte-for-byte unchanged.
 
 Each track has **one ordered mixer chain** — runtime-compiled Rust effect
 scripts and binary VST2/VST3 plugins interleaved in the same list (top of
-the list = first in the signal path). Open it with the strip's **FX** chip:
+the list = first in the signal path). Open it with the strip's **FX** chip.
+You can keep the chain windows of any number of tracks and MASTER open at
+once ([what closes one](#synth-effect-and-chain-windows)). In each window:
 
 - **Chain (top = first)** — one row per slot: **↑ / ↓** reorder, **×**
   remove. A slot whose file vanished or failed to load stays visible as
@@ -1636,16 +1851,20 @@ Click a loaded effect in the chain to open its editor. The plot sits above
 the controls, or inside the editor's own custom layout. Timed histories start
 fresh when you reopen.
 
+Any number of effect editors can be open
+([what closes one](#synth-effect-and-chain-windows)). Each stays with its effect
+while you change the chain; its plot starts fresh then too.
+
 | Effect | What it shows |
 | --- | --- |
-| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name, or `Ctrl`/`Cmd` + wheel over the graph, zoom the gain axis from ±6 dB to +30..−120 dB (opens at ±30 dB) |
+| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name, or `Ctrl`/`Cmd` + wheel over the graph, zoom the gain axis from ±6 dB to +30..−120 dB (opens zoomed all the way out) |
 | Compressor | input, output and gain reduction over 3 s with the threshold; a transfer curve with a dot at the detector level (with an external key the dot is not the output level) |
 | Limiter | input, output and gain reduction over 3 s with the detector (threshold) and soft-knee lines |
 | Multiband | input level and gain reduction for the low, mid and high bands |
 | Transient | input and output level over 3 s |
 | Delay | left and right echo timing and decay from the settings; wet level and ducking over 3 s |
 | Echo + Reverb | input level trace and an animated echo and tail pattern drawn from the knobs |
-| Convolver | the impulse response; wet level over 3 s |
+| Convolver | the impulse response you pick in the **impulse** dropdown; wet level over 3 s |
 | Chorus | each voice's left and right delay time over 3 s |
 | Flanger | left and right comb response as it sweeps |
 | Phaser | left and right notch response as it sweeps |

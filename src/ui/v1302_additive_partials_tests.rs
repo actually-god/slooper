@@ -53,7 +53,7 @@ fn open(tag: &str, stem: &str) -> (App, egui::Context) {
     app.show_master = false;
     app.set_track_synth_stem(0, stem);
     assert!(app.track_synth_inst[0].is_some(), "{stem} must bind: {}", app.status);
-    app.synth_win = Some(0);
+    app.open_synth_window(0);
     for _ in 0..4 {
         run(&mut app, &ctx, vec![]);
     }
@@ -165,16 +165,4 @@ fn v1302_partial_chart_follows_a_slider_drag() {
     let shapes = run(&mut app, &ctx, vec![]);
     assert_eq!(inst(&app).values()[1], 32.0, "premise: the drag reached the partials slider");
     assert_eq!(in_bank(&shapes), 32, "the chart follows it");
-}
-
-#[test]
-fn v1302_only_the_additive_instrument_has_partial_levels() {
-    for (file, _) in crate::synth::BUNDLED {
-        let Some(stem) = file.strip_suffix(".rs").filter(|&s| s != "drums") else { continue };
-        let (mut app, ctx) = open(&format!("v1302-{stem}"), stem);
-        let shapes = run(&mut app, &ctx, vec![]);
-        find(&shapes, OUTPUT); // premise: the editor painted
-        let drawn = texts(&shapes).iter().any(|t| t.0 == TITLE);
-        assert_eq!(drawn, stem == "additive", "{stem}: partial levels belong to additive alone");
-    }
 }

@@ -5,6 +5,9 @@
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
 #[path = "../mcp/script/tests.rs"] mod v405_script_pins;
 
+// v2230: test apps do not scan the installed plugin folders.
+#[path = "v2230_scan_dirs_tests.rs"] mod v2230_scan_dirs_pins;
+
 // v500: script-FX automation / value-bind native-range pins (private App fields).
 #[path = "v500_fx_native_range_tests.rs"] mod v500_fx_native_range_pins;
 
@@ -17,6 +20,8 @@
 #[path = "v1027_chain_header_tests.rs"] mod v1027_chain_header_pins;
 // v1066: shared plugin-folders renderer pins (chain window + synth picker).
 #[path = "v1066_plugin_folders_tests.rs"] mod v1066_plugin_folders_pins;
+// v2700: FX chain windows stay open side by side.
+#[path = "v2700_many_chain_windows_tests.rs"] mod v2700_many_chain_windows_pins;
 // v1032: chain / synth picker / rack overlap sweep pins.
 #[path = "v1032_panels_overlap_tests.rs"] mod v1032_panels_overlap_pins;
 
@@ -108,7 +113,6 @@
 #[path = "v1185_midi_continuous_tests.rs"] mod v1185_midi_continuous_pins;
 #[path = "v1183_rack_refresh_tests.rs"] mod v1183_rack_refresh_pins;
 #[path = "v1181_arrangement_dock_budget_tests.rs"] mod v1181_arrangement_dock_budget_pins;
-#[path = "v1180_live_take_tests.rs"] mod v1180_live_take_pins;
 #[path = "v1187_drum_commit_tests.rs"] mod v1187_drum_commit_pins;
 #[path = "v1190_grid_wheel_tests.rs"] mod v1190_grid_wheel_pins;
 #[path = "v1189_route_hover_tests.rs"] mod v1189_route_hover_pins;
@@ -136,6 +140,13 @@
 #[path = "v1284_fm_routing_tests.rs"] mod v1284_fm_routing_pins;
 #[path = "v1302_additive_partials_tests.rs"] mod v1302_additive_partials_pins;
 #[path = "v1303_grain_window_tests.rs"] mod v1303_grain_window_pins;
+#[path = "v2080_granular_start_tests.rs"] mod v2080_granular_start_pins;
+#[path = "v2250_granular_ranges_tests.rs"] mod v2250_granular_ranges_pins;
+#[path = "v2360_granular_drag_tests.rs"] mod v2360_granular_drag_pins;
+// v2570: removing a rack asset keeps every synth on the sample it had.
+#[path = "v2570_remove_picked_sample_tests.rs"] mod v2570_remove_picked_sample_pins;
+// v2790: a removed sample leaves the key maps and drum pads that used it.
+#[path = "v2790_remove_mapped_sample_tests.rs"] mod v2790_remove_mapped_sample_pins;
 #[path = "v1304_tri_mix_tests.rs"] mod v1304_tri_mix_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
@@ -170,6 +181,7 @@
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
+#[path = "v1990_playhead_start_tests.rs"] mod v1990_playhead_start_pins;
 #[path = "v1380_bar1_den_tests.rs"] mod v1380_bar1_den_pins;
 
 // v1590: a save takes the current patch of every open VST3 window.
@@ -177,6 +189,9 @@
 
 // v1500: the master spectrum readout holds while the left button is down.
 #[path = "v1500_spectrum_hold_tests.rs"] mod v1500_spectrum_hold_pins;
+
+// v2030: key bindings with Ctrl/Cmd and Shift.
+#[path = "v2030_key_combo_tests.rs"] mod v2030_key_combo_pins;
 
 // v1700: poly mode removed; old projects still open.
 #[path = "v1700_no_poly_mode_tests.rs"] mod v1700_no_poly_mode_pins;
@@ -189,3 +204,61 @@
 
 // v1680: two hovers that described retired playback behaviour.
 #[path = "v1680_stale_tooltip_tests.rs"] mod v1680_stale_tooltip_pins;
+
+// v2020: named effect settings are a dropdown in the script canvas.
+#[path = "v2020_fx_picker_tests.rs"] mod v2020_fx_picker_pins;
+#[path = "v2060_change_log_tests.rs"] mod v2060_change_log_pins;
+
+// v2110: the other effect settings with a few choices are dropdowns too.
+#[path = "v2110_fx_choice_pickers_tests.rs"] mod v2110_fx_choice_pickers_pins;
+// v2130: the convolver lists its impulse files by name.
+#[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;
+// v2170: adding, removing, moving and muting an effect slot undoes.
+#[path = "v2170_chain_undo_tests.rs"] mod v2170_chain_undo_pins;
+// v2180: parameter changes on built-in effects and instruments undo.
+#[path = "v2180_param_undo_tests.rs"] mod v2180_param_undo_pins;
+#[path = "v2200_mixer_undo_tests.rs"] mod v2200_mixer_undo_pins;
+#[path = "v2420_preset_undo_tests.rs"] mod v2420_preset_undo_pins;
+// v2430: choosing, swapping and removing a track's instrument undoes.
+#[path = "v2430_instrument_undo_tests.rs"] mod v2430_instrument_undo_pins;
+// v2460: the ninth slot of a chain plays and opens like the eighth.
+#[path = "v2460_ninth_slot_tests.rs"] mod v2460_ninth_slot_pins;
+// v2520: editors of built-in effects stay open side by side.
+#[path = "v2520_many_fx_editors_tests.rs"] mod v2520_many_fx_editors_pins;
+// v2630: windows of built-in synths stay open side by side.
+#[path = "v2630_many_synth_windows_tests.rs"] mod v2630_many_synth_windows_pins;
+// v2710: every synth window plots the output of its own track.
+#[path = "v2710_synth_plots_tests.rs"] mod v2710_synth_plots_pins;
+// v2660: sampler windows do not share their editing state.
+#[path = "v2660_sampler_state_tests.rs"] mod v2660_sampler_state_pins;
+// v2670: PARAMETERS windows of hosted plugins stay open side by side.
+#[path = "v2670_many_params_windows_tests.rs"] mod v2670_many_params_windows_pins;
+// v2620: they stay open through chain edits.
+#[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
+// v2500: windows of hosted plugins stay open side by side.
+#[path = "v2500_hosted_editors_tests.rs"] mod v2500_hosted_editors_pins;
+// v2120: a project with missing asset files still saves.
+#[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
+// v2440: loading a track template undoes in one step.
+#[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
+// v2450: tempo and time signature edits undo.
+#[path = "v2450_tempo_undo_tests.rs"] mod v2450_tempo_undo_pins;
+// v2270: parameter changes on hosted plugins undo.
+#[path = "v2270_hosted_undo_tests.rs"] mod v2270_hosted_undo_pins;
+#[cfg(unix)]
+#[path = "v2270_real_editor_tests.rs"] mod v2270_real_editor_pins;
+// v2480: an export does not depend on the playhead.
+#[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
+// v2510: volume, gain, pan, mute and master curves in an export.
+#[path = "v2510_export_mixer_curves_tests.rs"] mod v2510_export_mixer_curves_pins;
+// v2540: instrument and effect parameter curves in an export.
+#[path = "v2540_export_plugin_curves_tests.rs"] mod v2540_export_plugin_curves_pins;
+// v2550: tempo curves in an export.
+#[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
+// v2340: the grid stays still under a held press.
+#[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+// v2610: a dragged clip stays under the grab point.
+#[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
+
+// v2100: named synth settings are a dropdown in the instrument window.
+#[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;

@@ -32,10 +32,11 @@ use serde_json::{Value, json};
 
 use crate::audio::TR_REC;
 use crate::automation::TARGET_TRACK_MUTE;
+use crate::history::Bus;
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 
 use super::{
-    App, ChainRow, CLIP_PALETTE_NAMES, FX_MASTER, MAX_LOOPS, SmapDrop, chain_row_label,
+    App, ChainRow, Ctl, CLIP_PALETTE_NAMES, FX_MASTER, MAX_LOOPS, SmapDrop, chain_row_label,
 };
 
 #[cfg(test)]
@@ -230,7 +231,8 @@ pub fn register(v: &mut Vec<ToolDef>) {
         description: "Delete by table id (`asset`: table-only removal, ids remap \u{2014} the \
                       remove_asset_at seam) or by file `path` (the rack \u{2715} seam \u{2014} \
                       deletes from disk, REFUSED unless the file sits inside a scanned \
-                      rack folder: foreign files are never mutated).",
+                      rack folder: foreign files are never mutated). Either way its clips, \
+                      sampler key-map slots and drum pad sounds go too.",
         schema: json!({
             "type": "object",
             "properties": {
@@ -517,7 +519,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
     let echo = match control {
         "master_vol" => {
             let v = want_u127(args, "value", control)?;
-            app.set_master_midi(v);
+            app.mix_edit(Bus::Master, Ctl::Vol, |app| app.set_master_midi(v));
             app.status = format!("MCP: master volume = {v}");
             json!({"control": control, "master": {"vol": app.master_midi}})
         }
@@ -525,9 +527,9 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             let t = want_track(app, args)?;
             let v = want_u127(args, "value", control)?;
             match control {
-                "vol" => app.set_trk_vol(t, v),
-                "gain" => app.set_trk_gain(t, v),
-                "pan" => app.set_trk_pan(t, v),
+                "vol" => app.mix_edit(Bus::Track(t), Ctl::Vol, |app| app.set_trk_vol(t, v)),
+                "gain" => app.mix_edit(Bus::Track(t), Ctl::Gain, |app| app.set_trk_gain(t, v)),
+                "pan" => app.mix_edit(Bus::Track(t), Ctl::Pan, |app| app.set_trk_pan(t, v)),
                 _ => unreachable!(),
             }
             app.status = format!("MCP: {} {control} = {v}", app.trk_phrase(t));
@@ -549,7 +551,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 }
                 Some(i as u8)
             };
-            app.set_trk_color(t, col);
+            app.mix_edit(Bus::Track(t), Ctl::Color, |app| app.set_trk_color(t, col));
             app.status = format!(
                 "MCP: {} color = {}",
                 app.trk_phrase(t),
@@ -561,7 +563,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
         "sc_send" => {
             let t = want_track(app, args)?;
             let m = sc_mask(app, t, value)?;
-            app.set_sc_send_mask(t, m);
+            app.mix_edit(Bus::Track(t), Ctl::Keys, |app| app.set_sc_send_mask(t, m));
             app.status = format!("MCP: {} sidechain send -> {}", app.trk_phrase(t), echo_dests(app, &sc_dests(m)));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
@@ -570,7 +572,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // MCP's — the seam owns the normalization laws (§ 6.1/§ 7).
             let t = want_track(app, args)?;
             let (m, master) = route_set(app, t, value)?;
-            app.set_track_route(t, m, master);
+            app.mix_edit(Bus::Track(t), Ctl::Route, |app| app.set_track_route(t, m, master));
             let (rm, rt) = route_row_json(app, t);
             app.status = format!(
                 "MCP: {} route -> {}{}",
@@ -595,7 +597,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // mute>solo law and the sidechain/recording/stem exemptions
             // are engine-side). No save_config — solo rides the PROJECT
             // save (build_project reads the atomic), like the button.
-            app.backend.engine.set_track_solo(t, want);
+            app.mix_edit(Bus::Track(t), Ctl::Solo, |app| app.backend.engine.set_track_solo(t, want));
             app.status = format!("MCP: {} solo = {want}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
@@ -609,7 +611,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // atomic is the same write, synchronous and headless-
             // observable — the v215 solo lesson.
             app.note_auto(t, TARGET_TRACK_MUTE, if want { 1.0 } else { 0.0 });
-            app.backend.engine.set_track_on(t, !want);
+            app.mix_edit(Bus::Track(t), Ctl::Mute, |app| app.set_mute(t, want));
             app.status = format!("MCP: {} mute = {want}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
@@ -785,10 +787,7 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
         _ => 0,
     };
     let editor_open = match row {
-        ChainRow::Script { .. } => app
-            .fx_editor
-            .as_ref()
-            .is_some_and(|e| e.loop_i == t && e.slot == k),
+        ChainRow::Script { .. } => app.fx_editor(t, k).is_some(),
         ChainRow::Vst { .. } => app
             .fx_vst_editors
             .get(&(t, k))
@@ -1082,33 +1081,8 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     let from = len_after - 1;
     if let Some(s) = slot {
         let to = s as usize;
-        if to != from && t == FX_MASTER {
-            // v313: the master table has no per-track bindings/curves to
-            // remap (value binds + automation are track-owned) — a plain
-            // move, then the master rebuild + persist seams.
-            let row = app.master_fx_rows.remove(from);
-            app.master_fx_rows.insert(to, row);
-            app.rebuild_master_fx();
-            app.save_config();
-        } else if to != from {
-            let rows = &mut app.fx_rows[t];
-            let row = rows.remove(from);
-            rows.insert(to, row);
-            // v115: ONE drift seam (was: a pending-load-only loop, the v110
-            // lesson) — pending loads, curves, bindings and live views all
-            // ride the identical map: the fresh row lands on `to`, rows in
-            // [to, from) slide down one.
-            app.remap_fx_rows(t, &|r| {
-                if r == from {
-                    Some(to)
-                } else if r >= to && r < from {
-                    Some(r + 1)
-                } else {
-                    Some(r)
-                }
-            });
-            app.rebuild_fx(t);
-            app.save_config();
+        if to != from {
+            app.place_added_row(t, from, to);
         }
     }
     let mut out = json!({
@@ -1324,9 +1298,9 @@ fn assets_remove(app: &mut App, args: &Value) -> ToolResult {
             )));
         }
         let name = app.assets[k].name.clone();
-        app.remove_asset_at(k); // remaps referencing views (its own contract)
+        let note = app.remove_asset_at(k); // remaps referencing views (its own contract)
         app.save_config();
-        app.status = format!("MCP: removed asset \u{201c}{name}\u{201d}");
+        app.status = format!("MCP: removed asset \u{201c}{name}\u{201d}{note}");
         return Ok(json!({
             "table_removal": true,
             "name": name,

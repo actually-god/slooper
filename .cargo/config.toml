@@ -7,6 +7,11 @@
 # "~2 s" full-suite figure predates the vNN pin families by ~500 tests.)
 [env]
 RUST_TEST_THREADS = "1"
+# Linux test memory. Each App owns 128 take buffers of 11 MiB. glibc raises its
+# mmap threshold after the first big free, so later buffers come from the heap,
+# get zeroed again and stay resident: the lib suite held about 13 GB of freed
+# memory. A fixed threshold keeps them in mmap, returned to the OS on free.
+MALLOC_MMAP_THRESHOLD_ = "4194304"
 
 # WINDOWS-PORT W1: cross-target linker (llvm-mingw UCRT build; the official
 # pairing for the x86_64-pc-windows-gnullvm Rust target — the plain

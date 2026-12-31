@@ -15,8 +15,8 @@ fn rig(tag: &str) -> (App, egui::Context) {
     app.show_binds = false;
     app.sample_rate = SR as u32;
     app.backend.engine.set_sample_rate(SR as u32);
-    for t in 0..4 {
-        app.rec_src[t] = RecSrc {
+    for s in &mut app.rec_src[..4] {
+        *s = RecSrc {
             audio: false,
             preview: false,
             midi: false,

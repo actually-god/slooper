@@ -66,9 +66,7 @@ fn v1105_header_reverse_syncs_editor_bidirectionally() {
     v1105_secondary_click(&mut app, &ctx, anchor);
     let row = galley_at_last(&mut app, &ctx, "Reverse").expect("checklist row");
     click_pt(&mut app, &ctx, row.center());
-    // Close the checklist: primary click on the caption = outside the popup;
-    // the caption acts on nothing but secondary clicks.
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
     assert!(!app.sample_edits.contains_key(&key), "membership alone is not an edit");
 
@@ -198,7 +196,8 @@ fn v1158_clip_header_hover_distinguishes_sample_edit_scope() {
 
     let shared = "affect all clips that use this sample";
     assert!(
-        clip_tip.contains("Gain and fades affect only this clip") && clip_tip.contains(shared),
+        clip_tip.contains("Gain affects only this clip. Fades affect all clips that use this sample")
+            && clip_tip.contains(&format!("Sample tool edits {shared}")),
         "clip-name hover must distinguish local and shared edits: {clip_tip}"
     );
     assert!(sample_tip.contains(shared), "Sample caption must explain shared scope: {sample_tip}");

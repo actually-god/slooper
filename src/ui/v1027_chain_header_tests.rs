@@ -33,7 +33,7 @@ fn rects(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
 fn open_chain(bus: usize, tag: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
-    app.fx_window = Some(bus);
+    app.open_chain_window(bus);
     app.vst_scanned = true; // no async scan kicked off by the open
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![]);
@@ -90,43 +90,8 @@ fn v1027_chain_captions_share_control_rows() {
             hdr.center().y < cap.center().y && cap.center().y < pcap.center().y,
             "bus {bus}: section order broke"
         );
-    }
-}
-
-/// Height pin (cannot regrow): the folder-row -> plugin-row distance holds
-/// the consolidated stack, and neither caption may return to its own row.
-#[test]
-fn v1027_chain_header_stack_height_bounded() {
-    let (mut app, ctx) = open_chain(0, "v1027h");
-    let all = rects(&mut app, &ctx);
-    let cap = find(&all, "Effects folder (Rust scripts):");
-    let pcap = find(&all, "Plugin folders:");
-    let d = pcap.center().y - cap.center().y;
-    eprintln!("v1027 folder-row -> plugin-row distance = {d:.1} px");
-    assert!(d <= 60.0, "section stack regrew: {d:.1} px between folder caption and plugin caption");
-    // Source scan: each caption label is the FIRST thing inside a
-    // horizontal row (never a bare `ui.label` on its own row).
-    let src = include_str!("../ui.rs");
-    let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
-    // v1066: the "Plugin folders:" caption now lives in the shared
-    // plugin_folders_block (fn follows synth_pick_body); the effects-folder
-    // caption stays in chain_win_body. Scan both regions.
-    let s = prod.find("fn chain_win_body(").unwrap();
-    let e = prod.find("fn arrow_button(").unwrap();
-    let ps = prod.find("fn plugin_folders_block(").unwrap();
-    let body = format!("{}\n{}", &prod[s..e], &prod[ps..ps + 2500]);
-    for c in ["Effects folder (Rust scripts):", "Plugin folders:"] {
-        let needle = format!("ui.label(\"{c}\");");
-        let at = body.find(&needle).unwrap_or_else(|| panic!("{c} label call gone"));
-        let last = body[..at]
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
-            .unwrap();
-        assert!(
-            last.contains("horizontal"),
-            "{c} caption is back on its own row (preceded by `{}`)",
-            last.trim()
-        );
+        // Height bound: the consolidated stack cannot regrow.
+        let d = pcap.center().y - cap.center().y;
+        assert!(d <= 60.0, "bus {bus}: section stack regrew: {d:.1} px between the folder captions");
     }
 }

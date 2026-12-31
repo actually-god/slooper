@@ -173,6 +173,34 @@ fn v110_mcp_read_only_latch() {
         );
     }
     assert_eq!(app.trk_vol.to_vec(), before, "the latch means NOTHING moves");
+    // Every registered tool, against a WRITTEN-OUT list of the readers: the
+    // gate reads `ToolDef::read`, so taking the expectation from that flag
+    // would let a wrong flag through.
+    const READERS: [&str; 29] = [
+        "core.echo", "settings.list", "settings.get", "windows.list",
+        "mixer.list", "mixer.get", "chain.catalog", "chain.list", "assets.list",
+        "plugins.list", "plugins.instances", "plugin.describe", "plugin.params",
+        "plugin.param.get", "plugin.preset.list", "sampler.map.get",
+        "drum.kit.get", "drum.preset.list", "midi.get",
+        "transport.get", "project.list", "backend.stats", "clips.list",
+        "export.status", "automation.list", "automation.get", "bindings.list",
+        "instrument.list", "tempo.sections.list",
+    ];
+    app.vst_scanned = true; // the catalog readers must not start a plugin scan
+    let mut readers = 0;
+    for t in crate::mcp::tools::table() {
+        let r = call(&mut app, t.name, json!({}));
+        if READERS.contains(&t.name) {
+            readers += 1;
+            assert!(r.get("error").is_none(), "{} only reads, the latch lets it through: {r}", t.name);
+        } else {
+            assert_eq!(
+                r["error"]["code"], -32003,
+                "{} must be refused under the latch (a new reader goes in READERS): {r}", t.name
+            );
+        }
+    }
+    assert_eq!(readers, READERS.len(), "every listed reader is registered");
     app.mcp_read_only = false;
     // Reads survive the (now-off) latch untouched — sanity that the write
     // refusal above was the latch, not a broken dispatcher.
@@ -185,6 +213,10 @@ fn v110_mcp_read_only_latch() {
 #[test]
 fn v110_mcp_chain_script_roundtrip() {
     let mut app = headless_app("v110chain");
+    // The test delivers the scan result itself: a real scan walks the system
+    // plugin folders and takes as long as the host does.
+    let (scan_tx, scan_rx) = std::sync::mpsc::channel();
+    app.vst_scan_rx = Some(scan_rx);
     let cat = structured(&mut app, "chain.catalog", json!({}));
     let stems: Vec<&str> = cat["scripts"]
         .as_array()
@@ -208,10 +240,14 @@ fn v110_mcp_chain_script_roundtrip() {
     assert_eq!(l["count"], json!(1));
 
     // Bad args first (still zero change).
-    // v289: an unknown name is `busy` while the (self-started) plugin scan
-    // is in flight, `not_found` only once it has landed — settle first.
-    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"no-such-thing"}), 30);
-    assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
+    // v289: an unknown name is `busy` while the plugin scan is in flight,
+    // `not_found` only once it has landed.
+    let unknown = json!({"track":0,"plugin":"no-such-thing"});
+    let e = is_error(&mut app, "chain.pick", unknown.clone());
+    assert_eq!(e["error"], "busy", "{e}");
+    scan_tx.send(Vec::new()).unwrap();
+    let e = is_error(&mut app, "chain.pick", unknown);
+    assert_eq!(e["error"], "not_found", "{e}");
     let e = is_error(&mut app, "chain.remove", json!({"track":0,"slot":7}));
     assert_eq!(e["error"], "out_of_range");
     assert_eq!(app.fx_rows[0].len(), 1);
@@ -248,49 +284,17 @@ fn v110_mcp_chain_pick_instrument_refused() {
     assert_eq!(e2["error"], "invalid_params");
 }
 
-#[test]
-fn v110_mcp_chain_slot_insert_shifts_pending() {
-    use crate::audio::MAX_LOOPS;
-    let mut app = headless_app("v110slot");
-    // A hosted slot with a load still in flight (row index registered in
-    // vst_pending_gui — the async contract add_fx_plugin establishes).
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.fx_rows[0].push(crate::ui::ChainRow::Vst {
-        state: None,
-        path: "/fake/held.vst3".into(),
-        kind: crate::vsthost::VstKind::V3,
-        plugin_id: None,
-        name: "Held".into(),
-        params: Vec::new(),
-        entry: None,
-        open_rx: Some(rx),
-        program: None,
-        bypass: false,
-        sc_srcs: 0,
-    });
-    app.vst_pending_gui.push((0, 0));
-    // Script into slot 0: the loading row must follow it (shift to 1),
-    // else poll_vst_opens would land its entry into the WRONG row.
-    let pick = structured(&mut app, "chain.pick", json!({"track":0,"plugin":"chorus","slot":0}));
-    assert_eq!(pick["rows"][0]["id"], "chorus");
-    assert_eq!(pick["rows"][1]["name"], "Held");
-    assert_eq!(app.vst_pending_gui, vec![(0usize, 1usize)], "pending index follows its row");
-    // Bad slot (past the post-pick length) refuses with nothing added.
-    let e = is_error(
-        &mut app,
-        "chain.pick",
-        json!({"track":0,"plugin":"chorus","slot":MAX_LOOPS as u64 + 9}),
-    );
-    assert_eq!(e["error"], "out_of_range");
-    assert_eq!(app.fx_rows[0].len(), 2);
-}
-
 /// Slow tier: a REAL scanned plugin must ride pick -> loading -> ready.
 /// dlopen ⇒ excluded from the quick tier (slooper-dev test tiers).
 #[test]
 #[ignore = "slow-tier: dlopen plugin load"]
 fn v110_mcp_chain_pick_plugin_async() {
     let mut app = headless_app("v110plug");
+    // This one wants the installed plugins; a test scan skips them otherwise.
+    app.vst_dirs = crate::vsthost::default_vst_dirs()
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
     if !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
@@ -569,10 +573,15 @@ fn v115_mcp_reloc_remaps_targets() {
     });
     // Insert a script at slot 0: the loading row AND its routing shift to 1.
     let pick = structured(&mut app, "chain.pick", json!({"track": 0, "plugin": "chorus", "slot": 0}));
+    assert_eq!(pick["rows"][0]["id"], "chorus");
     assert_eq!(pick["rows"][1]["name"], "Held");
     assert_eq!(app.vst_pending_gui, vec![(0usize, 1usize)], "v110 contract preserved via the shared seam");
     assert_eq!(app.assets[id as usize].automation.as_ref().unwrap().target, "fx:1:1", "curve follows");
     assert_eq!(app.value_binds[0].target, "fx:1:1", "binding follows");
+    // A slot past the end is refused with nothing added.
+    let bad = json!({"track": 0, "plugin": "chorus", "slot": crate::audio::MAX_LOOPS as u64 + 9});
+    assert_eq!(is_error(&mut app, "chain.pick", bad)["error"], "out_of_range");
+    assert_eq!(app.fx_rows[0].len(), 2);
     // And chain.remove on this track rides the same seam end-to-end.
     let rm = structured(&mut app, "chain.remove", json!({"track": 0, "slot": 0}));
     assert_eq!(rm["removed"], "chorus");
@@ -655,18 +664,12 @@ fn v289_scan_folder(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Retry a chain.pick through the `busy` answer (the documented retry
-/// contract) for up to `secs`; returns the final dispatcher envelope.
-fn v289_pick_until_settled(app: &mut App, args: serde_json::Value, secs: u64) -> serde_json::Value {
-    let t0 = std::time::Instant::now();
-    loop {
-        let r = call(app, "chain.pick", args.clone());
-        let busy = r["result"]["structuredContent"]["error"] == "busy";
-        if !busy || t0.elapsed() >= std::time::Duration::from_secs(secs) {
-            return r;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+/// Block until every job already queued on the plugin thread has run, the
+/// scan the previous tool call started included (the queue is FIFO). No
+/// wall-clock budget: a slow host makes the test slower, never red. The next
+/// tool call drains the scan result.
+fn v289_wait_scan() {
+    crate::vsthost::on_gui_thread(|| ()).expect("plugin thread alive");
 }
 
 /// v310 (card t_5a939624): chain.pick by NAME with several DISTINCT copies
@@ -678,16 +681,10 @@ fn v310_chain_pick_ambiguous_name_first_wins_echoed() {
     let a = v289_scan_folder("v310a");
     let b = v289_scan_folder("v310b");
     app.vst_dirs = vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()];
-    let t0 = std::time::Instant::now();
-    loop {
-        let c = structured(&mut app, "chain.catalog", json!({}));
-        if c["scanning"] == json!(false) && c["scanned"] == json!(true) {
-            break;
-        }
-        assert!(t0.elapsed().as_secs() < 60, "scan never landed");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    structured(&mut app, "chain.catalog", json!({})); // starts the scan
+    v289_wait_scan();
     let cat = structured(&mut app, "chain.catalog", json!({}));
+    assert_eq!(cat["scanned"], json!(true), "{cat}");
     let rows: Vec<&serde_json::Value> = cat["plugins"]
         .as_array()
         .unwrap()
@@ -718,7 +715,7 @@ fn v289_catalog_starts_scan_without_a_window() {
     let mut app = headless_app("v289cat");
     let dir = v289_scan_folder("cat");
     app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
-    assert!(app.fx_window.is_none(), "fixture: no chain window ever opened");
+    assert!(app.chain_wins.is_empty(), "fixture: no chain window ever opened");
     assert!(!app.vst_scanned && app.vst_scan_rx.is_none(), "fresh boot: nothing scanned");
 
     let first = structured(&mut app, "chain.catalog", json!({}));
@@ -730,13 +727,9 @@ fn v289_catalog_starts_scan_without_a_window() {
         let note = first["scan_note"].as_str().unwrap_or("");
         assert!(note.contains("scanning"), "scan_note reports scan state, not a status echo: {note}");
     }
-    // Poll the catalog like an agent would (each call drains the scan).
-    let t0 = std::time::Instant::now();
-    let mut cat = first;
-    while cat["scanned"] != json!(true) && t0.elapsed() < std::time::Duration::from_secs(30) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        cat = structured(&mut app, "chain.catalog", json!({}));
-    }
+    // The next catalog call drains the finished scan, as an agent's poll would.
+    v289_wait_scan();
+    let cat = structured(&mut app, "chain.catalog", json!({}));
     assert_eq!(cat["scanned"], json!(true), "scan must land with no window: {cat}");
     assert_eq!(cat["scanning"], json!(false));
     assert!(cat["count"].as_u64().unwrap_or(0) >= 1, "count reports ready plugins: {cat}");
@@ -744,7 +737,7 @@ fn v289_catalog_starts_scan_without_a_window() {
         cat["scan_note"].as_str().is_some_and(|n| n.contains("scan complete")),
         "scan_note is the true state: {cat}"
     );
-    assert!(app.fx_window.is_none(), "still no window opened by the agent path");
+    assert!(app.chain_wins.is_empty(), "still no window opened by the agent path");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -756,9 +749,15 @@ fn v289_pick_first_call_resolves_installed_plugin() {
     let mut app = headless_app("v289pick");
     let dir = v289_scan_folder("pick");
     app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
-    assert!(app.fx_window.is_none());
+    assert!(app.chain_wins.is_empty());
     let path = dir.join("v289fx.clap").to_string_lossy().into_owned();
-    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":path}), 30);
+    let args = json!({"track":0,"plugin":path});
+    let mut r = call(&mut app, "chain.pick", args.clone());
+    if r["result"]["structuredContent"]["error"] == "busy" {
+        // The documented retry, once the scan has finished.
+        v289_wait_scan();
+        r = call(&mut app, "chain.pick", args);
+    }
     let sc = &r["result"]["structuredContent"];
     assert_ne!(
         sc["error"], "not_found",
@@ -767,19 +766,8 @@ fn v289_pick_first_call_resolves_installed_plugin() {
     assert_ne!(r["result"]["isError"].as_bool(), Some(true), "pick must succeed: {r}");
     assert_eq!(sc["status"], "loading", "pick resolved through the scan: {r}");
     assert_eq!(app.fx_rows[0].len(), 1, "the row entered via the add_fx_plugin seam");
-    assert!(app.fx_window.is_none(), "no chain window was needed");
+    assert!(app.chain_wins.is_empty(), "no chain window was needed");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A genuinely UNKNOWN name stays not_found once the scan has landed (the
-/// busy answer is only for a scan still in flight).
-#[test]
-fn v289_unknown_plugin_is_not_found_after_scan_lands() {
-    let mut app = headless_app("v289unk");
-    app.vst_dirs = Vec::new();
-    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"NoSuchPlugin289"}), 30);
-    assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
-    assert_eq!(app.fx_rows[0].len(), 0);
 }
 
 // ── v292 (card t_45065e92): the strip GATES — solo / mute / record-arm ───
@@ -1014,37 +1002,6 @@ fn v292_mcp_gate_bad_args() {
         "the unknown-control list names the new gates: {e}"
     );
     assert_eq!(snap(&app), before, "refusals move nothing and echo nothing");
-}
-
-/// R6: the read-only latch is transport-level — every new gate control is
-/// refused with -32003 (execute() never runs); reads survive.
-#[test]
-fn v292_mcp_gate_read_only_latch() {
-    let mut app = headless_app("v292gatelatch");
-    app.mcp_read_only = true;
-    for (control, value) in [
-        ("solo", json!(true)),
-        ("mute", json!(true)),
-        ("arm", json!(true)),
-    ] {
-        let r = call(
-            &mut app,
-            "mixer.set",
-            json!({"track": 0, "control": control, "value": value}),
-        );
-        assert_eq!(
-            r["error"]["code"].as_i64(),
-            Some(-32003),
-            "{control} under the latch must hit the rpc gate"
-        );
-    }
-    assert!(
-        !app.backend.engine.track_solo(0) && app.backend.engine.track_on(0) && !track_armed(&app, 0),
-        "the latch means NOTHING moves"
-    );
-    structured(&mut app, "mixer.list", json!({}));
-    structured(&mut app, "mixer.get", json!({"track": 0}));
-    app.mcp_read_only = false;
 }
 
 /// R7: the gates ride the PROJECT save — build_project reads the engine

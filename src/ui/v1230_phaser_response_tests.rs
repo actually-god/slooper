@@ -184,13 +184,13 @@ fn v1230_phaser_response_reopen_is_fresh_and_audio_is_bit_exact() {
     assert!(trace(&rig.open(), "Left").is_none(), "closed samples must not become visible");
     feed(&rig.inst, Some(&twin), SR / 20);
     assert!(trace(&rig.paint(), "Left").is_some(), "processing did not publish the response");
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     // Reopen both with and without audio running in the closed interval.
     for closed_frames in [0, SR / 10] {
         feed(&rig.inst, Some(&twin), closed_frames);
         assert!(trace(&rig.open(), "Left").is_none(), "reopen must await a new snapshot");
         feed(&rig.inst, Some(&twin), SR / 20);
         assert!(trace(&rig.paint(), "Left").is_some(), "publishing did not resume");
-        rig.app.fx_editor = None;
+        rig.app.fx_editors.clear();
     }
 }

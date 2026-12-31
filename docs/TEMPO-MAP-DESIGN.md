@@ -184,7 +184,8 @@ Every anchor in § 13 is a verified `file @@ needle` pair; ids group as:
 * **A** — quantize.rs grid primitives (6)
 * **B** — UI/MCP/arrangement grid maths (18): the `bar_samples()` family has
   18 callers in ui.rs + 3 in `ui/mcp_*.rs`; `beat_samples` is called 6× in
-  ui.rs (+1 MCP); `unit_samples_denom` 7× in ui.rs.
+  ui.rs (+1 MCP); `unit_samples_denom` 6× in `ui.rs` and once in
+  `ui/auto_inner.rs` (B8).
 * **C** — tick domain (14): `ticks_to_samples` has 20 sites in `audio/mod.rs`
   (4 render fns), 14 in ui.rs; `samples_to_ticks` 2 in ui.rs; `len_samples`
   is also used by `Asset::timeline_len`.
@@ -290,8 +291,9 @@ crosses into a differently-tempo'd section. Re-stamping is a clip-menu action
 `master.tempo` automation stays what it is: an **override of the playing
 section's bpm for the metronome and for `SyncInfoV1` only**. It never moves
 clips or notes in either mode (it does not today). Clips whose target is
-`master.tempo` are always `Time`. Whether that target should be retired in
-favor of the map is Q6.
+`master.tempo` are always `Time`. Hosted plugins get the same tempo, and an
+export hands it to effects and plugins along the timeline as playback does
+(v2550). Whether that target should be retired in favor of the map is Q6.
 
 ### 6.4 Where lengths become position-dependent
 
@@ -399,8 +401,8 @@ acceptable as the default. So:
   (`samples_to_q`), the playing section's `bpm`, and `beats_per_bar = bar_q`.
   **ABI unchanged** (field meanings are identical for 4/4 and single-section
   projects; `den ≠ 4` just reports the bar length in quarters). No ABI bump.
-* Offline renders (`offline_sync`, D7, and the MIDI stagers C8) must use the
-  SAME compiled map so export == playback.
+* Offline renders (`audio/export_clock.rs`, D7, and the MIDI stagers C8) must
+  use the SAME compiled map so export == playback.
 * MIDI note staging for `Rhythm` clips (C8, 4 render fns × 20 conversion
   sites) goes through `walk_ticks`; `Time` clips keep the legacy path
   byte-for-byte.
@@ -435,7 +437,7 @@ are suggestions for the orchestrator to file (card-sizing law: one ask each).
 | tm-design (this) | feature-creator | — | — |
 | **tm-model-a** (split from tm-model) | feature-creator | design | `src/tempo.rs` pure seam + compile + bit-identity sweep; A1, A2, A3, A4, A5, A6, C1, C2, C3, C4 become section-0 shims |
 | **tm-model-b** (split) | feature-creator | model-a | `Project.tempo` JSON + `file_version()` law, `App.tempo` field (boxes bind to section-at-playhead), `ProjSnap`, section edit fns; B1, B2, E1, E2, E3, E4, E9, E10 (Config boxes stay last-used defaults) |
-| **tm-callsites** (NEW) | feature-creator | model-b | non-painting `ui.rs` migration of B3, B4, B5, B6, B7, B8, B11, B12, B18 to positional seam calls; single-section bit-identical; ui.rs hotspot, so it runs BEFORE the painters |
+| **tm-callsites** (NEW) | feature-creator | model-b | migrate B3, B4, B5, B6, B7, B8 (now in `ui/auto_inner.rs`), B11, B12, B18 to positional seam calls without changing painting; single-section bit-identical; ui.rs hotspot, so it runs BEFORE the painters |
 | tm-engine-timeline | feature-creator | model-b | publish seam E7, E8; sync push D6, D7, D8; length lookups C6, C7 |
 | tm-engine-metro | feature-creator | model-b | D1, D2, D3, D4, D5, D9, D10, E12 |
 | tm-grid-ui | ui-designer | **callsites** | painters B9, B10, B13 + section chips on the ruler |
@@ -515,7 +517,7 @@ src/ui.rs @@ quantize::unit_samples_denom(self.sample_rate, self.bpm(), self.q_d
 src/ui.rs @@ quantize::unit_samples_denom(self.sample_rate, self.bpm(), self.snap_denom()) @@ B5 App::snap_unit (≈L8130)
 src/ui.rs @@ let beat_s = quantize::beat_samples(sr, bpm); @@ B6 auto_nudge (v363) (≈L5471)
 src/ui.rs @@ let beat_s = quantize::beat_samples(self.sample_rate.max(1), bpm).max(1.0); @@ B7 automation editor bars view (≈L14864)
-src/ui.rs @@ quantize::unit_samples_denom(self.sample_rate.max(1), bpm, ed.snap_denom()) @@ B8 automation editor snap unit (≈L15190)
+src/ui/auto_inner.rs @@ quantize::unit_samples_denom(self.sample_rate.max(1), bpm, ed.snap_denom()) @@ B8 automation editor snap unit (≈L333)
 src/ui.rs @@ fn transport_bar_beat(app: &App, pos: u64) -> (u64, u64) { @@ B9 pos_label (bar.beat read-out, sectioned since v1340)
 src/ui.rs @@ let beat_px = quantize::beat_samples(sr as u32, app.bpm()) * (px / sr); @@ B10 timeline ruler/grid painter (≈L40205)
 src/ui.rs @@ fn total_len(&self) -> u64 { @@ B11 project length rounds up to a bar (≈L8215)
@@ -546,9 +548,9 @@ src/audio/mod.rs @@ let metro_grid = crate::tempo::metro::MetroGrid::new( @@ D3 
 src/audio/mod.rs @@ self.metro_tone = metro_grid.tone(idx); @@ D4 accent = `MetroGrid::tone` (per-section sub/num, v422) (≈L8575)
 src/audio/mod.rs @@ self.metro_idx = metro_grid.anchor_before(pos_now as f64); @@ D5 loop-wrap click re-anchor via `MetroGrid::anchor_before` (v422) (≈L8905)
 src/audio/mod.rs @@ crate::fx::SyncInfoV1::block_at(p0 as i64, playing, mb, bq, self.sr.max(1) as f64, pq) @@ D6 (v420 DONE: map push) RT script sync push (≈L6493)
-src/audio/mod.rs @@ fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 { @@ D7 offline-render sync push (≈L4112)
+src/audio/export_clock.rs @@ pub(super) fn sync(&self, pos: u64) -> SyncInfoV1 { @@ D7 offline-render sync push, by timeline position (v2550)
 src/fx.rs @@ pos_samples as f64 * bpm / (60.0 * sample_rate) @@ D8 SyncInfoV1 pos_beats derivation (≈L82)
-src/audio/mod.rs @@ crate::automation::TARGET_MASTER_TEMPO => { @@ D9 tempo automation -> AutoOut.tempo (≈L6633)
+src/audio/mod.rs @@ crate::automation::TARGET_MASTER_TEMPO => out.tempo = @@ D9 tempo automation -> AutoOut.tempo (≈L6633)
 src/audio/mod.rs @@ pub fn apply_auto_real(&self, auto: &AutoOut) { @@ D10 automation writes metro_bpm back (≈L2073)
 src/project.rs @@ pub struct ProjMetro { @@ E1 the ONLY persisted tempo (bpm,num,sub) (≈L143)
 src/project.rs @@ pub const VERSION: u32 = 4; @@ E2 newest READABLE project file version (v407: 4 = multi-section map; single-section saves still write BASE_VERSION 3) (≈L35)

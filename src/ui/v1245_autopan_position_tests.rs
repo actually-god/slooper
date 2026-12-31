@@ -115,7 +115,7 @@ fn near(got: f32, want: f32, tol: f32) {
 fn v1245_autopan_default_custom_canvas_keeps_controls_and_contrast() {
     let mut rig = Rig::new("v1245-autopan-layout");
     let shapes = rig.open();
-    assert!(rig.app.fx_editor.as_ref().unwrap().is_custom());
+    assert!(rig.app.fx_editors.last().unwrap().is_custom());
     let dark = egui::Visuals::dark();
     let light = egui::Visuals::light();
     let mut labels = Vec::new();
@@ -128,8 +128,8 @@ fn v1245_autopan_default_custom_canvas_keeps_controls_and_contrast() {
         labels.push(rect);
     }
     assert!(label(&shapes, "Save").unwrap().0.bottom() < labels[0].top());
-    for name in ["pan 0sin 1tri 2sq 3saw", "vol 0sin 1tri 2sq 3saw 4hold", "pan rate hz", "vol rate hz",
-        "pan depth", "vol depth", "centre", "phase off", "slew ms", "gain", "host 0 free / 1 song"] {
+    for name in ["pan shape", "vol shape", "pan rate hz", "vol rate hz",
+        "pan depth", "vol depth", "centre", "phase off", "slew ms", "gain", "host"] {
         let (rect, _) = label(&shapes, name).unwrap_or_else(|| panic!("missing or clipped slider: {name}"));
         assert!(rect.bottom() < labels[0].top(), "visualizer overlaps existing {name} slider");
     }
@@ -196,7 +196,7 @@ fn v1245_autopan_reports_independent_output_peaks_and_clears_capture() {
     assert!(pan_path(&silent).is_some(), "position is independent of signal amplitude");
 
     rig.feed(1.0, 1.0, BUCKET / 2, Some(&twin));
-    rig.app.fx_editor = None; // Real script destroy callback disarms capture.
+    rig.app.fx_editors.clear(); // Real script destroy callback disarms capture.
     rig.feed(1.0, 1.0, BUCKET * 3, Some(&twin));
     assert!(pan_path(&rig.open()).is_none(), "reopen must not display past samples");
     rig.feed(0.0, 0.0, BUCKET / 2, Some(&twin));

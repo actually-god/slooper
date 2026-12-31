@@ -162,6 +162,37 @@ fn v108_settings_shortcuts_live_fill() {
     assert!(names.contains(&Some("Home")), "restart read keeps Home");
 }
 
+/// Combos go through `settings.set` / `settings.get` by the same names the
+/// config file holds.
+#[test]
+fn v2030_settings_shortcuts_carry_combos() {
+    let mut app = headless_app("v2030mcp");
+    let mut table = get_value(&mut app, "shortcuts").as_array().unwrap().clone();
+    let at = |a| crate::midi::MidiAction::idx(a);
+    let (undo, redo) = (at(crate::midi::MidiAction::Undo), at(crate::midi::MidiAction::Redo));
+    assert_eq!((&table[undo], &table[redo]), (&json!("Ctrl+Z"), &json!("Ctrl+Y")));
+    table[0] = json!("Ctrl+J");
+    table[1] = json!("J");
+    table[2] = json!("Shift+Ctrl+J");
+    table[undo] = json!("U"); // the bare name older clients write
+    structured(&mut app, "settings.set", json!({"name": "shortcuts", "value": table}));
+    let got = get_value(&mut app, "shortcuts");
+    assert_eq!(got[0], json!("Ctrl+J"));
+    assert_eq!(got[1], json!("J"));
+    assert_eq!(got[2], json!("Ctrl+Shift+J"));
+    assert_eq!(got[undo], json!("Ctrl+U"));
+    assert_eq!(json!(Config::load().shortcuts), got, "the file holds the same names");
+
+    // A second spelling of a taken combo is still a duplicate. Reject the
+    // write before changing either the live bindings or the saved file.
+    let mut duplicate = got.clone();
+    duplicate[3] = json!("Cmd+J");
+    let err = is_error(&mut app, "settings.set", json!({"name": "shortcuts", "value": duplicate}));
+    assert!(err["message"].as_str().unwrap().contains("Ctrl+J"), "{err}");
+    assert_eq!(get_value(&mut app, "shortcuts"), got);
+    assert_eq!(json!(Config::load().shortcuts), got);
+}
+
 // ── R3 gold: the live apply path is OBSERVABLY real — the MCP server
 // itself hot-starts from a settings.set ────────────────────────────────────
 
@@ -235,6 +266,7 @@ fn v108_settings_set_rejects_domain() {
     for (name, value) in [
         ("loop_mode", json!(7)),      // > 2
         ("roll_vel_step", json!(0)),  // < 1
+        ("roll_note_ticks", json!(0)), // < 1
         ("metro_bpm", json!(400)),    // > 300
         ("n_tracks", json!(129)),     // > MAX_LOOPS (128)
         ("theme", json!("neon")),     // not dark/light

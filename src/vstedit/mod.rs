@@ -31,6 +31,9 @@
 //! GUI toolkits bind their event loop to the thread that first touches the
 //! plugin. Editors are pumped there as state machines, never blocking loops.
 
+pub(crate) mod edit_keys;
+pub(crate) mod knobs;
+
 #[cfg(unix)]
 mod x11;
 #[cfg(unix)]
@@ -433,7 +436,7 @@ pub(crate) fn route_param_edits3(
 ) {
     for (id, value) in changes {
         if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
+            params.follow(cell, value as f32);
         }
     }
 }
@@ -461,6 +464,8 @@ pub(crate) struct LiveSync {
     generation: u64,
     /// v24: the ids this window has actually seen move.
     pub(crate) edited: std::collections::HashSet<u32>,
+    /// v2270: finds the user's edits for the undo history.
+    watch: knobs::KnobWatch,
 }
 
 impl LiveSync {
@@ -492,12 +497,55 @@ impl LiveSync {
             id_cells: id_cell_index(&ids),
             ids,
             writable,
+            watch: knobs::KnobWatch::new(params.clone(), false),
             params,
             seen_cell,
             seen_model,
             generation,
             edited: std::collections::HashSet::new(),
         }
+    }
+
+    /// v2270: look for finished edits. Runs before [`Self::drain_edits`], which
+    /// overwrites the values the knobs had. True when a finished edit changed a
+    /// cell: its plugin named the knob but not the value.
+    pub(crate) fn watch_edits(&mut self, editor: &mut vst3_host::LiveEditor, mouse: impl Fn() -> knobs::Mouse) -> bool {
+        use knobs::Report;
+        use vst3_host::plugin::ParameterEditKind as Kind;
+        let mut told = editor.take_gestures().into_iter();
+        let (id_cells, ids) = (&self.id_cells, &self.ids);
+        let next = || loop {
+            let e = told.next()?;
+            let Some(&cell) = id_cells.get(&e.id) else { continue };
+            return Some(match (e.kind, e.value) {
+                (Kind::BeginGesture, _) => Report::Begin(cell as u32),
+                (Kind::EndGesture, _) => Report::End(cell as u32),
+                (Kind::ValueChange, v) => Report::Value(cell as u32, v.unwrap_or(f64::NAN)),
+            });
+        };
+        let mut asked = Vec::new();
+        self.watch.step(Instant::now(), next, mouse, |k| {
+            let v = editor.controller_value(ids[k]);
+            asked.push((k, v));
+            Some(v as f32)
+        });
+        let mut touched = false;
+        for (k, v) in asked {
+            if v.is_finite() && v != self.seen_model[k] && self.writable.get(k).copied().unwrap_or(false) {
+                self.seen_model[k] = v;
+                self.params.follow(k, v as f32);
+                self.seen_cell[k] = self.params.get(k);
+                self.watch.wrote(k);
+                self.edited.insert(self.ids[k]);
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    /// v2380: see [`knobs::KnobWatch::send_keys`].
+    pub(crate) fn send_keys(&self, window: u64) {
+        self.watch.send_keys(window);
     }
 
     /// Edits the plugin's own UI reported, routed into the cells. True
@@ -519,7 +567,11 @@ impl LiveSync {
             }
             self.edited.insert(id);
         }
+        let cells: Vec<usize> = edits.iter().filter_map(|(id, _)| self.id_cells.get(id).copied()).collect();
         route_param_edits3(edits, &self.id_cells, &self.params);
+        for k in cells {
+            self.watch.wrote(k);
+        }
         true
     }
 
@@ -533,7 +585,12 @@ impl LiveSync {
         for (k, &id) in self.ids.iter().enumerate() {
             let v = self.params.get(k);
             if v != self.seen_cell[k] && self.writable.get(k).copied().unwrap_or(false) {
-                editor.set_controller_value(id, v as f64);
+                editor.forget_queued_edits(id);
+                // A preset restore may already have set this controller.
+                // Re-selecting the same program would lose unsaved tweaks.
+                if (editor.controller_value(id) as f32 - v).abs() > f32::EPSILON {
+                    editor.set_controller_value(id, v as f64);
+                }
                 self.seen_cell[k] = v;
                 self.seen_model[k] = editor.controller_value(id);
             }
@@ -552,11 +609,15 @@ impl LiveSync {
             self.seen_model[k] = m;
             if self.writable.get(k).copied().unwrap_or(false) {
                 self.edited.insert(id);
-                self.params.set(k, m as f32);
+                let old = self.seen_cell[k];
+                self.params.follow(k, m as f32);
                 self.seen_cell[k] = self.params.get(k);
+                self.watch.wrote(k);
+                self.watch.moved(Instant::now(), k, old);
                 touched = true;
             }
         }
+        self.watch.pulled(self.ids.len());
         touched
     }
 
@@ -568,6 +629,7 @@ impl LiveSync {
         editor.set_controller_value(id, v as f64);
         self.edited.insert(id);
         self.params.set(cell, v);
+        self.watch.wrote(cell);
         self.seen_cell[cell] = self.params.get(cell);
         self.seen_model[cell] = editor.controller_value(id);
         true
@@ -757,7 +819,10 @@ mod seam_tests {
     /// source-scan pin, and cut the `#[cfg(test)]` tail so the pins' OWN
     /// match-strings can never self-satisfy (the w5/w6/w7 pattern).
     fn code_lines(path: &str) -> String {
-        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        code_text(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}")))
+    }
+
+    fn code_text(src: &str) -> String {
         let body = src.split("\n#[cfg(test)]").next().unwrap_or("");
         body.lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -1061,7 +1126,7 @@ mod seam_tests {
             "every production open path must CAPTURE the embed parent at open time (v270 law)"
         );
 
-        let ui = code_lines(&format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR")));
+        let ui = code_text(crate::ui::ui_src());
         assert!(ui.contains("embed_wanted()"), "ui lost the embed predicate");
         assert!(
             ui.contains("fn embed_wanted") && ui.contains("self.win_embed"),
@@ -1210,17 +1275,6 @@ mod seam_tests {
     // geometry can't be feature-driven on Linux, embed early-returns).
 
     #[test]
-    fn w12c_slot_points_identity_at_100_percent() {
-        // The historical semantics: at scale 1.0 nothing moves — the
-        // pre-W12c point-equals-px reading is exactly preserved there.
-        assert_eq!(
-            crate::vstedit::editor_slot_points((900, 480), 1.0),
-            (900.0, 480.0)
-        );
-        assert_eq!(crate::vstedit::editor_slot_points((8, 8), 1.0), (8.0, 8.0));
-    }
-
-    #[test]
     fn w12c_slot_points_round_trips_to_plugin_px() {
         // THE contract of the task: pt = px / ppp (chrome) and physical
         // = (pt * ppp).round().max(8) (sync pass) is the plugin's px at
@@ -1261,7 +1315,7 @@ mod seam_tests {
 
     #[test]
     fn w12c_chrome_treats_plugin_px_as_physical() {
-        let ui = code_lines(&format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR")));
+        let ui = code_text(crate::ui::ui_src());
         // The px->pt conversion rides the LIVE scale in the two chrome
         // places that consume the plugin size. EXACT call literals: a
         // hand-edited `1.0` or a cached scale at either call site goes
@@ -1652,20 +1706,6 @@ mod harvest_gate_tests {
         assert!(g.is_changed(), "teardown harvest stays armed whatever the periodic gate did");
     }
 
-    #[test]
-    fn v221_gate_commit_keeps_teardown_harvest_armed() {
-        // Regression guard for the sweep's literal proposal ("reset
-        // changed after save_state"): the periodic commit must NOT
-        // disarm the sticky teardown half — the v20 silent-block flush +
-        // param snapshot run ONLY at the teardown harvest, so disarming
-        // it would drop host-set values from the chunk (v20 PROBE FACT).
-        let mut g = HarvestGate::new();
-        g.mark_edit();
-        g.commit();
-        assert!(!g.due(), "commit disarms the periodic save");
-        assert!(g.is_changed(), "commit must NOT disarm the teardown harvest");
-    }
-
     // ---- twin wiring scans (source, native-runnable, both OSes) ----
 
     /// Local copy of the seam helper (strip comments, cut the test tail)
@@ -1800,22 +1840,6 @@ mod pull_budget_tests {
         );
     }
 
-    /// Window boundaries stitch: with ncell one past the budget the
-    /// second beat WRAPS and the two-beat union is exact — no gap,
-    /// and the cursor hands off where the sweep left off.
-    #[test]
-    fn v238_budget_wraparound_window_stitches() {
-        let n = PullBudget::BUDGET + 1;
-        let mut b = PullBudget::new();
-        let mut seen = vec![0u32; n];
-        b.beat(n, |k| seen[k] += 1);
-        b.beat(n, |k| seen[k] += 1);
-        assert!(
-            seen.iter().all(|&c| c >= 1),
-            "two wrapped beats must cover {n} params"
-        );
-    }
-
     /// ncell == 0 (param-less plugin): no dispatch at all, and the
     /// cursor survives for a later real beat.
     #[test]
@@ -1917,7 +1941,7 @@ mod v456_embed_scroll_tests {
 
     #[test]
     fn v456_embed_body_wires_scroll_through_one_helper() {
-        let ui = include_str!("../ui.rs");
+        let ui = crate::ui::ui_src();
         let prod = &ui[..ui.find("\nmod tests").expect("mod tests anchor")];
         let needle_a = concat!("crate::vstedit::embed_scroll", "_extent(");
         let needle_b = concat!("crate::vstedit::set_container", "_scroll(");

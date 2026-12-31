@@ -121,7 +121,9 @@ const TOOLBAR: [&str; 10] = [
     "Automation", "MIX", "\u{266b} Piano roll", "grid:", "auto-quantize new recordings", "quantize",
     "snap", "loop", "current longest", "zoom",
 ];
-const STRIP: [&str; 5] = ["sine \u{b7} 2.00s", "gain", "fade in", "fade out", "reset"];
+// The fades' small captions sit on the text baseline (kit::caption), so their
+// cells are read by what the boxes and pickers paint.
+const STRIP: [&str; 6] = ["sine \u{b7} 2.00s", "Edit sample", "gain", " ms", "curve: sine", "reset"];
 
 /// Every row group shares ONE centre line (<=1 px) at the default, 853 and
 /// minimum (780) sizes; the top-bar toggle frames share ONE height; nothing
@@ -140,9 +142,17 @@ fn v514_main_rows_share_one_centre_line() {
         assert!(top_sp <= 1.0, "{label}: top-bar spread {top_sp}");
         let tb_sp = spread(&s, &TOOLBAR, full, &label);
         assert!(tb_sp <= 1.0, "{label}: toolbar spread {tb_sp}");
-        let st_sp = spread(&s, &STRIP, w >= 1000.0, &label);
-        assert!(st_sp <= 1.0, "{label}: clip strip spread {st_sp}");
-        if let (Some(g), Some(f)) = (cy(&s, "gain"), cy(&s, "fade in")) {
+        // The strip wraps at narrower widths: every wrapped line has its own.
+        let mut ys: Vec<f32> = STRIP.iter().filter_map(|n| cy(&s, n)).collect();
+        if w >= 1000.0 {
+            assert_eq!(ys.len(), STRIP.len(), "{label}: every group member paints: {STRIP:?}");
+        }
+        ys.sort_by(f32::total_cmp);
+        for line in ys.chunk_by(|a, b| b - a < crate::kit::CLIP_ROW_H / 2.0) {
+            let st_sp = line[line.len() - 1] - line[0];
+            assert!(st_sp <= 1.0, "{label}: clip strip spread {st_sp}");
+        }
+        if let (Some(g), Some(f)) = (cy(&s, "gain"), cy(&s, " ms")) {
             let rails: Vec<egui::Rect> = s
                 .rects
                 .iter()
@@ -206,7 +216,7 @@ fn v514_toolbar_cluster_has_no_half_pixel_bias() {
 fn v514_main_align_completeness_audit() {
     assert_eq!(crate::kit::CLIP_ROW_H, 18.0);
     assert_eq!(crate::kit::CLIP_SLIDER_H, crate::kit::CLIP_ROW_H, "slider cell == strip row");
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
     let active = |needle: &str| {
         prod.lines()

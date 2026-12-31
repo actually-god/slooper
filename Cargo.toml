@@ -1,6 +1,6 @@
 [package]
 name = "slooper"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2021"
 description = "Minimalist clip-based audio DAW for JACK/PipeWire (Rust, eframe)"
 license = "MIT"
@@ -61,6 +61,9 @@ rusty_flac = "0.2"
 # Native file dialogs for import/export (XDG portal / GTK / Qt on Linux).
 rfd = "0.17"
 libloading = "0.8"
+# v2270: plugin edit reports, audio thread to editor pump (already in the tree
+# through vst3-host).
+crossbeam-queue = "0.3"
 # v37: fork/pipe/poll/waitpid for the crash-isolated scan probes.
 libc = "0.2"
 # VST hosting: VST3 backend (loaded plugins run through its realtime runner)
@@ -81,6 +84,15 @@ jack = "0.13.5"
 
 [target.'cfg(windows)'.dependencies]
 midir = "0.11"
+# Windows-only renderer fallback (src/main.rs). Without a GPU driver (VMs,
+# Remote Desktop, fresh installs) Windows offers only OpenGL 1.1, so `glow`
+# cannot start; Direct3D 12 still works there through the built-in WARP
+# software adapter. Enabling eframe's wgpu makes it the DEFAULT renderer, so
+# main.rs must keep selecting `Glow` explicitly for the first attempt.
+eframe = { version = "0.36.2", default-features = false, features = [
+    "wgpu_no_default_features",
+] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "std", "wgsl"] }
 # W12f: native JACK-on-Windows. Same crate, same version — the jack crate's
 # DEFAULT `dynamic_loading` feature already dlopens libjack at runtime (that
 # is why the Linux binary never links libjack either; see jack-sys
@@ -102,6 +114,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    # v2270: mouse button state over a plugin window (vstedit/win32.rs).
+    "Win32_UI_Input_KeyboardAndMouse",
     # v710: GetDpiForWindow -> VST3 content scale (vstedit/win32.rs).
     "Win32_UI_HiDpi",
     # W12e crash story: MiniDumpWriteDump (its cfg gate also needs Kernel +
@@ -117,6 +131,14 @@ windows = { version = "0.62", features = [
 [workspace]
 members = ["vendor/vst2"]
 
+# v2690: the test desktop that drags files over a winit window.
+# v2810: with the clipboard of egui.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+smithay-clipboard = "0.7.3"
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
+
 [build-dependencies]
 # v42: compiles the C++ exception-firewall shim (src/ffiguard/ffiguard.cpp).
 cc = "1"
@@ -129,6 +151,10 @@ winresource = "0.1"
 # those IM errors into log lines; nothing else differs from the release.
 [patch.crates-io]
 winit = { path = "vendor/winit" }
+# SLOOPER PATCH (v2810): the clipboard uses winit's data device instead of
+# making its own. Mutter (GNOME) serves only the last one a program made, so
+# dragged files never reached the window.
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.release]
 lto = true

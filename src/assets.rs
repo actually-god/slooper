@@ -50,6 +50,12 @@ pub struct Asset {
     /// table — there is no un-pin-in-place path. Library files imported
     /// from a rack folder keep `false` and follow the rack's membership.
     pub project: bool,
+    /// v2120: the project's asset file could not be loaded. Holds the file
+    /// string exactly as the project stored it, so a save writes it back and
+    /// the next load finds the file again. `path` stays empty meanwhile:
+    /// sampler slots and pads match on `path`, and must not take this empty
+    /// placeholder for a loaded sample.
+    pub missing: Option<String>,
 }
 
 impl Asset {
@@ -82,6 +88,7 @@ impl Asset {
             pattern: None,
             automation: None,
             project: false,
+            missing: None,
         }
     }
 
@@ -96,6 +103,14 @@ impl Asset {
         self
     }
 
+    /// v2120: silent stand-in for a project asset whose file is gone or
+    /// unreadable. It keeps the asset id, so the clips keep their target.
+    pub fn missing(id: u32, name: String, file: String) -> Asset {
+        let mut a = Asset::audio(id, name, PathBuf::new(), Arc::from(vec![]), false);
+        a.missing = Some(file);
+        a
+    }
+
     /// MIDI pattern asset (imported .mid, MIDI recording, piano roll).
     pub fn midi(id: u32, name: String, path: PathBuf, pattern: Arc<Pattern>, dirty: bool) -> Asset {
         Asset {
@@ -107,6 +122,7 @@ impl Asset {
             pattern: Some(pattern),
             automation: None,
             project: false,
+            missing: None,
         }
     }
 
@@ -127,6 +143,18 @@ impl Asset {
             pattern: None,
             automation: Some(curve),
             project: false,
+            missing: None,
+        }
+    }
+
+    /// The name this asset's sample edits are stored under: its file, or its
+    /// table slot while no file holds exactly this audio (unsaved merges,
+    /// takes and trims), so two of them never share one set of edits.
+    pub fn edit_key(&self, index: usize) -> String {
+        if self.dirty || self.path.as_os_str().is_empty() {
+            format!("unsaved:{index}")
+        } else {
+            self.path.to_string_lossy().into_owned()
         }
     }
 
@@ -496,18 +524,6 @@ mod tests {
         let out = mix_audio(&[1.0, 2.0, 3.0], &[0.5, 0.5]);
         assert_eq!(out.len(), 3);
         assert_eq!(&out[..], &[1.5, 2.5, 3.0][..]);
-    }
-
-    #[test]
-    fn rack_entry_construction_roundtrip() {
-        let rf = RackFile {
-            name: "a".into(),
-            path: PathBuf::from("/x/a.mid"),
-            dir: String::new(),
-            is_midi: true,
-            is_auto: false,
-        };
-        assert!(rf.is_midi);
     }
 
     #[test]

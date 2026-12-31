@@ -194,7 +194,7 @@ fn v1221_gater_output_meters_post_gate_audio_without_changing_it() {
     feed(&rig.inst, Some(&twin), 0.0, BUCKET);
     assert!(y_db(&rig.paint()) < -59.5, "silent input must reach the meter floor");
 
-    rig.app.fx_editor = None; // Runs the real script destroy callback.
+    rig.app.fx_editors.clear(); // Runs the real script destroy callback.
     feed(&rig.inst, Some(&twin), 0.9, 3 * BUCKET);
     let fresh = rig.open();
     assert!(trace(&fresh, "Output peak (dBFS)").is_none(), "reopen must clear old and closed audio");

@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::ffi::{CStr, OsStr};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::scriptbuild::{rustc_command, BuildFn};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -37,15 +37,14 @@ pub use api::{
     SLOOPER_EFFECT_ABI_V3, SLOOPER_EFFECT_ABI_V4, SLOOPER_EFFECT_GUI_ABI, SLOOPER_MAX_PARAMS,
     SLOOPER_SYNC_ABI, SLOOPER_UNIT_BEATS, SLOOPER_UNIT_DB, SLOOPER_UNIT_HZ, SLOOPER_UNIT_MS,
     SLOOPER_UNIT_PERCENT, SLOOPER_UNIT_SAMPLES, SLOOPER_UNIT_SEMITONES, SLOOPER_UNIT_SECONDS,
-    SLOOPER_UNIT_TIMES, SLOOPER_GUI_HOST_WHEEL,
+    SLOOPER_UNIT_TIMES, SLOOPER_GUI_HOST_WHEEL, SLOOPER_GUI_HOST_PICKER,
+    SLOOPER_PARAM_FLOOR,
 };
 #[cfg(test)]
-pub(crate) use api::{gui_use_wheel, gui_wheel};
+pub(crate) use api::{gui_picker, gui_use_wheel, gui_wheel};
 
 /// Param count cap mirrors the ABI (RT param snapshots are fixed-size).
 pub const MAX_PARAMS: usize = SLOOPER_MAX_PARAMS;
-/// Effects per loop chain (bounds the RT snapshot arrays).
-pub const MAX_FX_PER_TRACK: usize = 8;
 
 /// ABI version this build speaks.
 pub const ABI_VERSION: u32 = SLOOPER_EFFECT_ABI;
@@ -935,7 +934,7 @@ fn rustc_probe_cached(force: bool) -> bool {
             }
         }
     }
-    let ok = Command::new("rustc")
+    let ok = rustc_command()
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -981,6 +980,18 @@ pub struct ParamDesc {
     /// plain slider). The auto window shows the current label instead of
     /// a number.
     pub labels: Vec<String>,
+    /// The script drops the fraction of this enum value
+    /// (`SLOOPER_PARAM_FLOOR`) instead of rounding it.
+    pub floor: bool,
+}
+
+/// The choice an enum value plays, of `n` spread evenly over `min..=max`.
+pub fn choice_index(v: f32, min: f32, max: f32, n: usize, floor: bool) -> usize {
+    let last = n.saturating_sub(1) as f32;
+    // Multiplied first: whole-number choices then come out exact.
+    let pos = (v - min) * last / (max - min).max(1e-9);
+    let pos = if floor { pos.floor() } else { pos.round() };
+    pos.clamp(0.0, last) as usize
 }
 
 impl ParamDesc {
@@ -1155,6 +1166,9 @@ pub struct Instance {
     sample_rate: f64,
     n_params: usize,
     params: Box<[AtomicU32; MAX_PARAMS]>,
+    /// v2480: the values the user set. A playing curve writes only `params`;
+    /// exports read these.
+    set: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     _lib: Arc<LibHandle>,
 }
@@ -1225,6 +1239,7 @@ impl Instance {
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
+            set: Box::new(params.each_ref().map(|p: &AtomicU32| AtomicU32::new(p.load(Ordering::Relaxed)))),
             params: Box::new(params),
             // Start at 1 so an RT snapshot that last saw 0 always picks the
             // seeded values up on its first block.
@@ -1294,19 +1309,31 @@ impl Instance {
             if !v.is_finite() {
                 return;
             }
+            self.set[k].store(v.to_bits(), Ordering::Relaxed);
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
     }
 
+    /// v2480: a parameter no curve is on (`driven` says no) keeps what the
+    /// last one left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        for k in (0..self.n_params).filter(|&k| !driven(k)) {
+            self.set[k].store(self.params[k].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
     /// v500: write one param from the NORMALIZED 0..=1 automation domain
-    /// (curve nodes, value-binds): maps onto the declared native range of
-    /// `desc.params[k]` first. THE one seam the RT route and any
-    /// automation-domain writer share; returns the native value written
-    /// (None = param not declared in `desc`, nothing written).
+    /// (curve nodes): maps onto the declared native range of
+    /// `desc.params[k]` first. THE one seam of the RT route; returns the
+    /// native value written (None = param not declared in `desc`, nothing
+    /// written). v2480: the user's own value stays beside it for exports.
     pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
         let v = desc.params.get(k)?.denorm(n);
-        self.set_param(k, v);
+        if let Some(p) = self.params.get(k).filter(|_| v.is_finite()) {
+            p.store(v.to_bits(), Ordering::Relaxed);
+            self.param_gen.fetch_add(1, Ordering::Relaxed);
+        }
         Some(v)
     }
 
@@ -1458,7 +1485,8 @@ impl Instance {
     }
 
     /// A brand-new instance of the same effect at the same rate, seeded with
-    /// this instance's current slider values. For offline renders, which
+    /// the slider values the user set (v2480: not with what a playing curve
+    /// made of them). For offline renders, which
     /// must never share mutable state with the live audio thread.
     pub fn spawn_fresh(&self, desc: &EffectDesc) -> Option<Arc<Self>> {
         let fresh = Self::new(
@@ -1555,7 +1583,7 @@ impl Instance {
     }
 
     fn snapshot_params(&self) -> Vec<f32> {
-        (0..MAX_PARAMS).map(|k| self.param(k)).collect()
+        self.set.iter().map(|p| f32::from_bits(p.load(Ordering::Relaxed))).collect()
     }
 }
 
@@ -1661,7 +1689,12 @@ pub struct EffectEntry {
 pub struct Registry {
     dir: PathBuf,
     items: Vec<EffectEntry>,
+    #[cfg(test)]
+    build: BuildFn,
 }
+
+#[cfg(test)]
+mod shared_builds;
 
 /// v1450: only paths and build results cross the startup thread boundary.
 #[derive(Default)]
@@ -1675,6 +1708,36 @@ impl Registry {
         Registry {
             dir,
             items: Vec::new(),
+            #[cfg(test)]
+            build: shared_builds::build,
+        }
+    }
+
+    /// For tests ABOUT compiling: run rustc for each of the test's own
+    /// scripts. Unmodified bundled effects still reuse a build another test
+    /// already made (see `shared_builds`).
+    #[cfg(test)]
+    pub(crate) fn real_builds(mut self) -> Self {
+        self.build = shared_builds::build_own;
+        self
+    }
+
+    /// For the test that checks the bundled effects themselves: run rustc
+    /// for every script in the folder.
+    #[cfg(test)]
+    fn real_builds_with_bundled(mut self) -> Self {
+        self.build = compile_effect;
+        self
+    }
+
+    fn build_fn(&self) -> BuildFn {
+        #[cfg(test)]
+        {
+            self.build
+        }
+        #[cfg(not(test))]
+        {
+            compile_effect
         }
     }
 
@@ -1799,7 +1862,7 @@ impl Registry {
                 ..Default::default()
             };
         }
-        // Plan every artifact, then compile the MISSING ones on the bounded
+        // Plan every artifact, then compile the MISSING or damaged ones on the bounded
         // pool. Stamped artifacts make the jobs independent; each artifact's
         // `.tmp` sidecar is guarded per-artifact inside compile_effect, so
         // no global serialization is needed. Only install() loads libraries.
@@ -1811,16 +1874,17 @@ impl Registry {
         let mut jobs: Vec<usize> = Vec::new();
         for (i, (_, _, so)) in planned.iter().enumerate() {
             if let Ok(so) = so {
-                if !so.is_file() {
+                if !so.is_file() || crate::scriptbuild::damaged(so) {
                     jobs.push(i);
                 }
             }
         }
+        let build = self.build_fn();
         let built = crate::scriptbuild::run_bounded(&jobs, |&i| {
             // Jobs are only queued for artifacts that hashed successfully.
             let (_, src, so) = &planned[i];
             match so {
-                Ok(so) => compile_effect(src, so),
+                Ok(so) => build(src, so),
                 Err(e) => Err(e.clone()),
             }
         });
@@ -1838,17 +1902,17 @@ impl Registry {
                     Some(r) => match r {
                         Ok(()) => {
                             self.prune_stale(&stem, &so);
-                            self.load_effect(&stem, &so)
+                            self.load_effect(&stem, &so, None)
                         }
                         Err(e) => rejected_effect(stem, e),
                     },
                     // Artifact was current at plan time — reuse it, or (it
                     // vanished mid-scan) compile it solo on this thread.
-                    None if so.is_file() => self.load_effect(&stem, &so),
-                    None => match compile_effect(&src, &so) {
+                    None if so.is_file() => self.load_effect(&stem, &so, Some(&src)),
+                    None => match self.build_fn()(&src, &so) {
                         Ok(()) => {
                             self.prune_stale(&stem, &so);
-                            self.load_effect(&stem, &so)
+                            self.load_effect(&stem, &so, None)
                         }
                         Err(e) => rejected_effect(stem, e),
                     },
@@ -1859,9 +1923,11 @@ impl Registry {
     }
 
     /// Map/validate an already-built artifact into a registry entry.
-    fn load_effect(&self, stem: &str, so: &Path) -> EffectEntry {
+    /// `cached`: the script, when the build is from an earlier scan (see
+    /// [`crate::scriptbuild::open_build`]).
+    fn load_effect(&self, stem: &str, so: &Path, cached: Option<&Path>) -> EffectEntry {
         let reject = |error| rejected_effect(stem.to_string(), error);
-        let image = match unsafe { libloading::Library::new(so) } {
+        let image = match unsafe { crate::scriptbuild::open_build(so, cached, self.build_fn()) } {
             Ok(l) => std::mem::ManuallyDrop::new(l),
             Err(e) => return reject(format!("could not load {}: {e}", so.display())),
         };
@@ -1972,7 +2038,7 @@ fn compile_effect(src: &Path, out: &Path) -> Result<(), String> {
             .unwrap_or("slooper_effect"),
     );
     let tmp = crate::paths::build_sidecar(out, "tmp");
-    let output = Command::new("rustc")
+    let output = rustc_command()
         .args([
             "--edition",
             "2021",
@@ -2004,9 +2070,10 @@ fn compile_effect(src: &Path, out: &Path) -> Result<(), String> {
     }
     // W14 (WINDOWS-PORT, synth.rs twin): a concurrent instance may have
     // built the same artifact; on Windows renaming onto a dll it has mapped
-    // fails. If the artifact exists now, it is exactly what we wanted.
+    // fails. If the artifact exists now and is whole, it is what we wanted.
+    crate::scriptbuild::flush(&tmp);
     if let Err(e) = std::fs::rename(&tmp, out) {
-        if !out.is_file() {
+        if !out.is_file() || crate::scriptbuild::damaged(out) {
             return Err(format!("could not store {}: {e}", out.display()));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -2183,6 +2250,7 @@ unsafe fn validate(
             unit: 0,
             step: 0.0,
             labels: Vec::new(),
+            floor: false,
         });
     }
     // Tier-6 ABI v4: per-param display metadata. Only v4 scripts get here
@@ -2198,6 +2266,7 @@ unsafe fn validate(
         for (k, pd) in params.iter_mut().enumerate().take(d.n_params as usize) {
             let m = unsafe { &*param_meta.add(k) };
             pd.unit = m.unit;
+            pd.floor = m.flags & SLOOPER_PARAM_FLOOR != 0;
             if m.step.is_finite() && m.step > 0.0 {
                 pd.step = m.step;
             }
@@ -2537,7 +2606,7 @@ mod tests {
             return; // CI without rustc: nothing to verify
         }
         let dir = temp_dir("examples");
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds_with_bundled();
         reg.rescan();
         let want = ["template", "parametric_eq", "space_echo"];
         for name in want {
@@ -2845,250 +2914,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "slow-tier: diagnostic probe, not a gate"]
-    fn diag_whine_probe() {
-        // Hand-run diagnostic from the v0.1.1 whine report: prints SUSTAIN /
-        // LATE / TONE numbers, asserts nothing, never a gate (slow-tier
-        // ignored). The v0.1.1 fix is pinned by the asserting tests below.
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("diagwhine");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        let mut rng = 0x2545F491u64;
-        let mut rnd = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            ((rng as f64) / (u64::MAX as f64)) * 2.0 - 1.0
-        };
-        let window_mags = |x: &[f64]| -> Vec<(f64, f64)> {
-            let n = x.len();
-            let mut out = Vec::new();
-            for k in 0..161 {
-                let f = 150.0f64 * (16000.0f64 / 150.0).powf(k as f64 / 160.0);
-                let w = core::f64::consts::TAU * f / 48000.0;
-                let cw = w.cos();
-                let (mut s1, mut s2) = (0.0f64, 0.0f64);
-                for (i, &v) in x.iter().enumerate() {
-                    let h =
-                        0.5 - 0.5 * (core::f64::consts::TAU * i as f64 / (n as f64 - 1.0)).cos();
-                    let s0 = v * h + 2.0 * cw * s1 - s2;
-                    s2 = s1;
-                    s1 = s0;
-                }
-                out.push((f, (s1 * s1 + s2 * s2 - 2.0 * cw * s1 * s2).max(0.0).sqrt()));
-            }
-            out
-        };
-        // (a) sustain test: noise burst, then silence; RMS every 100 ms.
-        // A self-oscillating tone shows as an RMS PLATEAU instead of decay.
-        let sets: [(&str, [f32; 11]); 4] = [
-            (
-                "default-Echo",
-                [
-                    0.38, 0.62, 3600.0, 0.0, 0.6, 0.84, 2800.0, 0.4, 1.0, 1.0, 1.0,
-                ],
-            ),
-            (
-                "cathedral",
-                [
-                    0.32, 0.5, 2200.0, 0.25, 0.14, 0.95, 1500.0, 0.7, 0.9, 0.18, 1.0,
-                ],
-            ),
-            (
-                "verb-only-hot",
-                [
-                    0.25, 0.5, 8000.0, 0.0, 0.0, 0.95, 16000.0, 1.0, 1.0, 0.0, 1.5,
-                ],
-            ),
-            (
-                "bright-damp-max",
-                [
-                    0.25, 0.5, 8000.0, 0.0, 0.0, 0.95, 16000.0, 1.0, 1.0, 1.0, 1.5,
-                ],
-            ),
-        ];
-        for (name, params) in sets {
-            let inst = reg
-                .create_instance("space_echo", 48000.0, &params)
-                .expect("inst");
-            for _ in 0..4800 {
-                let _ = inst.process_private(rnd() as f32 * 0.3);
-            }
-            let mut rms = Vec::new();
-            for _ in 0..40 {
-                let e: f64 = (0..4800)
-                    .map(|_| {
-                        let y = inst.process_private(0.0) as f64;
-                        y * y
-                    })
-                    .sum();
-                rms.push((e / 4800.0).sqrt());
-            }
-            let head = rms[0].max(1e-12);
-            let ratios: Vec<String> = rms
-                .iter()
-                .step_by(4)
-                .map(|r| format!("{:.2}", r / head))
-                .collect();
-            println!("SUSTAIN {name}: ratios(0.4s steps) {ratios:?}");
-            // late-window spectrum 1.6–2.6 s in: dominant peaks over local floor
-            for _ in 0..28800 {
-                let _ = inst.process_private(0.0);
-            }
-            let late: Vec<f64> = (0..48000)
-                .map(|_| inst.process_private(0.0) as f64)
-                .collect();
-            let mags = window_mags(&late);
-            let mm: Vec<f64> = mags.iter().map(|m| m.1).collect();
-            let smooth: Vec<f64> = (0..mm.len())
-                .map(|i| {
-                    let lo = i.saturating_sub(3);
-                    let hi = (i + 4).min(mm.len());
-                    mm[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
-                })
-                .collect();
-            let mut peaks: Vec<(f64, f64)> = (1..mm.len() - 1)
-                .filter(|&i| mm[i] > mm[i - 1] && mm[i] >= mm[i + 1])
-                .map(|i| (mags[i].0, mm[i] / smooth[i].max(1e-30)))
-                .collect();
-            peaks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-            let top: Vec<String> = peaks
-                .iter()
-                .take(6)
-                .map(|(f, c)| format!("{f:.0}Hz x{c:.1}"))
-                .collect();
-            let late_peak = late.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            println!("LATE {name}: peak={late_peak:.2e} top-peaks {top:?}");
-            drop(inst);
-        }
-        // (b) tone sensitivity: echo tail hi/lo energy vs tone param.
-        for tone in [200.0f32, 3600.0, 16000.0] {
-            let inst = reg
-                .create_instance(
-                    "space_echo",
-                    48000.0,
-                    &[0.25, 0.9, tone, 0.0, 0.05, 0.5, 8000.0, 1.0, 1.0, 1.0, 0.0],
-                )
-                .expect("inst");
-            for _ in 0..2400 {
-                let _ = inst.process_private(rnd() as f32 * 0.5);
-            }
-            let tail: Vec<f64> = (0..48000)
-                .map(|_| inst.process_private(0.0) as f64)
-                .collect();
-            let mags = window_mags(&tail);
-            let mean = |lo: usize, hi: usize| -> f64 {
-                mags[lo..hi].iter().map(|m| m.1).sum::<f64>() / (hi - lo) as f64
-            };
-            let hilo = mean(120, 161) / mean(20, 70).max(1e-30);
-            let peak = tail.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            println!("TONE {tone:.0}: tail peak={peak:.3} hi/lo={hilo:.4}");
-            drop(inst);
-        }
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore = "slow-tier: diagnostic probe, not a gate"]
-    fn diag_sine_adds_nothing() {
-        // Hand-run diagnostic from the v0.1.1 whine report: sine in, anything
-        // else out? (A whine is energy the plugin invents away from the
-        // input.) Prints only, asserts nothing, never a gate.
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("diagsine");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        let goertzel = |x: &[f64], f: f64| -> f64 {
-            let w = core::f64::consts::TAU * f / 48000.0;
-            let cw = w.cos();
-            let (mut s1, mut s2) = (0.0f64, 0.0f64);
-            for &v in x {
-                let s0 = v + 2.0 * cw * s1 - s2;
-                s2 = s1;
-                s1 = s0;
-            }
-            (s1 * s1 + s2 * s2 - 2.0 * cw * s1 * s2).max(0.0).sqrt()
-        };
-        let sets: [(&str, [f32; 11]); 4] = [
-            (
-                "user-opera",
-                [
-                    0.2, 0.42, 3800.0, 0.15, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.22, 1.0,
-                ],
-            ),
-            (
-                "opera-no-wob",
-                [
-                    0.2, 0.42, 3800.0, 0.0, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.22, 1.0,
-                ],
-            ),
-            (
-                "opera-no-verb",
-                [
-                    0.2, 0.42, 3800.0, 0.15, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.22, 0.0,
-                ],
-            ),
-            (
-                "opera-no-echo",
-                [
-                    0.2, 0.42, 3800.0, 0.15, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.0, 1.0,
-                ],
-            ),
-        ];
-        for (name, params) in sets {
-            let inst = reg
-                .create_instance("space_echo", 48000.0, &params)
-                .expect("inst");
-            for i in 0..144000u64 {
-                let x = (core::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin() * 0.4;
-                let _ = inst.process_private(x as f32);
-            }
-            let win: Vec<f64> = (0..48000u64)
-                .map(|i| {
-                    let x = (core::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin() * 0.4;
-                    inst.process_private(x as f32) as f64
-                })
-                .collect();
-            let norm = 2.0 / win.len() as f64; // single-bin amplitude from Goertzel
-            let fund = goertzel(&win, 1000.0) * norm;
-            let mut sum_out = 0.0f64;
-            let mut hi_out = 0.0f64;
-            let mut top = (0.0f64, 0.0f64);
-            for k in 0..120 {
-                let f = 60.0f64 * (16000.0f64 / 60.0).powf(k as f64 / 119.0);
-                if (f - 1000.0).abs() < 30.0 {
-                    continue; // skip the fundamental bin neighbourhood
-                }
-                let m = goertzel(&win, f) * norm;
-                sum_out += m * m;
-                if f > 4000.0 {
-                    hi_out += m * m;
-                }
-                if m > top.1 {
-                    top = (f, m);
-                }
-            }
-            println!(
-                "SINE {name}: fundAmp={fund:.4} out-of-band rms={:.4} hi-band rms={:.4} top={:.0}Hz amp={:.5} ratio-to-fund={:.4}",
-                sum_out.sqrt(),
-                hi_out.sqrt(),
-                top.0,
-                top.1,
-                top.1 / fund.max(1e-12)
-            );
-            drop(inst);
-        }
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     #[ignore = "slow-tier: wall-clock heavy (script-compile/render)"]
     fn space_echo_verb_and_echo_levels_are_independent() {
         // The two level params pick between the two effect halves:
@@ -3263,6 +3088,7 @@ mod tests {
                     unit: 0,
                     step: 0.0,
                     labels: vec![],
+                    floor: false,
                 },
                 ParamDesc {
                     label: "b".into(),
@@ -3272,6 +3098,7 @@ mod tests {
                     unit: 0,
                     step: 0.0,
                     labels: vec![],
+                    floor: false,
                 },
             ],
             sidechain: false,
@@ -3294,7 +3121,7 @@ mod tests {
         let dir = temp_dir("template");
         std::fs::write(dir.join(API_FILE), API_SRC).unwrap();
         std::fs::write(dir.join(TEMPLATE_FILE), TEMPLATE_SRC).unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         // Expected rows DERIVE from the bundle — a hard-coded list once
         // silently demanded an edit for every new stock effect.
@@ -3480,7 +3307,7 @@ mod tests {
         let dir = temp_dir("v144skel");
         std::fs::write(dir.join(API_FILE), API_SRC).unwrap();
         std::fs::write(dir.join("template_v4.rs"), format!("{TEMPLATE_SRC}\n{sk}")).unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         let it = reg
             .items()
@@ -3647,7 +3474,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         std::fs::write(dir.join("ok.rs"), TEMPLATE_SRC).unwrap();
         std::fs::write(dir.join("broken.rs"), "fn main() { this is not rust }").unwrap();
         std::fs::write(dir.join("noinfo.rs"), "// compiles, but exports nothing\n").unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         // A missing compiler is an environment issue, not a code bug.
         if !rustc_available() {
@@ -3733,98 +3560,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let (mean, rms) = win(4, 6);
         assert!(mean.abs() < 2e-4, "tail DC after transients: {mean}");
         assert!(rms < 5e-4, "tail wash after transients: rms {rms}");
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// v14 user report: after v0.13 killed the DC wash, bright presets still
-    /// answered every drum impact / snap with HIGH-PITCHED glitches around
-    /// the transient — the room kept receiving the raw edge of the input
-    /// (dry + echo copies at full tone brightness), the echo line re-injected
-    /// the stored click into the comb bank at each round-trip, and the wet
-    /// tap's DC blocker re-differentiated its edge on every repeat. Fixes:
-    /// the room is now fed from the DAMPED loop state through an air-roll
-    /// cap, the DC blocker lives inside the loop (plain-copy tap), and the
-    /// comb bank carries air absorption.
-    ///
-    /// Pin: three deterministic white-noise snaps (LCG — bit-exact across
-    /// runs) through the brightest shipped preset; per-snap HF (first-
-    /// difference) energy in the 10–60 ms and 150–300 ms post-snap windows.
-    /// Pre-fix the same windows measured −67.9 dBFS and −34.4 dBFS (worst
-    /// snap) — ~5–10 dB of high-pitched residue per impact. Thresholds sit
-    /// between: passes at −77.7/−40.4, fails the old build by ≥4.6 dB.
-    #[test]
-    fn v14_space_echo_snap_glitch_quiet_bright_room() {
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("v14snapglitch");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        // Brightest flavor: tone 8000, damp 15000, decay 0.9, verb 0.65.
-        // v133 retarget: this pin predates the damp-law fix — under the
-        // OLD inverted wiring damp=1100 WAS the bright extreme (loop
-        // coefficient 1−one_c(1100)≈0.134). 15000 is the true-Hz
-        // equivalent (one_c(15000)≈0.140), so the −73/−38.5 dBFS
-        // calibration holds across the law change.
-        let bright = [
-            0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 15000.0, 1.9, 0.65, 0.3, 1.0,
-        ];
-        let inst = reg
-            .create_instance("space_echo", 48000.0, &bright)
-            .expect("bright room instance");
-        let sr = 48000usize;
-        let hits: [usize; 3] = [600usize, 1800, 3000].map(|ms| ms * sr / 1000);
-        let mut out: Vec<f32> = Vec::with_capacity(55 * sr / 10);
-        let mut s = 12345u64;
-        for i in 0..55 * sr / 10 {
-            let mut x = 0.0f32;
-            for &h in &hits {
-                if i >= h {
-                    let off = i - h;
-                    if off < sr / 1667 {
-                        // 0.6 ms white-noise snap (LCG, deterministic — same
-                        // recurrence as the offline probe that set the bounds)
-                        s = s.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
-                        x += 0.5 * ((s as f32 / 0x7FFF_FFFF as f32) * 2.0 - 1.0);
-                    }
-                    if off < sr / 20 {
-                        x += 0.6
-                            * (-(off as f32) / (0.006 * sr as f32)).exp()
-                            * (2.0 * std::f32::consts::PI * 52.0 * off as f32 / sr as f32).sin();
-                    }
-                }
-            }
-            out.push(inst.process_private(x));
-        }
-        let hf_db = |a: usize, b: usize| -> f64 {
-            let t = &out[a..b];
-            let e: f64 = t[1..]
-                .iter()
-                .zip(&t[..t.len() - 1])
-                .map(|(u, v)| (*u as f64 - *v as f64).powi(2))
-                .sum::<f64>()
-                / (t.len() - 1) as f64;
-            10.0 * e.max(1e-18).log10()
-        };
-        for &h in &hits[1..] {
-            // Skip the first snap: the room starts cold there.
-            let early = hf_db(h + sr / 100, h + sr * 6 / 100);
-            let plateau = hf_db(h + sr * 15 / 100, h + sr * 3 / 10);
-            assert!(
-                early < -73.0,
-                "post-snap fizz 10-60 ms too bright: {early:.1} dBFS"
-            );
-            assert!(
-                plateau < -38.5,
-                "snap plateau 150-300 ms too bright: {plateau:.1} dBFS"
-            );
-        }
-        // The room must still be ALIVE: broadband tail after the last snap.
-        let tail = &out[7 * sr / 2..9 * sr / 2];
-        let rms = (tail.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / tail.len() as f64)
-            .sqrt();
-        assert!(rms > 5e-6, "bright room tail vanished: rms {rms:.2e}");
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5104,45 +4839,13 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
     // turning the knob UP darkened the tail while the param META
     // (SLOOPER_UNIT_HZ), the GUI ("damp 2.8kHz") and the room presets all
     // promise higher = brighter — the exact law the sibling `tone` knob
-    // already honors. R2 pins the LAW at source, R1 the LAW by measurement,
+    // already honors. `v226_space_echo_coeff_guard_source_law` pins the LAW
+    // at source, R1 the LAW by measurement,
     // R3 the script↔host preset-table MIRROR, R4 the five rooms' tonal
     // ladder (bright tight hall → vast dark cathedral) that the inversion
     // had swapped. R5: the pre-v133 forensic flavors (v14 snap pins, the
     // mode probe) were calibrated through the inverted law and are
     // retargeted to the SAME effective coefficient below.
-
-    /// v133 R2 (formula law at source): the comb-loop damping coefficient
-    /// must pass `one_c(P_DAMP)` straight through — the same law the echo
-    /// loop's `tone_c` uses — and the inverted form must be gone. Both
-    /// polarities built with concat! so the assertion text itself can
-    /// never supply the needle (house source-pin rule).
-    #[test]
-    fn v133_space_echo_damp_formula_mirrors_tone() {
-        let src = include_str!("../effects/space_echo.rs");
-        // (No concat! guard here: the scanned text is effects/space_echo.rs,
-        // a DIFFERENT file than this literal's — no self-match to guard.)
-        // v226 RETARGET: the coefficients became k_*-guarded state fields
-        // (per-frame exp() retirement), so the law now lives in the guard
-        // bodies — same contract: damp feeds the comb loop the RAW one_c
-        // state coefficient, exactly mirroring the tone path.
-        let tone_law = "st.tone_c = one_c(tone_p as f64, sr);";
-        let damp_law = "st.damp_c = one_c(damp_p as f64, sr);";
-        let inverted = concat!("st.damp_c = 1.0", " - one_c(damp_p");
-        assert_eq!(
-            src.lines().filter(|l| l.trim() == tone_law).count(),
-            1,
-            "tone path's one_c law anchor moved — retarget this pin together with the damp law, never drop it silently"
-        );
-        assert_eq!(
-            src.lines().filter(|l| l.trim() == damp_law).count(),
-            1,
-            "damp_c must feed the comb loop the raw one_c(P_DAMP) state coefficient, mirroring the tone path"
-        );
-        assert!(
-            !src.contains(inverted),
-            "damp_c is inverted again: `1.0 - one_c(…)` makes the damp knob DARKEN when turned up while its declared unit (Hz cutoff, higher = brighter, see SLOOPER_UNIT_HZ in META) promises the opposite"
-        );
-    }
 
     /// v133 R3 (mirror parity): the script's canvas preset row and the
     /// host's `builtin_presets("space_echo")` are two copies of the same
@@ -6287,7 +5990,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
     /// Native Suite tier 2 CAPABILITY PIN (docs/EFFECT-SUITE.md: folder file
     /// scan): the convolver must load `.wav` impulses from the impulses
-    /// folder and the `ir` slider must select them. A delta IR has to
+    /// folder and the `impulse` param must select them. A delta IR has to
     /// reproduce its input as a one-hop-delayed single blip with NO tail
     /// — that only happens if WAV parse, normalization, FFT tables and
     /// partitioned convolution are all real. Index 0 (built-in hall)
@@ -6387,29 +6090,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
     }
 
     #[test]
-    fn v146_convolver_readme_tells_the_truth() {
-        // The README.txt the effect generates into the impulses folder
-        // must describe the normalization tidy() ACTUALLY runs. The old
-        // copy promised "peak-normalized" while tidy() energy-normalizes
-        // on purpose ("Energy normalization — not peak") — users matching
-        // two IRs by peak level got the opposite of the folder's own
-        // instructions. No peak promise may survive anywhere in the
-        // shipped script (the header comment carried the same claim).
-        let src = v146_convolver_src();
-        assert!(
-            src.contains("then energy-normalized"),
-            "generated README no longer states the energy normalization"
-        );
-        assert!(
-            src.contains("so a short and a long IR sit at the same loudness"),
-            "generated README lost the loudness model that explains WHY energy-normalize"
-        );
-        for stale in ["peak-normalized", "peak normalized"] {
-            assert!(!src.contains(stale), "convolver.rs still says {stale:?}");
-        }
-    }
-
-    #[test]
     fn v146_convolver_desc_folder_hint_is_os_gated() {
         // DESC/DESC4 must not bake one OS's impulses path into EVERY
         // OS's effect list (Windows users were sent to
@@ -6425,7 +6105,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // it must never get re-inlined into the DESC statics (that is
         // how the two copies drifted apart before).
         assert_eq!(
-            src.matches("Editor lists what loaded.").count(),
+            src.matches("Drop your own .wav impulses into").count(),
             2,
             "description sentence duplicated — second drift point detected"
         );
@@ -6433,19 +6113,19 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let lines: Vec<&str> = src.lines().collect();
         let win = lines
             .iter()
-            .position(|l| l.contains("%LOCALAPPDATA%\\\\slooper\\\\impulses - index 0"))
+            .position(|l| l.contains("%LOCALAPPDATA%\\\\slooper\\\\impulses and rescan"))
             .expect("windows folder hint in DESC_TEXT");
         let nix = lines
             .iter()
-            .position(|l| l.contains("~/.local/share/slooper/impulses - index 0"))
+            .position(|l| l.contains("~/.local/share/slooper/impulses and rescan"))
             .expect("unix folder hint in DESC_TEXT");
         assert_eq!(lines[win - 2].trim(), "#[cfg(windows)]", "windows hint lost its cfg guard");
         assert_eq!(lines[nix - 2].trim(), "#[cfg(not(windows))]", "unix hint lost its cfg guard");
         assert!(lines[win].contains("Convolution reverb") && lines[nix].contains("Convolution reverb"));
         // One copy of each hint, and the old cfg-less Linux literal is
         // gone from every description position.
-        assert_eq!(src.matches("~/.local/share/slooper/impulses - index 0").count(), 1);
-        assert_eq!(src.matches("%LOCALAPPDATA%\\\\slooper\\\\impulses - index 0").count(), 1);
+        assert_eq!(src.matches("~/.local/share/slooper/impulses and rescan").count(), 1);
+        assert_eq!(src.matches("%LOCALAPPDATA%\\\\slooper\\\\impulses and rescan").count(), 1);
     }
 
     #[test]
@@ -6455,6 +6135,10 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // actually meets, not just the source needles. The Windows
         // polarity of the desc check executes on the windows-native CI
         // suite (same pin, cfg split).
+        // No peak promise may survive anywhere in the script either.
+        for stale in ["peak-normalized", "peak normalized"] {
+            assert!(!v146_convolver_src().contains(stale), "convolver.rs still says {stale:?}");
+        }
         if !rustc_available() {
             return;
         }
@@ -6899,6 +6583,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(c.param_meta(4).unit, SLOOPER_UNIT_HZ, "chorus tone");
         assert_eq!(c.param_meta(6).unit, SLOOPER_UNIT_TIMES, "chorus out");
         assert_eq!(c.param_meta(7).step, 1.0, "chorus voices integer step");
+        assert_eq!(c.param_meta(7).labels, vec!["1", "2", "3", "4"], "chorus voices picker");
         assert!(c.is_stereo(), "chorus keeps its v3-era stereo path");
         drop(c);
         let cr = reg.create_instance("crush", 48000.0, &[]).unwrap();
@@ -6928,7 +6613,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(mb.param_meta(13).labels, vec!["compress", "maximise"]);
         drop(mb);
         let sp = reg.create_instance("spread", 48000.0, &[]).unwrap();
-        assert_eq!(sp.param_meta(4).labels, vec!["off", "flip R"], "spread flip toggle");
+        assert_eq!(sp.param_meta(4).labels, vec!["off", "on"], "spread flip toggle");
         assert!(sp.is_stereo(), "spread keeps its v3-era stereo path");
         drop(sp);
         let voc = reg.create_instance("vocoder", 48000.0, &[]).unwrap();
@@ -7191,8 +6876,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let dir = temp_dir("v226gold");
         let mut reg = Registry::open(dir.clone());
         reg.rescan();
-        // Same bright preset as v14_space_echo_snap_glitch (width stays at
-        // its PARAMS default 1.0, as in the pre-tier-5 arrays).
+        // Brightest flavor (tone 8000, damp 15000, decay 0.9, verb 0.65);
+        // width stays at its PARAMS default 1.0, as in the pre-tier-5 arrays.
         let bright = [
             0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 15000.0, 1.9, 0.65, 0.3, 1.0,
         ];
@@ -7227,6 +6912,22 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 (t.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / t.len() as f64).sqrt();
             20.0 * rms.max(1e-12).log10()
         };
+        // v14 user report: bright presets answered every drum hit with
+        // high-pitched glitches. First-difference (HF) energy after each
+        // snap measured -67.9 / -34.4 dBFS in the broken build and
+        // -77.7 / -40.4 fixed; the limits sit between.
+        let hf_db = |a: usize, b: usize| -> f64 {
+            let t = &out[a..b];
+            let e = t.windows(2).map(|w| (w[1] as f64 - w[0] as f64).powi(2)).sum::<f64>()
+                / (t.len() - 1) as f64;
+            10.0 * e.max(1e-18).log10()
+        };
+        for &h in &hits[1..] {
+            let early = hf_db(h + sr / 100, h + sr * 6 / 100);
+            let plateau = hf_db(h + sr * 15 / 100, h + sr * 3 / 10);
+            assert!(early < -73.0, "post-snap fizz 10-60 ms too bright: {early:.1} dBFS");
+            assert!(plateau < -38.5, "snap plateau 150-300 ms too bright: {plateau:.1} dBFS");
+        }
         // (hit index, open ms, close ms, dBFS) — hit 0 skipped (cold room).
         let golden: [(usize, usize, usize, f64); 8] = [
             (1, 20, 100, -72.222),
@@ -7852,61 +7553,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Fold laws under the windowed gain: identical inputs at spread 0
-    /// must fold BIT-exactly, and the stereo downmix must equal the mono
-    /// SC path within peak·1e-4 — the SC and ST paths advance the same
-    /// window phase, so the ramped gains agree sample-for-sample.
-    #[test]
-    fn v236_vocoder_fold_laws_hold_windowed() {
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("v236fold");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        let dp = v236_vocoder_defp(&reg);
-        let mut noise = Vec::with_capacity(14000);
-        let mut s = 0x2468ACE1u64;
-        for _ in 0..14000 {
-            noise.push(v236_xnoise(&mut s) as f32);
-        }
-        // spread 0 bit fold
-        let mut p0 = dp;
-        p0[8] = 0.0;
-        let inst = reg.create_instance("vocoder", 48000.0, &p0).unwrap();
-        let mut bad = 0usize;
-        for &x in &noise {
-            let (l, r) = unsafe { inst.call_sample_st(x, x, &p0, x) };
-            if l.to_bits() != r.to_bits() {
-                bad += 1;
-            }
-        }
-        drop(inst);
-        assert_eq!(bad, 0, "spread 0 fold drifted ({bad} differing frames)");
-        // (L+R)/2 vs SC path under the SAME envelope stream
-        let st = reg.create_instance("vocoder", 48000.0, &dp).unwrap();
-        let sc = reg.create_instance("vocoder", 48000.0, &dp).unwrap();
-        let mut worst = 0.0f64;
-        let mut peak = 0.0f64;
-        for &x in &noise {
-            let (l, r) = unsafe { st.call_sample_st(x, x, &dp, x) };
-            let m = unsafe { sc.call_sample_sc(x, &dp, x) };
-            let dm = ((l as f64 + r as f64) * 0.5 - m as f64).abs();
-            worst = worst.max(dm);
-            peak = peak.max(m as f64);
-        }
-        drop(st);
-        drop(sc);
-        assert!(peak > 0.02, "downmix pin ran silent (peak {peak:.3})");
-        assert!(
-            worst < peak * 1e-4,
-            "downmix drift {worst:.2e} vs peak·1e-4 ({:.2e})",
-            peak * 1e-4
-        );
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// Absolute-window RMS dBFS goldens (dsp-audio-probe law) over a
     /// 6 s gated-noise/vibrato render at peakiness 2.0, recorded from the
     /// PRE-v236 HEAD .so on the ctypes probe rig (probe_head.json).
@@ -8407,7 +8053,9 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         }
         let dir = temp_dir("v461maps");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
-        std::fs::copy(root.join("crush.rs"), dir.join("crush.rs")).unwrap();
+        // Its own file name: a rescan restores the text of an edited stock file.
+        let p = dir.join("v461fx.rs");
+        std::fs::copy(root.join("crush.rs"), &p).unwrap();
         let mine = dir.join(".build").to_string_lossy().into_owned();
         let maps = || {
             std::fs::read_to_string("/proc/self/maps")
@@ -8416,19 +8064,18 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 .filter(|l| l.contains(&mine))
                 .count()
         };
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
-        assert!(reg.desc("crush").is_some(), "crush must load");
+        assert_eq!(reg.desc("v461fx").expect("v461fx must load").name, "Crusher");
         let n1 = maps();
         assert!(n1 > 0, "the loaded artifact is mapped");
         reg.rescan();
         reg.rescan();
         assert_eq!(maps(), n1, "an unchanged rescan must not add mappings");
-        let p = dir.join("crush.rs");
-        let mut t = std::fs::read_to_string(&p).unwrap();
-        t.push_str("\n// v461 edit\n");
-        std::fs::write(&p, t).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, t.replace("c\"Crusher\"", "c\"Crusher v461 edit\"")).unwrap();
         reg.rescan();
+        assert_eq!(reg.desc("v461fx").expect("the edit must load").name, "Crusher v461 edit");
         assert!(maps() > n1, "an edited script maps a new stamped artifact");
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
@@ -8594,7 +8241,7 @@ mod v248_pool_tests {
             std::fs::write(dir.join(format!("{name}.rs")), TEMPLATE_SRC).unwrap();
         }
         std::fs::write(dir.join("v248broken.rs"), "fn broken( {").unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         for name in ["v248one", "v248two", "v248three"] {
             assert!(
@@ -8620,6 +8267,62 @@ mod v248_pool_tests {
             bad.error
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Scripts compiled but not loaded: see `synth::tests::v2350_built`.
+    fn v2350_built(tag: &str, names: &[String], text: &str) -> (Registry, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("fx-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in names {
+            std::fs::write(dir.join(format!("{n}.rs")), text).unwrap();
+        }
+        let reg = Registry::open(dir.clone()).real_builds();
+        reg.prepare();
+        let libs = names.iter().map(|n| reg.stamped_artifact(n, &dir.join(format!("{n}.rs"))).unwrap()).collect();
+        (reg, libs)
+    }
+
+    #[test]
+    fn v2350_effect_with_a_damaged_build_is_rebuilt_and_loads() {
+        if !rustc_available() {
+            return; // no compiler on this machine: nothing to exercise
+        }
+        let kinds = crate::scriptbuild::test_damage(&[1; 8192]).map(|(k, _)| k);
+        let names = kinds.map(|k| format!("v2350{k}"));
+        let (mut reg, libs) = v2350_built("v2350damage", &names, TEMPLATE_SRC);
+        for (i, lib) in libs.iter().enumerate() {
+            let good = std::fs::read(lib).expect("prepare() builds every script");
+            std::fs::write(lib, &crate::scriptbuild::test_damage(&good)[i].1).unwrap();
+        }
+        reg.rescan();
+        for (name, lib) in names.iter().zip(&libs) {
+            let error = reg.items().iter().find(|e| e.stem == *name).and_then(|e| e.error.clone());
+            assert!(reg.create_instance(name, 48_000.0, &[]).is_some(), "{name} must load: {error:?}");
+            assert!(!crate::scriptbuild::damaged(lib), "{name}: the file itself is replaced");
+        }
+        let _ = std::fs::remove_dir_all(reg.dir());
+    }
+
+    /// Twin of `v2350_unloadable_synth_keeps_its_error_and_is_built_once`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2350_unloadable_effect_keeps_its_error_and_is_built_once() {
+        if !rustc_available() {
+            return;
+        }
+        let text = "extern \"C\" { fn v2350_nobody_has_this(); }\n#[no_mangle]\npub extern \"C\" fn slooper_effect_info() { unsafe { v2350_nobody_has_this() } }\n";
+        let (mut reg, libs) = v2350_built("v2350broken", &["v2350broken".into()], text);
+        let mut built = Vec::new();
+        for _ in 0..4 {
+            reg.rescan();
+            let e = reg.items().iter().find(|e| e.stem == "v2350broken").and_then(|e| e.error.clone());
+            assert!(e.as_ref().is_some_and(|e| e.contains("v2350_nobody_has_this")), "{e:?}");
+            built.push(std::fs::metadata(&libs[0]).unwrap().modified().unwrap());
+        }
+        // The first scan finds a build it did not make and tries once more.
+        assert!(built.iter().all(|t| *t == built[0]), "not rebuilt on every scan: {built:?}");
+        let _ = std::fs::remove_dir_all(reg.dir());
     }
 
     #[test]

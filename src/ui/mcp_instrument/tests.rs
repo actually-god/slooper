@@ -8,7 +8,7 @@
 use serde_json::json;
 
 use crate::config::Config;
-use crate::mcp::testkit::{call, cfg_text, is_error, structured};
+use crate::mcp::testkit::{cfg_text, is_error, structured};
 use crate::ui::{App, headless_app};
 
 /// A scanned fake instrument (the v17 pin's entry): the path never loads,
@@ -34,15 +34,14 @@ fn mark_scanned(app: &mut App, entries: Vec<crate::vsthost::VstEntry>) {
 ///
 /// Root cause of the full-suite flake (t_46b72cd4): `instrument.list` /
 /// `instrument.bind` call `ensure_plugin_scan`, which queues a `scan_async`
-/// job over the REAL system plugin folders (`/usr/lib/vst3`, `/usr/lib/clap`
-/// ... are absolute, so the HOME sandbox cannot hide them) on the single
-/// `vst2-gui` thread. A sibling pin that ends with that scan still running
-/// leaves the whole backlog (dlopen + instantiate of every installed plugin,
-/// seconds on a loaded host) ahead of the NEXT pin's async bind, and the
+/// job on the single `vst2-gui` thread. A sibling pin that ends with that
+/// scan still running leaves it ahead of the NEXT pin's async bind, and the
 /// bind's 5 s pump budget silently measured somebody else's scan. A no-op
 /// job posted behind the backlog returns exactly when the lane is free, so
-/// the pump budget below measures only this pin's own bind. Bounded: a lane
-/// that never drains fails loudly instead of hanging the suite.
+/// the pump budget below measures only this pin's own bind. Test apps scan
+/// only sandbox and listed folders (t_2140259c), so the backlog holds no
+/// installed plugin. Bounded: a lane that never drains fails loudly instead
+/// of hanging the suite.
 fn settle_gui_lane() {
     let t0 = std::time::Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -266,11 +265,9 @@ fn v315_refusals_typed() {
     assert_eq!(e["error"], "wrong_kind");
     assert!(e["message"].as_str().unwrap().contains("chain.pick"), "names the route: {e}");
     // Hermetic scan state: an unknown name is `busy` while a plugin scan is
-    // in flight and `not_found` only once one has landed. headless_app
-    // sandboxes HOME but the scan still walks /usr/lib/{vst3,clap}, so on a
-    // loaded host the self-started scan outlasted resolve's 2 s wait and this
-    // answered `busy` (flaked 1/8 solo). Settle the scan to "landed, nothing
-    // installed" first; the busy side has its own pin below.
+    // in flight and `not_found` only once one has landed. Settle the scan to
+    // "landed, nothing installed" first, so a busy plugin thread cannot turn
+    // this into `busy`; the busy side has its own pin below.
     mark_scanned(&mut app, Vec::new());
     let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "nope-synth"}));
     assert_eq!(e["error"], "not_found");
@@ -312,29 +309,11 @@ fn v660_unknown_instrument_busy_while_scan_in_flight_then_not_found() {
     assert_eq!(e["error"], "not_found", "landed scan, unknown name: {e}");
 }
 
-// ── R7: the read-only latch ───────────────────────────────────────────────
-
-#[test]
-fn v315_read_only_latch() {
-    let mut app = headless_app("v315latch");
-    app.mcp_read_only = true;
-    for (tool, args) in [
-        ("instrument.bind", json!({"track": 0, "instrument": "piano"})),
-        ("instrument.unbind", json!({"track": 0})),
-    ] {
-        let r = call(&mut app, tool, args);
-        assert_eq!(r["error"]["code"], json!(-32003), "{tool} refused while latched: {r}");
-    }
-    // Reads survive the latch (the list still answers).
-    let l = structured(&mut app, "instrument.list", json!({}));
-    assert!(!l["scripts"].as_array().unwrap().is_empty());
-}
-
 // ── R8: the GUI seam is unchanged (source pin) ────────────────────────────
 
 #[test]
 fn v315_gui_seam_still_opens_editor_flag() {
-    let srcs = include_str!("../../ui.rs");
+    let srcs = crate::ui::ui_src();
     let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor")];
     // The picker click path routes through the SAME seam MCP uses, with
     // the auto-GUI flag true (v0.10 standard), and the opt seam refuses a

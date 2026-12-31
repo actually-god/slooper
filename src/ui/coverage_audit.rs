@@ -921,6 +921,7 @@ const EXEMPTIONS: &[Ex] = &[
     // classes follow v72/v76/v80/v86 skip rules. A `gap:` row (none today)
     // is OPEN work: the owning lane fixes the surface AND deletes the row in
     // the same PR (the pin goes RED on a stale row).
+    Ex { kind: "fn", site: "ui.rs\tset_bpm_box\tset_bpm_box", n: 1, why: "skip:helper-owned — its callers echo the tempo they commit; the bpm box shows it" },
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -937,9 +938,7 @@ const EXEMPTIONS: &[Ex] = &[
     // the other scope bools (v122 exclusivity law: every arm sets ALL).
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 3, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = true;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\tfx_buttons\tapp.fx_window = Some(i);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v218 card t_53082dbc: strip FX chip shares the mix-column chain button's exact action + hover)" },
-    Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(key);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(a.edit_key(k));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     // v340 (t_7915a9b0): the grid's horizontal scrollbar drag — the same
     // continuous-scroll class as the mixer bar above: the ruler+lane pan
@@ -960,20 +959,17 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\track_body\tapp.rack_collapsed.insert(key.clone());", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\track_body\tapp.rack_group_by_dir = !app.rack_group_by_dir;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.rack_rename = Some((fp_disp.clone(), name.to_string(), true));", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(fp_disp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(app.se_file_key(&fp_disp));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.rack_rename =", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = Some(apdisp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = app.assets.get(k).map(|a| a.edit_key(k));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\t{", n: 1, why: "skip:window-open — the Routing Graph button toggles a window through the ONE set_igraph_open seam (which status-echoes opened/closed, pinned by v301_igraph_open_close_seam_echoes); the window appearing is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.mcp_token_shown = !shown;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.project_dir = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sel_midi.insert(n.clone());", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter = q.to_string();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\tsmap_body\tself.smap_sel = Some(i);", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
+    Ex { kind: "blk", site: "ui.rs\tsmap_body\tif lresp.clicked() {", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tstrip_fx_row\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tmaster_out_body\tself.fx_window = Some(FX_MASTER);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v272 card t_caf1b643: the master channel's FX · N entry — the strip FX chip's master twin)" },
-    Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.params_win = Some(GuiTarget::Synth(t));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\twindows_menu_body\tapp.palette = Some((String::new(), 0));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\ttop_bar\tapp.show_settings = !app.show_settings;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -1146,7 +1142,7 @@ fn dump_candidates(files: &[AF], lines: &[String], spans: &[FnSpan]) -> String {
 fn load_all() -> Vec<(&'static str, Vec<String>, Vec<FnSpan>)> {
     let mut v = Vec::new();
     for (name, raw) in [
-        ("ui.rs", include_str!("../ui.rs")),
+        ("ui.rs", crate::ui::ui_src()),
         ("presetbar.rs", include_str!("../presetbar.rs")),
         ("kit.rs", include_str!("../kit.rs")),
     ] {
@@ -1204,9 +1200,11 @@ fn v173_echo_program_scan() {
         "echo scan classified only {} command fns — broken scan (current main carries ~87)",
         ea.fn_checked
     );
+    // Only blocks WITHOUT an echo are counted: 35 today. Fixing one, or moving
+    // it into a method, lowers this number together with its exemption row.
     assert!(
-        ea.blk_checked >= 40,
-        "echo scan classified only {} clicked-block seams — broken scan (current main carries ~50)",
+        ea.blk_checked >= 35,
+        "echo scan classified only {} clicked-block seams — broken scan (35 expected)",
         ea.blk_checked
     );
     let mut offenders = Vec::new();
@@ -1318,7 +1316,7 @@ fn v173_surface_roster_scan() {
 /// hover within 25 lines. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
-    let raw = include_str!("../ui.rs");
+    let raw = crate::ui::ui_src();
     let prod = match raw.find("\nmod tests") {
         Some(i) => &raw[..i],
         None => raw,
@@ -1327,8 +1325,9 @@ fn v581_slider_dragvalue_hover_scan() {
     for (file, src, floor) in [
         // Shared pitch/bend, envelope, trim and stretch renderers now own these sites.
         ("ui.rs", prod, 37 - 3 - 4 - 2 - 1),
-        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 4),
-        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+        // v2010: one slider-and-box renderer draws them all, plus stretch.
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 3),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 0),
     ] {
         let lines: Vec<&str> = src.lines().collect();
         let mut sites = 0usize;

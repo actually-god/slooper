@@ -1,0 +1,134 @@
+//! v2660 (card t_eec0ebf4): what belongs to one sampler window. The selected
+//! slot and the name boxes live in its `SynthWin`; the notes its keys hold are
+//! listed here, so another sampler can neither cut nor time them.
+
+use super::*;
+
+/// How long a previewed key rings after the button is up. A key
+/// click can be shorter than one audio block, so it must not end with it.
+const TAIL: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// The key map's editing state in one window.
+#[derive(Clone, Default)]
+pub(super) struct SmapEdit {
+    /// Selected slot row.
+    pub(super) sel: Option<usize>,
+    pub(super) preset_name: String,
+    /// Name box of the crossfade-curve row: for a new curve and for a rename.
+    pub(super) xf_name: String,
+    /// Test hook: key-strip x and y, first lane x and y, roll width.
+    pub(super) probe: Option<(f32, f32, f32, f32, f32)>,
+    /// Test hook: the painted black key of note 37.
+    pub(super) black_probe: Option<egui::Rect>,
+}
+
+/// A note previewed from the key map of `track`.
+pub(super) struct SmapHold {
+    track: usize,
+    note: u8,
+    /// Its preview voices, one per track it sounds on.
+    voices: Vec<u64>,
+    /// When the tail ends. A held key calls `smap_audition` with every frame,
+    /// which starts this over.
+    until: Option<f64>,
+}
+
+impl App {
+    pub(super) fn smap_sel(&self, t: usize) -> Option<usize> {
+        self.synth_window(t).and_then(|w| w.map.sel)
+    }
+
+    pub(super) fn set_smap_sel(&mut self, t: usize, sel: Option<usize>) {
+        if let Some(w) = self.synth_wins.iter_mut().find(|w| w.track == t) {
+            w.map.sel = sel;
+        }
+    }
+
+    /// Preview `note` from the key map of track `t`, on a private copy of its
+    /// synth. It replaces what this window plays; every window has copies of
+    /// its own, also where two of them sound on the same track.
+    pub(super) fn smap_audition(&mut self, t: usize, note: u8) {
+        if self.sample_rate == 0 {
+            return;
+        }
+        if let Some(h) = self.smap_holds.iter_mut().find(|h| h.track == t && h.note == note) {
+            h.until = None;
+            return;
+        }
+        // The roll's own held key ends here, as ours do when it starts one.
+        if self.roll_hold.take().is_some() {
+            self.backend.engine.stop_audition();
+        }
+        // The key always sounds its own sampler, joined by the preview route
+        // when several tracks are selected (v1307).
+        let mut route = if self.track_sel.len() >= 2 { self.preview_route() } else { Vec::new() };
+        if !route.contains(&t) {
+            route.push(t);
+            route.sort_unstable();
+        }
+        if let Some(i) = self.smap_holds.iter().position(|h| h.track == t) {
+            let h = self.smap_holds.remove(i);
+            self.backend.engine.stop_voices(&h.voices);
+        }
+        let voices = self.audition_tracks_in(1 + t, &route, vec![(0, 3, 0, note, 100)]);
+        if voices.is_empty() {
+            self.status = "audition: no synth available".into();
+            return;
+        }
+        self.status = format!("\u{266a} {} \u{b7} {}", note_name(note), self.preview_set_label(&route));
+        self.smap_holds.push(SmapHold { track: t, note, voices, until: None });
+    }
+
+    /// Once per frame, after the windows: end every previewed note whose tail
+    /// is over or whose window is gone. A folded window or a background tab
+    /// paints no key map, so its body cannot do this.
+    pub(super) fn smap_release_due(&mut self, ctx: &egui::Context) {
+        if self.smap_holds.is_empty() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let mut next = f64::INFINITY;
+        for mut h in std::mem::take(&mut self.smap_holds) {
+            let until = *h.until.get_or_insert(now + TAIL.as_secs_f64());
+            if now >= until || !self.is_sampler_window(h.track) {
+                self.backend.engine.stop_voices(&h.voices);
+            } else {
+                next = next.min(until);
+                self.smap_holds.push(h);
+            }
+        }
+        if next.is_finite() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((next - now).max(0.0)));
+        }
+    }
+
+    /// Another kind of preview starts: the key maps go quiet.
+    pub(super) fn stop_smap_holds(&mut self) {
+        for h in std::mem::take(&mut self.smap_holds) {
+            self.backend.engine.stop_voices(&h.voices);
+        }
+    }
+
+    /// A single key is held on the piano roll or a key map, as opposed to a
+    /// pattern preview running.
+    pub(super) fn key_held(&self) -> bool {
+        self.roll_hold.is_some() || !self.smap_holds.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// The key map of the window opened last (the default state if none).
+    pub(super) fn smap(&self) -> SmapEdit {
+        self.synth_wins.last().map(|w| w.map.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn smap_mut(&mut self) -> &mut SmapEdit {
+        &mut self.synth_wins.last_mut().expect("a synth window").map
+    }
+
+    /// The note the key map of track `t` is previewing.
+    pub(super) fn smap_note(&self, t: usize) -> Option<u8> {
+        self.smap_holds.iter().find(|h| h.track == t).map(|h| h.note)
+    }
+}

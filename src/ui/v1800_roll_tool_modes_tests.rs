@@ -19,7 +19,7 @@ fn v1800_rig(tag: &str, notes: &[(u8, u32, u32)]) -> (App, egui::Context) {
     r.vscroll_px = 62.5 * r.row_h - canvas.height() * 0.5;
     r.pat.notes = notes.iter().map(|&(n, start, len)| v386_note(n, start, len)).collect();
     r.sel_notes.clear();
-    r.hist.reset();
+    app.roll_rebase();
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
@@ -46,7 +46,7 @@ fn v1800_notes(app: &App) -> Vec<(u8, u32, u32)> {
 }
 
 fn v1800_undo_len(app: &App) -> usize {
-    v1780_roll(app).hist.undo_len()
+    app.hist.undo_len()
 }
 
 /// Press at the first point, visit the rest, release at the last, then let the
@@ -241,7 +241,7 @@ fn v1800_curve(app: &mut App, ctx: &egui::Context, by_key: bool) -> (Pattern, St
         r.pat.note_bends.clear();
         r.pat.bake_bends();
         r.sel_notes.clear();
-        r.hist.reset();
+        app.roll_rebase();
     }
     frame(app, ctx, vec![]);
     let want = if by_key { RollTool::Draw } else { RollTool::PitchCurve };

@@ -86,7 +86,7 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
     let sz = egui::vec2(1440.0, 853.0);
     app.vst_scanned = true;
     app.fx_rows[0] = chain_rows();
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame(&mut app, &ctx, vec![]);
     let kind = DynKind::Chain(0);
     let at = app.dyn_wins.iter().position(|d| d.kind == kind).expect("chain registered");
@@ -209,27 +209,6 @@ fn v1071_chain_floor_scrolls_horizontally() {
     assert!(!f.hbars.is_empty(), "the horizontal bar paints");
 }
 
-/// SOURCE pin (law 6, no twin): both entries (floating `effects_window` +
-/// docked `dyn_body`) call the scroll wrapper, and the wrapper rides
-/// `kit::floating_scroll` (never a raw ScrollArea::both / second helper).
-#[test]
-fn v1071_chain_rides_shared_floating_scroll() {
-    let src = include_str!("../ui.rs");
-    let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
-    let s = prod.find(concat!("fn chain_win_", "scrolled(")).expect("wrapper");
-    let e = prod.find(concat!("fn chain_win_", "body(")).expect("body");
-    assert!(s < e);
-    let wrap = &prod[s..e];
-    let active = |t: &str, n: &str| t.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(n));
-    assert!(active(wrap, "crate::kit::floating_scroll("), "wrapper rides the shared helper");
-    assert!(!active(wrap, "egui::ScrollArea::"), "no twin ScrollArea in the wrapper");
-    assert_eq!(
-        prod.matches(concat!("chain_win_", "scrolled(ui, app, loop_i)")).count(),
-        2,
-        "floating window + docked dyn_body both route through the wrapper"
-    );
-}
-
 
 const FOOTER: &str = "Chain slots run top-down";
 
@@ -256,7 +235,7 @@ fn v1249_chain_scroll_case(tag: &str, width: f32, height: f32) {
     let ctx = egui::Context::default();
     let screen = egui::vec2(1440.0, 853.0);
     app.vst_scanned = true;
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     let slot_count = 44;
     app.fx_rows[0] = (0..slot_count).map(|i| ChainRow::Script {
         stem: slot_name(i), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0,
@@ -360,7 +339,9 @@ fn v1249_chain_one_scrollbar_at_large_size() {
 
 #[test]
 fn v1249_chain_scroll_owner_completeness() {
-    let source = include_str!("../ui.rs").split("\nmod tests").next().unwrap();
+    let source = crate::ui::ui_src().split("\nmod tests").next().unwrap();
+    assert_eq!(source.matches(concat!("chain_win_", "scrolled(ui, app, loop_i)")).count(), 2,
+        "floating window + docked dyn_body both route through the wrapper");
     let chain = source.split_once(concat!("fn chain_win_", "scrolled(")).unwrap().1
         .split_once(concat!("fn arrow_", "button(")).unwrap().0;
     let body = chain.split_once(concat!("fn chain_win_", "body(")).unwrap().1;

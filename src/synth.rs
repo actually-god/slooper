@@ -14,13 +14,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::scriptbuild::rustc_command;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
-    SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
+    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthMetaV1, SynthParamV1, XfNodeV1,
+    SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3, SLOOPER_SYNTH_META_ABI,
 };
 
 pub const MAX_PARAMS: usize = SLOOPER_MAX_SYNTH_PARAMS;
@@ -43,8 +43,8 @@ pub const BUNDLED: &[(&str, &str)] = &[
     ("granular.rs", include_str!("../synths/granular.rs")),
     ("additive.rs", include_str!("../synths/additive.rs")),
     ("sampler.rs", include_str!("../synths/sampler.rs")),
-    // Attribution for the piano samples (TimGM6mb, GPL-2); the registry
-    // only compiles *.rs, so this rides along as documentation.
+    // Copyright and MIT permission text of the piano's string model; the
+    // registry only compiles *.rs, so this rides along as documentation.
     (
         "THIRD-PARTY-NOTICES.md",
         include_str!("../synths/THIRD-PARTY-NOTICES.md"),
@@ -58,7 +58,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
 /// `v12_seed_stale_stamp_updates_despite_version_skew`), so it lives only
 /// for the tests that assert the shipped scripts stay stamped.
 #[cfg(test)]
-const BUNDLED_VERSION: &str = "11";
+const BUNDLED_VERSION: &str = "12";
 
 /// Default synths folder (overridable with `SLOOPER_SYNTHS_DIR` for tests).
 pub fn default_dir() -> PathBuf {
@@ -120,6 +120,13 @@ pub fn seed_folder(dir: &Path) {
                     .take(4)
                     .any(|l| l.contains("slooper-synth-version:"))
                     && src.contains("slooper-synth-version:");
+                // The notices are ours and carry no stamp: keep them matching
+                // the scripts beside them, or an updated install credits
+                // material that is gone and lacks a required notice (v1880).
+                if *name == "THIRD-PARTY-NOTICES.md" {
+                    let _ = std::fs::write(&p, src);
+                    continue;
+                }
                 if stamped && cur != *src {
                     let bak = dir.join(format!("{name}.bak"));
                     let _ = std::fs::write(&bak, cur);
@@ -239,8 +246,32 @@ pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
     // buffers; freeing them while the write guard is held blocks the
     // audio thread's `host_load_asset` read (measured 18 ms vs 0.18 ms
     // for a 256 MiB table), so take it out and drop after the guard.
+    let kept: std::collections::HashSet<_> = assets.iter().map(|d| d.as_ptr()).collect();
     let old = HOST_TABLE.write().ok().and_then(|mut t| t.replace((assets, rate)));
+    if let (Some((table, _)), Ok(mut gone)) = (&old, RETIRED.lock()) {
+        for d in table.iter().filter(|d| !kept.contains(&d.as_ptr())) {
+            // One entry per buffer, or its count could never drop to one.
+            if !gone.iter().any(|g| Arc::ptr_eq(g, d)) {
+                gone.push(d.clone());
+            }
+        }
+    }
     drop(old);
+    free_retired();
+}
+
+/// v2310: samples that left the rack. The audio thread can still have them
+/// (a synth's hold, [`HOST_KEEP`]), and whoever lets go last pays for the
+/// free: milliseconds for a long sample. Keeping one reference here makes
+/// that [`free_retired`], never the audio thread, which takes no lock.
+static RETIRED: Mutex<Vec<crate::assets::AssetData>> = Mutex::new(Vec::new());
+
+/// Free the retired samples nobody else has any more. Not for the audio
+/// thread. Runs on every rack publish and on the audio manager's idle tick.
+pub fn free_retired() {
+    if let Ok(mut gone) = RETIRED.lock() {
+        gone.retain(|d| Arc::strong_count(d) > 1);
+    }
 }
 
 /// v187 (card t_d1583352, SAMP-LP-1): per-asset loop region as stored in
@@ -452,12 +483,41 @@ extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
         };
         HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
         unsafe {
-            (*out).data = data.as_ptr();
+            (*out).data = Arc::as_ptr(data).cast(); // `held_ptr` turns it back
             (*out).len = data.len() as u32;
             (*out).sample_rate = rate;
         }
         1
     }).unwrap_or(0)
+}
+
+/// The rack buffer a script's asset description points at.
+///
+/// # Safety
+/// `asset` must be null or describe a buffer [`host_load_asset`] served that
+/// is still alive.
+unsafe fn held_ptr(asset: *const SynthAssetV1) -> Option<*const [f32]> {
+    let a = asset.as_ref().filter(|a| !a.data.is_null())?;
+    Some(std::ptr::slice_from_raw_parts(a.data, a.len as usize))
+}
+
+/// [`SynthHostV1::hold_asset`]: one more reference, nothing else.
+extern "C" fn host_hold_asset(asset: *const SynthAssetV1) {
+    unsafe {
+        if let Some(p) = held_ptr(asset) {
+            Arc::increment_strong_count(p);
+        }
+    }
+}
+
+/// [`SynthHostV1::release_asset`]: never the last reference to a sample from
+/// the live rack, see [`RETIRED`].
+extern "C" fn host_release_asset(asset: *const SynthAssetV1) {
+    unsafe {
+        if let Some(p) = held_ptr(asset) {
+            Arc::decrement_strong_count(p);
+        }
+    }
 }
 
 /// v164 (card t_0c73850c): host trampoline for the live N-EDO tuning —
@@ -554,6 +614,8 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_loop_xf: host_load_loop_xf,
     load_env: host_load_env,
     a4_hz: host_a4_hz,
+    hold_asset: host_hold_asset,
+    release_asset: host_release_asset,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -597,25 +659,92 @@ extern "C" fn host_load_xf(nodes: *mut XfNodeV1, max: u32) -> u32 {
 // Descriptors & instances
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+/// The named settings of a param that is a choice, not an amount.
+#[derive(Clone, Debug)]
+pub struct SynthChoices {
+    pub names: Vec<String>,
+    /// The param value each name sets.
+    pub values: Vec<f32>,
+    /// The script's own rule; the library stays loaded (see [`LibHandle`]).
+    index_of: Option<extern "C" fn(f32) -> u32>,
+}
+
+impl SynthChoices {
+    /// The choice that plays at param value `v`.
+    pub fn index(&self, v: f32) -> usize {
+        let last = self.values.len() - 1;
+        if let Some(f) = self.index_of {
+            return (f(v) as usize).min(last);
+        }
+        let far = |i: &usize| (self.values[*i] - v).abs();
+        (0..=last).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SynthParamDesc {
     pub label: String,
     pub min: f32,
     pub max: f32,
     pub default: f32,
+    /// v2250: set when the range is wider than in older versions.
+    pub widened: Option<Widened>,
+    /// `None` = a slider.
+    pub choices: Option<SynthChoices>,
+}
+
+/// v2250: a setting whose range grew. Curves and MIDI binds saved before that
+/// (`synth:<k>`) hold 0..=1 of the OLD range and must keep playing it, so new
+/// ones use their own target, `synth:<k>:full`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Widened {
+    pub old: (f32, f32),
+    /// `Some(smallest step above 0)`: the slider and the `:full` domain are
+    /// logarithmic, so small values stay easy to set.
+    pub log: Option<f32>,
+}
+
+/// Label, range now, and what changed, for `granular.rs`. An edited copy that
+/// declares other ranges is left alone.
+const GRANULAR_WIDENED: [(&str, (f32, f32), Widened); 6] = [
+    ("grain ms", (1.0, 2000.0), Widened { old: (2.0, 200.0), log: Some(1.0) }),
+    ("density Hz", (0.1, 500.0), Widened { old: (1.0, 120.0), log: Some(0.1) }),
+    ("spray ms", (0.0, 2000.0), Widened { old: (0.0, 100.0), log: Some(0.1) }),
+    ("pitch st", (-48.0, 48.0), Widened { old: (-24.0, 24.0), log: None }),
+    ("scatter st", (0.0, 48.0), Widened { old: (0.0, 12.0), log: None }),
+    ("scan speed", (-4.0, 4.0), Widened { old: (0.0, 2.0), log: None }),
+];
+
+fn widened(synth: &str, label: &str, min: f32, max: f32) -> Option<Widened> {
+    let found = GRANULAR_WIDENED.iter().find(|(l, now, _)| *l == label && *now == (min, max))?;
+    (synth == "granular").then_some(found.2)
 }
 
 impl SynthParamDesc {
-    /// v507: automation / value-bind domain (NORMALIZED 0..=1) -> the
-    /// param's declared native units. Twin of `fx::ParamDesc::denorm`
-    /// (clamped; non-finite or degenerate range collapses to `min`).
-    pub fn denorm(&self, n: f32) -> f32 {
-        denorm_range(self.min, self.max, n)
+    /// v2250: the id new curves and binds of parameter `k` use.
+    pub fn target(&self, k: usize) -> String {
+        format!("synth:{k}{}", if self.widened.is_some() { ":full" } else { "" })
     }
 
-    /// v507: inverse of [`SynthParamDesc::denorm`] (native -> 0..=1).
+    /// Position 0..=1 of a native value in the domain of
+    /// [`SynthParamDesc::target`] (v507; the slider position for a widened
+    /// setting). Inverse of [`Instance::set_param_full`].
     pub fn norm(&self, v: f32) -> f32 {
-        norm_range(self.min, self.max, v)
+        full_norm(self.min, self.max, self.widened, v)
+    }
+}
+
+fn full_denorm(min: f32, max: f32, widened: Option<Widened>, n: f32) -> f32 {
+    match widened.and_then(|w| w.log) {
+        Some(low) if n.is_finite() && n > 0.0 => (low * (max / low).powf(n.min(1.0))).clamp(min, max),
+        _ => denorm_range(min, max, n),
+    }
+}
+
+fn full_norm(min: f32, max: f32, widened: Option<Widened>, v: f32) -> f32 {
+    match widened.and_then(|w| w.log) {
+        Some(low) if v.is_finite() => ((v.max(low) / low).ln() / (max / low).ln()).clamp(0.0, 1.0),
+        _ => norm_range(min, max, v),
     }
 }
 
@@ -639,6 +768,21 @@ pub struct SynthDesc {
     pub author: Option<String>,
     pub description: Option<String>,
     pub params: Vec<SynthParamDesc>,
+}
+
+impl SynthDesc {
+    /// The first setting is a rack sample picked by table index (sampler,
+    /// granular).
+    pub fn plays_sample(&self) -> bool {
+        self.params.first().is_some_and(|p| p.label == "asset")
+    }
+
+    /// v1990: a sampler, whose sound is the track's key map. "asset" and
+    /// "root note" seed the map's first slot; a script with only "asset"
+    /// (granular) never reads a map.
+    pub fn has_key_map(&self) -> bool {
+        self.plays_sample() && self.params.get(1).is_some_and(|p| p.label == "root note")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -686,7 +830,12 @@ pub struct Instance {
     /// (which has no `SynthDesc`) can map the normalized 0..=1 curve domain
     /// onto native units (`set_param_norm`). Immutable after `new`.
     ranges: Box<[(f32, f32)]>,
+    /// v2250: what changed for the settings whose range grew.
+    widened: Box<[Option<Widened>]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
+    /// v2480: the values the user set. A playing curve writes only `params`;
+    /// exports read these.
+    set: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
     /// `map[0..map_n]` holds packed `(asset_id << 16) | (velocity << 8) |
@@ -728,16 +877,21 @@ impl Instance {
         if state.is_null() {
             return None;
         }
+        let cells = || {
+            Box::new(core::array::from_fn(|k| {
+                let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
+                AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
+            }))
+        };
         let inst = Arc::new(Instance {
             fns,
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
             ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
-            params: Box::new(core::array::from_fn(|k| {
-                let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
-                AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
-            })),
+            widened: desc.params.iter().take(MAX_PARAMS).map(|p| p.widened).collect(),
+            params: cells(),
+            set: cells(),
             param_gen: AtomicU64::new(1),
             map: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             map_n: AtomicU32::new(0),
@@ -752,7 +906,16 @@ impl Instance {
     /// — offline bounces use one per clip so live state never leaks into a
     /// render (mirrors `fx::Instance::spawn_fresh`).
     pub fn spawn_fresh(&self) -> Option<Arc<Self>> {
-        let vals = self.values();
+        self.spawn_with(self.values())
+    }
+
+    /// v2480: [`Self::spawn_fresh`] for an export: the values the user set,
+    /// not what a playing curve made of them.
+    pub(crate) fn spawn_as_set(&self) -> Option<Arc<Self>> {
+        self.spawn_with(self.set[..self.n_params].iter().map(|p| f32::from_bits(p.load(Ordering::Relaxed))).collect())
+    }
+
+    fn spawn_with(&self, vals: Vec<f32>) -> Option<Arc<Self>> {
         let desc = SynthDesc {
             name: String::new(),
             author: None,
@@ -768,6 +931,8 @@ impl Instance {
                     min: self.ranges.get(k).map_or(*v, |r| r.0),
                     max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
+                    widened: self.widened.get(k).copied().flatten(),
+                    choices: None,
                 })
                 .collect(),
         };
@@ -793,6 +958,33 @@ impl Instance {
 
     pub fn set_param(&self, k: usize, v: f32) {
         if k < self.n_params {
+            self.set[k].store(v.to_bits(), Ordering::Relaxed);
+            self.drive(k, v);
+        }
+    }
+
+    /// v2570: rewrite a setting that names something by position, after the
+    /// positions moved. The user's value and the playing one both follow.
+    pub(crate) fn remap_param(&self, k: usize, to: impl Fn(f32) -> f32) {
+        if k < self.n_params {
+            for cell in [&self.set[k], &self.params[k]] {
+                cell.store(to(f32::from_bits(cell.load(Ordering::Relaxed))).to_bits(), Ordering::Relaxed);
+            }
+            self.param_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a parameter no curve is on (`driven` says no) keeps what the
+    /// last one left there as the user's value.
+    pub(crate) fn keep_params(&self, driven: impl Fn(usize) -> bool) {
+        for k in (0..self.n_params).filter(|&k| !driven(k)) {
+            self.set[k].store(self.params[k].load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// v2480: a curve's write. What the user set stays beside it.
+    fn drive(&self, k: usize, v: f32) {
+        if k < self.n_params {
             self.params[k].store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
@@ -803,10 +995,21 @@ impl Instance {
     /// param `k` first. The ONE seam the RT route and the GUI apply share
     /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
     /// native value written (None = param not declared, nothing written).
+    /// v2250: a widened setting keeps its OLD range here (`synth:<k>`).
+    /// v2480: counts as a curve's write; the GUI confirms with `set_param`.
     pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
-        let &(min, max) = self.ranges.get(k)?;
+        let &range = self.ranges.get(k)?;
+        let (min, max) = self.widened.get(k).copied().flatten().map_or(range, |w| w.old);
         let v = denorm_range(min, max, n);
-        self.set_param(k, v);
+        self.drive(k, v);
+        Some(v)
+    }
+
+    /// v2250: the same over the whole declared range (`synth:<k>:full`).
+    pub fn set_param_full(&self, k: usize, n: f32) -> Option<f32> {
+        let &(min, max) = self.ranges.get(k)?;
+        let v = full_denorm(min, max, self.widened.get(k).copied().flatten(), n);
+        self.drive(k, v);
         Some(v)
     }
 
@@ -914,8 +1117,8 @@ impl Instance {
     unsafe fn load_map_into(&self, slots: *mut u64, max: u32, mode: *mut u32) -> u32 {
         let n = (self.map_n.load(Ordering::Acquire) as usize).min(MAX_MAP_SLOTS);
         let out = n.min(max as usize);
-        for i in 0..out {
-            *slots.add(i) = self.map[i].load(Ordering::Acquire);
+        for (i, slot) in self.map[..out].iter().enumerate() {
+            *slots.add(i) = slot.load(Ordering::Acquire);
         }
         if !mode.is_null() {
             *mode = self.map_mode.load(Ordering::Relaxed);
@@ -1132,7 +1335,7 @@ impl Registry {
         }
         files.sort();
         // v248 (OPT-R2 #7): plan the stamped artifacts first, compile every
-        // MISSING one on the bounded scriptbuild pool, then load sequentially.
+        // MISSING or damaged one on the bounded scriptbuild pool, then load sequentially.
         // Content-stamping (W14) makes the compile jobs independent; the one
         // shared resource (an artifact's `.tmp` sidecar) is guarded per
         // artifact inside compile_synth, so the pool needs no global lock.
@@ -1149,7 +1352,7 @@ impl Registry {
         }
         let mut jobs: Vec<usize> = Vec::new();
         for (i, (_, _, lib)) in planned.iter().enumerate() {
-            if !lib.is_file() {
+            if !lib.is_file() || crate::scriptbuild::damaged(lib) {
                 jobs.push(i);
             }
         }
@@ -1169,18 +1372,18 @@ impl Registry {
                 Some(r) => match r {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
-                        unsafe { load_one(&stem, &lib) }
+                        unsafe { load_one(&stem, &lib, None) }
                     }
                     Err(e) => rejected_synth(&stem, e),
                 },
                 // Artifact was current at plan time — reuse it, or (it
                 // vanished mid-scan, e.g. an external cache prune) compile
                 // it solo on this thread.
-                None if lib.is_file() => unsafe { load_one(&stem, &lib) },
+                None if lib.is_file() => unsafe { load_one(&stem, &lib, Some(&src)) },
                 None => match compile_synth(&src, &lib) {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
-                        unsafe { load_one(&stem, &lib) }
+                        unsafe { load_one(&stem, &lib, None) }
                     }
                     Err(e) => rejected_synth(&stem, e),
                 },
@@ -1300,7 +1503,7 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
         s
     };
     let tmp = crate::paths::build_sidecar(out, "tmp");
-    let output = Command::new("rustc")
+    let output = rustc_command()
         .args([
             "--edition",
             "2021",
@@ -1338,9 +1541,10 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
     // content stamp concurrently — on Windows renaming onto a dll THAT
     // PROCESS has mapped fails (the reverse also holds for our own earlier
     // registries, hence content-stamped names). Either way, if the artifact
-    // exists now, we have exactly the file we were trying to produce.
+    // exists now and is whole, it is the file we were trying to produce.
+    crate::scriptbuild::flush(&tmp);
     if let Err(e) = std::fs::rename(&tmp, out) {
-        if !out.is_file() {
+        if !out.is_file() || crate::scriptbuild::damaged(out) {
             return Err(format!("could not store {}: {e}", out.display()));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -1348,7 +1552,9 @@ fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
+/// `cached`: the script, when the build at `lib_path` is from an earlier scan
+/// (see [`crate::scriptbuild::open_build`]).
+unsafe fn load_one(stem: &str, lib_path: &Path, cached: Option<&Path>) -> SynthEntry {
     let reject = |e: String| SynthEntry {
         stem: stem.to_string(),
         desc: None,
@@ -1356,7 +1562,7 @@ unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
         error: Some(e),
         _lib: None,
     };
-    let lib = match libloading::Library::new(lib_path) {
+    let lib = match crate::scriptbuild::open_build(lib_path, cached, compile_synth) {
         Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
         Err(e) => return reject(format!("load failed: {e}")),
     };
@@ -1442,16 +1648,40 @@ unsafe fn load_one(stem: &str, lib_path: &Path) -> SynthEntry {
             }
         }
     }
-    let params = (0..d.n_params as usize)
+    let mut params: Vec<SynthParamDesc> = (0..d.n_params as usize)
         .filter(|_| !d.params.is_null())
         .map(|k| unsafe { &*d.params.add(k) })
-        .map(|p| SynthParamDesc {
-            label: cstr(p.label).unwrap_or_else(|| "p?".to_string()),
-            min: p.min,
-            max: p.max,
-            default: p.default,
+        .map(|p| {
+            let label = cstr(p.label).unwrap_or_else(|| "p?".to_string());
+            SynthParamDesc {
+                widened: widened(&name, &label, p.min, p.max),
+                label,
+                min: p.min,
+                max: p.max,
+                default: p.default,
+                choices: None,
+            }
         })
         .collect();
+    // OPTIONAL named choices. A missing or mis-stamped table, or a bad entry,
+    // leaves the slider in place.
+    if let Ok(sym) = lib.get::<extern "C" fn() -> *const SynthMetaV1>(b"slooper_synth_meta\0") {
+        let m = sym();
+        if !m.is_null() && (*m).abi == SLOOPER_SYNTH_META_ABI && !(*m).params.is_null() {
+            for e in std::slice::from_raw_parts((*m).params, ((*m).n_params as usize).min(MAX_PARAMS)) {
+                let Some(p) = params.get_mut(e.param as usize) else { continue };
+                if e.choices.is_null() || !(2..=32).contains(&e.n_choices) {
+                    continue;
+                }
+                let list = std::slice::from_raw_parts(e.choices, e.n_choices as usize);
+                let names: Vec<String> = list.iter().filter_map(|c| cstr(c.label)).collect();
+                let values: Vec<f32> = list.iter().map(|c| c.value).collect();
+                if names.len() == list.len() && values.iter().all(|v| (p.min..=p.max).contains(v)) {
+                    p.choices = Some(SynthChoices { names, values, index_of: e.index_of });
+                }
+            }
+        }
+    }
     let desc = SynthDesc {
         name,
         author: cstr(d.author),
@@ -1541,7 +1771,7 @@ mod tests {
         seed_folder(&dir);
         let upd = std::fs::read_to_string(&piano).unwrap();
         assert!(
-            upd.contains("TimGM6mb"),
+            upd.contains("fan455_piano_synthesis"),
             "stale stamped piano.rs was not updated in place"
         );
         assert_eq!(
@@ -1554,6 +1784,24 @@ mod tests {
             "// my custom synth\n"
         );
         assert!(!dir.join("sampler.rs.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1880: existing installs kept the first notices file they were given,
+    /// because it has no version stamp.
+    #[test]
+    fn v1880_seed_refreshes_stale_third_party_notices() {
+        let dir = std::env::temp_dir().join("sp-synth-seed-notices");
+        let _ = std::fs::remove_dir_all(&dir);
+        seed_folder(&dir);
+        let notices = dir.join("THIRD-PARTY-NOTICES.md");
+        let current = std::fs::read_to_string(&notices).unwrap();
+        std::fs::write(&notices, "# Third-party notices\n\nold credits\n").unwrap();
+        // a user's own unstamped script is still left alone
+        std::fs::write(dir.join("pad.rs"), "// mine\n").unwrap();
+        seed_folder(&dir);
+        assert_eq!(std::fs::read_to_string(&notices).unwrap(), current);
+        assert_eq!(std::fs::read_to_string(dir.join("pad.rs")).unwrap(), "// mine\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1603,58 +1851,6 @@ mod tests {
             "old copy not backed up"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn bundled_piano_and_sampler_load_and_render() {
-        if !crate::fx::rustc_available() {
-            return; // no compiler on this machine: nothing to exercise (W3 rule)
-        }
-        let reg = test_registry("bundled");
-        let stems = reg.stems();
-        // W14: the rejection reasons MUST ride the failure line — on the
-        // CI windows lane this test failed as bare `stems: []` with the
-        // actual load/compile errors trapped unreachable inside the
-        // registry, forcing a whole CI cycle per triage guess.
-        let errs = reg.errors();
-        assert!(
-            stems.contains(&"piano".to_string()),
-            "stems: {stems:?}, errors: {errs:?}"
-        );
-        assert!(
-            stems.contains(&"sampler".to_string()),
-            "stems: {stems:?}, errors: {errs:?}"
-        );
-        // Give the host a rack asset (asset id 0) so the sampler has something
-        // to play; with an empty table silence is correct behavior.
-        let sine: Arc<[f32]> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        set_host_assets(Arc::new(vec![sine]), 48_000);
-        for stem in ["piano", "sampler"] {
-            let inst = reg
-                .create_instance(stem, 48_000.0, &[])
-                .unwrap_or_else(|| panic!("{stem} instance — errors: {:?}", reg.errors()));
-            let mut p = [0.0f32; MAX_PARAMS];
-            inst.read_params(&mut p);
-            // defaults for unknown params are 0 — pass desc defaults instead
-            let desc = reg.desc(stem).unwrap();
-            for (k, pd) in desc.params.iter().enumerate() {
-                p[k] = pd.default;
-            }
-            let mut out = vec![0.0f32; 2048];
-            // One block first: a sampler syncs its asset buffer here, and
-            // notes started before that legitimately do nothing.
-            unsafe { inst.process_into(&mut out, &p) };
-            inst.note_on(0, 60, 100);
-            let mut out = vec![0.0f32; 2048];
-            unsafe { inst.process_into(&mut out, &p) };
-            let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            assert!(peak > 1e-4, "{stem} must make sound (peak {peak})");
-            inst.all_off();
-            let mut out2 = vec![0.0f32; 4096];
-            unsafe { inst.process_into(&mut out2, &p) };
-            let tail = out2.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            assert!(tail < peak.max(1e-9), "{stem} all_off must stop new sound");
-        }
     }
 
     /// v57: a layer's velocity is its RECORDED dynamic = unity gain.
@@ -1773,6 +1969,11 @@ mod tests {
             unsafe { inst.process_into(&mut out, &p) };
             let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             assert!(peak > 1e-4, "{stem} must make sound (peak {peak})");
+            if stem == "piano" || stem == "sampler" {
+                // These two have no slow attack: a late start is a defect.
+                let onset = out[..2048].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(onset > 1e-4, "{stem} must sound within 2048 samples (peak {onset})");
+            }
             assert!(
                 out.iter().all(|x| x.is_finite()),
                 "{stem} produced non-finite output"
@@ -1787,7 +1988,7 @@ mod tests {
             );
             tested += 1;
         }
-        assert!(tested >= 8, "expected 8 bundled synths, tested {tested}");
+        assert!(tested >= 9, "expected 9 bundled synths, tested {tested}");
     }
 
     /// v0.8 item 2: "the sampler doesn't currently work" — beyond making
@@ -1867,12 +2068,11 @@ mod tests {
     }
 
     #[test]
-    fn v08_piano_is_a_recorded_grand() {
-        // AC2.2 (v0.8): the bundled piano is now real recorded grand-
-        // piano multisamples (TimGM6mb 'Piano 1'). Pin the properties
-        // that make it a piano and not a toy: correct pitch, harmonic
-        // spectrum that falls with frequency, sustain with a live decay,
-        // real velocity dynamics, a damper that stops sound, and no NaN.
+    fn v08_piano_behaves_like_a_piano() {
+        // The properties that make the bundled piano a piano and not a toy:
+        // correct pitch, harmonic spectrum that falls with frequency,
+        // sustain with a live decay, real velocity dynamics, a damper that
+        // stops sound, and no NaN.
         if !crate::fx::rustc_available() {
             return; // no compiler on this machine: nothing to exercise (W3 rule)
         }
@@ -1923,10 +2123,8 @@ mod tests {
         let low = line_power(&out, f0, sr, (0.08 * sr) as usize, (0.8 * sr) as usize);
         let high = line_power(&out, 7000.0, sr, (0.08 * sr) as usize, (0.8 * sr) as usize);
         assert!(low > 10.0 * high, "spectrum must fall with frequency");
-        // Velocity dynamics: 4x softer hit is dramatically quieter. The
-        // recorded source enforces a power curve too ((vel/127)^1.55), but
-        // sampled instruments breathe ~half as loud per velocity step as
-        // a raw oscillator did — 6x is what a real grand gives here.
+        // Velocity dynamics: a 3x softer hit is dramatically quieter
+        // ((vel/127)^1.55 = 6x here).
         let loud = render(60, 127, 0.5);
         let soft = render(60, 40, 0.5);
         let (ml, ms) = (
@@ -1946,8 +2144,8 @@ mod tests {
             unsafe { inst.process_into(&mut blk, &p) };
         }
         inst.note_off(0, 60);
-        // The damper is a ~120 ms mute ramp, so measure the TAIL after it,
-        // not the release transient itself.
+        // The damper takes ~0.2 s to mute the string, so measure the TAIL
+        // after it, not the release transient itself.
         let mut blk = vec![0.0f32; 512];
         for _ in 0..18 {
             unsafe { inst.process_into(&mut blk, &p) };
@@ -1967,15 +2165,9 @@ mod tests {
 
     // ---- v332 (card t_a4500f4a): the default piano must sound EVERY key
     // at its PLAYED pitch. User report: "Above D6, the default piano synth
-    // suddenly jumps multiple octaves up incorrectly." The shipped blob's
-    // top-zone sample (notes 87..127) carried a bogus natural pitch
-    // (-2104 cents vs the true +3468) because tools/build_piano.py's
-    // candidate scan capped at 2400 Hz — below that sample's 3262 Hz
-    // fundamental — so its harmonic comb locked onto a -36 dB noise
-    // component near 138 Hz. The player's rate law then transposed every
-    // affected note ~4.6 octaves sharp. These pins render through the
-    // REAL player and demand output pitch == played pitch across the
-    // boundary, plus a blob-integrity gate on the shipped artifact.
+    // suddenly jumps multiple octaves up incorrectly." These pins render
+    // through the REAL player and demand output pitch == played pitch across
+    // that boundary; v1840 below sweeps all 128 keys.
 
     /// Rectangular-window Goertzel |X(f)|² over `x[a..b]` via the
     /// two-pole recurrence (O(1) state per sample — the pins scan hundreds
@@ -1998,8 +2190,8 @@ mod tests {
     /// Incoherent band power: SUM of |X(f')|² over the ±0.6 % stretch band
     /// around `f` (stiff-string partial tolerance, same band as the v08
     /// pin's `line_power`). Powers, NOT a max: rectangular-window Goertzel
-    /// phases cancel destructively between the close partials of a
-    /// resampled piano, which made a max-based estimator read phantom
+    /// phases cancel destructively between close partials, which made a
+    /// max-based estimator read phantom
     /// peaks ~10 cents off the real line (found while tuning this pin —
     /// the player was never at fault).
     fn v332_band_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
@@ -2071,10 +2263,8 @@ mod tests {
             p[k] = pd.default;
         }
         let sr = 48_000.0f64;
-        // 57/61: at/below-D6 controls (their samples were always honest);
-        // 86 = the boundary note itself (D6, last key of the pre-fix-
-        // correct zone); 87 = the first broken key; 91/103 mid-top; 108
-        // the recorded top; 127 the top-zone "extends past its hi" case.
+        // 57/61: controls below D6; 86 = the boundary note itself; 87 = the
+        // first key of the original report; 108 = C8; 127 = the last key.
         for note in [57u8, 61, 86, 87, 91, 103, 108, 127] {
             inst.all_off();
             inst.note_on(0, note, 110);
@@ -2441,12 +2631,12 @@ mod tests {
         out
     }
 
-    /// The piano's sample ZONE follows the tuned key: at 19-EDO root 62,
-    /// key 62+19m (sounding pitch 62+12m) must render bit-identical to the
-    /// 12-EDO engine's note 62+12m. Pre-fix the physical-key zone pick
-    /// fails this for m != 0 (negative control: m=-1,1,2).
+    /// The piano's REGISTER (decay time, string stretch) follows the tuned
+    /// key, not only its pitch: at 19-EDO root 62, key 62+19m (sounding
+    /// pitch 62+12m) must render like the 12-EDO engine's note 62+12m, up
+    /// to rounding in the tuning arithmetic.
     #[test]
-    fn v404_piano_zone_follows_tuned_key_19edo() {
+    fn v404_piano_register_follows_tuned_key_19edo() {
         if !crate::fx::rustc_available() {
             return;
         }
@@ -2468,15 +2658,10 @@ mod tests {
             crate::tune::set(back.0, back.1);
             let peak = want.iter().fold(0f32, |a, b| a.max(b.abs()));
             assert!(peak > 0.01, "m={m}: 12-EDO control must sound (peak {peak})");
-            let diff = want
-                .iter()
-                .zip(&got)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(
-                diff,
-                0,
-                "m={m}: 19-EDO key {} != 12-EDO note {} ({diff} samples differ)",
+            let diff = want.iter().zip(&got).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                diff < 1e-4 * peak,
+                "m={m}: 19-EDO key {} != 12-EDO note {} (off by {diff}, peak {peak})",
                 62 + 19 * m,
                 62 + 12 * m
             );
@@ -2484,186 +2669,176 @@ mod tests {
         crate::tune::set(back.0, back.1);
     }
 
-    /// Minimal base64 decoder (test-side twin of the script's own; the
-    /// crate carries no base64 dep).
-    fn v332_b64_decode(s: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
-        let mut buf: u32 = 0;
-        let mut bits = 0u32;
-        for c in s.bytes() {
-            let v = match c {
-                b'A'..=b'Z' => c - b'A',
-                b'a'..=b'z' => c - b'a' + 26,
-                b'0'..=b'9' => c - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                _ => continue,
-            };
-            buf = (buf << 6) | v as u32;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buf >> bits) as u8);
-            }
+    // ---- v1840 (card t_2e289c8d): the piano is the MIT string model again.
+
+    const V1840_SR: f64 = 48_000.0;
+
+    /// A piano at the default 12-EDO / 440 Hz tuning, and its default params.
+    fn v1840_piano(tag: &str) -> (Arc<Instance>, [f32; MAX_PARAMS]) {
+        crate::tune::set(12, 60);
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let reg = test_registry(tag);
+        let inst = reg
+            .create_instance("piano", V1840_SR, &[])
+            .unwrap_or_else(|| panic!("piano — errors: {:?}", reg.errors()));
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in reg.desc("piano").unwrap().params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        (inst, p)
+    }
+
+    fn v1840_run(inst: &Instance, p: &[f32; MAX_PARAMS], secs: f64) -> Vec<f32> {
+        let mut out = vec![0.0f32; (secs * V1840_SR) as usize];
+        for blk in out.chunks_mut(256) {
+            unsafe { inst.process_into(blk, p) };
         }
         out
     }
 
-    #[test]
-    fn v332_piano_blob_top_zone_pitch_is_root_honest() {
-        // Mirror of tools/build_piano.py's v332 sanity gate on the SHIPPED
-        // artifact (BUNDLED embeds synths/piano.rs): every sample's stored
-        // natural pitch must sit within two octaves of the root key(s) the
-        // soundfont assigns to its zones. Pre-fix this is RED for the
-        // top-zone sample: stored -2104 cents vs root 104 (+3500 nominal)
-        // — and the player sounded every note >= 87 ~4.6 octaves sharp.
-        // Also pins the zone-table contract the player relies on:
-        // contiguous coverage from key 0 to the recorded top.
-        let src = BUNDLED
-            .iter()
-            .find(|(n, _)| *n == "piano.rs")
-            .expect("piano bundled")
-            .1;
-        let b64 = src
-            .split_once("BLOB_B64: &str = \"")
-            .and_then(|(_, r)| r.split_once('"'))
-            .expect("BLOB_B64 literal")
-            .0;
-        let blob = v332_b64_decode(b64);
-        assert_eq!(&blob[0..4], b"SLPZ", "SLPZ magic");
-        let rd32 = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
-        let rd16 = |i: usize| u16::from_le_bytes(blob[i..i + 2].try_into().unwrap());
-        let (ver, nz, ns) = (rd32(4), rd32(8) as usize, rd32(12) as usize);
-        assert_eq!(ver, 2, "SLPZ version");
-        assert!(blob.len() >= 16 + nz * 24 + ns * 16, "blob size");
-        // zones at 16, 24 B each: lo=b[0] hi=b[1] sample=u16@2 root=b[4];
-        // sample table after: off=u32 len=u32 cents=i32@8 (+ sr side table).
-        let zbase = 16usize;
-        let sbase = zbase + nz * 24;
-        let mut prev_hi: Option<u8> = None;
-        let mut top_hi = 0u8;
-        for i in 0..nz {
-            let p = zbase + i * 24;
-            let lo = blob[p];
-            let hi = blob[p + 1];
-            let samp = rd16(p + 2) as usize;
-            let root = blob[p + 4];
-            assert!(samp < ns, "zone {i} sample {samp} < ns {ns}");
-            match prev_hi {
-                Some(ph) => assert_eq!(lo, ph.wrapping_add(1), "zone {i} contiguous (lo {lo} after hi {ph})"),
-                None => assert_eq!(lo, 0, "first zone starts at 0"),
-            }
-            prev_hi = Some(hi);
-            top_hi = hi;
-            let cents = i32::from_le_bytes(
-                blob[sbase + samp * 12 + 8..sbase + samp * 12 + 12]
-                    .try_into()
-                    .unwrap(),
-            );
-            let nominal = (root as i32 - 69) * 100;
-            assert!(
-                (cents - nominal).abs() <= 2400,
-                "zone {i} (notes {lo}..{hi}, root {root}): sample {samp} cents {cents} is \
-                 more than two octaves from nominal {nominal} — the v332 measurement bug"
-            );
+    fn v1840_peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0, |m, s| m.max(s.abs()))
+    }
+
+    /// Hann-windowed amplitude and phase of the line at `f`.
+    fn v1840_line(x: &[f32], f: f64) -> (f64, f64) {
+        let w = std::f64::consts::TAU / V1840_SR * f;
+        let h = std::f64::consts::TAU / x.len() as f64;
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, s) in x.iter().enumerate() {
+            let a = *s as f64 * (1.0 - (h * i as f64).cos());
+            let (sn, cs) = (w * i as f64).sin_cos();
+            re += a * cs;
+            im -= a * sn;
         }
-        assert!(top_hi >= 108, "recorded coverage reaches the top (hi {top_hi})");
-        // The regression story in one needle: the sample covering note 87
-        // (the first key above D6) must carry a natural pitch in the top
-        // register — the v332 bug stored -2104 cents (B2) for it.
-        let z87 = (0..nz)
-            .find(|&i| {
-                let p = zbase + i * 24;
-                blob[p] <= 87 && 87 <= blob[p + 1]
-            })
-            .expect("a zone covers note 87");
-        let samp87 = rd16(zbase + z87 * 24 + 2) as usize;
-        let cents87 = i32::from_le_bytes(
-            blob[sbase + samp87 * 12 + 8..sbase + samp87 * 12 + 12]
-                .try_into()
-                .unwrap(),
-        );
-        assert!(
-            cents87 > 0,
-            "the above-D6 sample's natural pitch must sit above A4 (got {cents87} cents)"
-        );
+        (2.0 * re.hypot(im) / x.len() as f64, im.atan2(re))
     }
 
-    // ============ v343 piano build-pipeline hygiene (card t_83917989) ============
-    // synths/piano.rs.template drifted four stamps behind synths/piano.rs
-    // (stamp 5 vs 9, pre-v332) while tools/build_piano.py still rewrote the
-    // shipped piano wholesale from it — any piano.rs edit not mirrored into
-    // the template was one regeneration away from a silent revert (the
-    // v105/v106/v164 + stamp-6..9 fixes were missing from it). v343 retired
-    // the template; these pins keep that state: no shadow source, one gated
-    // in-place splice, and a live anchor in exactly the shape the splice
-    // requires (single-line `const BLOB_B64: &str = "<base64>";`).
-
-    const BUILD_PIANO_PY: &str = include_str!("../tools/build_piano.py");
-
-    #[test]
-    fn v343_piano_build_template_retired_no_shadow_copy() {
-        // The template file must stay OUT of the tree, and the build tool
-        // must stay free of the template-splice marker. Sabotage classes:
-        // re-adding the file, or re-wiring a %%BLOB%%-style substitution.
-        let tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("synths")
-            .join("piano.rs.template");
-        assert!(
-            !tpl.exists(),
-            "synths/piano.rs.template is retired (v343, card t_83917989): \
-             a mirror template of piano.rs silently reverted the v164 + \
-             stamp-6..9 fixes when build_piano.py regenerated from it. \
-             Regenerate by splicing into the live file (tools/build_piano.py)."
-        );
-        assert!(
-            !BUILD_PIANO_PY.contains("%%BLOB%%"),
-            "build_piano.py must not consume a template blob marker"
-        );
+    /// The fundamental sits at `want` Hz: a strong line there, nothing an
+    /// octave below, and its phase advances at that rate within 3 cents.
+    fn v1840_assert_pitch(x: &[f32], want: f64, what: &str) {
+        let n = V1840_SR as usize;
+        let hop = 480usize; // 10 ms
+        let (amp, ph0) = v1840_line(&x[..n], want);
+        let (_, ph1) = v1840_line(&x[hop..hop + n], want);
+        let (below, _) = v1840_line(&x[..n], want * 0.5);
+        let peak = v1840_peak(&x[..n]) as f64;
+        assert!(amp > 0.1 * peak && peak > 0.02, "{what}: no fundamental ({amp} of {peak})");
+        assert!(below < 0.2 * amp, "{what}: sounds an octave low ({below} vs {amp})");
+        let tau = std::f64::consts::TAU;
+        let turn = tau * want * hop as f64 / V1840_SR;
+        let err = (ph1 - ph0 - turn + tau / 2.0).rem_euclid(tau) - tau / 2.0;
+        let got = want + err * V1840_SR / (tau * hop as f64);
+        let cents = 1200.0 * (got / want).log2();
+        assert!(cents.abs() < 3.0, "{what}: {got:.2} Hz, want {want:.2} ({cents:.1} cents)");
     }
 
     #[test]
-    fn v343_piano_build_tool_splices_in_place_with_gate() {
-        // The only write path: find the single BLOB_B64 anchor in the LIVE
-        // piano.rs and refuse to write unless exactly one is found.
-        assert!(
-            BUILD_PIANO_PY.contains(r#"const BLOB_B64: &str = ""#),
-            "build_piano.py lost its BLOB_B64 splice anchor"
-        );
-        assert!(
-            BUILD_PIANO_PY.contains("splice refused"),
-            "build_piano.py lost its unique-anchor refusal gate"
-        );
-        assert!(
-            !BUILD_PIANO_PY.contains("TEMPLATE = "),
-            "build_piano.py must not read a template file (v343 retired it)"
-        );
+    fn v1840_piano_plays_all_128_keys_and_tunings_at_pitch() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        let _g = V1055RefGuard::new();
+        let (inst, p) = v1840_piano("v1840pitch");
+        let play = |note: u8| {
+            inst.all_off();
+            inst.note_on(0, note, 100);
+            v1840_run(&inst, &p, 1.02)
+        };
+        for note in 0..=127u8 {
+            let want = 440.0 * 2f64.powf((note as f64 - 69.0) / 12.0);
+            v1840_assert_pitch(&play(note), want, &format!("note {note}"));
+        }
+        // 19-EDO around D4, and A4 = 432 Hz.
+        crate::tune::set(19, 62);
+        for step in [-19i32, -7, 1, 11, 19] {
+            let want = 440.0 * 2f64.powf(-7.0 / 12.0 + step as f64 / 19.0);
+            v1840_assert_pitch(&play((62 + step) as u8), want, &format!("19-EDO step {step}"));
+        }
+        crate::tune::set(12, 60);
+        crate::tune::set_ref(432.0);
+        v1840_assert_pitch(&play(69), 432.0, "A4 = 432 Hz");
+        crate::tune::set(back.0, back.1);
     }
 
+    /// Bend, pressure and pedal act on their own channel, a bend holds its
+    /// exact interval, and the pedal carries a released note until it lifts.
     #[test]
-    fn v343_piano_blob_anchor_is_single_line_base64() {
-        // The shipped piano must keep the anchor the splice requires:
-        // exactly one `const BLOB_B64: &str = "<base64>";` on ONE line.
-        // A reformat (wrapped value, second const, rename) breaks the
-        // regeneration path silently — this pin goes red first.
-        let src = BUNDLED
-            .iter()
-            .find(|(n, _)| *n == "piano.rs")
-            .expect("piano bundled")
-            .1;
-        let hits: Vec<&str> = src.lines().filter(|l| l.starts_with("const BLOB_B64")).collect();
-        assert_eq!(hits.len(), 1, "exactly one BLOB_B64 const line, got {}", hits.len());
-        let rest = hits[0]
-            .strip_prefix("const BLOB_B64: &str = \"")
-            .and_then(|r| r.strip_suffix("\";"))
-            .expect("anchor shape: const BLOB_B64: &str = \"...\";");
-        assert!(!rest.is_empty(), "blob anchor is empty");
-        assert!(
-            rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='),
-            "blob anchor must be pure base64 for the in-place splice"
-        );
+    fn v1840_piano_bend_pressure_and_pedal_per_channel() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let back = crate::tune::get();
+        let _g = V1055RefGuard::new();
+        let (inst, p) = v1840_piano("v1840ctl");
+        for st in [-12.0f32, -0.5, 7.0, 24.0] {
+            inst.all_off();
+            inst.note_on(3, 57, 100);
+            v1840_run(&inst, &p, 0.1);
+            inst.bend(4, 5.0); // another channel: no effect
+            inst.bend(3, st);
+            let want = 220.0 * 2f64.powf(st as f64 / 12.0);
+            v1840_assert_pitch(&v1840_run(&inst, &p, 1.02), want, &format!("bend {st}"));
+        }
+        inst.bend(3, 0.0);
+
+        let level = |ch: u8, val: u8| {
+            inst.all_off();
+            inst.note_on(3, 57, 100);
+            inst.poly_at(ch, 57, val);
+            v1840_peak(&v1840_run(&inst, &p, 0.2))
+        };
+        let plain = level(3, 0);
+        assert!((level(3, 127) / plain - 1.5).abs() < 0.01, "full pressure = x1.5");
+        assert_eq!(level(4, 127), plain, "pressure on another channel");
+
+        inst.all_off();
+        inst.cc(3, 64, 127);
+        inst.note_on(3, 57, 100);
+        v1840_run(&inst, &p, 0.1);
+        inst.note_off(3, 57);
+        let held = v1840_peak(&v1840_run(&inst, &p, 0.5)[12_000..]);
+        assert!(held > 0.05, "the pedal holds a released note, got {held}");
+        inst.cc(4, 64, 0); // another channel's pedal
+        let still = v1840_peak(&v1840_run(&inst, &p, 0.5)[12_000..]);
+        assert!(still > 0.05, "only its own pedal releases it, got {still}");
+        inst.cc(3, 64, 0);
+        v1840_run(&inst, &p, 0.6);
+        assert_eq!(v1840_peak(&v1840_run(&inst, &p, 0.1)), 0.0, "damped to true silence");
+        crate::tune::set(back.0, back.1);
+    }
+
+    /// The script holds no recording, nothing names the old one, and the MIT
+    /// notice of the model it adapts is complete and current.
+    #[test]
+    fn v1840_piano_is_the_mit_model_with_its_notice() {
+        let file = |name: &str| BUNDLED.iter().find(|(n, _)| *n == name).unwrap().1;
+        let piano = file("piano.rs");
+        assert!(piano.len() < 32_000, "piano.rs carries data: {} bytes", piano.len());
+        assert!(piano.lines().all(|l| l.len() < 200), "an embedded blob line");
+        assert!(!piano.contains(concat!("Tim", "GM")) && !piano.contains("GPL"));
+        assert!(piano.contains("Copyright (c) 2024 fan455"));
+        let author = piano.lines().find(|l| l.trim_start().starts_with("author:")).unwrap();
+        assert!(author.contains("fan455_piano_synthesis (MIT)"), "{author}");
+        let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("build_piano.py");
+        assert!(!tool.exists(), "the sample-blob builder is retired");
+
+        let notices = file("THIRD-PARTY-NOTICES.md");
+        let at = notices.find("## fan455_piano_synthesis").expect("fan455 section");
+        let sec = notices[at + 3..].split("\n## ").next().unwrap();
+        let flat = sec.split_whitespace().collect::<Vec<_>>().join(" ");
+        for need in [
+            "`slooper/synths/piano.rs` adapts",
+            "Copyright (c) 2024 fan455",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy",
+            "The above copyright notice and this permission notice shall be included in all copies",
+            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND",
+            "OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+        ] {
+            assert!(flat.contains(need), "fan455 notice lost: {need}");
+        }
+        assert!(!flat.contains("no longer shipped"), "the notice is current, not historical");
     }
 
     #[test]
@@ -2905,6 +3080,78 @@ mod tests {
                 "{start}: exists-fallback gone (W14 concurrent-build)"
             );
         }
+    }
+
+    // ===================== v2350: damaged builds =====================
+
+    /// The bundled tri_osc under new names, compiled but not loaded: a build
+    /// that is already mapped would hide the damage (and Windows would refuse
+    /// to overwrite it).
+    fn v2350_built(tag: &str, names: &[String], text: &str) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("sp-synth-v2350-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let libs = names
+            .iter()
+            .map(|n| {
+                let src = dir.join(format!("{n}.rs"));
+                std::fs::write(&src, text).unwrap();
+                let lib = stamped_artifact(&cache_dir(), n, &src).unwrap();
+                let _ = std::fs::remove_file(crate::paths::build_sidecar(&lib, "failed"));
+                let _ = std::fs::remove_file(&lib);
+                lib
+            })
+            .collect();
+        Registry::prepare(&dir);
+        (dir, libs)
+    }
+
+    #[test]
+    fn v2350_synth_with_a_damaged_build_is_rebuilt_and_loads() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let tri = BUNDLED.iter().find(|(n, _)| *n == "tri_osc.rs").unwrap().1;
+        let kinds = crate::scriptbuild::test_damage(&[1; 8192]).map(|(k, _)| k);
+        let names = kinds.map(|k| format!("v2350{k}"));
+        let (dir, libs) = v2350_built("damage", &names, tri);
+        for (i, lib) in libs.iter().enumerate() {
+            let good = std::fs::read(lib).expect("prepare() builds every script");
+            std::fs::write(lib, &crate::scriptbuild::test_damage(&good)[i].1).unwrap();
+        }
+        let reg = Registry::open(dir.clone());
+        for (name, lib) in names.iter().zip(&libs) {
+            let inst = reg.create_instance(name, 48_000.0, &[]);
+            assert!(inst.is_some(), "{name} must load: errors {:?}", reg.errors());
+            assert!(!crate::scriptbuild::damaged(lib), "{name}: the file itself is replaced");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The script compiles, but its library needs a function nobody has, so
+    /// the system refuses every build of it. (Windows refuses to link it.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2350_unloadable_synth_keeps_its_error_and_is_built_once() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let text = "extern \"C\" { fn v2350_nobody_has_this(); }\n#[no_mangle]\npub extern \"C\" fn slooper_synth_info() { unsafe { v2350_nobody_has_this() } }\n";
+        let (dir, libs) = v2350_built("broken", &["v2350broken".into()], text);
+        let built = || std::fs::metadata(&libs[0]).unwrap().modified().unwrap();
+        let error = |reg: &Registry| {
+            let e = reg.errors().into_iter().find(|(s, _)| s == "v2350broken").expect("listed").1;
+            assert!(e.contains("v2350_nobody_has_this"), "{e}");
+        };
+        let mut reg = Registry::open(dir.clone());
+        error(&reg);
+        let once = built();
+        for _ in 0..2 {
+            reg.rescan();
+            error(&reg);
+            assert_eq!(built(), once, "an unloadable script is not rebuilt on every scan");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ===================== v248 acceptance pins (scriptbuild pool) =====================
@@ -3641,7 +3888,7 @@ mod tests {
         // v167 (pbc-1): the audible lane NEVER carries owned curves —
         // the real carrier is the sample-accurate kind-7 generator used
         // below (the v167_curve_* pins assert the carrier law itself).
-        assert!(pat.bends.is_empty(), "v167: lane excludes owned curves");
+        assert!(pat.lane_bends().next().is_none(), "v167: lane excludes owned curves");
         assert_eq!(pat.curve_regions().is_empty(), !curved, "curve owns its note window");
         let inst = reg
             .create_instance(synth, 48_000.0, if synth == "sampler" { &[0.0, 48.0, 1.0] } else { &[] })
@@ -3680,26 +3927,8 @@ mod tests {
         // MEASURED ladder: end window averages 0.725x (window mean of a
         // down-ramp, not the endpoint math) — flat regression = 1.0.
         assert!(ec / ef < 0.80, "END must fall below flat (~0.72x measured): got {:.3}", ec / ef);
-    }
-
-    #[test]
-    fn v101_pitch_curve_shape_not_a_linear_sweep() {
-        // Same harness, the SHAPE polarity: a plain 0->+12 linear sweep
-        // raises the late window; our up-and-down curve must raise MID
-        // AND pull the end BELOW flat. A bake that ignored the middle
-        // control point (e.g. first/last-only linear) fails this.
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let reg = v51_registry();
-        let sine: Arc<[f32]> = (0..96_000)
-            .map(|i| (i as f64 * std::f64::consts::TAU * 200.0 / 48_000.0).sin() as f32 * 0.5)
-            .collect();
-        set_host_assets(Arc::new(vec![sine]), 48_000);
-        let curve = v101_curve_render(&reg, "sampler", 48, true);
-        let win = |x: &[f32], a: usize, b: usize| v100_cycles(&x[a..b]) as f64;
-        let (mc, ec) = (win(&curve, 19_200, 28_800), win(&curve, 38_400, 48_000));
-        eprintln!("v101 shape sampler: mid {mc} end {ec} ratio {:.3}", ec / mc);
+        // The SHAPE: a bake that ignored the middle control point would not
+        // drop from MID to END like this up-and-down curve does.
         assert!(ec / mc < 0.45, "END must fall well below MID (dome shape): got {:.3}", ec / mc);
     }
 
@@ -3717,15 +3946,6 @@ mod tests {
         eprintln!("v101 A/B piano: mid {mf} -> {mc} ({:.3}x)", mc / mf);
         assert!(mf >= 20.0, "piano must sound in the measure window: {mf}");
         assert!(mc / mf > 1.3, "curve must raise the piano's mid-window pitch: got {:.3}", mc / mf);
-    }
-
-    #[test]
-    fn v100_all_bundled_synths_load() {
-        // The ABI v2 bump must not reject ANY bundled script.
-        let reg = v51_registry();
-        for stem in ["additive", "drums", "fm", "granular", "pad", "piano", "pluck", "sampler", "tri_osc"] {
-            assert!(reg.desc(stem).is_some(), "bundled synth {stem} failed to load: {:?}", reg.desc(stem));
-        }
     }
 
     /// Third-party scripts compiled against synth_api.rs ABI 1 must keep
@@ -5136,7 +5356,7 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
             bend: if curved { Some(0) } else { None },
         });
         pat.bake_bends();
-        assert!(pat.bends.is_empty(), "owned curves never re-enter the audible lane");
+        assert!(pat.lane_bends().next().is_none(), "owned curves never re-enter the audible lane");
         let inst = reg
             .create_instance(
                 synth,
@@ -5419,7 +5639,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             bend: b_pts.map(|_| if a_pts.is_some() { 1 } else { 0 }),
         });
         pat.bake_bends();
-        assert!(pat.bends.is_empty(), "owned curves never re-enter the audible lane");
+        assert!(pat.lane_bends().next().is_none(), "owned curves never re-enter the audible lane");
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler");
@@ -6944,31 +7164,10 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert_eq!(hs[1], hs[2], "short region equals the hard wrap bit-exact");
     }
 
-    #[test]
-    fn v195_seam_custom_falls_back_linear() {
-        // § 4 degradation law at the seam: custom (255) and unknown ids
-        // evaluate as the LINEAR seam exactly — same arithmetic, so the
-        // renders are bit-equal WHILE NO custom table is published (with
-        // one, 255 follows it: `v449_seam_255_evaluates_the_track_custom_table`).
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let reg = v51_registry();
-        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
-        v195_loop(true, 10.0, 30.0, 255);
-        let custom = v195_hash(&v195_render(1, &reg));
-        v195_loop(true, 10.0, 30.0, 7);
-        let unknown = v195_hash(&v195_render(1, &reg));
-        v195_loop(true, 10.0, 30.0, 0);
-        let linear = v195_hash(&v195_render(1, &reg));
-        set_host_loops(Arc::new(vec![]));
-        assert_eq!(custom, linear, "custom must degrade to linear bit-exact");
-        assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
-    }
     /// v449 (card t_33832842): a seam id of 255 evaluates the TRACK's
     /// published custom table (the v193 `load_xf` feed) - it is NOT a
     /// permanent linear fallback. Empty table = linear bit-exact (4);
-    /// a published S-curve must change the render.
+    /// a published S-curve must change the render. Unknown ids are linear.
     #[test]
     fn v449_seam_255_evaluates_the_track_custom_table() {
         if !crate::fx::rustc_available() {
@@ -6991,9 +7190,11 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let linear = render(0, &[]);
         let empty255 = render(255, &[]);
         let s255 = render(255, &v193_s_curve());
+        let unknown = render(7, &[]);
         set_host_loops(Arc::new(vec![]));
         assert_eq!(empty255, linear, "255 + empty table degrades to linear bit-exact");
         assert_ne!(s255, linear, "255 + a published table must follow the table");
+        assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
     }
 
     /// v449 (card t_33832842): the outgoing asset table is freed AFTER the

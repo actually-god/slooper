@@ -395,8 +395,8 @@ const VIEWS: [(f32, f32, f32); 5] = [
     (DB_TOP, -60.0, 15.0),
     (DB_TOP, DB_BOT, 30.0),
 ];
-/// The view a window opens on: ±30 dB.
-const VIEW_DEF: usize = 2;
+/// The view a window opens on: the widest, zoomed all the way out.
+const VIEW_DEF: usize = VIEWS.len() - 1;
 /// Half of the drawn 8 px handle: handle centres clamp by this margin so the
 /// node body always stays inside the graph window.
 const HR: f32 = 4.0f32;

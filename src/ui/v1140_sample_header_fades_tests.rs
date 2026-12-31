@@ -9,20 +9,18 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
     let clip = &mut app.arr.tracks[0].lanes[0].clips[0];
     (clip.fade_in, clip.fade_out) = (480, 720);
 
-    assert!(galley_at(&mut app, &ctx, "sample fade in").is_none());
-    assert!(galley_at(&mut app, &ctx, "sample fade out").is_none());
+    // v2290: the fades show with nothing saved, and the checklist offers to
+    // hide them.
+    assert!(app.sample_header_tools.is_empty());
     let anchor = v1105_sample_anchor(&mut app, &ctx);
     v1105_secondary_click(&mut app, &ctx, anchor);
-    let item = v1140_text(&mut app, &ctx, "Sample fade in").center();
-    click_pt(&mut app, &ctx, item);
-    assert!(galley_at(&mut app, &ctx, "sample fade in").is_some());
-    assert!(galley_at(&mut app, &ctx, "sample fade out").is_none(), "separate picker entries");
-    let item = v1140_text(&mut app, &ctx, "Sample fade out").center();
-    click_pt(&mut app, &ctx, item);
-    assert!(app.status.contains("Sample fade out shown"));
-    click_pt(&mut app, &ctx, anchor);
+    v1140_text(&mut app, &ctx, "Reverse");
+    for item in ["Sample fade in", "Sample fade out"] {
+        v1140_text(&mut app, &ctx, item);
+    }
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
-    assert!(!app.sample_edits.contains_key(&key), "visibility never edits the sample");
+    assert!(!app.sample_edits.contains_key(&key), "showing the fades never edits the sample");
     let clip = app.arr.tracks[0].lanes[0].clips[0];
     assert_eq!((clip.fade_in, clip.fade_out), (480, 720));
 
@@ -33,16 +31,16 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
         assert!(app.status.starts_with("sample edit: ") && app.status.contains(echo), "{}", app.status);
     };
     let mut want = SampleEdit::default();
-    v1140_type_ms(&mut app, &ctx, "sample fade in", "0 ms", "18");
+    v1140_type_ms(&mut app, &ctx, "fade in", "0 ms", "18");
     want.fade_in_ms = 18.0;
     assert_edit(&app, &want, "fade in 18 ms");
-    v1140_pick_curve(&mut app, &ctx, "sample fade in", "sine", "log");
+    v1140_pick_curve(&mut app, &ctx, "fade in", "sine", "log");
     want.fade_in = SeCurve::Log;
     assert_edit(&app, &want, "fade in 18 ms \u{b7} log");
-    v1140_type_ms(&mut app, &ctx, "sample fade out", "0 ms", "26");
+    v1140_type_ms(&mut app, &ctx, "fade out", "0 ms", "26");
     want.fade_out_ms = 26.0;
     assert_edit(&app, &want, "fade out 26 ms");
-    v1140_pick_curve(&mut app, &ctx, "sample fade out", "sine", "flat");
+    v1140_pick_curve(&mut app, &ctx, "fade out", "sine", "flat");
     want.fade_out = SeCurve::Flat;
     assert_edit(&app, &want, "fade out 26 ms \u{b7} flat");
 
@@ -67,17 +65,12 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
     assert_edit(&app, &want, "fade out 31 ms \u{b7} exp");
 
     app.sample_edit_win = None;
-    v1140_fade_field(&mut app, &ctx, "sample fade in", "22 ms");
-    v1140_fade_field(&mut app, &ctx, "sample fade in", "curve: linear");
-    let ms = v1140_fade_field(&mut app, &ctx, "sample fade out", "31 ms");
-    v1140_fade_field(&mut app, &ctx, "sample fade out", "curve: exp");
+    v1140_fade_field(&mut app, &ctx, "fade in", "22 ms");
+    v1140_fade_field(&mut app, &ctx, "fade in", "curve: linear");
+    let ms = v1140_fade_field(&mut app, &ctx, "fade out", "31 ms");
+    v1140_fade_field(&mut app, &ctx, "fade out", "curve: exp");
     v1105_secondary_click(&mut app, &ctx, ms);
-    let item = v1140_text(&mut app, &ctx, "Sample fade out").center();
-    click_pt(&mut app, &ctx, item);
-    assert!(app.status.contains("Sample fade out hidden"));
-    assert!(galley_at(&mut app, &ctx, "sample fade out").is_none());
-    assert!(galley_at(&mut app, &ctx, "sample fade in").is_some());
-    assert_eq!(app.sample_edits.get(&key), Some(&want), "right-click and hide do not edit the sample");
+    assert_eq!(app.sample_edits.get(&key), Some(&want), "a right-click does not edit the sample");
     let clip = app.arr.tracks[0].lanes[0].clips[0];
     assert_eq!((clip.fade_in, clip.fade_out), (480, 720));
 }
@@ -86,14 +79,12 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
 fn v1167_closed_fade_curve_labels_fit_both_surfaces_at_minimum_width() {
     let (mut app, ctx, _, key) = v1105_selected_sample("v1167-fade-curve-label");
     app.sample_rate = 48_000;
-    app.sample_header_tools.extend(["fade-in".into(), "fade-out".into()]);
     let view = egui::vec2(780.0, 480.0); // Main window's minimum inner size.
     let check = |app: &mut App, captions: [&str; 2]| {
         assert!(!ctx.any_popup_open(), "the curve labels must be visible at rest");
         let text = v1140_fade_galleys_at(app, &ctx, view, vec![]);
         for label in captions {
-            // The editor paints after the underlying clip controls; use its
-            // last matching caption. The header captions say "sample fade".
+            // The editor paints after the clip strip; use the last match.
             let caption = text.iter().rev().find(|(s, _)| s == label)
                 .unwrap_or_else(|| panic!("missing visible fade caption {label:?}")).1;
             let on_row = |r: egui::Rect| {
@@ -101,9 +92,12 @@ fn v1167_closed_fade_curve_labels_fit_both_surfaces_at_minimum_width() {
             };
             let ms = text.iter().find(|(s, r)| on_row(*r) && (s.ends_with(" ms") || s.trim() == "ms"))
                 .unwrap_or_else(|| panic!("{label}: missing visible ms field on the fade row")).1;
-            assert!(text.iter().any(|(s, r)| s == "curve: linear" && on_row(*r) && r.min.x > ms.max.x),
-                "{label}: missing fully visible closed curve label next to ms; row: {:?}",
-                text.iter().filter(|(_, r)| on_row(*r)).collect::<Vec<_>>());
+            // The narrowest header has no room for both: the picker then
+            // takes the next line, still in full.
+            let below = |r: egui::Rect| r.min.x >= caption.min.x - 1.0
+                && (0.0..=crate::kit::CLIP_ROW_H).contains(&(r.min.y - caption.max.y));
+            assert!(text.iter().any(|(s, r)| s == "curve: linear" && (on_row(*r) && r.min.x > ms.max.x || below(*r))),
+                "{label}: missing fully visible closed curve label with ms; texts: {text:?}");
         }
     };
     // The longest shape name and widest allowed time exercise the existing
@@ -116,7 +110,7 @@ fn v1167_closed_fade_curve_labels_fit_both_surfaces_at_minimum_width() {
     for _ in 0..5 {
         v1140_fade_galleys_at(&mut app, &ctx, view, vec![]);
     }
-    check(&mut app, ["sample fade in", "sample fade out"]);
+    check(&mut app, ["fade in", "fade out"]);
     app.sample_edit_win = Some(key);
     // At the height floor the editor already scrolls vertically (v596).
     // Scroll its own body, then inspect the fades with the pointer gone.
@@ -170,7 +164,7 @@ fn v1140_text(app: &mut App, ctx: &egui::Context, needle: &str) -> egui::Rect {
 fn v1140_fade_field(app: &mut App, ctx: &egui::Context, label: &str, value: &str) -> egui::Pos2 {
     let text = v1140_fade_galleys(app, ctx);
     let caption = text.iter().rev().find(|(s, _)| s == label).expect(label).1;
-    // Paint order selects the editor caption over the homonymous clip label;
+    // Paint order selects the editor caption over the strip's own;
     // row geometry distinguishes fade in/out even when both values are equal.
     // DragValue uses separate galleys for its numeric value and suffix.
     let numeric = value.strip_suffix(" ms");

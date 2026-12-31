@@ -189,7 +189,7 @@ fn v1072_monitor_controls_share_one_style() {
 /// satisfy them.
 #[test]
 fn v1072_monitor_uses_the_kit_chrome() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
     let i = prod.find("fn monitor_inner(").expect("monitor_inner not found");
     let j = prod[i..]

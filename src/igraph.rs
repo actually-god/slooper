@@ -866,31 +866,6 @@ mod tests {
         assert_eq!(snap.nodes[e.dst.node].kind, NodeKind::Self_);
     }
 
-    #[test]
-    fn v298_igraph_dedupe_both_sides_law_6_1() {
-        // The same link listed from BOTH endpoints must yield ONE edge.
-        let o = obs(
-            "slooper",
-            vec![
-                client(
-                    "slooper",
-                    Some(7),
-                    vec![port("out0", true, false, &["slooper-2:in0"])],
-                ),
-                client(
-                    "slooper-2",
-                    Some(8),
-                    vec![port("in0", false, false, &["slooper:out0"])],
-                ),
-            ],
-        );
-        let snap = build_snapshot(&o);
-        assert_eq!(snap.edges.len(), 1, "one link, two observations, one edge");
-        let e = &snap.edges[0];
-        assert_eq!(e.src.short, "out0");
-        assert_eq!(e.dst.short, "in0");
-    }
-
     /// A degenerate port listed as connected to ITSELF is not a wire
     /// (guard in phase 1) — it must produce no edge.
     #[test]

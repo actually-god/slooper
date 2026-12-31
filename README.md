@@ -54,7 +54,7 @@ and a Linux tarball.
   clip; takes are written as WAV / `.mid` assets into your recordings folder
   and placed at the playhead, with a live ghost while you play and an
   optional count-in.
-- **Instruments** — bundled grand piano, sampler (piano-style key map with
+- **Instruments** — bundled modelled piano, sampler (piano-style key map with
   velocity layers, for drums and multisampling), drums kit, pad, and
   fm / additive / pluck / tri-osc / granular script synths,
   or any hosted VSTi/CLAP instrument — native plugin editor windows
@@ -88,24 +88,26 @@ and a Linux tarball.
   channel has its own effect chain, peak/RMS/LUFS meters
   and an inspectable spectrum (hold-click readout, peak hold); the mixer
   window flips between strip and column layouts on `F9`.
-- **Dock everything** — panels dock to any edge, float, or tab-group; named
-  layout templates and a `Ctrl+K` command palette.
+- **Dock everything** — panels dock to any edge, float, or tab-group, with any
+  number of synth, effect and plugin windows open at once; named layout
+  templates and a `Ctrl+K` command palette.
 - **Projects** — the whole session (tracks, clips, FX chains, synths,
   bindings) saves to a single `.slooper` JSON file; audio is never embedded.
-- **Undo / redo** — `Ctrl+Z` undoes and `Ctrl+Shift+Z` redoes clip edits,
-  lane and tempo changes, track names and binding clears. Project history
-  keeps 100 steps (a drag counts as one); the piano roll keeps its own note
-  history.
+- **Undo / redo** — one history for the whole project: clips, notes, automation
+  curves, mixer, tempo, sample edits, effect chains, instruments and plugin
+  knobs, even those turned in a plugin's own window. `Ctrl+Z` undoes, `Ctrl+Y` or
+  `Ctrl+Shift+Z` redoes, up to 100 steps —
+  [what it covers](docs/USAGE.md#undo-and-redo).
 - **MIDI binding & shortcuts** — every action binds to a live-captured MIDI
-  note/CC/PC or key; everything rebindable and persistent.
+  note/CC/PC or a key, alone or with Ctrl and Shift; saved with your settings.
 - **Agent control over MCP (optional)** — a built-in, loopback-only MCP
   server lets Claude Desktop or a coding agent drive the running instance;
   off by default, with a read-only latch — [docs/MCP.md](docs/MCP.md).
   `slooper --run-script` runs repeatable automation files —
   [docs/SCRIPTING.md](docs/SCRIPTING.md).
 - **Export** — a single track, every track as its own file, the whole
-  project, or just the current selection as WAV/FLAC (built in) or MP3/OGG
-  (via ffmpeg).
+  project, or just the current selection, automation included, as WAV/FLAC
+  (built in) or MP3/OGG (via ffmpeg).
 - **Custom themes** — the built-in UI stays compiled in; a one-file
   `<id>.theme.jsonc` in your themes folder restyles it (colors, spacing,
   rounding, text scale) and folds secondary chrome away — flat buttons, one
@@ -131,8 +133,7 @@ Each package carries the binary, desktop entry, icon and bundled samples.
 is currently closed, and the maintainer plans to upload the package once it
 reopens. Until then, install the `tar.zst` above, or build a package from the
 in-repo [PKGBUILD](packaging/aur/PKGBUILD) (needs `git` and `base-devel`).
-The PKGBUILD works from v0.25.0 on: it downloads that release's source, so it
-fails until v0.25.0 is out.
+It downloads the v0.26.0 source.
 
 ```sh
 git clone https://github.com/actually-god/slooper

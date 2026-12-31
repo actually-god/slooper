@@ -77,6 +77,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::vsthost::Vst2Handle;
 
+/// v2380: slooper's edit keys, taken from the plugin (see the module docs).
+#[path = "win32_keys.rs"]
+mod keys;
+use keys::KeyHook;
+
+/// v2270: the mouse as the undo history's gesture finder needs it.
+unsafe fn mouse(editor: HWND) -> super::knobs::Mouse {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    let down = [VK_LBUTTON, VK_MBUTTON, VK_RBUTTON].iter().any(|b| GetAsyncKeyState(b.0 as i32) < 0);
+    let mut at = Default::default();
+    let over = GetCursorPos(&mut at).is_ok() && {
+        let w = WindowFromPoint(at);
+        w == editor || IsChild(editor, w).as_bool()
+    };
+    super::knobs::Mouse { down, over }
+}
+
 // ---------------------------------------------------------------- constants
 //
 // Timing values are deliberately identical to the X11 twin (VERIFY
@@ -514,6 +532,7 @@ fn forget_window(win: HWND) {
         t.parent.remove(&k);
         t.dpi.remove(&k);
     }
+    super::edit_keys::forget(win.0 as u64);
 }
 
 /// v710: record the DPI a `WM_DPICHANGED` announced for `win`.
@@ -1343,6 +1362,8 @@ struct Editor {
     /// v238: rotating cursor for the budgeted housekeeping pull
     /// (see [`super::PullBudget`]); parked at 0 for normal plugins.
     pull: super::PullBudget,
+    /// v2270: finds the user's edits for the undo history.
+    watch: super::knobs::KnobWatch,
     win: HWND,
     title: String,
     phase: Phase,
@@ -1351,6 +1372,7 @@ struct Editor {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    _keys: KeyHook,
 }
 
 /// Create the container and dispatch `effEditOpen` — all on the GUI
@@ -1403,6 +1425,7 @@ unsafe fn make_editor(
     Some(Editor {
         handle,
         fixed: None,
+        watch: super::knobs::KnobWatch::new(cells.clone(), true),
         cells,
         ncell,
         pull: super::PullBudget::new(),
@@ -1414,6 +1437,7 @@ unsafe fn make_editor(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        _keys: KeyHook::new(),
     })
 }
 
@@ -1479,6 +1503,28 @@ impl Editor {
                     // service themselves through the pump above).
                     self.handle
                         .dispatch(EFF_EDIT_IDLE, 0, 0, ptr::null_mut(), 0.0);
+                    // v2270: find the user's edits, show host writes, and
+                    // read the parameters back.
+                    // v238: the pull is BUDGETED (see the X twin's note); the
+                    // teardown readback stays full, so persistence is exact.
+                    let now = Instant::now();
+                    self.watch.step(
+                        now,
+                        || self.cells.reports().pop_vst2(self.ncell, |k| self.handle.get_param(k as i32)),
+                        || mouse(self.win),
+                        |k| Some(self.handle.get_param(k as i32)),
+                    );
+                    self.watch.deliver(now, |k, v| {
+                        self.handle.set_param(k as i32, v);
+                        true
+                    });
+                    if self.watch.pull_due(now) {
+                        let n = self.pull.beat(self.ncell, |k| {
+                            self.watch.saw(now, k, self.handle.get_param(k as i32));
+                        });
+                        self.watch.pulled(n);
+                    }
+                    self.watch.send_keys(self.win.0 as u64);
                     // v36: audioMasterSizeWindow — the plugin asked to
                     // resize its own window. Grow the container to exactly
                     // what it asked for.
@@ -1538,21 +1584,6 @@ impl Editor {
                     // Window-system housekeeping on a timer (v16 parity).
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
-                        // v22: pull the plugin's live parameter values
-                        // into the cell mirror. v238: BUDGETED — one
-                        // capped window per beat behind a rotating cursor
-                        // (see the X twin's note); each `get_param` is a
-                        // socket RPC on a bridged plugin and the old
-                        // full-range loop was ~1000 serial round-trips
-                        // per beat on pathological param dumps. Teardown
-                        // readback below stays full, so persistence is
-                        // exact.
-                        self.pull.beat(self.ncell, |k| {
-                            let v = self.handle.get_param(k as i32);
-                            if v.is_finite() {
-                                self.cells.set(k, v);
-                            }
-                        });
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         // Dead-editor watchdog.
@@ -1615,11 +1646,11 @@ impl Editor {
             // Skipped on refused teardowns — a watchdog-killed instance may
             // not survive parameter calls.
             if !refused {
+                let now = Instant::now();
+                let read = |k: usize| Some(self.handle.get_param(k as i32));
+                self.watch.step(now, || self.cells.reports().pop_vst2(self.ncell, |k| self.handle.get_param(k as i32)), || mouse(self.win), read);
                 for k in 0..self.ncell {
-                    let v = self.handle.get_param(k as i32);
-                    if v.is_finite() {
-                        self.cells.set(k, v);
-                    }
+                    self.watch.saw(now, k, self.handle.get_param(k as i32));
                 }
             }
             if self.shared.hwnd.load(Ordering::SeqCst) != 0 {
@@ -1678,6 +1709,7 @@ struct Editor3 {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    _keys: KeyHook,
     /// v20/v221: harvest gate — sticky "the user demonstrably edited
     /// through this window" verdict (plugin-UI edit, restartComponent,
     /// model-sync diff, host injection) gating the teardown harvest,
@@ -1904,6 +1936,7 @@ unsafe fn make_editor3(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        _keys: KeyHook::new(),
         harvest: super::HarvestGate::new(),
         sync: Instant::now(),
     })
@@ -2002,7 +2035,8 @@ impl Editor3 {
                         offer_content_scale_dpi(plugin, dpi, self.dbg, &self.title);
                     }
                     plugin.service_run_loop();
-                    if self.live.drain_edits(plugin) {
+                    let named = self.live.watch_edits(plugin, || mouse(self.win));
+                    if self.live.drain_edits(plugin) || named {
                         self.harvest.mark_edit();
                     }
                     self.live.push_host(plugin);
@@ -2014,6 +2048,7 @@ impl Editor3 {
                             self.harvest.mark_edit();
                         }
                     }
+                    self.live.send_keys(self.win.0 as u64);
                     // The plugin may request a size change.
                     if let Some((w, h)) = plugin.take_resize_request() {
                         if w > 0 && h > 0 {
@@ -2113,7 +2148,8 @@ impl Editor3 {
         }
         if let Some(p) = self.plugin.as_mut() {
             // Gestures made since the last pump.
-            let edited = self.live.drain_edits(p);
+            let named = self.live.watch_edits(p, || unsafe { mouse(self.win) });
+            let edited = self.live.drain_edits(p) || named;
             if self.live.pull_model(p) || edited {
                 self.harvest.mark_edit();
             }
@@ -2259,6 +2295,8 @@ struct EditorClap {
     fixed: Option<(i32, i32)>,
     cells: Arc<crate::vsthost::VstParams>,
     pull: super::PullBudget,
+    /// v2270: finds the user's edits for the undo history.
+    watch: super::knobs::KnobWatch,
     ncell: usize,
     win: HWND,
     title: String,
@@ -2268,6 +2306,7 @@ struct EditorClap {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    _keys: KeyHook,
 }
 
 unsafe fn make_editor_clap(
@@ -2317,6 +2356,7 @@ unsafe fn make_editor_clap(
         gui: req.gui,
         slot: req.host_slot,
         fixed: None,
+        watch: super::knobs::KnobWatch::new(req.cells.clone(), true),
         cells: req.cells,
         pull: super::PullBudget::new(),
         ncell: req.ncell,
@@ -2328,6 +2368,7 @@ unsafe fn make_editor_clap(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        _keys: KeyHook::new(),
     };
     let (parented, shown, can) = {
         let _loader = crate::vsthost::vst_loader_lock();
@@ -2471,13 +2512,27 @@ impl EditorClap {
                             }
                         }
                     }
-                    if self.house.elapsed() >= HOUSEKEEPING {
-                        self.house = Instant::now();
-                        self.pull.beat(self.ncell, |k| {
+                    // v2270: find the user's edits, show host writes, and
+                    // read the parameters back.
+                    let now = Instant::now();
+                    self.watch.step(
+                        now,
+                        || self.gui.next_report(self.cells.reports()),
+                        || mouse(self.win),
+                        |k| self.gui.poll_cell(k),
+                    );
+                    self.watch.deliver(now, |k, v| self.gui.send_cell(&self.slot, k, v));
+                    if self.watch.pull_due(now) {
+                        let n = self.pull.beat(self.ncell, |k| {
                             if let Some(v) = self.gui.poll_cell(k) {
-                                self.cells.set(k, v);
+                                self.watch.saw(now, k, v);
                             }
                         });
+                        self.watch.pulled(n);
+                    }
+                    self.watch.send_keys(self.win.0 as u64);
+                    if self.house.elapsed() >= HOUSEKEEPING {
+                        self.house = Instant::now();
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         let alive = first_sized_child(self.win)
@@ -2509,10 +2564,13 @@ impl EditorClap {
         }
     }
 
-    fn sync_cells(&self) {
+    fn sync_cells(&mut self) {
+        let now = Instant::now();
+        let next = || self.gui.next_report(self.cells.reports());
+        self.watch.step(now, next, || unsafe { mouse(self.win) }, |k| self.gui.poll_cell(k));
         for k in 0..self.ncell {
             if let Some(v) = self.gui.poll_cell(k) {
-                self.cells.set(k, v);
+                self.watch.saw(now, k, v);
             }
         }
     }
@@ -3229,5 +3287,34 @@ mod embed_tests {
         assert_eq!(take_dpi_change(win), Some(144), "recorded for the pump");
         assert_eq!(take_dpi_change(win), None, "consumed exactly once");
         assert!(unsafe { GetDpiForWindow(win) } >= 96, "container reports a real DPI");
+    }
+}
+
+#[cfg(test)]
+impl EditorWindow {
+    /// v2500: a window for tests without a display. It counts as painted and
+    /// closes at once; the flag turns true when it does. `width` tells one
+    /// stand-in from another.
+    pub(crate) fn stand_in(path: &str, title: &str, width: i32) -> (Self, Arc<AtomicBool>) {
+        let shared = Shared::new();
+        shared.painted.store(true, Ordering::SeqCst);
+        shared.width.store(width, Ordering::SeqCst);
+        let closed = shared.closed;
+        let window = Self {
+            path: path.to_string(),
+            plugin_id: None,
+            identity: title.to_string(),
+            stop: closed.clone(),
+            closed: closed.clone(),
+            open_failed: shared.open_failed,
+            painted: shared.painted,
+            children: shared.children,
+            width: shared.width,
+            height: shared.height,
+            hwnd: shared.hwnd,
+            state: shared.state,
+            params: shared.params,
+        };
+        (window, closed)
     }
 }

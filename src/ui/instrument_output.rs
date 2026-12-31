@@ -1,8 +1,11 @@
-//! The shared native instrument window reads the selected pre-mix mono tap;
-//! the drum machine window reads the preview-voice tap (v1279).
+//! Output plots. Every native instrument window reads the pre-mix mono tap of
+//! its track (v2710); the drum machine window reads the preview voice (v1279).
 use std::sync::{Arc, Weak};
 
 use crate::{audio::Engine, kit, meter, synth};
+
+/// How many synth windows may analyze in one frame.
+const SPECTRA_PER_FRAME: usize = 4;
 
 #[derive(Default)]
 pub(super) struct InstrumentOutput {
@@ -12,48 +15,57 @@ pub(super) struct InstrumentOutput {
     spectrum: Option<meter::MasterMeter>,
     quiet_frames: usize,
     pending_frames: usize,
-    /// v1279: the drum window painted its plots since the last settle.
-    preview_painted: bool,
+    /// The window painted its plots since the last settle.
+    painted: bool,
+    /// It is the turn of other windows to analyze (see `take_turns`).
+    wait: bool,
+    /// When it last had its turn: a count, higher is later.
+    turn: u64,
 }
 
 impl InstrumentOutput {
-    pub(super) fn select(&mut self, engine: &Engine, owner: Option<(usize, &Arc<synth::Instance>)>) {
-        if let Some((track, instance)) = owner {
-            if self.owns(track, instance) {
-                engine.set_synth_output_track(Some(track));
-                return;
-            }
-        } else if self.owner.is_none() {
-            engine.set_synth_output_track(None);
-            return;
-        }
-        // Rebinding on the same track is also a new tap subscription.
-        // Disarm first so an in-flight old block cannot fill the new plot.
-        engine.set_synth_output_track(None);
-        self.clear_plots();
-        self.owner = owner.map(|(track, instance)| (track, Arc::downgrade(instance)));
-        engine.set_synth_output_track(owner.map(|(track, _)| track));
-    }
-
     fn owns(&self, track: usize, instance: &Arc<synth::Instance>) -> bool {
         self.owner.as_ref().is_some_and(|(t, old)| *t == track && old.as_ptr() == Arc::as_ptr(instance))
     }
 
     fn clear_plots(&mut self) {
+        self.wait = false;
         self.spectrum = None;
         self.waveform.clear();
         self.quiet_frames = 0;
         self.pending_frames = 0;
     }
 
-    /// v1279: keep the preview tap open only while the drum plots paint;
-    /// a closed window or hidden tab drops the old picture.
-    pub(super) fn settle_preview(&mut self, engine: &Engine) {
-        let open = std::mem::take(&mut self.preview_painted);
-        engine.set_preview_output(open);
+    /// At the end of a frame: did the window paint its plots? The tap stays
+    /// open only while it does; a closed or folded window or a hidden tab
+    /// drops the old picture.
+    pub(super) fn settle(&mut self) -> bool {
+        let open = std::mem::take(&mut self.painted);
         if !open {
             self.clear_plots();
         }
+        open
+    }
+
+    /// v2710: one spectrum costs the GUI about 1 ms, so when many windows have
+    /// sound to show they take turns, the one that waited longest first.
+    /// Waveforms never wait.
+    pub(super) fn take_turns<'a>(windows: impl Iterator<Item = &'a mut Self>) {
+        let mut all: Vec<_> = windows.filter(|w| w.spectrum.is_some()).collect();
+        all.sort_by_key(|w| (std::cmp::Reverse(w.pending_frames), w.turn));
+        let mut turn = all.iter().map(|w| w.turn).max().unwrap_or(0);
+        for (n, w) in all.into_iter().enumerate() {
+            w.wait = n >= SPECTRA_PER_FRAME;
+            if !w.wait {
+                turn += 1;
+                w.turn = turn;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn spectrum_refreshes(&self) -> u64 {
+        self.spectrum.as_ref().map_or(0, |m| m.display_refreshes)
     }
 
     fn read(&mut self, engine: &Engine, drain: impl FnOnce(&mut Vec<f32>) -> usize) {
@@ -96,18 +108,22 @@ impl InstrumentOutput {
         spectrum.spectrum.push_mono(&self.drain);
         self.pending_frames += self.drain.len();
         let budget = (sr as usize * super::PAINT_MS_ACTIVE as usize / 1000).max(1);
-        if self.pending_frames >= budget {
+        if self.pending_frames >= budget && !self.wait {
             spectrum.refresh_display(2.5);
             self.pending_frames = 0;
         }
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, engine: &Engine, track: usize, inst: &Arc<synth::Instance>) {
-        let owns = self.owns(track, inst);
-        if owns {
-            self.read(engine, |out| engine.drain_synth_output(track, out, meter::FFT_WINDOW));
+        self.painted = true;
+        if !self.owns(track, inst) {
+            // Another synth on the same track starts with empty plots.
+            engine.restart_synth_output(track);
+            self.clear_plots();
+            self.owner = Some((track, Arc::downgrade(inst)));
         }
-        self.plots(ui, owns, [
+        self.read(engine, |out| engine.drain_synth_output(track, out, meter::FFT_WINDOW));
+        self.plots(ui, [
             "Instrument waveform: the latest 30 ms of mono output, before the mixer.",
             "Instrument spectrum: output level (dBFS) by frequency (Hz), before the mixer.",
         ]);
@@ -116,28 +132,28 @@ impl InstrumentOutput {
     /// v1279: the same plots for the drum machine, whose hits play through
     /// the preview voice rather than a track instrument.
     pub(super) fn show_preview(&mut self, ui: &mut egui::Ui, engine: &Engine) {
-        self.preview_painted = true;
+        self.painted = true;
         self.read(engine, |out| engine.drain_preview_output(out, meter::FFT_WINDOW));
-        self.plots(ui, true, [
+        self.plots(ui, [
             "Preview waveform: the latest 30 ms of drum hits and sample auditions, before the master bus.",
             "Preview spectrum: level (dBFS) by frequency (Hz) of drum hits and sample auditions, before the master bus.",
         ]);
     }
 
-    fn plots(&mut self, ui: &mut egui::Ui, owns: bool, [wave_tip, spec_tip]: [&str; 2]) {
+    fn plots(&mut self, ui: &mut egui::Ui, [wave_tip, spec_tip]: [&str; 2]) {
         ui.label(kit::section_title("Output waveform / spectrum"));
         let w = ui.available_width();
         let (wave, response) = ui.allocate_exact_size(egui::vec2(w, kit::OUTPUT_WAVE_H), egui::Sense::hover());
         response.on_hover_text(wave_tip);
         if ui.is_rect_visible(wave) {
-            paint_waveform(ui, wave, if owns { &self.waveform } else { &[] });
+            paint_waveform(ui, wave, &self.waveform);
         }
         let (spec, response) = ui.allocate_exact_size(egui::vec2(w, kit::OUTPUT_SPECTRUM_H), egui::Sense::hover());
         response.on_hover_text(spec_tip);
         if ui.is_rect_visible(spec) {
             let mut plot = ui.new_child(egui::UiBuilder::new().max_rect(spec));
             plot.shrink_clip_rect(spec);
-            super::paint_spectrum(&mut plot, self.spectrum.as_ref().filter(|_| owns), spec, false);
+            super::paint_spectrum(&mut plot, self.spectrum.as_ref(), spec, false);
         }
     }
 }

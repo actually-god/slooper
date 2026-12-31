@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::mcp::testkit::{call, cfg_text, is_error, structured};
+use crate::mcp::testkit::{cfg_text, is_error, structured};
 use crate::midi::{MidiAction, MidiBind};
 use crate::ui::headless_app;
 
@@ -190,28 +190,6 @@ fn v293_bindings_refusals_are_atomic() {
     assert_eq!(is_error(&mut app, "bindings.list", json!({"bound_only": 3}))["error"], json!("invalid_params"));
 }
 
-// ── B8 latch ──────────────────────────────────────────────────────────────
-
-#[test]
-fn v293_bindings_read_only_latch() {
-    let mut app = headless_app("v293blatch");
-    let slot = slot_of(MidiAction::PlayAll);
-    structured(&mut app, "bindings.set", json!({"slot": slot, "type": "CC", "channel": 1, "number": 5}));
-    app.mcp_read_only = true;
-    for (name, args) in [
-        ("bindings.set", json!({"slot": slot, "type": "CC", "channel": 1, "number": 9})),
-        ("bindings.remove", json!({"slot": slot})),
-    ] {
-        let r = call(&mut app, name, args);
-        assert_eq!(r["error"]["code"], -32003, "{name} refused while latched: {r}");
-    }
-    assert_eq!(app.midi_binds[slot], Some(MidiBind { ty: 1, ch: 0, d1: 5 }), "nothing changed");
-    structured(&mut app, "bindings.list", json!({}));
-    app.mcp_read_only = false;
-    structured(&mut app, "bindings.remove", json!({"slot": slot}));
-    assert!(app.midi_binds[slot].is_none(), "hot unlatch");
-}
-
 // ── B9 seam discipline ────────────────────────────────────────────────────
 
 fn active_lines(src: &str) -> Vec<&str> {
@@ -234,7 +212,7 @@ fn v293_bindings_module_rides_gui_commit_bodies() {
     assert!(active.contains(concat!("app.commit_midi", "_bind(")), "set rides the learn commit");
     assert!(active.contains(concat!("app.clear_midi", "_bind(")), "remove rides the cell clear");
     // The GUI's learn arm and Delete arm call the SAME bodies.
-    let ui = include_str!("../../ui.rs");
+    let ui = crate::ui::ui_src();
     let ui_prod = ui.split("\nmod tests").next().unwrap();
     let ui_active = active_lines(ui_prod).join("\n");
     assert!(ui_active.contains(concat!("self.commit_midi", "_bind(slot, bind)")), "learn arm");

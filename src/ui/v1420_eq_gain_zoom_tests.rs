@@ -54,18 +54,15 @@ fn v1420_go(app: &mut App, ctx: &egui::Context, i: usize) -> V1314Frame {
 }
 
 fn v1420_params(app: &App) -> Vec<f32> {
-    let inst = &app.fx_editor.as_ref().unwrap().inst;
+    let inst = &app.fx_editors.last().unwrap().inst;
     (0..26).map(|k| inst.param(k)).collect()
 }
 
 #[test]
 fn v1420_eq_zoom_buttons_step_through_the_views() {
     let (mut app, ctx) = v1314_open("v1420step");
-    let f = v1314_probe(&mut app, &ctx, vec![]);
-    assert_eq!(v1420_range(&f), "+30..-30 dB", "opens on today's view");
-    for want in ["+30..-60 dB", "+30..-120 dB", "+30..-120 dB"] {
-        assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), want);
-    }
+    // from the widest view, where the window opens (v1980)
+    assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), "+30..-120 dB");
     for want in [
         "+30..-60 dB",
         "+30..-30 dB",
@@ -75,13 +72,9 @@ fn v1420_eq_zoom_buttons_step_through_the_views() {
     ] {
         assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "+")), want);
     }
-    // window state only: a reopened window starts on +30..-30 again
-    app.open_fx_editor(0, 0);
-    for _ in 0..5 {
-        frame(&mut app, &ctx, vec![]);
+    for want in ["+12..-12 dB", "+30..-30 dB", "+30..-60 dB", "+30..-120 dB"] {
+        assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), want);
     }
-    let f = v1314_probe(&mut app, &ctx, vec![]);
-    assert_eq!(v1420_range(&f), "+30..-30 dB");
 }
 
 /// Zoom buttons painted faded (a translucent wash over the whole button).
@@ -116,6 +109,7 @@ fn v1420_faded(app: &mut App, ctx: &egui::Context) -> Vec<String> {
 #[test]
 fn v1420_eq_the_button_at_an_end_is_faded() {
     let (mut app, ctx) = v1314_open("v1420fade");
+    v1420_go(&mut app, &ctx, 2);
     assert!(v1420_faded(&mut app, &ctx).is_empty(), "both live at +30..-30");
     v1420_go(&mut app, &ctx, 0);
     assert_eq!(v1420_faded(&mut app, &ctx), ["+"]);
@@ -160,7 +154,7 @@ fn v1420_eq_drag_to_a_gridline_sets_that_gain_in_every_view() {
     let (mut app, ctx) = v1314_open("v1420drag");
     let band = 2;
     for (i, (name, top, low, step)) in V1420_VIEWS.into_iter().enumerate() {
-        app.fx_editor.as_ref().unwrap().inst.set_param(band * 4 + 2, 0.0);
+        app.fx_editors.last().unwrap().inst.set_param(band * 4 + 2, 0.0);
         v1420_go(&mut app, &ctx, i);
         let n = ((top - low) / step).round() as usize;
         for k in (0..=n).chain([1]) {
@@ -181,7 +175,7 @@ fn v1420_eq_drag_to_a_gridline_sets_that_gain_in_every_view() {
 #[test]
 fn v1420_eq_deepest_gain_sits_in_its_place_and_is_grabbable() {
     let (mut app, ctx) = v1314_open("v1420deep");
-    let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+    let inst = app.fx_editors.last().unwrap().inst.clone();
     inst.set_param(2, -120.0);
     inst.set_param(2 * 4 + 2, -90.0);
     let f = v1420_go(&mut app, &ctx, 4);
@@ -197,7 +191,7 @@ fn v1420_eq_deepest_gain_sits_in_its_place_and_is_grabbable() {
 #[test]
 fn v1420_eq_zooming_and_clicking_off_view_nodes_change_nothing() {
     let (mut app, ctx) = v1314_open("v1420keep");
-    let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+    let inst = app.fx_editors.last().unwrap().inst.clone();
     for (b, g) in [-120.0f32, -45.0, 30.0, -12.0, -31.0, 9.0].into_iter().enumerate() {
         inst.set_param(b * 4 + 2, g);
     }
@@ -262,3 +256,4 @@ fn v1420_eq_zoom_controls_overlap_nothing_and_move_nothing() {
     }
 }
 include!("v1440_eq_wheel_zoom_tests.rs");
+include!("v1980_eq_widest_view_tests.rs");

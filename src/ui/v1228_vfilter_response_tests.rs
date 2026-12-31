@@ -141,7 +141,7 @@ fn v1228_vfilter_response_follows_the_detector_without_changing_audio() {
     assert!(label(&decayed, "Cutoff 500 Hz").is_some(), "key release must bring the cutoff back");
     assert_eq!(trace(&decayed, "Follower (SC key)").unwrap().len(), 10);
 
-    rig.app.fx_editor = None;
+    rig.app.fx_editors.clear();
     feed(&rig.inst, &twin, 0.01, 0.9, 3);
     let reopened = rig.open();
     assert!(label(&reopened, "Cutoff 500 Hz").is_some());

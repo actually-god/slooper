@@ -18,9 +18,9 @@ then there are two ways to install:
 
 - **Prebuilt:** use the release tarball in the next section, plus
   `pipewire-jack` (or `jack2`) and `rust` from the official repos.
-- **As a pacman package, from v0.25.0 on:** build the in-repo
+- **As a pacman package:** build the in-repo
   [PKGBUILD](../packaging/aur/PKGBUILD) (needs `git` and `base-devel`). It
-  downloads that release's source, so it fails until v0.25.0 is out.
+  downloads the v0.26.0 source.
 
 ```sh
 git clone https://github.com/actually-god/slooper
@@ -211,8 +211,14 @@ installer (Start-menu group, uninstall entry, desktop shortcut option) —
 or **`slooper-win64.zip`**: unzip anywhere and run `slooper.exe`, no
 installer, no admin rights. Both are the same app: no console window, the
 app icon is embedded in the exe. Windows 10+ x64.
-Config in `%APPDATA%\slooper\config.json`, data (effects, synths, cache,
-projects) under `%LOCALAPPDATA%\slooper`.
+Config in `%APPDATA%\slooper\config.json`, data (effects, synths, samples,
+presets) under `%LOCALAPPDATA%\slooper`, projects in
+`%USERPROFILE%\slooper-projects`.
+
+**Graphics:** slooper draws with OpenGL 2.0 or later. Where Windows has none (a
+virtual machine, Remote Desktop, no GPU driver) it uses Direct3D 12 instead,
+which can be slow without a real GPU. If neither starts, a message says why.
+v0.25.0 and older need OpenGL 2.0. <!-- Pin: w15_windows_renderer_*. -->
 
 **Scripted effects/synths need a linker:** effects and synth scripts are
 compiled at runtime with `rustc`, and on Windows `rustc` needs a linker —

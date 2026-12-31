@@ -274,7 +274,7 @@ fn sections_set(app: &mut App, args: &Value) -> ToolResult {
         f.sub.unwrap_or(s.sub),
     )
     .map_err(edit_err)?;
-    app.set_tempo_map(m);
+    app.tempo_edit(|app| app.set_tempo_map(m));
     app.refresh_section_boxes();
     Ok(ack(app, json!({"set": idx})))
 }

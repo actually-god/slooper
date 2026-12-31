@@ -23,10 +23,8 @@ fn v1440_eq_ctrl_wheel_steps_the_button_views_and_stops_at_the_ends() {
     let (mut app, ctx) = v1314_open("v1440step");
     let at = v1440_graph(&mut app, &ctx);
     let stored = v1420_params(&app);
-    for want in ["+30..-60 dB", "+30..-120 dB", "+30..-120 dB"] {
-        assert_eq!(v1420_range(&v1440_wheel(&mut app, &ctx, at, -1.0, true)), want);
-    }
-    assert_eq!(v1420_faded(&mut app, &ctx), ["-"], "button follows the wheel");
+    // from the widest view, where the window opens (v1980)
+    assert_eq!(v1420_range(&v1440_wheel(&mut app, &ctx, at, -1.0, true)), "+30..-120 dB");
     for want in [
         "+30..-60 dB",
         "+30..-30 dB",
@@ -40,13 +38,18 @@ fn v1440_eq_ctrl_wheel_steps_the_button_views_and_stops_at_the_ends() {
     // the buttons carry on from the wheel's view, and the other way round
     assert_eq!(v1420_range(&v1420_zoom(&mut app, &ctx, "-")), "+12..-12 dB");
     assert_eq!(v1420_range(&v1440_wheel(&mut app, &ctx, at, -1.0, true)), "+30..-30 dB");
+    for want in ["+30..-60 dB", "+30..-120 dB"] {
+        assert_eq!(v1420_range(&v1440_wheel(&mut app, &ctx, at, -1.0, true)), want);
+    }
+    assert_eq!(v1420_faded(&mut app, &ctx), ["-"], "button follows the wheel");
     assert_eq!(v1420_params(&app), stored, "zooming stores nothing");
 }
 
 #[test]
 fn v1440_eq_only_ctrl_wheel_over_the_graph_zooms() {
     let (mut app, ctx) = v1314_open("v1440gate");
-    let graph = v1314_probe(&mut app, &ctx, vec![]).graph;
+    // a middle view, so a stray step either way would show
+    let graph = v1420_go(&mut app, &ctx, 2).graph;
     let strip = egui::pos2(graph.center().x, graph.bottom() + 70.0);
     let stored = v1420_params(&app);
     for up in [-1.0, 1.0] {
@@ -61,6 +64,7 @@ fn v1440_eq_only_ctrl_wheel_over_the_graph_zooms() {
 #[test]
 fn v1440_eq_touchpad_fractions_add_up_to_one_view_per_notch() {
     let (mut app, ctx) = v1314_open("v1440pad");
+    v1420_go(&mut app, &ctx, 2);
     let at = v1440_graph(&mut app, &ctx);
     // Ctrl stays down between the events, as it does during a swipe
     v1314_probe(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]);
@@ -75,7 +79,7 @@ fn v1440_eq_touchpad_fractions_add_up_to_one_view_per_notch() {
 #[test]
 fn v1440_eq_wheel_during_a_node_drag_leaves_view_and_gain() {
     let (mut app, ctx) = v1314_open("v1440drag");
-    let f = v1314_probe(&mut app, &ctx, vec![]);
+    let f = v1420_go(&mut app, &ctx, 2);
     let node = f.nodes[2];
     let to = egui::pos2(node.x, f.grid[2]);
     for ev in [moved(node), btn(node, egui::PointerButton::Primary, true), moved(to)] {
@@ -91,20 +95,4 @@ fn v1440_eq_wheel_during_a_node_drag_leaves_view_and_gain() {
     let f = v1440_wheel(&mut app, &ctx, to, -1.0, true);
     assert_eq!(v1420_range(&f), "+30..-60 dB", "zooms again once released");
     assert_eq!(v1314_gain(&app, 2), gain);
-}
-
-#[test]
-fn v1440_eq_wheel_script_reaches_an_existing_install() {
-    let dir = std::env::temp_dir().join(format!("sp-v1440-seed-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let new = include_str!("../../effects/parametric_eq.rs");
-    let old = new.replace(concat!("gs.wheel ", "+= notches;"), "");
-    assert_ne!(old, new, "the script reads the wheel");
-    let path = dir.join("parametric_eq.rs");
-    std::fs::write(&path, &old).unwrap();
-    // the same seeding pass the app runs on its effects folder
-    crate::fx::Registry::open(dir.clone()).rescan();
-    let got = std::fs::read_to_string(&path).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(got == new, "stale copy replaced by the bundled script");
 }

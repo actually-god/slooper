@@ -27,17 +27,17 @@
 //! Cross-window show-through is a separate, already-shipped family
 //! (t_04f29349) — the sweep isolates each surface.
 
-use super::tests::{headless_app as v1033_headless_raw, test_time};
+use super::tests::{fresh_ctx, headless_app as v1033_headless_raw, test_time};
 use super::*;
 
 /// Headless app with the null-audio boot event DRAINED. The null-audio
 /// manager thread posts `Evt::Unavailable("null audio ...")` ASYNCHRONOUSLY;
 /// under CI load it lands in the status text of whichever frame is running,
-/// so the open app painted the status (top bar, overlapping the 560x380
+/// so the open side painted the status (top bar, overlapping the 560x380
 /// EXPORT window title) while the closed baseline did not - the diff then
 /// counted it as the float's OWN content (CI red 12-17, load-dependent).
-/// Observe the event (bounded 10 s) so BOTH apps carry the same status.
-fn v1033_app(tag: &str) -> App {
+/// Observe the event (bounded 10 s) so BOTH sides carry the same status.
+pub(super) fn v1033_app(tag: &str) -> App {
     let mut app = v1033_headless_raw(tag);
     let t0 = std::time::Instant::now();
     while !app.status.contains("null audio") && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -140,7 +140,9 @@ fn v1033_wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
 }
 
 /// Isolate the surface: close every sibling float AND every other file dialog
-/// (cross-window show-through is the shipped family t_04f29349).
+/// (cross-window show-through is the shipped family t_04f29349). The export
+/// choices and the projects folder go back to their defaults, so no state sees
+/// the one before it.
 fn v1033_isolate(app: &mut App) {
     app.show_rack = false;
     app.show_binds = false;
@@ -153,27 +155,36 @@ fn v1033_isolate(app: &mut App) {
     app.show_load = false;
     app.show_tpl = false;
     app.show_load_opts = false;
+    app.export_sel = false;
+    app.export_whole = false;
+    app.export_tracks = false;
+    app.project_dir.clear();
+}
+
+/// Close everything, then paint `setup` settled in a new context.
+fn v1033_open(
+    app: &mut App,
+    sz: egui::Vec2,
+    setup: &dyn Fn(&mut App),
+) -> (egui::Context, (Vec<V1033Galley>, Vec<V1033Rect>)) {
+    v1033_isolate(app);
+    let ctx = fresh_ctx(app);
+    setup(app);
+    let t = v1033_settle(app, &ctx, sz);
+    (ctx, t)
 }
 
 /// The float's OWN content: open frame minus same-seed baseline frame with the
 /// float closed (v1009 diff method). Glyphs match on text + rect; rect shapes
 /// match on rect + fill tag.
 pub(super) fn v1033_own(
-    label: &str,
+    app: &mut App,
     sz: egui::Vec2,
     seed: &dyn Fn(&mut App),
     base: &dyn Fn(&mut App),
 ) -> (Vec<V1033Galley>, Vec<V1033Rect>) {
-    let ctx = egui::Context::default();
-    let mut closed = v1033_app(&format!("v1033c-{label}"));
-    v1033_isolate(&mut closed);
-    base(&mut closed);
-    let (bg, br) = v1033_settle(&mut closed, &ctx, sz);
-    let ctx2 = egui::Context::default();
-    let mut open = v1033_app(&format!("v1033o-{label}"));
-    v1033_isolate(&mut open);
-    seed(&mut open);
-    let (g, r) = v1033_settle(&mut open, &ctx2, sz);
+    let (_, (bg, br)) = v1033_open(app, sz, base);
+    let (_, (g, r)) = v1033_open(app, sz, seed);
     let own_g: Vec<V1033Galley> = g
         .into_iter()
         .filter(|(s, rr, _)| {
@@ -424,41 +435,6 @@ fn v1033_export_base(state: &str) -> V1033Seed {
     })
 }
 
-/// v1033 FIX pin (card t_fefd1954): the LOAD PROJECT folder footnote fits
-/// the 560x380 minimum viewport. The fixed 340px ScrollArea cap used to push
-/// title + list + footnote past the screen edge — the footnote's mesh was cut
-/// 16px at the minimum size (run-4 evidence: glyph [22,377]-[382,396] outside
-/// clip [17,1]-[435,380]). The adaptive cap sizes the list to the window's
-/// remaining height; the footnote must now paint fully inside its own clip.
-#[test]
-fn v1033_load_footnote_fits_min_size() {
-    let sz = egui::vec2(560.0, 380.0);
-    let dir = v1033_projects_dir("footmin");
-    for i in 0..16 {
-        let mut app0 = v1033_app("v1033footseed");
-        app0.project_dir = dir.to_string_lossy().into_owned();
-        app0.do_save(&format!("v1033proj{i:02}"));
-    }
-    let mut app = v1033_app("v1033foot");
-    v1033_isolate(&mut app);
-    app.project_dir = dir.to_string_lossy().into_owned();
-    app.show_load = true;
-    let ctx = egui::Context::default();
-    let t = v1033_settle(&mut app, &ctx, sz);
-    let (ftext, foot, fclip) = t
-        .0
-        .iter()
-        .rev()
-        .find(|(s, _, _)| s.contains("v1033-footmin"))
-        .unwrap_or_else(|| panic!("the folder footnote paints at 560x380"));
-    assert!(
-        fclip.contains_rect(*foot),
-        "footnote {ftext:?} {foot:?} clipped outside its window clip {fclip:?} at 560x380 — \
-         the fixed 340px ScrollArea cap regrew (v1033 fix: adaptive max_height)"
-    );
-    eprintln!("v1033 fix/load-min: footnote {foot:?} fully inside clip {fclip:?}");
-}
-
 /// v1033 ACCEPTANCE PIN (card t_fefd1954): the pairwise overlap sweep over the
 /// five file-dialog surfaces at the three card sizes. Asserts (a) ownership is
 /// alive — every surface owns a floor of galleys, so a silently empty diff can
@@ -467,6 +443,33 @@ fn v1033_load_footnote_fits_min_size() {
 /// widget-rect intersections (containment = correct z-order, stays).
 #[test]
 fn v1033_file_dialogs_overlap_sweep() {
+    // The projects are saved by an app of their own: saving renames the open
+    // project. The swept app starts second, so its folders are the active ones.
+    let mut saver = v1033_app("v1033save");
+    let mut app = v1033_app("v1033-files");
+    // (a long name: the folder footnote wraps where paths are long)
+    let load_dir = v1033_projects_dir("load-of-sixteen-projects");
+    saver.project_dir = load_dir.to_string_lossy().into_owned();
+    for i in 0..16 {
+        saver.do_save(&format!("v1033proj{i:02}"));
+    }
+    assert_eq!(crate::project::list_projects(&load_dir).len(), 16, "every project saved");
+    // The tallest import-slices variant carries the conditional binding note
+    // (a saved project WITH value binds).
+    let mk = |target: &str, ty: u8, d1: u8, kind: u8| crate::config::ValueBind {
+        target: target.into(),
+        track: 0,
+        bind: MidiBind { ty, ch: 0, d1 },
+        kind,
+        lo: 0,
+        hi: 127,
+    };
+    let slices_dir = v1033_projects_dir("slices");
+    saver.project_dir = slices_dir.to_string_lossy().into_owned();
+    saver.value_binds.push(mk("track.vol", 1, 5, 0));
+    saver.value_binds.push(mk("track.mute", 1, 20, 1));
+    saver.do_save("v1033opt");
+
     for (sl, w, h) in V1033_SIZES {
         let sz = egui::vec2(w, h);
 
@@ -475,7 +478,7 @@ fn v1033_file_dialogs_overlap_sweep() {
             let base = v1033_export_base(state);
             let label = format!("export-{state}-{sl}");
             let (n, pairs, clipped, partial) =
-                v1033_survey(&label, sz, &v1033_own(state, sz, seed.as_ref(), base.as_ref()));
+                v1033_survey(&label, sz, &v1033_own(&mut app, sz, seed.as_ref(), base.as_ref()));
             assert!(n >= 10, "{label}: ownership floor 10, got {n} (vacuous diff?)");
             assert_eq!(pairs, 0, "{label}: overlapping own-content glyphs");
             assert_eq!(clipped, 0, "{label}: own-content glyph clipped outside its clip");
@@ -494,7 +497,7 @@ fn v1033_file_dialogs_overlap_sweep() {
                 app.show_save_prompt = false;
             };
             let (n, pairs, clipped, partial) =
-                v1033_survey(&label, sz, &v1033_own("save", sz, &seed, &base));
+                v1033_survey(&label, sz, &v1033_own(&mut app, sz, &seed, &base));
             assert!(n >= 4, "{label}: ownership floor 4, got {n}");
             assert_eq!(pairs, 0, "{label}: overlapping own-content glyphs");
             assert_eq!(clipped, 0, "{label}: own-content glyph clipped outside its clip");
@@ -533,7 +536,7 @@ fn v1033_file_dialogs_overlap_sweep() {
                 app.tpl_name = "v1033-new".into();
             };
             let (n, pairs, clipped, partial) =
-                v1033_survey(&label, sz, &v1033_own(&label, sz, &seed, &base));
+                v1033_survey(&label, sz, &v1033_own(&mut app, sz, &seed, &base));
             assert!(n >= 5, "{label}: ownership floor 5, got {n}");
             assert_eq!(pairs, 0, "{label}: overlapping own-content glyphs");
             assert_eq!(clipped, 0, "{label}: own-content glyph clipped outside its clip");
@@ -543,12 +546,7 @@ fn v1033_file_dialogs_overlap_sweep() {
         // ---- LOAD PROJECT (16 projects overflow the 340px ScrollArea;
         // swept at the TOP and BOTTOM scroll extremes — v598 idiom)
         {
-            let dir = v1033_projects_dir("load");
-            for i in 0..16 {
-                let mut app0 = v1033_app("v1033loadseed");
-                app0.project_dir = dir.to_string_lossy().into_owned();
-                app0.do_save(&format!("v1033proj{i:02}"));
-            }
+            let dir = &load_dir;
             let label = format!("load-{sl}");
             let seed = |app: &mut App| {
                 app.project_dir = dir.to_string_lossy().into_owned();
@@ -558,38 +556,40 @@ fn v1033_file_dialogs_overlap_sweep() {
                 app.project_dir = dir.to_string_lossy().into_owned();
                 app.show_load = false;
             };
-            let mut open = v1033_app("v1033load");
-            v1033_isolate(&mut open);
-            seed(&mut open);
-            let ctx = egui::Context::default();
-            let top = v1033_settle(&mut open, &ctx, sz);
+            let (n, pairs, clipped, partial) =
+                v1033_survey(&format!("{label}-top"), sz, &v1033_own(&mut app, sz, &seed, &base));
+            assert!(n >= 12, "{label}-top: ownership floor 12, got {n}");
+            assert_eq!(pairs, 0, "{label}-top: overlapping own-content glyphs");
+            assert_eq!(clipped, 0, "{label}-top: own-content glyph clipped outside its clip");
+            assert_eq!(partial, 0, "{label}-top: partial widget-rect intersections");
+            let (_, (bg, _)) = v1033_open(&mut app, sz, &base);
+            let (ctx, top) = v1033_open(&mut app, sz, &seed);
             let title = top
                 .0
                 .iter()
                 .find(|(s, _, _)| s == "LOAD PROJECT")
                 .map(|(_, r, _)| *r)
                 .expect("LOAD PROJECT title");
-            let (n, pairs, clipped, partial) =
-                v1033_survey(&format!("{label}-top"), sz, &v1033_own(&label, sz, &seed, &base));
-            assert!(n >= 12, "{label}-top: ownership floor 12, got {n}");
-            assert_eq!(pairs, 0, "{label}-top: overlapping own-content glyphs");
-            assert_eq!(clipped, 0, "{label}-top: own-content glyph clipped outside its clip");
-            assert_eq!(partial, 0, "{label}-top: partial widget-rect intersections");
+            if sl == "min" {
+                // The list height adapts so the folder footnote stays on the
+                // smallest screen (a fixed 340 px list pushed it off).
+                let (_, foot, fclip) = top
+                    .0
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _)| s.contains("v1033-load"))
+                    .expect("the folder footnote paints");
+                assert!(fclip.contains_rect(*foot), "{label}: footnote {foot:?} outside its clip {fclip:?}");
+            }
             // bottom extreme: over-scroll the list (v598 idiom — egui clamps
             // at the extreme, so 40 x -60 lines always lands on the bottom)
             let wheel_at = egui::pos2(title.center().x, title.max.y + 120.0);
             for _ in 0..40 {
                 let ev = v1033_wheel(wheel_at, -60.0);
-                v1033_shapes(&mut open, &ctx, sz, ev);
+                v1033_shapes(&mut app, &ctx, sz, ev);
             }
             let bottom_g = {
-                let t = v1033_settle(&mut open, &ctx, sz);
-                // recompute own vs the same baseline
-                let ctx2 = egui::Context::default();
-                let mut closed = v1033_app("v1033loadc");
-                v1033_isolate(&mut closed);
-                base(&mut closed);
-                let (bg, _) = v1033_settle(&mut closed, &ctx2, sz);
+                let t = v1033_settle(&mut app, &ctx, sz);
                 t.0.into_iter()
                     .filter(|(s, r, _)| {
                         !bg.iter().any(|(bs, brr, _)| {
@@ -622,24 +622,10 @@ fn v1033_file_dialogs_overlap_sweep() {
             assert_eq!(pairs, 0, "{label}-bottom: overlapping own-content glyphs at the scroll extreme");
         }
 
-        // ---- Load project (import slices): the tallest variant carries the
-        // conditional binding note (a saved project WITH value binds).
+        // ---- Load project (import slices)
         {
-            let dir = v1033_projects_dir("slices");
-            let mk = |target: &str, ty: u8, d1: u8, kind: u8| crate::config::ValueBind {
-                target: target.into(),
-                track: 0,
-                bind: MidiBind { ty, ch: 0, d1 },
-                kind,
-                lo: 0,
-                hi: 127,
-            };
-            let mut app0 = v1033_app("v1033slicessave");
-            app0.project_dir = dir.to_string_lossy().into_owned();
-            app0.value_binds.push(mk("track.vol", 1, 5, 0));
-            app0.value_binds.push(mk("track.mute", 1, 20, 1));
-            app0.do_save("v1033opt");
-            let p = crate::project::project_path(&dir, "v1033opt");
+            let dir = &slices_dir;
+            let p = crate::project::project_path(dir, "v1033opt");
             let label = format!("slices-{sl}");
             let seed = |app: &mut App| {
                 app.project_dir = dir.to_string_lossy().into_owned();
@@ -651,7 +637,7 @@ fn v1033_file_dialogs_overlap_sweep() {
                 app.show_load_opts = false;
             };
             let (n, pairs, clipped, partial) =
-                v1033_survey(&label, sz, &v1033_own(&label, sz, &seed, &base));
+                v1033_survey(&label, sz, &v1033_own(&mut app, sz, &seed, &base));
             assert!(n >= 10, "{label}: ownership floor 10, got {n}");
             assert_eq!(pairs, 0, "{label}: overlapping own-content glyphs");
             assert_eq!(clipped, 0, "{label}: own-content glyph clipped outside its clip");

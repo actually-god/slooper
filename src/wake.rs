@@ -13,7 +13,7 @@
 //!   comment there now points here.
 //!
 //! A source that forgets to ping still converges — at worst one second late
-//! (pins `ui::tests::v251_idle_backstop_one_second`; a FOCUSED window never
+//! (pins `ui::tests::v258_meter_activity_keeps_fast_tier`; a FOCUSED window never
 //! idles at all, v269).
 //! That is the contract the backstop exists for; ping anyway, promptly.
 //!

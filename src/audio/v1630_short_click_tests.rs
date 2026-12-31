@@ -58,7 +58,7 @@ fn v1630_press(r: &mut V1313Rig, route: &str, note: u8, own: &Arc<V1313Synth>) -
         "plugin" => r.e.play_audition(0, v1520_hold(note), None),
         "copy" => r.e.play_audition(0, v1520_hold(note), inst),
         _ => r.e.play_audition(AUD_PV, v1520_hold(note), inst),
-    }
+    };
     if route == "plugin" {
         r.synth[0].clone()
     } else {
@@ -173,7 +173,10 @@ fn v1630_piano_click_rings_out_and_long_hold_cuts() {
                 assert!(peak(&mut r) > 0.0, "held");
             }
             r.e.release_audition();
-            assert_eq!(peak(&mut r), 0.0, "cut, no tail after {blocks} blocks");
+            v1630_run(&mut r);
+            // v2040: the cut is a 5 ms fade, not a step.
+            let after = r.io.l[240..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert_eq!(after, 0.0, "cut, no tail after {blocks} blocks");
         }
     }
 }

@@ -1,7 +1,7 @@
 # `vendor/winit` — provenance and patch
 
 Vendored from **winit 0.30.13** (crates-io, Apache-2.0/MIT, `LICENSE` ships
-next to this file). One deviation, both instances marked `SLOOPER PATCH`:
+next to this file). Two deviations, every site marked `SLOOPER PATCH`:
 
 * `src/platform_impl/linux/x11/event_processor.rs` — the `FocusIn`/`FocusOut`
   handlers `.expect()` that focusing/unfocusing the X input context succeeds.
@@ -15,7 +15,28 @@ next to this file). One deviation, both instances marked `SLOOPER PATCH`:
 * `src/platform_impl/linux/x11/ime/context.rs` — same policy for the
   `XVaCreateNestedList` expects on the IC-creation and `set_spot` event
   paths, and lossy (instead of panicking) UTF-8 handling of IME payloads.
+* `src/platform_impl/linux/x11/event_processor.rs` (`XdndPosition`) and
+  `src/platform_impl/windows/drop_handler.rs` (`DragOver`, `Drop`) send
+  `CursorMoved` while a file from another program is dragged over the window,
+  and `CursorLeft` when the drag leaves it.
+  The system sends no pointer motion then, so a drop was handled where the
+  pointer had been before the drag.
+
+* `src/platform_impl/linux/wayland/` — upstream has no `wl_data_device` code,
+  so a native Wayland window got no file drops. `seat/file_drop.rs` (new) sends
+  `HoveredFile`, `HoveredFileCancelled` and `DroppedFile` for a dragged
+  `text/uri-list`, and `CursorMoved`/`CursorLeft` as the drag moves, because the
+  compositor sends no pointer motion then. It accepts a copy only, and reads the
+  list on the event loop without blocking. `seat/mod.rs` and `state.rs` make one
+  data device per seat. Mutter (GNOME) only serves the device a program made
+  last, so there must be no second one: `seat/clipboard.rs` (new) hands it to
+  the clipboard, see `vendor/smithay-clipboard/VENDOR-NOTES.md`. KWin chooses
+  the action for each device when Shift or Ctrl changes, so `selected_action`
+  asks for the copy again, in case another library makes one. The `wayland`
+  feature in `Cargo.toml` adds `percent-encoding`.
+  Tests: `src/v2690_wayland_file_drop_tests.rs` and
+  `src/v2810_wayland_clipboard_tests.rs`.
 
 `tests/` and `images/` trimmed from the vendored copy. Re-derive by copying
-a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the three
+a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the
 `SLOOPER PATCH` sites.

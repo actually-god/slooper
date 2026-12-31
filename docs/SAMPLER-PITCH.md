@@ -3,8 +3,9 @@
 > **Changed since this was written** (the text below is the design record):
 >
 > - Drawn curves work on the bundled sampler, and widen a hosted instrument's bend range as needed.
-> - Hosted plugins receive a curve as MIDI pitch bend. One that uses the wheel for something else
->   (Delay Lama: vowel) does not change pitch.
+> - In playback and previews, hosted plugins receive a curve as MIDI pitch bend. One that uses the
+>   wheel for something else (Delay Lama: vowel) does not change pitch. Exports bend the audio
+>   instead (v2380, [PITCH-BEND-DESIGN.md](PITCH-BEND-DESIGN.md)).
 > - The curve-type selector sits in the piano-roll toolbar, not at the bottom of the canvas.
 > - The right-click menu offers **Clear curve**; the numeric controls apply to legacy glide segments.
 > - The curve fit aims for 4 ¢ but can exceed it at the 16-point cap.
@@ -297,6 +298,12 @@ fields; no project-format bump beyond adding them):
    old-app backward compat until the NEXT release line drops it.
 4. pb-3 hides the lane strip whenever no orphan segs exist; the v52
    lane pins migrate to on-note gesture pins in the same commit.
+
+**Since v0.26:** `bends` holds only the recorded or imported wheel. Glides bake
+into `glide_bends`. A file with glides or curves also stores the wheel in a
+`slooper-whl` text record (`<ch>:<value>:<tick>`), because its 0xE events mix
+all three. Glides that one curve cannot hold (several on a note, or a chain)
+stay glides.
 
 ## 7. Acceptance handed down
 
