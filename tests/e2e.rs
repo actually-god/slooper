@@ -1522,7 +1522,10 @@ fn e2e_vst_insert_export() {
     .into_iter()
     .map(std::path::PathBuf::from)
     .find(|p| p.exists());
-    let Some(plugin) = plugin else { return }; // no plugin installed: skip
+    let Some(plugin) = plugin else {
+        eprintln!("skip: {home}/.vst3/DragonflyHallReverb.vst3 or {home}/.vst/DragonflyHallReverb-vst.so is not installed");
+        return;
+    };
     let kind = if plugin.extension().is_some_and(|e| e == "vst3") {
         VstKind::V3
     } else {
@@ -1717,13 +1720,10 @@ fn e2e_midi_vsti_sustains_live() {
     // (default: Vitalium).
     let path = match std::env::var("SLOOPER_E2E_VSTI") {
         Ok(p) => std::path::PathBuf::from(p),
-        Err(_) => match std::env::var("HOME") {
-            Ok(h) => std::path::PathBuf::from(h).join(".vst3/vitalium.vst3"),
-            Err(_) => return,
-        },
+        Err(_) => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".vst3/vitalium.vst3"),
     };
     if !path.exists() {
-        eprintln!("skipping: {} not installed", path.display());
+        eprintln!("skip: {} is not installed", path.display());
         return;
     }
     let Some((_g, b, _client_name, sr)) = e2e_backend() else {
@@ -1978,7 +1978,7 @@ fn e2e_vst2_effect_not_silent() {
     let home = std::env::var("HOME").unwrap_or_default();
     let dll = std::path::PathBuf::from(&home).join(".vst/wolf-shaper-vst.so");
     if !dll.is_file() {
-        eprintln!("no wolf-shaper on this host: skipping");
+        eprintln!("skip: {} is not installed", dll.display());
         return;
     }
     let Some((_g, b, _client_name, sr)) = e2e_backend() else {
@@ -2185,6 +2185,8 @@ fn v23_probe_child_dies_instead_of_the_host() {
             crashed,
             "ADLplug's editor must take down ONLY the child (status {st:?})"
         );
+    } else {
+        eprintln!("skip: {} is not installed", adl.display());
     }
     let wolf = std::path::Path::new(&home).join(".vst3/wolf-shaper.vst3");
     if wolf.is_dir() {
@@ -2198,7 +2200,11 @@ fn v23_probe_child_dies_instead_of_the_host() {
                 st.success(),
                 "wolf-shaper's editor is healthy; the probe said {st:?}"
             );
+        } else {
+            eprintln!("skip: wolf-shaper failed to load in the probe child");
         }
+    } else {
+        eprintln!("skip: {} is not installed", wolf.display());
     }
 }
 
@@ -4489,7 +4495,7 @@ fn v259_probe_child_safe_verdict_for_real_clap() {
     let home = std::env::var("HOME").unwrap_or_default();
     let clap = std::path::Path::new(&home).join(".clap/CHOWTapeModel.clap");
     if !clap.is_file() {
-        eprintln!("skip: no CHOWTapeModel.clap");
+        eprintln!("skip: {} is not installed", clap.display());
         return;
     }
     let st = v23_probe_child(&clap, "CLAP");

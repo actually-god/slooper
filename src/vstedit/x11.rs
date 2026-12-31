@@ -3164,7 +3164,7 @@ mod tests {
         }
         let kr = dirs_home().join(".vst3/Ultramaster KR-106.vst3");
         if !kr.is_dir() {
-            eprintln!("skip: no KR-106");
+            eprintln!("skip: {} is not installed", kr.display());
             return;
         }
         let load = crate::vsthost::open(&kr, crate::vsthost::VstKind::V3, 48_000, None)
@@ -3253,7 +3253,7 @@ mod tests {
         }
         let wolf = dirs_home().join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
-            eprintln!("skip: no wolf-shaper");
+            eprintln!("skip: {} is not installed", wolf.display());
             return;
         }
         // Normal mode first: the plugin DOES open viewable (so the probe
@@ -3390,7 +3390,7 @@ mod tests {
         }
         let dir = dirs_home().join(".vst");
         let Ok(rd) = std::fs::read_dir(&dir) else {
-            eprintln!("skip: no ~/.vst");
+            eprintln!("skip: {} is not installed", dir.display());
             return;
         };
         let mut files: Vec<_> = rd
@@ -3558,10 +3558,15 @@ mod tests {
     /// Shared live gate for the VST3 editor pins.
     fn vst3_smoke_gate() -> Option<std::path::PathBuf> {
         if std::env::var("SLOOPER_VST_SMOKE").unwrap_or_default() != "1" || !x11_available() {
+            eprintln!("skip: SLOOPER_VST_SMOKE=1 + X11 display required");
             return None;
         }
         let p = dirs_home().join(".vst3/wolf-shaper.vst3");
-        p.exists().then_some(p)
+        if !p.exists() {
+            eprintln!("skip: {} is not installed", p.display());
+            return None;
+        }
+        Some(p)
     }
 
     /// R2: a hosted VST3 plugin's OWN window must reach PAINTED through
@@ -3571,7 +3576,6 @@ mod tests {
     #[test]
     fn v12_vst3_editor_paints() {
         let Some(path) = vst3_smoke_gate() else {
-            eprintln!("skip: SLOOPER_VST_SMOKE=1 + ~/.vst3/wolf-shaper.vst3 required");
             return;
         };
         let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V3, 48_000, None)
@@ -3596,7 +3600,6 @@ mod tests {
     #[test]
     fn v12_vst3_editor_reopen_cycles() {
         let Some(path) = vst3_smoke_gate() else {
-            eprintln!("skip: gated");
             return;
         };
         let load =
@@ -3636,11 +3639,11 @@ mod tests {
         }
         let path = dirs_home().join(".vst/DragonflyHallReverb-vst.so");
         if !path.is_file() {
-            eprintln!("skip: Dragonfly VST2 not installed");
+            eprintln!("skip: {} is not installed", path.display());
             return None;
         }
-        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V2, 48_000, None).ok()?;
-        let h = load.entry.vst2_handle()?;
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V2, 48_000, None).expect("Dragonfly loads");
+        let h = load.entry.vst2_handle().expect("vst2 handle");
         let mut w = open_editor(
             &h,
             &path.to_string_lossy(),
@@ -3850,7 +3853,6 @@ mod tests {
     #[test]
     fn v36_vst3_fixed_view_locks_wm_size() {
         let Some(path) = vst3_smoke_gate() else {
-            eprintln!("skip: gated");
             return;
         };
         let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V3, 48_000, None)
@@ -4045,7 +4047,7 @@ mod tests {
             }
         };
         if !path.is_file() {
-            eprintln!("skip: no CLAP at {}", path.display());
+            eprintln!("skip: {} is not installed", path.display());
             return;
         }
         let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)

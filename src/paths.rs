@@ -700,6 +700,55 @@ mod tests {
         print!("{stdout}");
     }
 
+    /// v2860 (t_deda74d9): a skipped test counts as passed, so the release
+    /// check reads the skip messages (wired up in the v1173 fixture above).
+    /// A skip for a plugin in the account's home fails, even when the test
+    /// looked in a sandbox; a missing plugin or an opt-in variable does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v2860_skip_guard_fails_only_on_installed_plugins() {
+        let dir = std::env::temp_dir().join(format!("sp-v2860-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".vst3").join("here.vst3")).unwrap();
+        let log = dir.join("run.log");
+        let green = |output: &str| {
+            std::fs::write(&log, format!("\nsuccesses:\n\n---- a::b stdout ----\n{output}\n\nsuccesses:\n    a::b\n")).unwrap();
+            let out = std::process::Command::new("python3")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .arg("scripts/skip-guard.py")
+                .arg("--home")
+                .args([&home, &log])
+                .output()
+                .expect("run the skip guard");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(said.contains("SKIP-GUARD "), "no verdict: {said}{}", String::from_utf8_lossy(&out.stderr));
+            out.status.success()
+        };
+        for line in [
+            "skip: /sandbox/.vst3/here.vst3 is not installed",
+            "skip vst3: /sandbox/.vst3/here.vst3 is not installed",
+            "skip: /sandbox/.vst/gone.so or /sandbox/.vst3/here.vst3 is not installed",
+            "skip: no here on this host",
+            "skip: here.vst3 editor never painted",
+        ] {
+            assert!(!green(line), "accepted: {line}");
+        }
+        for line in [
+            "",
+            "skip: /sandbox/.vst3/gone.vst3 is not installed",
+            "skip: /sandbox/.vst/gone.so or /sandbox/.vst3/gone.vst3 is not installed",
+            "skip: SLOOPER_VST_SMOKE=1 + DISPLAY required",
+            "skip vst2: SLOOPER_TEST_MOUSE does not name this display",
+            "skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)",
+            "V266REPRO SKIP no plugin fixture env (set V266_PLUGIN)",
+            "skip: no X display",
+        ] {
+            assert!(green(line), "refused: {line}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// v246 (OPT-R2 sweep #4, t_c80efae0): the Linux CI job must carry NO
     /// shipping-profile (`--release`) build — it ran fat-LTO minutes per
     /// push/PR while NOTHING downstream consumed target/release/ (the slow

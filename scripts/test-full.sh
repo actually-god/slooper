@@ -17,6 +17,10 @@
 #                                — which step 3 and the --lib-scoped step 2
 #                                both skip; own process, E2E_LOCK serialized;
 #                                self-skips like step 3 when no server is up)
+#  3c. skip-guard               (a skipped test counts as ok, so read what
+#                                steps 1-3b printed: red when a test skipped a
+#                                plugin that is installed here, or gave a
+#                                reason it does not know; scripts/skip-guard.py)
 #  4. doctests
 #  5. clippy zero (native, --all-targets)
 #  6. gnullvm cross: cargo check --all-targets (Windows parity gate)
@@ -64,10 +68,11 @@ run_step() { # name timeout cmd... (output -> $LOGDIR/<name>.log)
 }
 
 fail=0
-run_step lib-fast 900 cargo test --profile "$PROFILE" --lib --locked || fail=1
-run_step lib-slow 900 cargo test --profile "$PROFILE" --lib --locked -- --ignored || fail=1
+# --show-output: the skip guard below reads what passing tests printed.
+run_step lib-fast 900 cargo test --profile "$PROFILE" --lib --locked -- --show-output || fail=1
+run_step lib-slow 900 cargo test --profile "$PROFILE" --lib --locked -- --ignored --show-output || fail=1
 if [ "${SLOOPER_E2E:-1}" = 1 ]; then
-  run_step e2e 900 cargo test --profile "$PROFILE" --test e2e --locked || fail=1
+  run_step e2e 900 cargo test --profile "$PROFILE" --test e2e --locked -- --show-output || fail=1
   # Step 3b — e2e slow tier. `--ignored` (no name filter) runs EVERY
   # `#[ignore = "slow-tier: …"]` pin in tests/e2e.rs, so a future slow e2e pin
   # is covered the moment it lands. Without a live JACK/PipeWire server each
@@ -92,6 +97,8 @@ if [ "${SLOOPER_E2E:-1}" = 1 ]; then
     fail=1
   fi
 fi
+run_step skip-guard 60 python3 scripts/skip-guard.py "${LOGS[@]}" || fail=1
+sed 's/^/   /' "$LOGDIR/skip-guard.log"
 run_step doctests 600 cargo test --profile "$PROFILE" --doc --locked || fail=1
 run_step clippy-native 900 cargo clippy --all-targets --locked || fail=1
 if grep -qE '^warning: |^error' "$LOGDIR/clippy-native.log"; then

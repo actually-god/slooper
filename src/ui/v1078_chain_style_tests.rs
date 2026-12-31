@@ -116,6 +116,9 @@ fn v1078_open(tag: &str, rows: Vec<ChainRow>) -> V1078Paint {
     let ctx = egui::Context::default();
     let mut app = headless_app(tag);
     app.vst_scanned = true;
+    // The real default sits beside the test binary; a long checkout path
+    // pushed the path box's text out of the window and out of this paint.
+    app.fx_dir_edit = "/v1078/effects".into();
     if app.fx_registry.desc("compressor").is_none() {
         let dir = app.fx_registry.dir().to_path_buf();
         std::fs::write(dir.join("compressor.rs"), include_str!("../../effects/compressor.rs"))
