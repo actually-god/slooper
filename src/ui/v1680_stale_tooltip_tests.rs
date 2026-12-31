@@ -85,7 +85,7 @@ fn v1680_chain_latency_hover_covers_clips_and_live_input() {
         bypass: false,
         sc_srcs: 0,
     }];
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     for _ in 0..3 {
         paint(&mut app, &ctx, vec![]);
     }

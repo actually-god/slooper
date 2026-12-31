@@ -45,7 +45,7 @@ fn v2170_every_chain_window_click_undoes_and_redoes() {
     let (mut app, ctx) = rig("v2170click");
     app.add_fx_script(0, "chorus");
     app.add_fx_script(0, "space_echo");
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame_keys(&mut app, &ctx, vec![]);
     frame_keys(&mut app, &ctx, vec![]);
     let name = |app: &App, stem: &str| app.fx_registry.desc(stem).unwrap().name.clone();

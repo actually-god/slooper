@@ -113,6 +113,7 @@ mod template_undo;
 mod tempo_undo;
 mod sample_undo;
 mod params_windows;
+mod chain_windows;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -2909,7 +2910,7 @@ impl LoadSel {
 }
 
 /// v272 (card t_caf1b643): the MASTER channel's row-table sentinel —
-/// `fx_window`/`open_fx_editor`/the chain-window mutators take this in
+/// `open_chain_window`/`open_fx_editor`/the chain-window mutators take this in
 /// place of a track index to address the master bus (docs/
 /// MIXER-ROUTING.md § 13). It is NEVER a track index: the track tables
 /// stop at MAX_LOOPS. The master chain accepts script effects only.
@@ -3966,7 +3967,8 @@ pub struct App {
     dead_reported: Vec<String>,
     /// Script instances backing `fx_rows` (None on plugin rows; same order).
     fx_live: Vec<Vec<Option<std::sync::Arc<fx::Instance>>>>,
-    fx_window: Option<usize>,
+    /// v2700: the open FX chain windows (`ui/chain_windows.rs`).
+    chain_wins: Vec<chain_windows::ChainWin>,
     /// Open vendor editor windows for chain plugins, keyed by (track, row).
     /// The crash guard can route an unsafe editor to `params_wins` instead.
     fx_vst_editors: std::collections::HashMap<(usize, usize), crate::vstedit::EditorWindow>,
@@ -4043,6 +4045,9 @@ pub struct App {
     synth_patch_params: Vec<Vec<(u32, f32)>>,
     /// One-line feedback under the folder row.
     vst_note: String,
+    /// v2700: the chain `vst_note` is about; `None` for a folder scan, which
+    /// every window with the folder row shows.
+    vst_note_chain: Option<usize>,
     /// v16: completion channel of a folder scan running on the plugin GUI
     /// thread (the first chain-window open must not freeze the UI).
     vst_scan_rx: Option<std::sync::mpsc::Receiver<Vec<crate::vsthost::VstEntry>>>,
@@ -4061,7 +4066,6 @@ pub struct App {
     synth_opened_with: Vec<Option<chain_edits::Settings>>,
     fx_editors: Vec<crate::fxgui::FxEditor>,
     fx_dir_edit: String,
-    fx_note: String,
     fx_save_pending: bool,
     /// v2180: gesture state of `App::edit_gesture` (undo grouping).
     edit_hold: Option<Option<egui::Id>>,
@@ -4925,7 +4929,7 @@ impl App {
             // row (FX_MASTER sentinel) — rebuild_master_fx fills it with
             // the same row/instance alignment law as the tracks.
             fx_live: vec![Vec::new(); MAX_LOOPS + 1],
-            fx_window: None,
+            chain_wins: Vec::new(),
             fx_vst_editors: std::collections::HashMap::new(),
             track_synth_state: (0..MAX_LOOPS)
                 .map(|t| {
@@ -4955,9 +4959,9 @@ impl App {
             params_wins: Vec::new(),
             synth_patch_params: vec![Vec::new(); MAX_LOOPS],
             vst_note: String::new(),
+            vst_note_chain: None,
             fx_editors: Vec::new(),
             fx_dir_edit: fx_dir.display().to_string(),
-            fx_note: String::new(),
             fx_save_pending: false,
             edit_hold: None,
             edit_released: false,
@@ -8600,12 +8604,14 @@ impl App {
         // (their entry point is the ♪ synth picker on the track header).
         if e.instrument {
             self.vst_note = format!("{} is an instrument — bind it with the ♪ picker", e.name);
+            self.vst_note_chain = Some(i);
             return;
         }
         let sr = self.sample_rate.max(48_000);
         let rx =
             crate::vsthost::open_async_pid(&e.path, e.kind, e.plugin_id.as_deref(), sr, None, None);
         self.vst_note = format!("{}: loading…", e.name);
+        self.vst_note_chain = Some(i);
         // v80: started-echo in the status bar (the vst_note alone sits
         // only inside the picker popup — the v76 "never silent" rule).
         self.status = format!(
@@ -8647,6 +8653,7 @@ impl App {
                 self.vst_scanned = true;
                 self.vst_scan_rx = None;
                 self.vst_note = format!("{n} plugin(s) ready");
+                self.vst_note_chain = None;
                 // v76 R1d: completion lands in the status bar as well.
                 self.status = self.vst_note.clone();
                 changed = true;
@@ -8724,6 +8731,7 @@ impl App {
                         // orphaned => the row read "failed" though the plugin
                         // opened (the rapid-4-picks status flip).
                         if landed {
+                            self.vst_note_chain = Some(i);
                             *open_rx = None;
                             opened = true;
                         }
@@ -9208,7 +9216,8 @@ impl App {
     }
 
     /// Compile/load every script in the folder again and refresh all rows.
-    fn rescan_fx(&mut self) {
+    /// Returns the verdict for the window that asked.
+    fn rescan_fx(&mut self) -> String {
         let was_ok = self.fx_registry.stems().len();
         let was_bad = self.fx_registry.items().iter().filter(|e| e.error.is_some()).count();
         self.fx_registry.rescan();
@@ -9220,9 +9229,8 @@ impl App {
             .iter()
             .filter(|e| e.error.is_some())
             .count();
-        self.fx_note = format!("{ok} valid effect(s), {bad} rejected");
         // v176 (ts-027 echo gap): the verdict must also reach the status
-        // bar — fx_note only renders inside the chain window, so a rescan
+        // bar — the note only renders inside one chain window, so a rescan
         // was silent everywhere else (v76 R1d doctrine, mirroring
         // vst_rescan). The user question is WHAT CHANGED: (valid,
         // rejected) before vs after.
@@ -9231,6 +9239,7 @@ impl App {
         } else {
             format!("effects rescanned: {ok} valid, {bad} rejected (was {was_ok} valid, {was_bad} rejected)")
         };
+        format!("{ok} valid effect(s), {bad} rejected")
     }
 
     // ---- grid maths ------------------------------------------------------
@@ -11345,6 +11354,7 @@ impl App {
             }
         }
         self.vst_note = format!("scanning {} folder(s)…", dirs.len());
+        self.vst_note_chain = None;
         // v76 R1d: the status bar knows too — the scan must not be silent
         // outside the one window that renders vst_note.
         self.status = self.vst_note.clone();
@@ -16090,7 +16100,7 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.fx_window = Some(FX_MASTER);
+                        self.open_chain_window(FX_MASTER);
                     }
                     ui.add_space(4.0);
                 }
@@ -28052,6 +28062,7 @@ impl App {
         // can represent hosted rows, so count and report any such skips.
         // Missing or empty master chains leave the master bus unprocessed.
         if sel.fx {
+            self.chain_wins.clear(); // they show the chains of the old project
             let mut rows: Vec<ChainRow> = Vec::new();
             let mut skipped = 0usize;
             for s in pr.master_chain.iter() {
@@ -30390,6 +30401,7 @@ impl App {
             }
         }
         self.prune_synth_windows();
+        self.prune_chain_windows();
         if !self.os_drops.is_empty() {
             let target = self.synth_window_for_drop(ui.ctx());
             if let Some(t) = target.filter(|&t| self.is_sampler_window(t)) {
@@ -30882,8 +30894,9 @@ impl App {
         self.load_opts_window(ui);
         self.sample_edit_window(ui);
         knob_learn_window(ui, self);
-        if self.fx_window.is_some() {
-            effects_window(ui, self);
+        let open: Vec<_> = self.chain_wins.iter().map(|w| w.track).collect();
+        for t in open {
+            effects_window(ui, self, t);
         }
         let open: Vec<_> = self.fx_editors.iter().map(|e| (e.loop_i, e.slot)).collect();
         for (t, r) in open {
@@ -33530,7 +33543,7 @@ fn dyn_seed_for(docks: &[crate::config::DynDock]) -> Vec<(DynKind, [i16; 3], [f3
 fn dyn_open(app: &App, k: DynKind) -> bool {
     match k {
         DynKind::Params(target) => target.is_some_and(|target| app.params_open(target)),
-        DynKind::Chain(t) => app.fx_window == Some(t),
+        DynKind::Chain(t) => app.chain_open(t),
         DynKind::Synth(t) => app.synth_window(t).is_some(),
         DynKind::Fx(t, r) => app.fx_editor(t, r).is_some(),
         DynKind::Drums => app.show_drums,
@@ -33560,7 +33573,13 @@ fn dyn_set(app: &mut App, k: DynKind, v: bool) {
                 app.close_params_window(target);
             }
         }
-        DynKind::Chain(_) => app.fx_window = if v { app.fx_window } else { None },
+        DynKind::Chain(t) => {
+            if !v {
+                app.close_chain_window(t);
+            } else if !app.chain_open(t) {
+                app.open_chain_window(t);
+            }
+        }
         DynKind::Synth(t) => {
             if !v {
                 app.close_synth_window(t);
@@ -35288,7 +35307,7 @@ fn reopen_dyn(app: &mut App, k: DynKind, on: bool) {
     match k {
         DynKind::Drums => app.show_drums = on,
         DynKind::Master => app.show_master = on,
-        DynKind::Chain(t) => app.fx_window = if on { Some(t) } else { None },
+        DynKind::Chain(t) => app.restore_chain_window(t, on),
         DynKind::Synth(t) => app.restore_synth_window(t, on),
         DynKind::Synths(t) => app.synth_pick = if on { Some(t) } else { None },
         _ => {}
@@ -41675,7 +41694,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             )
             .clicked()
         {
-            app.fx_window = Some(t);
+            app.open_chain_window(t);
         }
         chain_toggle_chip(ui, app, t, 18.0);
         if ui
@@ -43258,7 +43277,7 @@ fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
         .on_hover_text(tip)
         .clicked()
     {
-        app.fx_window = Some(t);
+        app.open_chain_window(t);
     }
     chain_toggle_chip(ui, app, t, h);
     fx_buttons(ui, app, t, h);
@@ -43612,20 +43631,20 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // the same renderer the MIXER CHAIN window paints (Add folder… and a
     // per-folder ×); the system defaults list read-only. No rescan button
     // here (v980: the chain window owns that seam) — add/remove trigger one.
-    plugin_folders_block(ui, app, true, |_, _| {});
+    plugin_folders_block(ui, app, None, |_, _| {});
 }
 
 /// v1066 (card t_add6f3ce): THE plugin-folder list renderer, shared by the
 /// MIXER CHAIN window and the synth picker (both scan the same
 /// `app.vst_dirs`). Caption row = "Plugin folders:" + "Add folder…" + whatever
 /// the caller puts in `extra` (the chain window's Rescan Plugins); below it the
-/// read-only system defaults (`show_defaults`), the editable user list with a
-/// per-folder ×, and the scan note. Add/remove echo `plugin folder
+/// read-only system defaults (in the picker, `chain` = `None`), the editable user
+/// list with a per-folder ×, and the scan note. Add/remove echo `plugin folder
 /// added/removed · <dir> · rescanning` and clear `vst_scanned`.
 fn plugin_folders_block(
     ui: &mut egui::Ui,
     app: &mut App,
-    show_defaults: bool,
+    chain: Option<usize>,
     extra: impl FnOnce(&mut egui::Ui, &mut App),
 ) {
     // v1027: the caption SHARES the Add/Rescan row (zero added rows).
@@ -43653,7 +43672,7 @@ fn plugin_folders_block(
         }
         extra(ui, app);
     });
-    if show_defaults {
+    if chain.is_none() {
         for d in crate::vsthost::default_vst_dirs() {
             ui.label(crate::kit::dialog_note(d.display().to_string()));
         }
@@ -43676,7 +43695,9 @@ fn plugin_folders_block(
             }
         });
     }
-    if !app.vst_note.is_empty() {
+    // A note about one chain shows in the window of that chain alone.
+    let mine = app.vst_note_chain.is_none() || app.vst_note_chain == chain;
+    if mine && !app.vst_note.is_empty() {
         ui.label(crate::kit::dialog_note(&app.vst_note));
     }
 }
@@ -47936,14 +47957,14 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
             ))
             .clicked()
         {
-            app.fx_window = Some(i);
+            app.open_chain_window(i);
         }
     }
     if let Some(k) = open_slot {
         match &app.fx_rows[i][k] {
             ChainRow::Script { .. } => app.open_fx_editor(i, k),
             ChainRow::Vst { entry: Some(_), .. } => app.vst_row_gui(i, k),
-            ChainRow::Vst { .. } => app.fx_window = Some(i),
+            ChainRow::Vst { .. } => app.open_chain_window(i),
         }
     }
 }
@@ -48435,8 +48456,9 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
 /// plugin can sit anywhere in the chain, in any number. Each row opens its
 /// own controls; "Add" popups pull from the script folder and the plugin
 /// scan; rejected scripts and the plugin folder manager sit below.
-fn effects_window(ui: &mut egui::Ui, app: &mut App) {
-    let Some(loop_i) = app.fx_window else { return };
+fn effects_window(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
+    let Some(w) = app.chain_wins.iter_mut().find(|w| w.track == loop_i) else { return };
+    let (raise, fresh) = (std::mem::take(&mut w.raise), std::mem::take(&mut w.fresh));
     if !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
@@ -48445,12 +48467,20 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
     // v272: FX_MASTER titles the window as the MASTER bus.
     let title = chain_title(&app.arr, loop_i);
     let idx = app.dyn_reg(DynKind::Chain(loop_i), title.clone());
+    let id = egui::Id::new(("dynwin-chain", loop_i));
+    if raise {
+        app.reveal_window(ui.ctx(), idx, id);
+    }
+    let known = app.dyn_rect(idx).is_some();
+    if fresh && known {
+        app.place_clear(idx);
+    }
     let (open, _) = app.dyn_window(
         ui.ctx(),
         idx,
         true,
         RichText::new(title).strong(),
-        egui::Id::new(("dynwin-chain", loop_i)),
+        id,
         // v44: HEAD auto-sized this window to its content's DESIRED
         // extent (measured 617x630 fresh: slot list + add-row + rescan);
         // the clipped body propagates only mins, so pin the natural
@@ -48459,8 +48489,13 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
         true,
         |app, ui| chain_win_scrolled(ui, app, loop_i),
     );
+    // Never placed before: egui just chose the spot, in a frame it does not
+    // show yet.
+    if fresh && !known {
+        app.place_clear(idx);
+    }
     if !open {
-        app.fx_window = None;
+        app.close_chain_window(loop_i);
     }
 }
 
@@ -48916,13 +48951,14 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             match app.fx_registry.add_template() {
                 Ok(stem) => {
                     app.add_fx_script(loop_i, &stem);
-                    app.fx_note = if loop_i == FX_MASTER {
+                    let note = if loop_i == FX_MASTER {
                         format!("created {stem}.rs — added to the MASTER chain")
                     } else {
                         format!("created {stem}.rs — added to this track's chain")
                     };
+                    app.set_chain_note(loop_i, note);
                 }
-                Err(e) => app.fx_note = e,
+                Err(e) => app.set_chain_note(loop_i, e),
             }
         }
     });
@@ -48956,7 +48992,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             app.apply_fx_dir();
         }
         if ui.button("Rescan").on_hover_text("reload all effect scripts").clicked() {
-            app.rescan_fx();
+            let note = app.rescan_fx();
+            app.set_chain_note(loop_i, note);
         }
     });
     if !fx::rustc_available() {
@@ -48991,8 +49028,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             .on_hover_text(t);
         });
     }
-    if !app.fx_note.is_empty() {
-        ui.label(crate::kit::dialog_note(&app.fx_note));
+    let note = app.chain_note(loop_i);
+    if !note.is_empty() {
+        ui.label(crate::kit::dialog_note(note));
     }
     ui.separator();
 
@@ -49000,7 +49038,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // v1066: ONE shared renderer (plugin_folders_block) — the synth picker
     // paints the same block. Only the chain window adds its Rescan Plugins
     // button (the one rescan seam, v980) into the caption row.
-    plugin_folders_block(ui, app, false, |ui, app| {
+    plugin_folders_block(ui, app, Some(loop_i), |ui, app| {
         if ui
             .button("Rescan Plugins")
             .on_hover_text("re-scan the plugin folders \u{b7} use after installing or removing one")
@@ -55446,8 +55484,8 @@ mod tests {
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
         assert_eq!(
-            app.fx_window,
-            Some(FX_MASTER),
+            app.chain_tracks(),
+            [FX_MASTER],
             "the master FX entry opens the MASTER chain window"
         );
         frame(&mut app, &ctx, vec![]);
@@ -55515,7 +55553,7 @@ mod tests {
             sc_duck_amount: 0.0,
             sc_last_amount: 0.0,
         });
-        app.fx_window = Some(FX_MASTER);
+        app.open_chain_window(FX_MASTER);
         frame(&mut app, &ctx, vec![]);
         // Open the “+ effect” picker.
         let q =
@@ -55632,7 +55670,7 @@ mod tests {
             "bundled parametric_eq must be in the registry"
         );
         app.add_fx_script(FX_MASTER, "parametric_eq");
-        app.fx_window = Some(FX_MASTER);
+        app.open_chain_window(FX_MASTER);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let p = label_center(&mut app, &ctx, "Parametric EQ")
@@ -55708,8 +55746,8 @@ mod tests {
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
         assert_eq!(
-            app.fx_window,
-            Some(0),
+            app.chain_tracks(),
+            [0],
             "chip opens the track's chain window"
         );
 
@@ -55916,7 +55954,7 @@ mod tests {
             &ctx,
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
-        assert_eq!(app.fx_window, Some(0), "chip opens the chain window");
+        assert_eq!(app.chain_tracks(), [0], "chip opens the chain window");
 
         let mut scanned = false;
         for _ in 0..800 {
@@ -56040,7 +56078,7 @@ mod tests {
             &ctx,
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
-        assert_eq!(app.fx_window, Some(0), "chip opens the chain window");
+        assert_eq!(app.chain_tracks(), [0], "chip opens the chain window");
 
         // v16: scan + load are async (plugin GUI thread) — pump frames.
         let mut scanned = false;
@@ -56168,7 +56206,7 @@ mod tests {
         frame(app, ctx, vec![moved(p)]);
         frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, true)]);
         frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
-        assert_eq!(app.fx_window, Some(0), "chip opens the chain window");
+        assert_eq!(app.chain_tracks(), [0], "chip opens the chain window");
     }
 
     /// AC5 pin: the folder scan must never touch the UI thread. Proof by
@@ -59873,7 +59911,7 @@ mod tests {
     fn v35_float_window_paints_once() {
         let mut app = headless_app("v35dbl");
         let ctx = egui::Context::default();
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let raw = egui::RawInput {
@@ -59915,7 +59953,7 @@ mod tests {
         // v39: MASTER OUT docks on the right by default and is a
         // layout change these older geometry pins predate; close it.
         app.show_master = false;
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(&mut app, &ctx, vec![]);
         let idx = 4; // first dynamic slot
         assert_eq!(win_count(&app), 5, "chain window registered");
@@ -59982,7 +60020,7 @@ mod tests {
         // Float out, then close from the dock state: owner clears too.
         dock_at(&mut app, idx, 1, egui::pos2(1380.0, 300.0));
         set_visible(&mut app, idx, false);
-        assert!(app.fx_window.is_none(), "close clears the OWNER flag");
+        assert!(app.chain_wins.is_empty(), "close clears the OWNER flag");
         assert!(!win_visible(&app, idx), "no zombie window");
         frame(&mut app, &ctx, vec![]); // and frames cleanly
         drop(app);
@@ -61195,7 +61233,7 @@ mod tests {
         let d = app.fx_registry.desc("spread").expect("spread desc");
         assert!(d.stereo, "spread loads as a stereo (ABI-v3) script");
         app.add_fx_script(0, "spread");
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(&mut app, &ctx, vec![]);
         // v218 (MIX-DENSE): the strip tail row shows the chip label too
         // (right dock, x > 600) — the chain WINDOW cascades left, so
@@ -76340,7 +76378,7 @@ mod tests {
             "the picker must not paint a duplicate rescan button (tall viewport)"
         );
         app.synth_pick = None;
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
@@ -80234,7 +80272,7 @@ mod tests {
     }
 
     /// v176 (ts-028): rescan_fx must echo its verdict into the STATUS BAR
-    /// — the chain window's fx_note alone is not an echo (v76 R1d /
+    /// — the chain window's note alone is not an echo (v76 R1d /
     /// vst_rescan doctrine). Both polarities: unchanged count, and a
     /// changed count carrying the previous number.
     #[test]
@@ -86130,7 +86168,7 @@ mod tests {
         let mut app = headless_app("v72vstdir");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_dirs = vec!["/tmp/v72x".into()];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "/tmp/v72x")
@@ -86450,7 +86488,7 @@ mod tests {
         let mut app = headless_app("v76scan");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         app.vst_scan = vec![
             v76_entry("GoodFx", None),
@@ -87028,7 +87066,7 @@ mod tests {
             });
         }
         app.rebuild_fx(0);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(app, ctx, vec![]);
     }
 
@@ -87280,7 +87318,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
         });
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(&mut app, &ctx, vec![]);
         // The reason line paints AND carries the kit DANGER token.
         let raw = egui::RawInput {
@@ -87337,7 +87375,7 @@ mod tests {
         let mut app = headless_app("v80add");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(&mut app, &ctx, vec![]);
         let c = galley_at(&mut app, &ctx, "+ effect")
             .expect("add-effect combo")
@@ -88225,7 +88263,7 @@ mod tests {
         let mut app = headless_app("v86combos");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         app.vst_scan = vec![v76_entry("AuditFx", None)];
         frame(&mut app, &ctx, vec![]);
@@ -88337,7 +88375,7 @@ mod tests {
         let mut app = headless_app("v86fxadd");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         app.vst_scan = vec![v76_entry("AuditFx", None)];
         frame(&mut app, &ctx, vec![]);
@@ -88394,7 +88432,7 @@ mod tests {
         app.dyn_seed
             .push((DynKind::Chain(0), [0, 1, 0], [24.0, 30.0, 300.0, 420.0], false));
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
             vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
@@ -88429,7 +88467,7 @@ mod tests {
         let mut app = headless_app("v87chains");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
             vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
@@ -88454,7 +88492,7 @@ mod tests {
         let mut app = headless_app("v87vsts");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         app.vst_scan = vec![v76_entry("ShortEq", None)];
         frame(&mut app, &ctx, vec![]);
@@ -106877,7 +106915,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
-        app.fx_window = None;
+        app.chain_wins.clear();
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -107013,9 +107051,9 @@ mod tests {
         let it = galley_at_last(&mut app, &ctx, "Track 3").expect("popup open");
         click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = None;
+        app.chain_wins.clear();
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let band = app.mix_geom.column[0];
@@ -107109,7 +107147,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
-        app.fx_window = None;
+        app.chain_wins.clear();
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -111219,7 +111257,7 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(app.fx_window, Some(0), "the +N chip opens the chain window");
+        assert_eq!(app.chain_tracks(), [0], "the +N chip opens the chain window");
     }
 
     /// The source toggles (checkbox -> compact toggle-button family in
@@ -116871,7 +116909,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         app.vst_scanned = true;
         app.vst_scan = vec![e.clone()];
         app.add_fx_plugin(0, &e);
@@ -123153,11 +123191,11 @@ mod tests {
             sc_last_amount: 0.0,
         });
         app.rebuild_fx(0);
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
         for _ in 0..6 {
             let _ = v338_frame(&mut app, &ctx, vec![]);
         }
-        assert!(app.fx_window.is_some(), "the settings (chain) window is open");
+        assert!(!app.chain_wins.is_empty(), "the settings (chain) window is open");
         let out0 = v338_frame(&mut app, &ctx, vec![]);
         assert!(v358_cables(&out0).is_empty(), "no routing yet: no cable");
         // v441: the chain row has no SC button — open the STRIP popup
@@ -123179,7 +123217,7 @@ mod tests {
         // the 'window still open' half is read after the menu closes.
         let out = v338_frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
         let out = if v358_cables(&out).is_empty() { v338_frame(&mut app, &ctx, vec![]) } else { out };
-        assert!(app.fx_window.is_some(), "the settings window is STILL open");
+        assert!(!app.chain_wins.is_empty(), "the settings window is STILL open");
         match &app.fx_rows[0][0] {
             ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1, "the pick landed"),
             _ => panic!("script row"),
@@ -130175,7 +130213,7 @@ mod tests {
             ("drums", 99, Some(DynKind::Drums), |a| a.show_drums = true),
             ("master", 99, Some(DynKind::Master), |a| a.show_master = true),
             ("automation", 99, Some(DynKind::Auto), |a| a.open_auto_editor(None)),
-            ("chain", 99, Some(DynKind::Chain(0)), |a| a.fx_window = Some(0)),
+            ("chain", 99, Some(DynKind::Chain(0)), |a| a.open_chain_window(0)),
             ("synths", 99, Some(DynKind::Synths(0)), |a| a.synth_pick = Some(0)),
         ];
         for (name, prim, kind, open) in cases {
@@ -131153,7 +131191,7 @@ mod tests {
         for (bus, tag) in [(FX_MASTER, "v1015gm"), (0usize, "v1015gt")] {
             let mut app = headless_app(tag);
             let ctx = egui::Context::default();
-            app.fx_window = Some(bus);
+            app.open_chain_window(bus);
             // v980 pattern: the open must not kick off the async plugin
             // scan (a completed poll could rewrite status mid-pin).
             app.vst_scanned = true;
@@ -131228,7 +131266,7 @@ mod tests {
 
     /// v1015 behavior pin (law 10): the relocated button still does the whole
     /// job — writes template.rs into the effects folder, chains the fresh
-    /// script, echoes the UNCHANGED fx_note wording — at FX_MASTER ("MASTER
+    /// script, echoes the UNCHANGED note wording — at FX_MASTER ("MASTER
     /// chain") and at a track chain ("this track's chain"). The fresh-folder
     /// seed writes template.rs, so the pin removes it first: the happy path
     /// (write + chain + echo) is the contract the move must not break.
@@ -131250,7 +131288,7 @@ mod tests {
         ] {
             let mut app = headless_app(tag);
             let ctx = egui::Context::default();
-            app.fx_window = Some(bus);
+            app.open_chain_window(bus);
             app.vst_scanned = true;
             frame(&mut app, &ctx, vec![]);
             frame(&mut app, &ctx, vec![]);
@@ -131278,7 +131316,7 @@ mod tests {
                 matches!(last.as_ref(), Some(ChainRow::Script { stem, .. }) if stem.as_str() == "template"),
                 "{tag}: the chained row is not the template script"
             );
-            assert_eq!(app.fx_note, want_note, "{tag}: the fx_note echo changed");
+            assert_eq!(app.chain_note(bus), want_note, "{tag}: the note changed");
             assert!(
                 app.status.contains(want_status),
                 "{tag}: status echo missing {want_status:?}: {:?}",

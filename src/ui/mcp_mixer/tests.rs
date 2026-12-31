@@ -715,7 +715,7 @@ fn v289_catalog_starts_scan_without_a_window() {
     let mut app = headless_app("v289cat");
     let dir = v289_scan_folder("cat");
     app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
-    assert!(app.fx_window.is_none(), "fixture: no chain window ever opened");
+    assert!(app.chain_wins.is_empty(), "fixture: no chain window ever opened");
     assert!(!app.vst_scanned && app.vst_scan_rx.is_none(), "fresh boot: nothing scanned");
 
     let first = structured(&mut app, "chain.catalog", json!({}));
@@ -737,7 +737,7 @@ fn v289_catalog_starts_scan_without_a_window() {
         cat["scan_note"].as_str().is_some_and(|n| n.contains("scan complete")),
         "scan_note is the true state: {cat}"
     );
-    assert!(app.fx_window.is_none(), "still no window opened by the agent path");
+    assert!(app.chain_wins.is_empty(), "still no window opened by the agent path");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -749,7 +749,7 @@ fn v289_pick_first_call_resolves_installed_plugin() {
     let mut app = headless_app("v289pick");
     let dir = v289_scan_folder("pick");
     app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
-    assert!(app.fx_window.is_none());
+    assert!(app.chain_wins.is_empty());
     let path = dir.join("v289fx.clap").to_string_lossy().into_owned();
     let args = json!({"track":0,"plugin":path});
     let mut r = call(&mut app, "chain.pick", args.clone());
@@ -766,7 +766,7 @@ fn v289_pick_first_call_resolves_installed_plugin() {
     assert_ne!(r["result"]["isError"].as_bool(), Some(true), "pick must succeed: {r}");
     assert_eq!(sc["status"], "loading", "pick resolved through the scan: {r}");
     assert_eq!(app.fx_rows[0].len(), 1, "the row entered via the add_fx_plugin seam");
-    assert!(app.fx_window.is_none(), "no chain window was needed");
+    assert!(app.chain_wins.is_empty(), "no chain window was needed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
