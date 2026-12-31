@@ -295,6 +295,11 @@ src/            application source (Rust 2021 edition)
                   picker), group selection + clipboard, piano-roll window,
                   settings, project prompt/browser, export, MIDI monitor)
   ui/             child modules of the `ui` mod (ui.rs + ui/ dir):
+  ui/auto_inner.rs
+                  v2770: the automation manager's body (`App::auto_inner`):
+                  target picker, config rows, curve canvas and node gestures;
+                  the window, focus and saving stay in ui.rs (`auto_pass`,
+                  `auto_scrolled`)
   ui/roll_body.rs
                   v2750: the piano roll's body (`App::roll_body`): toolbar,
                   keys, note grid, lanes and their gestures; the window, focus

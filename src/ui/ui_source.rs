@@ -9,8 +9,10 @@
 use std::sync::OnceLock;
 
 /// Marker line in `ui.rs`, and the file that now holds the code.
-const MOVED: [(&str, &str); 1] =
-    [("    // Moved to src/ui/roll_body.rs: fn roll_body\n", include_str!("roll_body.rs"))];
+const MOVED: [(&str, &str); 2] = [
+    ("    // Moved to src/ui/auto_inner.rs: fn auto_inner\n", include_str!("auto_inner.rs")),
+    ("    // Moved to src/ui/roll_body.rs: fn roll_body\n", include_str!("roll_body.rs")),
+];
 
 /// The methods inside a moved file's one `impl App` block, as they read in `ui.rs`.
 fn methods(file: &str) -> String {
@@ -50,4 +52,22 @@ fn v2750_source_pins_still_see_the_roll_body() {
     ];
     assert!(order.is_sorted(), "{order:?}");
     assert!(!include_str!("../ui.rs").contains(concat!("\n    fn roll", "_body(")), "one home");
+}
+
+#[test]
+fn v2770_source_pins_still_see_auto_inner() {
+    let prod = &ui_src()[..ui_src().find("\nmod tests").expect("tests module")];
+    let at = |needle: &str| {
+        assert_eq!(prod.matches(needle).count(), 1, "{needle:?}");
+        prod.find(needle).unwrap()
+    };
+    // Same neighbours as before the move, so region scans keep their ends.
+    let order = [
+        at("\n    fn auto_scrolled("),
+        at("\n    fn auto_inner("),
+        at("const AUTO_HINT: &str ="),
+        at("\n    fn auto_commit("),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(!include_str!("../ui.rs").contains(concat!("\n    fn auto", "_inner(")), "one home");
 }
