@@ -184,7 +184,8 @@ Every anchor in § 13 is a verified `file @@ needle` pair; ids group as:
 * **A** — quantize.rs grid primitives (6)
 * **B** — UI/MCP/arrangement grid maths (18): the `bar_samples()` family has
   18 callers in ui.rs + 3 in `ui/mcp_*.rs`; `beat_samples` is called 6× in
-  ui.rs (+1 MCP); `unit_samples_denom` 7× in ui.rs.
+  ui.rs (+1 MCP); `unit_samples_denom` 6× in `ui.rs` and once in
+  `ui/auto_inner.rs` (B8).
 * **C** — tick domain (14): `ticks_to_samples` has 20 sites in `audio/mod.rs`
   (4 render fns), 14 in ui.rs; `samples_to_ticks` 2 in ui.rs; `len_samples`
   is also used by `Asset::timeline_len`.
@@ -436,7 +437,7 @@ are suggestions for the orchestrator to file (card-sizing law: one ask each).
 | tm-design (this) | feature-creator | — | — |
 | **tm-model-a** (split from tm-model) | feature-creator | design | `src/tempo.rs` pure seam + compile + bit-identity sweep; A1, A2, A3, A4, A5, A6, C1, C2, C3, C4 become section-0 shims |
 | **tm-model-b** (split) | feature-creator | model-a | `Project.tempo` JSON + `file_version()` law, `App.tempo` field (boxes bind to section-at-playhead), `ProjSnap`, section edit fns; B1, B2, E1, E2, E3, E4, E9, E10 (Config boxes stay last-used defaults) |
-| **tm-callsites** (NEW) | feature-creator | model-b | non-painting `ui.rs` migration of B3, B4, B5, B6, B7, B8, B11, B12, B18 to positional seam calls; single-section bit-identical; ui.rs hotspot, so it runs BEFORE the painters |
+| **tm-callsites** (NEW) | feature-creator | model-b | migrate B3, B4, B5, B6, B7, B8 (now in `ui/auto_inner.rs`), B11, B12, B18 to positional seam calls without changing painting; single-section bit-identical; ui.rs hotspot, so it runs BEFORE the painters |
 | tm-engine-timeline | feature-creator | model-b | publish seam E7, E8; sync push D6, D7, D8; length lookups C6, C7 |
 | tm-engine-metro | feature-creator | model-b | D1, D2, D3, D4, D5, D9, D10, E12 |
 | tm-grid-ui | ui-designer | **callsites** | painters B9, B10, B13 + section chips on the ruler |
@@ -516,7 +517,7 @@ src/ui.rs @@ quantize::unit_samples_denom(self.sample_rate, self.bpm(), self.q_d
 src/ui.rs @@ quantize::unit_samples_denom(self.sample_rate, self.bpm(), self.snap_denom()) @@ B5 App::snap_unit (≈L8130)
 src/ui.rs @@ let beat_s = quantize::beat_samples(sr, bpm); @@ B6 auto_nudge (v363) (≈L5471)
 src/ui.rs @@ let beat_s = quantize::beat_samples(self.sample_rate.max(1), bpm).max(1.0); @@ B7 automation editor bars view (≈L14864)
-src/ui.rs @@ quantize::unit_samples_denom(self.sample_rate.max(1), bpm, ed.snap_denom()) @@ B8 automation editor snap unit (≈L15190)
+src/ui/auto_inner.rs @@ quantize::unit_samples_denom(self.sample_rate.max(1), bpm, ed.snap_denom()) @@ B8 automation editor snap unit (≈L333)
 src/ui.rs @@ fn transport_bar_beat(app: &App, pos: u64) -> (u64, u64) { @@ B9 pos_label (bar.beat read-out, sectioned since v1340)
 src/ui.rs @@ let beat_px = quantize::beat_samples(sr as u32, app.bpm()) * (px / sr); @@ B10 timeline ruler/grid painter (≈L40205)
 src/ui.rs @@ fn total_len(&self) -> u64 { @@ B11 project length rounds up to a bar (≈L8215)
