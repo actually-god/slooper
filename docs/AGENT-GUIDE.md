@@ -305,6 +305,10 @@ src/            application source (Rust 2021 edition)
   ui/synth_windows.rs
                   v2630: the open windows of built-in synths, one per track:
                   open, close, preset names and lists, target of a dropped file
+  ui/instrument_output.rs
+                  v2710: the live output plots of each synth window and of the
+                  drum machine; audio/synth_output.rs has a tap for every track,
+                  open only while its window paints the plots
   ui/sampler_windows.rs
                   v2660: what one sampler window owns: selected layer, name
                   boxes, and the notes its keys preview

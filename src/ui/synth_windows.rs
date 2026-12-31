@@ -18,6 +18,8 @@ pub(super) struct SynthWin {
     pub(super) presets_for: String,
     /// The key map, if the synth is a sampler.
     pub(super) map: sampler_windows::SmapEdit,
+    /// The plots of its track's output.
+    pub(super) output: instrument_output::InstrumentOutput,
 }
 
 impl App {
@@ -70,6 +72,20 @@ impl App {
             }
         }
         self.synth_wins = wins;
+    }
+
+    /// v2710: at the end of a frame, listen to the tracks whose windows painted
+    /// their output plots and to no others. The drum machine has its own tap.
+    pub(super) fn settle_output_taps(&mut self) {
+        let mut shown = 0u128;
+        for w in self.synth_wins.iter_mut() {
+            if w.output.settle() {
+                shown |= 1 << w.track;
+            }
+        }
+        instrument_output::InstrumentOutput::take_turns(self.synth_wins.iter_mut().map(|w| &mut w.output));
+        self.backend.engine.set_synth_output_tracks(shown);
+        self.backend.engine.set_preview_output(self.drum_output.settle());
     }
 
     /// The preset files of `stem` changed: every window on that synth lists

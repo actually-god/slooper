@@ -70,7 +70,7 @@ fn v1219_bundled_instrument_windows_show_their_live_output() {
             dock_at(&mut app, idx, 1, egui::pos2(1380.0, 300.0));
             for _ in 0..4 { frame(&mut app, &ctx, vec![]); }
         }
-        assert_eq!(engine.synth_output_track(), Some(0), "{stem}: editor arms the tap");
+        assert_eq!(engine.synth_output_tracks(), [0], "{stem}: editor arms the tap");
         let idle = run(&mut app, &ctx, vec![]);
         let [wave, spec] = output_bounds(&idle);
         assert!(wave.bottom() < spec.top(), "{stem}: plots do not overlap");
@@ -109,7 +109,7 @@ fn v1219_bundled_instrument_windows_show_their_live_output() {
         }
         app.synth_wins.clear();
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(engine.synth_output_track(), None);
+        assert!(engine.synth_output_tracks().is_empty());
     }
 }
 

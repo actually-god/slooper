@@ -1578,7 +1578,8 @@ pub struct Engine {
     vst_held: std::sync::Mutex<Vec<Arc<dyn crate::vsthost::StageEntry>>>,
     /// Jack rate, published once at connect (drives tick math + samplers).
     sample_rate: AtomicU32,
-    synth_output: synth_output::SynthOutput,
+    /// v2710: one tap per track, for the instrument windows.
+    synth_output: synth_output::TrackOutputs,
     /// v1279: the drum window's tap on the asset-preview voice.
     preview_output: synth_output::SynthOutput,
 
@@ -1970,7 +1971,7 @@ impl Engine {
             vst_refreshed: AtomicU64::new(0),
             vst_held: std::sync::Mutex::new(Vec::new()),
             sample_rate: AtomicU32::new(0),
-            synth_output: synth_output::SynthOutput::new(),
+            synth_output: synth_output::TrackOutputs::new(),
             preview_output: synth_output::SynthOutput::new(),
             count_in_req: AtomicU32::new(0),
             count_in_left: AtomicU64::new(0),
@@ -3093,19 +3094,27 @@ impl Engine {
         self.sample_rate.load(Ordering::Relaxed)
     }
 
-    /// Subscribe the native instrument window to one track, or disarm on close.
+    /// Listen to the instruments of these tracks (bit t = track t) and to no
+    /// others. Every track has a tap of its own.
     /// Call from the GUI thread only, alongside `drain_synth_output`.
-    pub fn set_synth_output_track(&self, track: Option<usize>) {
-        self.synth_output.select(track);
+    pub fn set_synth_output_tracks(&self, tracks: u128) {
+        self.synth_output.listen(tracks);
+    }
+
+    /// Forget what the tap of `track` holds: it has another instrument now.
+    /// GUI thread only.
+    pub fn restart_synth_output(&self, track: usize) {
+        self.synth_output.restart(track);
     }
 
     #[cfg(test)]
-    pub(crate) fn synth_output_track(&self) -> Option<usize> {
-        self.synth_output.target().map(|(_, track)| track)
+    pub(crate) fn synth_output_tracks(&self) -> Vec<usize> {
+        let open = self.synth_output.open();
+        (0..MAX_LOOPS).filter(|t| (open >> t) & 1 != 0).collect()
     }
 
     /// Drain up to `max_frames` mono pre-mix instrument frames on the GUI
-    /// thread. Clears `out`; an inactive or different track returns 0 frames.
+    /// thread. Clears `out`; a track nobody listens to returns 0 frames.
     pub fn drain_synth_output(&self, track: usize, out: &mut Vec<f32>, max_frames: usize) -> usize {
         self.synth_output.drain(track, out, max_frames)
     }
@@ -3153,7 +3162,7 @@ impl Engine {
     /// sample auditions), mono, before the pan law and the master bus.
     /// Call from the GUI thread only, alongside `drain_preview_output`.
     pub fn set_preview_output(&self, on: bool) {
-        self.preview_output.select(on.then_some(0));
+        self.preview_output.set_open(on);
     }
 
     #[cfg(test)]
@@ -3163,7 +3172,7 @@ impl Engine {
 
     /// Copy up to `max_frames` preview samples; 0 while the tap is closed.
     pub fn drain_preview_output(&self, out: &mut Vec<f32>, max_frames: usize) -> usize {
-        self.preview_output.drain(0, out, max_frames)
+        self.preview_output.drain(out, max_frames)
     }
 
     /// Start a SINGLE preview voice (v40): a new audition REPLACES
@@ -9078,7 +9087,7 @@ impl Proc {
             && seek.is_none()
         {
             // v1279: an open drum plot still needs a clock to fall silent.
-            if let Some((request, _)) = self.engine.preview_output.target() {
+            if let Some(request) = self.engine.preview_output.target() {
                 self.engine.preview_output.publish(request, &[], n);
             }
             return; // nothing connected, nothing playing: idle
@@ -9484,7 +9493,10 @@ impl Proc {
         let has_midi = self.render_midi_block(p0, block_n, midi_live_on);
         // Observe the final per-track synth sum (including track
         // audition) before clips, gain, routing or effects can touch it.
-        if let Some((request, t)) = self.engine.synth_output.target() {
+        let mut heard = self.engine.synth_output.open();
+        while heard != 0 {
+            let t = heard.trailing_zeros() as usize;
+            heard &= heard - 1;
             let samples = if self.midi_live[t] {
                 &self.midi_scratch[t][..block_n]
             } else {
@@ -9492,7 +9504,7 @@ impl Proc {
             };
             // A loop boundary can shorten the rendered span; clock the rest
             // of the block as silence, like the mix below.
-            self.engine.synth_output.publish(request, samples, n);
+            self.engine.synth_output.publish(t, samples, n);
         }
         if has_midi {
             // A track whose synth is sounding is audible even when the
@@ -10537,7 +10549,7 @@ impl Proc {
             }
         }
 
-        if let Some((request, _)) = preview_request {
+        if let Some(request) = preview_request {
             self.engine.preview_output.publish(request, &preview_tap, n);
         }
         self.preview_tap = preview_tap;
@@ -13311,7 +13323,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let mut events = Vec::new();
         let mut samples = Vec::new();
 
-        e.set_synth_output_track(Some(0));
+        e.set_synth_output_tracks(1);
         proc.process_block(n, &mut events, &io);
         assert_eq!(e.drain_synth_output(0, &mut samples, n), n, "an open idle window gets clocked silence");
         assert!(samples.iter().all(|&x| x == 0.0));
@@ -13325,29 +13337,75 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(crate::testing_alloc::allocs_during(|| proc.process_block(n, &mut events, &io)), 0);
 
         // Leave the last sounding block unread, then switch to a quiet track.
-        e.set_synth_output_track(Some(1));
+        e.set_synth_output_tracks(1 << 1);
         assert_eq!(e.drain_synth_output(1, &mut samples, n), 0, "no previous track's data");
         proc.process_block(n, &mut events, &io);
         assert_eq!(e.drain_synth_output(1, &mut samples, n), n);
         assert!(samples.iter().all(|&x| x == 0.0));
 
-        e.set_synth_output_track(None);
+        e.set_synth_output_tracks(0);
         proc.process_block(n, &mut events, &io);
         assert_eq!(e.drain_synth_output(1, &mut samples, n), 0);
         assert!(samples.is_empty());
     }
 
+    /// v2710: every track can be listened to at once, each window gets its own
+    /// signal, and the audio thread allocates nothing for it, not even in the
+    /// first block.
+    #[test]
+    fn v2710_every_open_tap_gets_its_own_track() {
+        let reg = v1213_fm_registry();
+        let e = v1213_fm_engine(&reg);
+        let last = MAX_LOOPS - 1;
+        for t in [1, last] {
+            let fm = reg.create_instance("fm", 48000.0, &[]).expect("bundled FM instrument");
+            e.set_track_synth(t, Some(Arc::new(SynthHandle::Script(fm))));
+        }
+        let mut proc = v117_proc(&e);
+        let n = 256;
+        let io = V117Io { out: vec![0.0; n] };
+        let mut events = Vec::new();
+        for (t, note) in [(0, 48), (1, 60), (last, 72)] {
+            e.play_audition(t, Arc::from(vec![(0, 3, 0, note, 110)]), None);
+        }
+        for _ in 0..8 {
+            proc.process_block(n, &mut events, &io);
+        }
+        e.set_synth_output_tracks(u128::MAX);
+        let allocs = crate::testing_alloc::allocs_during(|| proc.process_block(n, &mut events, &io));
+        assert_eq!(allocs, 0, "listening to every track costs the audio thread no allocation");
+        let mut heard = Vec::new();
+        for t in 0..MAX_LOOPS {
+            let mut samples = Vec::new();
+            assert_eq!(e.drain_synth_output(t, &mut samples, n), n, "track {t} is clocked");
+            if [0, 1, last].contains(&t) {
+                assert_eq!(samples, proc.midi_scratch[t][..n], "track {t}: its own signal");
+                assert!(samples.iter().any(|x| x.abs() > 1e-4), "track {t} sounds");
+                heard.push(samples);
+            } else {
+                assert!(samples.iter().all(|&x| x == 0.0), "track {t} is silent");
+            }
+        }
+        assert!(heard[0] != heard[1] && heard[1] != heard[2], "three notes, three signals");
+
+        // Closing one leaves the others open.
+        e.set_synth_output_tracks(1 | 1 << last);
+        proc.process_block(n, &mut events, &io);
+        let mut samples = Vec::new();
+        assert_eq!([0, 1, last].map(|t| e.drain_synth_output(t, &mut samples, n)), [n, 0, n]);
+    }
+
     #[test]
     fn v1213_synth_tap_preserves_output_bits() {
         let reg = v1213_fm_registry();
-        let render = |track| {
+        let render = |track: Option<usize>| {
             let e = v1213_fm_engine(&reg);
             let mut arr = Arrangement::new();
             arr.insert(1, 0, crate::arrange::Clip::new(0, 0));
             let backing: Arc<[f32]> = Arc::from(vec![0.125; 4096]);
             e.set_project(Arc::new(vec![backing]), Arc::new(arr), 4096);
             e.set_transport(true);
-            e.set_synth_output_track(track);
+            e.set_synth_output_tracks(track.map_or(0, |t| 1 << t));
             let mut proc = v117_proc(&e);
             let mut events = vec![(0, vec![0x90, 60, 100])];
             let io = V117Io { out: vec![0.0; 256] };
