@@ -182,6 +182,44 @@ pub fn test_real_home() -> String {
     .clone()
 }
 
+/// Test helper: the app binary, for tests that start it as a child process.
+/// A staged path wins (`SLOOPER_PROBE_EXE` in Windows CI,
+/// `CARGO_BIN_EXE_slooper` in Linux CI), then the one cargo built in this
+/// test's own profile folder. Never the test binary, which would run the
+/// suite again, and never build.rs's `SLOOPER_EXE_PATH`, which names
+/// `release/` for every optimised profile. `None` when no app is built.
+#[cfg(test)]
+pub(crate) fn test_app_exe() -> Option<std::path::PathBuf> {
+    ["SLOOPER_PROBE_EXE", "CARGO_BIN_EXE_slooper"]
+        .iter()
+        .find_map(|var| std::env::var_os(var).filter(|p| !p.is_empty()))
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let app = profile_dir(&std::env::current_exe().ok()?)?
+                .join(format!("slooper{}", std::env::consts::EXE_SUFFIX));
+            app.is_file().then_some(app)
+        })
+}
+
+/// `target/<profile>` of a test binary. Cargo puts those in `deps/`, or
+/// since 1.101 in `build/<package>/<hash>/out/`.
+#[cfg(test)]
+fn profile_dir(test_exe: &std::path::Path) -> Option<&std::path::Path> {
+    test_exe
+        .ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n == "deps" || n == "build"))?
+        .parent()
+}
+
+#[cfg(test)]
+#[test]
+fn v2850_profile_dir_in_both_cargo_layouts() {
+    let dir = std::path::Path::new("build/t/citest");
+    for exe in ["deps/slooper-1eb11f5f48bab1c2", "build/slooper/3a34ee59187603d0/out/slooper-3a34ee59187603d0"] {
+        assert_eq!(profile_dir(&dir.join(exe)), Some(dir), "{exe}");
+    }
+}
+
 /// Doc-lock for the AGENT-LOCKED README human header (v159, t_b0616ef0):
 /// the block must stay byte-identical to its committed golden copy.
 #[cfg(test)]

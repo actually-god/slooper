@@ -1928,8 +1928,9 @@ mod tests {
     /// float builder. Fixture-gated like v23 (skip when wolf-shaper is
     /// absent — the source pins carry params coverage on CI).
     #[test]
+    #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v305_params_window_rect_lands() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = crate::test_real_home();
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         if !std::path::Path::new(&wolf).is_dir() {
             eprintln!("skip: no wolf-shaper");
