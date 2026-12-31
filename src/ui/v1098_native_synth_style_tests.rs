@@ -192,6 +192,6 @@ fn v1098_native_controls_style_inventory() {
     assert!(drums.contains("kit::transport_label("));
     assert!(synth.contains("kit::section_title(\"sample:\")"));
     assert!(pads.contains("kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H"));
-    let clip = body("// gain, in dB (the house convention:", "if r.drag_stopped() {\n                app.status");
+    let clip = body("// gain, in dB (the house convention:", "{name}: {label} {ms:.0} ms");
     assert_eq!(clip.matches("kit::filled_slider(").count(), 2, "main gain/fade reference");
 }
