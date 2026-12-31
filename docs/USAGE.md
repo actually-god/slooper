@@ -309,10 +309,12 @@ what it shows is removed or replaced:
 
 - Adding, moving or muting other effects closes nothing: each window stays with
   its own effect.
-- Loading a project closes the windows of the instruments and effects it
-  replaces.
-- Lowering **tracks:** in Settings closes the synth, **PARAMETERS** and chain
-  windows of the tracks it hides. Effect editors and plugins' own windows stay.
+- Loading a project replaces the tracks with their instruments and effects, so
+  all these windows close. If you untick **Effects setup** when you import it,
+  your effects and their windows stay.
+- There is no command that removes a single track. Lowering **tracks:** in
+  Settings only hides tracks. It closes their synth, **PARAMETERS** and chain
+  windows. Effect editors and plugins' own windows stay.
 - If the JACK server restarts, instrument plugins load again and their own
   windows close. Click the strip's **GUI** button to reopen one.
 - Applying a layout template reopens the synth and chain windows saved in it

@@ -349,8 +349,8 @@ fn v2650_loading_a_project_opens_no_window() {
     closes(&old);
 }
 
-/// v2730 (card t_a80782ed): the two cases in USAGE.md, "Synth, effect and chain
-/// windows", that no other test covers: hidden tracks and a JACK restart.
+/// v2730 (card t_a80782ed): USAGE.md, "Synth, effect and chain windows": all
+/// kinds open together, then a JACK restart, hidden tracks and a project load.
 #[test]
 fn v2730_usage_says_what_closes_a_window() {
     use super::tests::frame_keys;
@@ -359,7 +359,10 @@ fn v2730_usage_says_what_closes_a_window() {
     let s = s.split_once("\n**Custom themes**").expect("next topic").0.split_whitespace().collect::<Vec<_>>().join(" ");
     for claim in [
         "Any number of these can be open at once",
-        "closes the synth, **PARAMETERS** and chain windows of the tracks it hides. Effect editors and plugins' own windows stay.",
+        "Loading a project replaces the tracks with their instruments and effects, so all these windows close. \
+         If you untick **Effects setup** when you import it, your effects and their windows stay.",
+        "Lowering **tracks:** in Settings only hides tracks. It closes their synth, **PARAMETERS** and chain windows. \
+         Effect editors and plugins' own windows stay.",
         "If the JACK server restarts, instrument plugins load again and their own windows close.",
     ] {
         assert!(s.contains(claim), "USAGE.md lost: {claim}");
@@ -377,10 +380,13 @@ fn v2730_usage_says_what_closes_a_window() {
     rig.app.vst_row_gui(1, 0);
     rig.app.toggle_synth_gui(1);
     rig.app.open_fx_editor(1, 1);
-    rig.app.open_params_window(GuiTarget::Synth(1));
-    rig.app.open_params_window(GuiTarget::Chain(1, 0));
-    rig.app.open_synth_window(2);
-    rig.app.open_chain_window(1);
+    let open_rest = |app: &mut App| {
+        app.open_params_window(GuiTarget::Synth(1));
+        app.open_params_window(GuiTarget::Chain(1, 0));
+        app.open_synth_window(2);
+        app.open_chain_window(1);
+    };
+    open_rest(&mut rig.app);
     // (plugins' own, effect editors, PARAMETERS, synths, chains)
     let count = |rig: &mut Rig| {
         for _ in 0..3 {
@@ -403,6 +409,16 @@ fn v2730_usage_says_what_closes_a_window() {
     rig.app.toggle_synth_gui(1);
     assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "the GUI button reopens it");
 
-    rig.app.n_tracks = 1;
+    let tracks = std::mem::replace(&mut rig.app.n_tracks, 1);
     assert_eq!(count(&mut rig), (2, 1, 0, 0, 0), "tracks hidden");
+    rig.app.n_tracks = tracks;
+    open_rest(&mut rig.app);
+    assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "shown again");
+
+    // A project with the same tracks, instruments and effects.
+    let (dir, project) = (rig.dir.clone(), rig.app.build_project("v2730".into()));
+    rig.app.apply_load(&dir, &project, &LoadSel { fx: false, ..LoadSel::all() });
+    assert_eq!(count(&mut rig), (1, 1, 1, 0, 1), "without its effects: the windows of the effects stay");
+    rig.app.apply_load(&dir, &project, &LoadSel::all());
+    assert_eq!(count(&mut rig), (0, 0, 0, 0, 0), "a whole project");
 }
