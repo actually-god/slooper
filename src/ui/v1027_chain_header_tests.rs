@@ -33,7 +33,7 @@ fn rects(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
 fn open_chain(bus: usize, tag: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
-    app.fx_window = Some(bus);
+    app.open_chain_window(bus);
     app.vst_scanned = true; // no async scan kicked off by the open
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![]);

@@ -67,7 +67,7 @@ fn header_y(app: &mut App, ctx: &egui::Context) -> f32 {
 }
 
 fn open_chain(app: &mut App, ctx: &egui::Context) {
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame(app, ctx, vec![]);
     frame(app, ctx, vec![]);
 }

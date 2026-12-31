@@ -274,7 +274,7 @@ fn v2520_opening_an_open_effect_raises_it() {
     assert!(front(&app, (0, 1)), "the last opened window is in front");
 
     // The row in the chain window, with the mouse.
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frames(&mut app, &ctx, 2);
     let chain = win_slot(&app, "chain:0").unwrap();
     app.dyn_wins[chain - 4].rect = [10.0, 60.0, 440.0, 400.0];

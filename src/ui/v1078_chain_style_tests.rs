@@ -123,7 +123,7 @@ fn v1078_open(tag: &str, rows: Vec<ChainRow>) -> V1078Paint {
         app.rescan_fx();
     }
     app.fx_rows[0] = rows;
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame(&mut app, &ctx, vec![]);
     let kind = DynKind::Chain(0);
     let at = app

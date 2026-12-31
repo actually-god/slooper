@@ -938,9 +938,7 @@ const EXEMPTIONS: &[Ex] = &[
     // the other scope bools (v122 exclusivity law: every arm sets ALL).
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 3, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = true;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\tfx_buttons\tapp.fx_window = Some(i);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v218 card t_53082dbc: strip FX chip shares the mix-column chain button's exact action + hover)" },
     Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(a.edit_key(k));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     // v340 (t_7915a9b0): the grid's horizontal scrollbar drag — the same
     // continuous-scroll class as the mixer bar above: the ruler+lane pan
@@ -972,8 +970,6 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsmap_body\tself.smap_sel = Some(i);", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tstrip_fx_row\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tmaster_out_body\tself.fx_window = Some(FX_MASTER);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v272 card t_caf1b643: the master channel's FX · N entry — the strip FX chip's master twin)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\twindows_menu_body\tapp.palette = Some((String::new(), 0));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\ttop_bar\tapp.show_settings = !app.show_settings;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -1204,11 +1200,11 @@ fn v173_echo_program_scan() {
         "echo scan classified only {} command fns — broken scan (current main carries ~87)",
         ea.fn_checked
     );
-    // Only blocks WITHOUT an echo are counted: 39 today. Fixing one, or moving
+    // Only blocks WITHOUT an echo are counted: 35 today. Fixing one, or moving
     // it into a method, lowers this number together with its exemption row.
     assert!(
-        ea.blk_checked >= 39,
-        "echo scan classified only {} clicked-block seams — broken scan (39 expected)",
+        ea.blk_checked >= 35,
+        "echo scan classified only {} clicked-block seams — broken scan (35 expected)",
         ea.blk_checked
     );
     let mut offenders = Vec::new();

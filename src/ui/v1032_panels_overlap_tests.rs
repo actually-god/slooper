@@ -140,7 +140,7 @@ fn v1032_chain_window_overlap_sweep() {
                 } else {
                     app.fx_rows[0] = chain_rows();
                 }
-                app.fx_window = Some(bus);
+                app.open_chain_window(bus);
                 let sz = egui::vec2(w, h);
                 let kind = DynKind::Chain(bus);
                 settle(&mut app, &ctx, sz, Some(kind));
@@ -175,7 +175,7 @@ fn v1238_master_chain_overlap_ignores_unsynced_toolbar_notice() {
     let mut app = headless_app("v1238-chain");
     let ctx = egui::Context::default();
     app.vst_scanned = true;
-    app.fx_window = Some(FX_MASTER);
+    app.open_chain_window(FX_MASTER);
     app.master_fx_rows = chain_rows();
     app.handle_evt(Evt::Unavailable(notice.into()));
     let t = settle(&mut app, &ctx, sz, None);

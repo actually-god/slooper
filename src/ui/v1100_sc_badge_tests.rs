@@ -31,7 +31,7 @@
     fn v1100_sc_badge_wide_strip_names_whole_union() {
         let (mut app, ctx) = v218_strip_view("v1100wide", 460.0);
         v80_chain_with(&mut app, &ctx, &["sidechain_comp", "compressor"]);
-        app.fx_window = None;
+        app.chain_wins.clear();
         app.set_sc_send_mask(0, (1 << 1) | (1 << 4));
         app.set_slot_sc_src(0, 0, (1 << 1) | (1u128 << 127));
         app.set_slot_sc_src(0, 1, (1 << 2) | (1u128 << 127));
@@ -46,7 +46,7 @@
         let (mut app, ctx) = v218_strip_view("v1100narrow", 296.0);
         app.n_tracks = 8;
         v80_chain_with(&mut app, &ctx, &["sidechain_comp"]);
-        app.fx_window = None;
+        app.chain_wins.clear();
         app.arr.add_lane(0);
         app.set_track_route(0, 0xfe, true);
         app.set_sc_send_mask(0, 0x3e);
