@@ -74,6 +74,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Hiding tracks closes all their windows.** Lowering **tracks:** in Settings
+  left effect editors and plugins' own windows of the hidden tracks open. They
+  now close too, and the plugins keep their settings. A number you type there
+  counts when you press Enter or leave the field, not after each digit.
 - **A click on a window no longer reaches the effect graph behind it.** A script
   effect's own graph and knobs used to take clicks and drags through a window
   stacked over them.

@@ -370,8 +370,8 @@ fn v2730_usage_says_what_closes_a_window() {
         "Any number of these can be open at once",
         "Loading a project replaces the tracks with their instruments and effects, so all these windows close. \
          If you untick **Effects setup** when you import it, your effects and their windows stay.",
-        "Lowering **tracks:** in Settings only hides tracks. It closes their synth, **PARAMETERS** and chain windows. \
-         Effect editors and plugins' own windows stay.",
+        "Lowering **tracks:** in Settings only hides tracks. All their windows close; their instruments and effects \
+         keep their settings. MASTER's windows stay.",
         "If the JACK server restarts, instrument plugins load again. Their own windows close while they load and then \
          open again. One you had closed stays closed.",
     ] {
@@ -416,8 +416,13 @@ fn v2730_usage_says_what_closes_a_window() {
     assert!(again.is_open() && !synth.is_open(), "on the new instance");
 
     let tracks = std::mem::replace(&mut rig.app.n_tracks, 1);
-    assert_eq!(count(&mut rig), (2, 1, 0, 0, 0), "tracks hidden");
+    assert_eq!(count(&mut rig), (0, 0, 0, 0, 0), "tracks hidden");
+    assert!(!effect.is_open() && !again.is_open());
     rig.app.n_tracks = tracks;
+    assert_eq!(count(&mut rig), (0, 0, 0, 0, 0), "nothing opens by itself");
+    rig.app.vst_row_gui(1, 0);
+    rig.app.toggle_synth_gui(1);
+    rig.app.open_fx_editor(1, 1);
     open_rest(&mut rig.app);
     assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "shown again");
 
@@ -570,4 +575,227 @@ fn v2780_a_real_window_comes_back_with_its_patch() {
     assert!(!Arc::ptr_eq(&old, &new), "a new instance");
     let rt = new.as_any().downcast_ref::<crate::vsthost::RtStageEntry>().unwrap();
     assert_eq!(rt.save_state().unwrap()[28..32], 7i32.to_le_bytes(), "with the patch of the old one");
+}
+
+/// v2820 (card t_7a2e0804): type a track count in Settings. The new count holds
+/// once the field is left, not after each digit.
+#[test]
+fn v2820_fewer_tracks_in_settings_close_every_window_of_the_hidden_ones() {
+    use super::tests::{click_pt, frame_keys, v135_frame_texts};
+    let mut rig = Rig::new("v2820");
+    let ctx = rig.ctx.clone();
+    rig.app.show_rack = false;
+    rig.app.show_mixer = false;
+    let plugins: Vec<_> = (0..3)
+        .map(|t| {
+            let [effect, synth] = [("a.so", VstKind::V2, 0), ("b.clap", VstKind::Clap, 1)]
+                .map(|(file, kind, n)| rig.plugin(file, kind, 100 + 10 * t as i32 + n));
+            rig.add_effect(t, &effect);
+            rig.app.add_fx_script(t, "chorus");
+            rig.bind_synth(t, &synth);
+            rig.app.vst_row_gui(t, 0);
+            rig.app.toggle_synth_gui(t);
+            rig.app.open_fx_editor(t, 1);
+            rig.app.open_params_window(GuiTarget::Synth(t));
+            rig.app.open_params_window(GuiTarget::Chain(t, 0));
+            rig.app.open_chain_window(t);
+            [effect, synth]
+        })
+        .collect();
+    for t in [3, 4] {
+        rig.app.set_track_synth_stem(t, "piano");
+        rig.app.open_synth_window(t);
+    }
+    rig.app.add_fx_script(FX_MASTER, "chorus");
+    rig.app.open_fx_editor(FX_MASTER, 0);
+    rig.app.open_chain_window(FX_MASTER);
+    // Tracks of the open windows: plugins' own, effect editors, PARAMETERS,
+    // synths, chains.
+    let open = |rig: &mut Rig| -> [Vec<usize>; 5] {
+        for _ in 0..3 {
+            frame_keys(&mut rig.app, &ctx, vec![]);
+        }
+        let own = rig.open().into_iter().map(|w| w.0).collect();
+        let a = &rig.app;
+        let editors = a.fx_editors.iter().map(|e| e.loop_i).collect();
+        let params = a.params_wins.iter().map(|w| w.target.track()).collect();
+        [own, editors, params, a.synth_tracks(), a.chain_tracks()].map(|mut v: Vec<usize>| {
+            v.sort_unstable();
+            v
+        })
+    };
+    let m = FX_MASTER;
+    let all = [vec![0, 0, 1, 1, 2, 2], vec![0, 1, 2, m], vec![0, 0, 1, 1, 2, 2], vec![3, 4], vec![0, 1, 2, m]];
+    assert_eq!(open(&mut rig), all);
+    // Off the Settings panel, on the left.
+    for i in 4..win_count(&rig.app) {
+        let to = [800.0, 80.0, 500.0, 500.0];
+        *win_rect_mut(&mut rig.app, i) = to;
+        rig.app.request_float_rect(i, to);
+    }
+
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    };
+    rig.app.show_settings = true;
+    // The number next to "tracks:".
+    let field = |rig: &mut Rig| {
+        for _ in 0..200 {
+            let texts = v135_frame_texts(&mut rig.app, &ctx, vec![]);
+            let label = texts.iter().find(|(t, p)| t == "tracks:" && (120.0..700.0).contains(&p.y)).map(|(_, p)| *p);
+            if let Some(l) = label {
+                let number = rig.app.n_tracks.to_string();
+                let same_row = |p: &egui::Pos2| (p.y - l.y).abs() < 8.0 && p.x > l.x;
+                return texts.iter().find(|(t, p)| *t == number && same_row(p)).expect("the count").1;
+            }
+            let over = egui::Event::PointerMoved(egui::pos2(100.0, 500.0));
+            frame_keys(&mut rig.app, &ctx, vec![over, wheel.clone()]);
+        }
+        panic!("no tracks: field")
+    };
+    let type_count = |rig: &mut Rig, digits: &str| {
+        let at = field(rig);
+        click_pt(&mut rig.app, &ctx, at);
+        frame_keys(&mut rig.app, &ctx, vec![key(egui::Key::Home, egui::Modifiers::NONE)]);
+        frame_keys(&mut rig.app, &ctx, vec![key(egui::Key::End, egui::Modifiers::SHIFT)]);
+        for c in digits.chars() {
+            frame_keys(&mut rig.app, &ctx, vec![egui::Event::Text(c.to_string())]);
+        }
+    };
+    let enter = |rig: &mut Rig| frame_keys(&mut rig.app, &ctx, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+
+    // On the way to 12 the field reads 1.
+    assert_eq!(rig.app.n_tracks, 16);
+    type_count(&mut rig, "12");
+    assert_eq!(open(&mut rig), all, "while typing");
+    enter(&mut rig);
+    assert_eq!((rig.app.n_tracks, open(&mut rig)), (12, all.clone()));
+
+    type_count(&mut rig, "4");
+    enter(&mut rig);
+    let four = [all[0].clone(), all[1].clone(), all[2].clone(), vec![3], all[4].clone()];
+    assert_eq!((rig.app.n_tracks, open(&mut rig)), (4, four));
+    type_count(&mut rig, "1");
+    enter(&mut rig);
+    let one = [vec![0, 0], vec![0, m], vec![0, 0], vec![], vec![0, m]];
+    assert_eq!((rig.app.n_tracks, open(&mut rig)), (1, one.clone()));
+    // Hidden, not removed.
+    for (t, pair) in plugins.iter().enumerate() {
+        for (target, e) in [GuiTarget::Chain(t, 0), GuiTarget::Synth(t)].into_iter().zip(pair) {
+            assert_eq!(e.is_open(), t == 0, "window {}", e.width);
+            let here = rig.app.target_entry(target).expect("the plugin stays");
+            assert!(std::ptr::addr_eq(Arc::as_ptr(&here), Arc::as_ptr(e)), "{}: the same instance", e.width);
+        }
+    }
+    type_count(&mut rig, "16");
+    enter(&mut rig);
+    assert_eq!((rig.app.n_tracks, open(&mut rig)), (16, one), "nothing opens by itself");
+}
+
+/// A window still on its way to a track that gets hidden does not open: its
+/// plugin was loading, or its first window check was running.
+#[test]
+fn v2820_no_window_arrives_on_a_hidden_track() {
+    type Verdict = fn() -> EditorProbe;
+    let banned: Verdict = || EditorProbe::Banned { why: "crashed".into(), persist: false };
+    let verdicts: [(&str, Option<Verdict>); 4] = [
+        ("loading", None),
+        ("safe", Some(|| EditorProbe::Safe)),
+        ("unchecked", Some(|| EditorProbe::Skip)),
+        ("banned", Some(banned)),
+    ];
+    for (case, verdict) in verdicts {
+        let mut rig = Rig::new("v2820way");
+        let [effect, synth] = [("a.so", 101), ("b.so", 102)].map(|(file, w)| rig.plugin(file, VstKind::V2, w));
+        if let Some(verdict) = verdict {
+            rig.add_effect(1, &effect);
+            rig.bind_synth(1, &synth);
+            let checks = [rig.checking(1, 0, &effect), rig.checking(1, 0, &synth)];
+            rig.app.editor_probes[1].0 = GuiTarget::Synth(1);
+            rig.app.n_tracks = 1;
+            for check in checks {
+                check.send(verdict()).unwrap();
+            }
+        } else {
+            let effect_load = rig.pick_effect(1, &effect);
+            let stem = vst_synth_encode(VstKind::V2, &synth.spec.0.to_string_lossy(), None);
+            rig.app.set_track_synth_stem(1, &stem);
+            let (synth_load, rx) = std::sync::mpsc::channel();
+            rig.app.vst_synth_open[1].as_mut().expect("it loads").1 = rx;
+            rig.app.n_tracks = 1;
+            effect_load.send(Ok(effect.clone())).unwrap();
+            synth_load.send(Ok(synth.clone())).unwrap();
+        }
+        assert!(rig.open().is_empty(), "{case}: {:?}", rig.open());
+        for e in [&effect, &synth] {
+            assert!(e.closed.lock().unwrap().is_none(), "{case}: window {} was up for a moment", e.width);
+        }
+        assert!(rig.app.params_wins.is_empty(), "{case}");
+        assert!(rig.app.vst_pending_gui.is_empty() && rig.app.editor_probes.is_empty(), "{case}");
+        for target in [GuiTarget::Chain(1, 0), GuiTarget::Synth(1)] {
+            assert!(rig.app.target_entry(target).is_some(), "{case}: the plugin is there");
+        }
+    }
+}
+
+/// With a real plugin: a change it never reported is kept when its window
+/// closes with its track, for an instrument and for an effect.
+#[cfg(unix)]
+#[test]
+#[ignore = "slow-tier: loads VST3 fixture and waits for X11 editor windows"]
+fn v2820_a_hidden_plugin_keeps_its_patch() {
+    if !crate::vstedit::x11_available() {
+        eprintln!("skip: needs X11 (use xvfb-run locally)");
+        return;
+    }
+    let mut rig = Rig::new("v2820real");
+    let path = rig.dir.join("silent-vst3.so"); // a private copy has its own globals
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1590/silent-vst3.so");
+    std::fs::copy(fixture, &path).unwrap();
+    let lib = std::mem::ManuallyDrop::new(unsafe { libloading::Library::new(&path) }.unwrap());
+    let set_bank = unsafe { lib.get::<unsafe extern "C" fn(i32)>(b"FixtureSilentBank") }.unwrap();
+    let load = || crate::vsthost::open_pid(&path, VstKind::V3, None, 48_000, None, None).unwrap().entry;
+    let (synth, effect) = (load(), load());
+    let file = path.to_string_lossy().into_owned();
+    rig.app.track_synth[1] = Some(vst_synth_encode(VstKind::V3, &file, None));
+    rig.app.track_synth_inst[1] = Some(Arc::new(SynthHandle::Vst(synth.clone())));
+    rig.app.fx_rows[1].push(ChainRow::Vst {
+        bypass: false,
+        sc_srcs: 0,
+        path: file,
+        kind: VstKind::V3,
+        plugin_id: None,
+        name: "silent".into(),
+        params: Vec::new(),
+        entry: Some(effect.clone()),
+        state: None,
+        open_rx: None,
+        program: None,
+    });
+    rig.app.rebuild_fx(1);
+    rig.app.open_plugin_gui_now(GuiTarget::Synth(1), &synth);
+    rig.app.open_plugin_gui_now(GuiTarget::Chain(1, 0), &effect);
+    let end = Instant::now() + Duration::from_secs(20);
+    let up = |w: Option<&EditorWindow>| w.is_some_and(|w| w.painted() && !w.is_closed());
+    while !(up(rig.app.vst_editors.get(&1)) && up(rig.app.fx_vst_editors.get(&(1, 0)))) {
+        assert!(Instant::now() < end, "both windows open: {}", rig.app.status);
+        rig.frames();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let xids = [rig.app.vst_editors[&1].xid(), rig.app.fx_vst_editors[&(1, 0)].xid()];
+    unsafe { set_bank(7) };
+    rig.app.n_tracks = 1;
+    rig.frames();
+    assert!(rig.app.vst_editors.is_empty() && rig.app.fx_vst_editors.is_empty());
+    for xid in xids {
+        assert_ne!(crate::vstedit::container_is_viewable(xid), Some(true), "the window is gone");
+    }
+    let bank = |state: Option<&Vec<u8>>| state.map(|s| i32::from_le_bytes(s[28..32].try_into().unwrap()));
+    assert_eq!(bank(rig.app.track_synth_state[1].as_ref()), Some(7), "instrument");
+    let ChainRow::Vst { state, .. } = &rig.app.fx_rows[1][0] else { panic!("the effect stays") };
+    assert_eq!(bank(state.as_ref()), Some(7), "effect");
 }
