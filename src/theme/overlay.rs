@@ -1809,6 +1809,8 @@ pub struct VmParam {
     pub kind: u8,
     pub norm: f32,
     pub rect: Rect,
+    /// v2670: the PARAMETERS window the row is in; several can be open.
+    pub win: Id,
 }
 
 /// The master section's published state (§ 11.3): level/peak normalized
@@ -2245,12 +2247,11 @@ pub struct OverlayFrame<'a> {
     /// while it is docked / hidden, every visible floating window) occlude
     /// the Foreground canvas layer — `covering_window_rects`.
     pub mixer_win: Option<Id>,
-    /// v820: the egui `Id` of the MASTER OUT window / the PARAMETERS window
-    /// (None = none exists). The L1 window-side surfaces paint INTO their
+    /// v820: the egui `Id` of the MASTER OUT window (None = none exists; a
+    /// param row names its own window, `VmParam::win`). The L1 window-side surfaces paint INTO their
     /// owner window's own layer while it is a visible float, so egui orders
     /// them with the window (see `l1_layer`).
     pub master_win: Option<Id>,
-    pub params_win: Option<Id>,
 }
 
 /// One edge label queued for the declutter pass (v383).
@@ -2779,7 +2780,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
         // surfaces on Background, window surfaces on Middle — the § 11.2
         // amendment), L2 on Foreground (the dock-ghost precedent).
         let lid = match el.layer {
-            Layer::Surface => l1_layer(frame, el.anchors[0].surface),
+            Layer::Surface => l1_layer(frame, el.anchors[0].surface, ctx.anchor_track),
             Layer::Canvas => LayerId::new(Order::Foreground, Id::new("slooper-theme-l2")),
         };
         let mut p = frame.ctx.layer_painter(lid);
@@ -2816,13 +2817,13 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
 /// the mixer window). Without them the tape/cheeks rode `Background`
 /// under a floated mixer window and never showed (the docked strip tape
 /// always did — `mixer.strip` was window_side).
-fn l1_layer(frame: &OverlayFrame, surface: &str) -> LayerId {
+fn l1_layer(frame: &OverlayFrame, surface: &str, track: Option<u16>) -> LayerId {
     let owner = match surface {
         "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "mixer.head" | "mixer.column" => {
             frame.mixer_win
         }
         "master.meter" | "master.fader" => frame.master_win,
-        "param.row" => frame.params_win,
+        "param.row" => param_row(&frame.geom, track).map(|p| p.win),
         _ => None,
     };
     let window_side = matches!(
@@ -2847,6 +2848,12 @@ fn l1_layer(frame: &OverlayFrame, surface: &str) -> LayerId {
     LayerId::new(Order::Background, Id::new("slooper-theme-l1"))
 }
 
+/// The first visible param row of `track`.
+fn param_row<'a>(g: &AnchorGeom<'a>, track: Option<u16>) -> Option<&'a VmParam> {
+    let ok = |r: &Rect| r.is_finite() && r.width() > 1.0 && r.height() > 1.0;
+    g.params.iter().find(|p| Some(p.track) == track && ok(&p.rect))
+}
+
 /// The recorded rect of one anchor (None = hidden/absent → row 18).
 fn anchor_rect(g: &AnchorGeom, a: &Anchor, track: Option<u16>) -> Option<Rect> {
     let ok = |r: &Rect| r.is_finite() && r.width() > 1.0 && r.height() > 1.0;
@@ -2861,13 +2868,7 @@ fn anchor_rect(g: &AnchorGeom, a: &Anchor, track: Option<u16>) -> Option<Rect> {
         "mixer.column_jack" => g.column_jack.get(track? as usize).filter(|r| ok(r)).copied(),
         "master.meter" => ok(&g.master_meter).then_some(g.master_meter),
         "master.fader" => ok(&g.master_fader).then_some(g.master_fader),
-        "param.row" => {
-            let t = track? as usize;
-            g.params
-                .iter()
-                .find(|p| p.track as usize == t && ok(&p.rect))
-                .map(|p| p.rect)
-        }
+        "param.row" => param_row(g, track).map(|p| p.rect),
         _ => None,
     }
 }
@@ -3596,7 +3597,7 @@ pub fn skin_paint(
             tags: &[],
             protected: &[],
             edge_slots: &[],
-            mixer_win: None, master_win: None, params_win: None,
+            mixer_win: None, master_win: None,
         };
         let mut stats = PaintStats::default();
         for prim in &skin.paint {

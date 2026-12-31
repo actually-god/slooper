@@ -172,7 +172,7 @@ fn v1011_params_header_consolidated() {
         let (texts, seps, meshes) = v1011_settle(&mut app, &ctx, sz);
 
         // Window band: the title galley centers on the window.
-        let title = v1011_find(&texts, "v74host \u{2014} parameters", 0.0, 2000.0)
+        let title = v1011_find(&texts, "v74host \u{2014} track 1 fx 1 \u{2014} parameters", 0.0, 2000.0)
             .unwrap_or_else(|| panic!("{label}: params window title not painted"));
         let wx0 = title.center().x - 230.0;
         let wx1 = title.center().x + 230.0;

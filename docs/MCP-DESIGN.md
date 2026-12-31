@@ -245,10 +245,10 @@ parsers, never indices:
   `"master"`, `"roll"`, `"auto"`, `"params"`, `"chain:<t>"`,
   `"synth:<t>"`, `"synths:<t>"`, `"fx:<t>:<r>"`, `"vst:<t>"`,
   `"vstfx:<t>:<r>"`. Already stable, already persisted in config (v35).
-  ⚠ Spec note for MCP-03: `DynKind::Params` is a unit kind whose *title*
-  disambiguates per-plugin windows — multiple params windows collide on
-  `key()`. MCP-03 extends the key (e.g. `params:<track>:<row>`) and MUST
-  keep `from_key("params")` parsing (config back-compat), pinned both ways.
+  A PARAMETERS window is `"params:synth:<t>"` or `"params:chain:<t>:<r>"`,
+  one per hosted plugin (v2670). The bare `"params"` still parses: it is the
+  window asked for last, and in an older config the place for a window that
+  has none of its own.
 - roster indices (the `win_count()` slot numbers the v47 window menu uses)
   are **never exposed** — they shift with open/close, the asset-id hazard.
   Unknown key → `-32602` whose message lists the valid keys (self-documenting).
