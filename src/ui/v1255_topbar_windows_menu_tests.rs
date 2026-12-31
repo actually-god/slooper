@@ -122,7 +122,7 @@ fn v1255_layout_name_box_keeps_focus_in_the_rmb_menu() {
 
 #[test]
 fn v1255_shared_renderer_completeness_audit() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     // ONE definition of the shared body.
     assert_eq!(
         src.matches("fn windows_menu_body(").count(),

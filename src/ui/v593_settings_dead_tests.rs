@@ -48,7 +48,7 @@ fn v593_settings_clear_button_retired_all_chip_clears() {
 /// literals never satisfy (or trip) the scan.
 #[test]
 fn v593_settings_panel_source_has_no_clear_button() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let a = prod
         .find(concat!("fn settings_", "panel("))

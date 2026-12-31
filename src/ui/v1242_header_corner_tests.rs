@@ -63,7 +63,7 @@ fn v1242_windows_button_has_layout_actions_but_no_corner_picks() {
 
 #[test]
 fn v1242_corner_surface_completeness_audit() {
-    let src = include_str!("../ui.rs").split_once("\nmod tests {").unwrap().0;
+    let src = crate::ui::ui_src().split_once("\nmod tests {").unwrap().0;
     for retired in ["corner_map_pass", "corner_chip_covered", "dock-corner-map", "CORNER_INITIAL"] {
         assert!(!src.contains(retired), "remove the retired canvas route: {retired}");
     }

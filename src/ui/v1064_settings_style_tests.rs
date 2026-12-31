@@ -194,7 +194,7 @@ fn v1064_settings_controls_share_one_style() {
 /// are concat-split so this file's own literals cannot satisfy them.
 #[test]
 fn v1064_settings_use_the_kit_chrome() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let kit = include_str!("../kit.rs");
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
 

@@ -282,7 +282,7 @@ fn v293_automation_module_rides_manager_seams() {
         assert!(active.contains(need), "mcp_automation must call the seam `{need}`");
     }
     // …and the GUI's two save paths call the SAME bodies (no private copies).
-    let ui = include_str!("../../ui.rs");
+    let ui = crate::ui::ui_src();
     let ui_prod = ui.split("\nmod tests").next().unwrap();
     let ui_active = active_lines(ui_prod).join("\n");
     assert!(ui_active.contains(concat!("self.write_auto_asset", "_over(k, &auto, &json)")), "auto_commit overwrite arm");

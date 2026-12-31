@@ -235,7 +235,7 @@ fn v1036_scroll_surfaces_use_the_shared_helper() {
     let raw = concat!("egui::Scroll", "Area::");
     assert_eq!(prod.matches(raw).count(), 0, "routing view: no raw ScrollArea twin");
     assert_eq!(prod.matches(concat!("kit::floating_", "scroll(")).count(), 2, "routing view: canvas + degraded helper calls");
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let a = ui.find(concat!("fn palette_", "pass(")).unwrap();
     let b = ui.find(concat!("fn win_menu_", "pass(")).unwrap();
     let c = ui.find(concat!("fn draw_", "docked(")).unwrap();

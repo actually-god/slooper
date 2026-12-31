@@ -273,7 +273,7 @@ fn v1044_igraph_copy_rows_share_one_column() {
 /// inside ui.rs must not match its own literals).
 #[test]
 fn v1044_menu_entries_stack_in_one_column() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
     let i = prod.find("fn window_slot_menu(").unwrap();
     let seg = &prod[i..i + prod[i..].find("/// W8b p2-c: the live container HWND").unwrap()];
