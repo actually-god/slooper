@@ -381,7 +381,7 @@ const OPEN_DESC: &str = "Open a window by id. Primaries (rack/binds/monitor/\
                          {asset} (automation asset); params ONLY by target id \
                          (params:synth:<track> or params:chain:<track>:<row>, \
                          needs a live plugin instance); fx:<track>:<row> needs a \
-                         script FX on that row (track 128 = MASTER). Native plugin EDITOR windows \
+                         script FX on that row (in chain: and fx: ids track 128 = MASTER). Native plugin EDITOR windows \
                          (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI \
                          action) — an already-open editor id returns its state. \
                          Ack echoes the window through the windows.list getter.";
@@ -412,7 +412,7 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         }
     };
     if let Some(t) = track_of(kind) {
-        let master_fx = matches!(kind, DynKind::Fx(FX_MASTER, _));
+        let master_fx = matches!(kind, DynKind::Fx(FX_MASTER, _) | DynKind::Chain(FX_MASTER));
         if t >= app.n_tracks && !master_fx {
             return Err(ToolError::out_of_range(format!(
                 "track {t} out of range (0..{} for {id})",
@@ -448,8 +448,9 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
             commit(app, "MASTER OUT opened");
         }
         DynKind::Chain(t) => {
-            app.fx_window = Some(t);
-            let echo = format!("FX chain opened for {}", app.trk_phrase(t));
+            app.open_chain_window(t);
+            let place = if t == FX_MASTER { "MASTER".into() } else { app.trk_phrase(t) };
+            let echo = format!("FX chain opened for {place}");
             commit(app, echo);
         }
         DynKind::Synth(t) => {
@@ -1134,7 +1135,7 @@ mod tests {
         // track-indexed kinds validate bounds BEFORE touching state
         let ack = sc(&mut app, "windows.open", json!({"id": "chain:0"}));
         assert_eq!(ack["window"]["open"], true);
-        assert_eq!(app.fx_window, Some(0));
+        assert_eq!(app.chain_tracks(), [0]);
         let (kind, msg) = err(&mut app, "windows.open", json!({"id": "chain:99"}));
         assert_eq!(kind, "out_of_range", "{msg}");
         // echo carries the status echo (v72: every MCP write is visible)
@@ -1407,7 +1408,7 @@ mod tests {
         let mut app = headless_app("v111dyn");
         // Every dynamic kind maps 1:1 onto the field the mouse writes.
         sc(&mut app, "windows.open", json!({"id": "chain:2"}));
-        assert_eq!(app.fx_window, Some(2));
+        assert_eq!(app.chain_tracks(), [2]);
         // v285 retarget (mirror rule): synth:<track> opens only for a
         // bound script synth — bind through the GUI seam first, then the
         // 1:1 field mapping holds (the unbound refusal is v285's own pin).

@@ -111,7 +111,7 @@ fn v600_delete_key_removes_hovered_fx_chain_row() {
         app.add_fx_script(0, stem);
     }
     app.fx_rows[0].truncate(2);
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![]);
     let rows = |app: &App| app.fx_rows[0].len();

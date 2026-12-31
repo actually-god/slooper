@@ -314,6 +314,9 @@ src/            application source (Rust 2021 edition)
   ui/params_windows.rs
                   v2670: the open PARAMETERS windows of hosted plugins, one
                   per plugin: open, close, typed text, preset and program lists
+  ui/chain_windows.rs
+                  v2700: the open FX chain windows, one per track and one for
+                  MASTER: open, close, the note of each
   ui/template_undo.rs
                   v2440: loading a track template and its undo
                   (docs/UNDO-DESIGN.md "Track templates")

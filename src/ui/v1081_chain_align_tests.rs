@@ -100,7 +100,7 @@ fn v1081_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1081Paint {
     app.show_midi = false;
     app.vst_scanned = true; // no async scan kicked off by the open
     app.fx_rows[0] = v1081_rows();
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame(&mut app, &ctx, vec![]);
     let kind = DynKind::Chain(0);
     let at = app
