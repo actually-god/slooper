@@ -13,7 +13,8 @@ Windows PCs.
 ### Before you update
 
 - **The default piano sounds different**, also in existing projects. It is now
-  synthesized instead of played from recordings, and held notes ring longer.
+  synthesized instead of played from recordings, held notes ring longer, and it
+  follows your **A4 reference**.
 - **Fades in the clip row are now the sample's fades.** Changing one affects
   every clip that uses the sample. Clip fades in older projects still play, and
   MIDI clips keep their own.
@@ -48,10 +49,13 @@ Windows PCs.
 
 - **Dropdowns with names replace number sliders** for the tri-osc waveform and
   octave, the Pitch shifter mode, Convolver impulses, and choices in Auto Pan,
-  Stereo Spread, Chorus and Flanger.
+  Stereo Spread, Chorus and Flanger. Tri-osc octave *-2* now plays two octaves
+  down; saved sounds stay as they were, so an old -2 shows as *-1*.
 - **Piano roll:** a click places a note as long as your last one, and dragging
   the edge of a selected note resizes the whole selection.
 - **Parametric EQ** opens zoomed all the way out.
+- **Track count:** a number typed in **tracks:** counts when you press Enter or
+  leave the field, not after each digit.
 - **Piano license.** The new piano is MIT-licensed, adapted from
   [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis),
   and replaces the GPL-2 samples.
@@ -67,17 +71,21 @@ Windows PCs.
 - **Dropping files** from a file manager works on Wayland, GNOME included, and
   the file goes to the window under the pointer.
 - **Clips and timeline:** a dragged clip stays under the point you grabbed and
-  no longer slips to another track, the playhead drags back to the start easily,
+  no longer slips to another track, you can trim a clip without selecting it
+  first, the playhead drags back to the start easily,
   the ruler's tempo marker keeps a tempo you typed, merged MIDI clips keep their
   pitch curves, and selecting a clip no longer rounds its gain or fades.
-- **Samples:** a project with a missing sample can be saved. A removed sample
+- **Samples:** a project with a missing sample can be saved, and a file that
+  cannot be read no longer makes later clips play the wrong one. A removed sample
   stays removed and no longer changes what other synths play. An edited sample
-  is not loaded twice, and clips merged before saving keep separate edits.
+  is not loaded twice, clips merged before saving keep separate edits, and
+  **Trim** or **Quantize** on an edited sample survives the next change to it.
 - **Pitch:** a recorded pitch wheel survives saving and reloading, and a saved
   pitch curve no longer leaves a wheel message after its note.
 - **Effects:** those past the eighth slot of a chain play and open, a selected
   track with a live input no longer hums during playback, and clicks on a window
-  no longer reach the effect graph behind it.
+  no longer reach the effect graph behind it. During a preview bounce (**p**) you
+  hear your input without that track's effects.
 - **Piano-roll previews** of Granular and sampler notes no longer stall on long
   samples, end without a click, and keep sounding on a track whose play button
   is off.
@@ -86,6 +94,9 @@ Windows PCs.
   sampler windows no longer share selections or cut off each other's previews.
   The Granular window has its gain and presets back, instrument plugins follow a
   tempo curve on time, and a reopened CLAP plugin keeps its saved knob values.
+- **Undo hints:** **Reset to Defaults** in Settings, its confirm button and the
+  one for removing a child track no longer say that you cannot undo them.
+  `Ctrl+Z` brings both back.
 - **After a power cut,** damaged effects and instruments are built again instead
   of staying unavailable or crashing slooper.
 
