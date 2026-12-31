@@ -315,14 +315,14 @@ what it shows is removed or replaced:
 - There is no command that removes a single track. Lowering **tracks:** in
   Settings only hides tracks. It closes their synth, **PARAMETERS** and chain
   windows. Effect editors and plugins' own windows stay.
-- If the JACK server restarts, instrument plugins load again and their own
-  windows close. Click the strip's **GUI** button to reopen one.
+- If the JACK server restarts, instrument plugins load again. Their own windows
+  close while they load and then open again. One you had closed stays closed.
 - Applying a layout template reopens the synth and chain windows saved in it
   and can close others.
 - Asking for a window that is already open brings it to the front. For a
   plugin's own window, the same click closes it.
 
-<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730. -->
+<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730, v2780. -->
 
 <!-- UI sweep: #611 (v593), #615 (v594), #724 (v1036), #737 (v1028), #822 (v1083). -->
 
