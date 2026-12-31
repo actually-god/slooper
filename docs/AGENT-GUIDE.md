@@ -299,6 +299,10 @@ src/            application source (Rust 2021 edition)
                   v2750: the piano roll's body (`App::roll_body`): toolbar,
                   keys, note grid, lanes and their gestures; the window, focus
                   and saving stay in ui.rs (`roll_pass`, `roll_inner`)
+  ui/sample_edit_window.rs
+                  v2760: the "Edit sample" window (`App::sample_edit_window`):
+                  canvas, trim and fade handles, controls; opening, commits
+                  and confirms stay in ui.rs (`se_commit`)
   ui/ui_source.rs
                   v2750, tests only: `ui_src()` is the ui.rs text that source
                   pins scan, moved renderers put back in place. Scan it, not
