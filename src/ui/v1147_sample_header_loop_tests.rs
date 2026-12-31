@@ -52,7 +52,7 @@ fn v1147_sample_loop_tools_are_independent_shared_asset_edits() {
         let expected: std::collections::BTreeSet<_> = tools[..=i].iter().map(|tool| tool.1.to_owned()).collect();
         assert_eq!(app.sample_header_tools, expected);
     }
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
     assert!(!app.sample_edits.contains_key(&key));
     assert!(Arc::ptr_eq(&app.assets[asset as usize].data, &audio));
@@ -117,7 +117,7 @@ fn v1147_sample_loop_tools_are_independent_shared_asset_edits() {
     click_pt(&mut app, &ctx, row);
     assert!(label_center(&mut app, &ctx, "tail cut").is_none());
     assert_eq!(app.sample_edits[&key].tail_cut_ms, 8.0, "hiding a tool must not reset it");
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     app.sel_clips.clear();
     frame(&mut app, &ctx, vec![]);
     let texts = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));

@@ -2327,7 +2327,7 @@ mod tests {
         let lookup = prod.find(concat!("get_temp", "_raw(")).unwrap();
         assert!(guard < lookup, "Name-family guard must precede the memo lookup");
         // ui.rs call sites keep using the memoized home, never the fallback.
-        let uis = include_str!("ui.rs");
+        let uis = crate::ui::ui_src();
         let uiprod = &uis[..uis.find("\nmod tests").expect("ui.rs tests anchor")];
         assert_eq!(uiprod.matches(concat!("label_clipped", "_measure")).count(), 0, "the fallback is kit-private");
         assert_eq!(uiprod.matches("kit::label_clipped(").count(), 3, "three pre-paint call sites (v87 roster) unchanged");

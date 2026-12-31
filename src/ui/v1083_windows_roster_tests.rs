@@ -63,7 +63,7 @@ fn v1083_unreachable_predicate_single_home() {
     assert!(win_unreachable(&app, fx), "closed FX editor has no reopen route");
     assert!(!win_unreachable(&app, ch), "closed chain window is reopenable");
     assert!(!win_unreachable(&app, 0), "primaries are never unreachable");
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let uses = src.matches(concat!("win_unreachable", "(app, ")).count();
     assert_eq!(uses, 2, "popup roster + Ctrl+K palette both call the one predicate");
 }

@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn v840_igraph_registry_has_shipped_readers() {
         let jack = w11_repo_file("src/audio/jack.rs");
-        let ui = w11_repo_file("src/ui.rs");
+        let ui = crate::ui::ui_src();
         let e2e = w11_repo_file("tests/e2e.rs");
         assert_eq!(
             jack.matches(concat!("crate::igraph::graph_read_", "due(")).count(),

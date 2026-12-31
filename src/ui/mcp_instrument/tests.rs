@@ -313,7 +313,7 @@ fn v660_unknown_instrument_busy_while_scan_in_flight_then_not_found() {
 
 #[test]
 fn v315_gui_seam_still_opens_editor_flag() {
-    let srcs = include_str!("../../ui.rs");
+    let srcs = crate::ui::ui_src();
     let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor")];
     // The picker click path routes through the SAME seam MCP uses, with
     // the auto-GUI flag true (v0.10 standard), and the opt seam refuses a

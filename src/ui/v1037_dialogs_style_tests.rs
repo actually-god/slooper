@@ -228,7 +228,7 @@ fn v1037_dialog_note_tone_is_the_shared_weak_tone() {
 /// are concat-split so this file's own literals cannot satisfy them.
 #[test]
 fn v1037_dialogs_use_the_kit_chrome() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
     let a = prod.find(concat!("fn value_", "popups(")).expect("value_popups");
     let b = prod[a..].find("v331 (THEME-7)").map(|i| a + i).expect("value_popups end");

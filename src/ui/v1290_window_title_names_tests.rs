@@ -158,7 +158,7 @@ fn v1290_roll_picker_and_native_identity_use_the_name() {
 
 #[test]
 fn v1290_window_title_sites_hold_no_local_track_number_format() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests module")];
     for needle in [
         concat!("MIXER CHAIN — track ", "{}"),

@@ -39,7 +39,7 @@ fn v1211_header_envelope_copy_uses_the_editor_verdict() {
     v1142_click(&mut app, &ctx, "Apply to all");
     assert_eq!(crate::config::Config::load().sample_header_tools, ["envelope_apply_all"]);
     assert!(app.status.contains("Apply to all shown"));
-    v1142_click(&mut app, &ctx, "sample");
+    super::tests::v2740_escape(&mut app, &ctx);
     v1142_click(&mut app, &ctx, "apply to all");
     assert!(app.pending_confirm.is_none(), "no eligible peer: button is disabled");
 
@@ -50,7 +50,7 @@ fn v1211_header_envelope_copy_uses_the_editor_verdict() {
     assert!(app.status.contains("Apply to all hidden"));
     assert!(galley_at(&mut app, &ctx, "apply to all").is_none());
     v1142_click(&mut app, &ctx, "Apply to all");
-    v1142_click(&mut app, &ctx, "sample");
+    super::tests::v2740_escape(&mut app, &ctx);
 
     let first = dir.join("target-with-edit.wav");
     let second = dir.join("target-without-edit.wav");

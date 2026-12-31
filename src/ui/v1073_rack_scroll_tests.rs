@@ -177,7 +177,7 @@ fn v1244_rack_scrollbar_reveals_once_without_covering_rows() {
 
 #[test]
 fn v1236_scrollbar_completeness_audit() {
-    let ui = include_str!("../ui.rs").split("\nmod tests").next().unwrap();
+    let ui = crate::ui::ui_src().split("\nmod tests").next().unwrap();
     let kit = include_str!("../kit.rs");
     let graph = include_str!("igraph_view.rs");
     let fx = include_str!("../fxgui.rs").split("\nmod tests").next().unwrap();

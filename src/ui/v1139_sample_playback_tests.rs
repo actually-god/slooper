@@ -29,10 +29,9 @@ fn v1139_playback_widgets(
     found
 }
 
-fn v1139_picker(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+fn v1139_picker(app: &mut App, ctx: &egui::Context) {
     let anchor = label_center(app, ctx, "sample").expect("Sample caption");
     v1105_secondary_click(app, ctx, anchor);
-    anchor
 }
 
 fn v1139_pick(app: &mut App, ctx: &egui::Context, label: &str) {
@@ -57,12 +56,12 @@ fn v1139_sample_audition_shares_play_stop() {
     ctx.enable_accesskit();
     app.sample_rate = 48_000;
     assert!(v1139_playback_widgets(&mut app, &ctx, "play", Button).is_empty(), "Audition is opt-in");
-    let anchor = v1139_picker(&mut app, &ctx);
+    v1139_picker(&mut app, &ctx);
     v1139_pick(&mut app, &ctx, "Audition");
     assert_eq!(app.status, "Sample tools: Audition shown");
     assert!(app.preview_playing.is_none() && app.sample_edits.is_empty());
     assert_eq!(Config::load().sample_header_tools, ["audition"]);
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     v1139_open_editor(&mut app, &ctx, &key);
 
     // Each surface advertises the same enabled action, as well as the
@@ -105,9 +104,9 @@ fn v1168_sample_audition_limit_matches_on_both_surfaces() {
     app.sample_rate = 48_000;
     app.preview_secs = "1.75".into();
     app.assets[asset as usize].data = vec![0.25; 48_000].into();
-    let anchor = v1139_picker(&mut app, &ctx);
+    v1139_picker(&mut app, &ctx);
     v1139_pick(&mut app, &ctx, "Audition");
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     v1139_open_editor(&mut app, &ctx, &key);
 
     let assert_hover = |app: &mut App, label, expected, unexpected: &str| {
@@ -156,9 +155,9 @@ fn v1139_sample_audition_disabled_reason_matches() {
     use egui::accesskit::Role::Button;
     let (mut app, ctx, _, key) = v1105_selected_sample("v1139-unavailable");
     ctx.enable_accesskit();
-    let anchor = v1139_picker(&mut app, &ctx);
+    v1139_picker(&mut app, &ctx);
     v1139_pick(&mut app, &ctx, "Audition");
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     v1139_open_editor(&mut app, &ctx, &key);
 
     for (rate, enabled, reason) in [
@@ -194,13 +193,13 @@ fn v1139_sample_pingpong_shares_one_checkbox_state() {
     ctx.enable_accesskit();
     let pristine = app.assets[asset as usize].data.clone();
     assert!(v1139_playback_widgets(&mut app, &ctx, "ping-pong", CheckBox).is_empty(), "Ping-pong is opt-in");
-    let anchor = v1139_picker(&mut app, &ctx);
+    v1139_picker(&mut app, &ctx);
     v1139_pick(&mut app, &ctx, "Ping-pong");
     assert_eq!(app.status, "Sample tools: Ping-pong shown");
     assert_eq!(Config::load().sample_header_tools, ["ping-pong"]);
     assert!(app.sample_edits.is_empty());
     assert!(std::sync::Arc::ptr_eq(&pristine, &app.assets[asset as usize].data));
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     v1139_open_editor(&mut app, &ctx, &key);
 
     for (index, on) in [(0, true), (1, false)] {

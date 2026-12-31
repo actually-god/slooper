@@ -66,9 +66,7 @@ fn v1105_header_reverse_syncs_editor_bidirectionally() {
     v1105_secondary_click(&mut app, &ctx, anchor);
     let row = galley_at_last(&mut app, &ctx, "Reverse").expect("checklist row");
     click_pt(&mut app, &ctx, row.center());
-    // Close the checklist: primary click on the caption = outside the popup;
-    // the caption acts on nothing but secondary clicks.
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
     assert!(!app.sample_edits.contains_key(&key), "membership alone is not an edit");
 

@@ -212,7 +212,7 @@ fn v293_bindings_module_rides_gui_commit_bodies() {
     assert!(active.contains(concat!("app.commit_midi", "_bind(")), "set rides the learn commit");
     assert!(active.contains(concat!("app.clear_midi", "_bind(")), "remove rides the cell clear");
     // The GUI's learn arm and Delete arm call the SAME bodies.
-    let ui = include_str!("../../ui.rs");
+    let ui = crate::ui::ui_src();
     let ui_prod = ui.split("\nmod tests").next().unwrap();
     let ui_active = active_lines(ui_prod).join("\n");
     assert!(ui_active.contains(concat!("self.commit_midi", "_bind(slot, bind)")), "learn arm");

@@ -167,7 +167,7 @@ fn v1098_sampler_toolbar_and_compact_layer_use_kit_fonts() {
 
 #[test]
 fn v1098_native_controls_style_inventory() {
-    let src = include_str!("../ui.rs").split("\nmod tests").next().unwrap();
+    let src = crate::ui::ui_src().split("\nmod tests").next().unwrap();
     let body = |start: &str, end: &str| {
         let (_, rest) = src.split_once(start).expect(start);
         rest.split_once(end).expect(end).0
@@ -192,6 +192,6 @@ fn v1098_native_controls_style_inventory() {
     assert!(drums.contains("kit::transport_label("));
     assert!(synth.contains("kit::section_title(\"sample:\")"));
     assert!(pads.contains("kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H"));
-    let clip = body("// gain, in dB (the house convention:", "if r.drag_stopped() {\n                app.status");
+    let clip = body("// gain, in dB (the house convention:", "{name}: {label} {ms:.0} ms");
     assert_eq!(clip.matches("kit::filled_slider(").count(), 2, "main gain/fade reference");
 }

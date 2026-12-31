@@ -477,7 +477,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_COL_FH_TOP: f32 = 82.0;", 1), // v184 top home; v215 (t_0a148554) 60->82: one SOLO cell row joins the mix-page row stack (uniform with the dock strips' v109 stack — the v184 probe law keeps the fader height viewport-invariant)
     ("ui.rs", "const MIX_COL_FH_RESERVE: f32 = 180.0;", 1), // v204 card t_fa57df56: +22 SC row (sidechain popup joins the parity row family); v197 card t_ccd5ffbe: v184 reserve 140 + 18px Route row under the column fader (mix page parity row); v184 card t_ef31d00d
     ("ui.rs", "const MIX_COL_FADER_H: f32 = 100.0;", 1), // v327 card t_ef7c20a4 FIXED-INTERACTABLES: the mix-column fader's FIXED flow reserve = the length egui paints a vertical slider at (Spacing::slider_width; never overridden by app or themes — the add_sized box never controlled the drawn fader). The pre-v327 56.0 reserve floor left the 100pt fader overlapping the rows below on pages shorter than ~362px; freezing at the drawn length keeps the rows below at constant position and makes MIX_COL_MIN_H (82+100+180=362) the honest content minimum. Proportional path survives behind layout.scale_interactables
-    ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui/roll_body.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const BOT_DB: f32 = -60.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const BEZIER_SUBDIV: usize = 8;", 1), // v329 card t_b8e71eeb: LINE-curve batching — Bézier samples per curve segment (the tessellation density of the batched spectrum trace; NOT layout geometry — the v176 scan is mechanical over EVERY local ui.rs const). Fixed by design: the batched mesh layout the v329_* law pins extract against is a compile-time constant; 8 keeps the sampled polyline sub-pixel even at the sharpest spectrum spike.
     ("theme/overlay.rs", "pub const SKIN_PRIM_CAP: usize = 12;", 1), // v392 ANALOG-S3 (card t_f733530f): the per-kind cap on `skins.<kind>.paint` primitives - an overlay budget/validation constant (design 11.5 family, sibling of MAX_PRIMS_PER_ELEMENT), NOT layout geometry; a skin paints once per control so the worst frame is 64 strips x 6 controls x 12 prims; over the cap that skin is dropped with a stated warning; pinned by v392_skin_prim_cap_and_budget (cap + < FRAME_BUDGET_MS DIAG).
@@ -548,7 +548,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/win32.rs", "const IDM_CLOSE: usize = 0x5102;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const IDM_REDOCK: usize = 0x5101;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/x11.rs", "const IS_VIEWABLE: i32 = 2;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
-    ("ui.rs", "const KEYS_W: f32 = 58.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui/roll_body.rs", "const KEYS_W: f32 = 58.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("meter.rs", "const LUFS_OFFSET: f64 = -0.691;", 1), // non-UI file meter.rs: ABI/plumbing const
@@ -642,7 +642,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const VEL_REF_LABEL_MIN_GAP: f32 = 6.0;", 1),
     ("ui.rs", "const EDO_INTERMEDIATE_MIN_ROW_H: f32 = 9.0;", 1),
     ("ui.rs", "const VEL_LANE_MAX_H: f32 = 240.0;", 1),
-    ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui/roll_body.rs", "const VEL_PAD: f32 = 2.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry
     ("ui.rs", "const WIN_BTN_STRIP: f32 = 64.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_DOCK_BTN_W: f32 = 22.0;", 1), // geometry single-home declaration
@@ -912,7 +912,7 @@ fn v432_sc_ruling_doc_and_persistence_contract() {
         assert!(cfg.contains(needle), "persisted field gone ({why}): {needle}");
     }
     // The ONE surviving selection surface still exists in code.
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let cd = include_str!("cable_drag.rs");
     for (hay, needle) in [
         (ui, concat!("fn sc_row_", "in(")),
@@ -935,7 +935,7 @@ fn v540_audit_drift_rows_drained() {
     for needle in [concat!("drift ", "filed"), concat!("(filed ", "to ts-"), concat!("(filed ", "to v174")] {
         assert_eq!(me.matches(needle).count(), 0, "stale follow-up wording `{needle}` is back in the baseline");
     }
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
     // (a) each drained home keeps its historical literal verbatim ...
     let homes: &[(&str, &str)] = &[

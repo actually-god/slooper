@@ -225,7 +225,7 @@ fn v1070_bindings_controls_share_one_style() {
 /// satisfy them.
 #[test]
 fn v1070_bindings_use_the_kit_chrome() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
 
     // the region: the body wrapper + the inner body (the window surface this

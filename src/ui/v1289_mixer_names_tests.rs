@@ -145,7 +145,7 @@
         // (left of the asset rack) never does, and never reads the lookup.
         let rack = texts.iter().find(|(_, s)| s == "ASSET RACK").expect("rack").0.left();
         assert!(!texts.iter().any(|(r, s)| r.left() < rack && s.contains("Zebra")), "{texts:?}");
-        let src = include_str!("../ui.rs");
+        let src = crate::ui::ui_src();
         let needle = concat!("track_", "label(");
         let body = v86_fn_region(src, concat!("fn settings_", "panel("));
         assert!(!body.contains(needle), "settings keeps numbers");

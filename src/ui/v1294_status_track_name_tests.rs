@@ -127,7 +127,7 @@ fn v1294_rename_dialog_echoes_name_the_track() {
 
 #[test]
 fn v1294_no_status_write_formats_a_track_number() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let ui = &ui[..ui.find("\nmod tests").expect("mod tests anchor")];
     for (file, src) in [
         ("ui.rs", ui),

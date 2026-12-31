@@ -216,7 +216,7 @@ fn v514_toolbar_cluster_has_no_half_pixel_bias() {
 fn v514_main_align_completeness_audit() {
     assert_eq!(crate::kit::CLIP_ROW_H, 18.0);
     assert_eq!(crate::kit::CLIP_SLIDER_H, crate::kit::CLIP_ROW_H, "slider cell == strip row");
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
     let active = |needle: &str| {
         prod.lines()
