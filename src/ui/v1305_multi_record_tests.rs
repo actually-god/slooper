@@ -18,8 +18,8 @@ fn rig(tag: &str) -> (App, egui::Context) {
     app.show_binds = false;
     app.sample_rate = 48_000;
     app.backend.engine.set_sample_rate(48_000);
-    for t in 0..4 {
-        app.rec_src[t] = src(true, false);
+    for s in &mut app.rec_src[..4] {
+        *s = src(true, false);
     }
     let ctx = egui::Context::default();
     frame(&mut app, &ctx, vec![]);

@@ -30,7 +30,7 @@ fn open(pos: u64, read: u64) -> Option<bool> {
     // The position in beats is worked out from the timeline position and that tempo.
     let half = |p: u64| (p as f64 * bpm(read) / (60.0 * SR as f64) * RATE * 2.0).floor() as i64;
     // The gate takes some samples to close.
-    (half(pos - 64) == half(pos + 2)).then(|| half(pos) % 2 == 0)
+    (half(pos - 64) == half(pos + 2)).then_some(half(pos) % 2 == 0)
 }
 
 /// The constant signal on track 1 through the gater, the note on track 2, and with
