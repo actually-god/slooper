@@ -23,8 +23,7 @@ fn v1146_stretch_rig(tag: &str) -> (App, egui::Context, u32, String) {
     v1105_secondary_click(&mut app, &ctx, anchor);
     v1146_stretch_click(&mut app, &ctx, "Stretch");
     v1146_stretch_click(&mut app, &ctx, "Keep pitch");
-    let anchor = v1105_sample_anchor(&mut app, &ctx);
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     assert!(!app.sample_edits.contains_key(&key), "showing tools does not edit the asset");
     (app, ctx, id, key)
 }

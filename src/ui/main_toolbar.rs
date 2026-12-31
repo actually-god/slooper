@@ -1176,16 +1176,9 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
     });
 }
 
-/// The right-click show/hide checklist. Returns the tool whose visibility the
-/// user just changed, already written into `choices`.
-fn picker<B: Bar>(
-    band: &Response,
-    over_toolbar: bool,
-    id: &'static str,
-    actions: &'static [Action<B>],
-    choices: &mut BTreeMap<String, bool>,
-    row_help: fn(&str) -> &'static str,
-) -> Option<(&'static Action<B>, bool)> {
+/// The right-click menu shell every configurable toolbar shares: it opens at
+/// the pointer and stays open while boxes are ticked.
+pub(super) fn checklist(band: &Response, over_toolbar: bool, id: &'static str, rows: impl FnOnce(&mut Ui)) {
     let id = egui::Id::new(id);
     // A clipped band checks the layer without registering a click overlay.
     // If a child opened its own menu this frame, it gets first refusal.
@@ -1193,7 +1186,6 @@ fn picker<B: Bar>(
     let open = over_toolbar
         && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
         && (!Popup::is_any_open(ctx) || Popup::is_id_open(ctx, id));
-    let mut changed = None;
     Popup::menu(band)
         .id(id)
         .at_pointer_fixed()
@@ -1204,19 +1196,33 @@ fn picker<B: Bar>(
         } else {
             PopupCloseBehavior::CloseOnClickOutside
         })
-        .show(crate::kit::scrolled(|ui| {
-            for action in actions {
-                let mut visible = action.visible(choices);
-                if ui.checkbox(&mut visible, action.label).on_hover_text(row_help(action.id)).changed() {
-                    if visible == action.default_visible {
-                        choices.remove(action.id);
-                    } else {
-                        choices.insert(action.id.to_owned(), visible);
-                    }
-                    changed = Some((action, visible));
+        .show(crate::kit::scrolled(rows));
+}
+
+/// The right-click show/hide checklist. Returns the tool whose visibility the
+/// user just changed, already written into `choices`.
+fn picker<B: Bar>(
+    band: &Response,
+    over_toolbar: bool,
+    id: &'static str,
+    actions: &'static [Action<B>],
+    choices: &mut BTreeMap<String, bool>,
+    row_help: fn(&str) -> &'static str,
+) -> Option<(&'static Action<B>, bool)> {
+    let mut changed = None;
+    checklist(band, over_toolbar, id, |ui| {
+        for action in actions {
+            let mut visible = action.visible(choices);
+            if ui.checkbox(&mut visible, action.label).on_hover_text(row_help(action.id)).changed() {
+                if visible == action.default_visible {
+                    choices.remove(action.id);
+                } else {
+                    choices.insert(action.id.to_owned(), visible);
                 }
+                changed = Some((action, visible));
             }
-        }));
+        }
+    });
     changed
 }
 
