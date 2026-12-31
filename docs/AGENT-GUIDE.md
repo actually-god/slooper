@@ -295,6 +295,14 @@ src/            application source (Rust 2021 edition)
                   picker), group selection + clipboard, piano-roll window,
                   settings, project prompt/browser, export, MIDI monitor)
   ui/             child modules of the `ui` mod (ui.rs + ui/ dir):
+  ui/roll_body.rs
+                  v2750: the piano roll's body (`App::roll_body`): toolbar,
+                  keys, note grid, lanes and their gestures; the window, focus
+                  and saving stay in ui.rs (`roll_pass`, `roll_inner`)
+  ui/ui_source.rs
+                  v2750, tests only: `ui_src()` is the ui.rs text that source
+                  pins scan, moved renderers put back in place. Scan it, not
+                  `include_str!("ui.rs")`
   ui/chain_edits.rs
                   v2170: add / remove / move / mute of an effect slot and
                   their undo; reads a removed plugin's settings and reopens

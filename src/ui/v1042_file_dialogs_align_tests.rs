@@ -163,7 +163,7 @@ fn v1042_other_file_dialog_rows_stay_aligned() {
 /// spell no natural-width twin. Needles concat-split (own literals cannot match).
 #[test]
 fn v1042_export_captions_ride_the_kit_label_column() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
     let i = prod.find(concat!("fn export_", "window(")).unwrap();
     let seg = &prod[i..i + prod[i..].find("/// The unified per-track mixer chain window").unwrap()];

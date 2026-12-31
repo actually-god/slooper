@@ -819,7 +819,10 @@ mod seam_tests {
     /// source-scan pin, and cut the `#[cfg(test)]` tail so the pins' OWN
     /// match-strings can never self-satisfy (the w5/w6/w7 pattern).
     fn code_lines(path: &str) -> String {
-        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        code_text(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}")))
+    }
+
+    fn code_text(src: &str) -> String {
         let body = src.split("\n#[cfg(test)]").next().unwrap_or("");
         body.lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -1123,7 +1126,7 @@ mod seam_tests {
             "every production open path must CAPTURE the embed parent at open time (v270 law)"
         );
 
-        let ui = code_lines(&format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR")));
+        let ui = code_text(crate::ui::ui_src());
         assert!(ui.contains("embed_wanted()"), "ui lost the embed predicate");
         assert!(
             ui.contains("fn embed_wanted") && ui.contains("self.win_embed"),
@@ -1312,7 +1315,7 @@ mod seam_tests {
 
     #[test]
     fn w12c_chrome_treats_plugin_px_as_physical() {
-        let ui = code_lines(&format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR")));
+        let ui = code_text(crate::ui::ui_src());
         // The px->pt conversion rides the LIVE scale in the two chrome
         // places that consume the plugin size. EXACT call literals: a
         // hand-edited `1.0` or a cached scale at either call site goes
@@ -1938,7 +1941,7 @@ mod v456_embed_scroll_tests {
 
     #[test]
     fn v456_embed_body_wires_scroll_through_one_helper() {
-        let ui = include_str!("../ui.rs");
+        let ui = crate::ui::ui_src();
         let prod = &ui[..ui.find("\nmod tests").expect("mod tests anchor")];
         let needle_a = concat!("crate::vstedit::embed_scroll", "_extent(");
         let needle_b = concat!("crate::vstedit::set_container", "_scroll(");

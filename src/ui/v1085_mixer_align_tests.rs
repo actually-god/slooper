@@ -116,7 +116,7 @@ fn v1085_columns_captions_and_readouts_centre_on_trays() {
 /// the two column text bands both use the tray-anchor renderer.
 #[test]
 fn v1085_mixer_align_completeness_audit() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
     let calls = |f: &str, needle: &str| v86_fn_region(prod, f).lines()
         .filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count();

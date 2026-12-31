@@ -237,7 +237,7 @@ fn v1090_rack_folder_error_style_without_index_worker() {
 /// the v176 kind-palette home.
 #[test]
 fn v1082_rack_uses_the_kit_chrome() {
-    let ui = include_str!("../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = &ui[..ui.find("\nmod tests").unwrap_or(ui.len())];
     let i = prod.find(concat!("fn rack_", "body(")).expect("rack_body");
     let j = i + prod[i..].find(concat!("fn db_", "of(")).expect("rack tail");

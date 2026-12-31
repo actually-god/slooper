@@ -81,7 +81,7 @@ fn v1129_toolbar_unsolo_all_visibility_is_independent_of_the_head_menu() {
 
 #[test]
 fn v1129_toolbar_unsolo_all_shares_the_menu_command() {
-    let srcs = include_str!("../ui.rs");
+    let srcs = crate::ui::ui_src();
     let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
     let menu = v86_fn_region(prod, "fn track_head_menu(");
     assert!(menu.lines().any(|line| line.trim() == concat!("app.unsolo", "_all();")), "head menu calls the shared seam");

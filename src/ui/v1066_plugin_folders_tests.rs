@@ -162,7 +162,7 @@ fn v1066_remove_in_either_window_syncs_and_echoes() {
 /// the retired cross-reference copy is not in prod source.
 #[test]
 fn v1066_single_renderer_source_pin() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     // concat! so this test file can never match its own needles.
     let def = concat!("fn plugin_folders_", "block(");

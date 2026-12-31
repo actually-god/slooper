@@ -296,10 +296,7 @@ fn v290_mcp_project_load_errors_are_typed() {
 
 #[test]
 fn v290_transport_event_arm_shares_the_mirror_body() {
-    let ui = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("ui.rs"),
-    )
-    .expect("src/ui.rs readable");
+    let ui = crate::ui::ui_src();
     let active = |needle: &str| {
         ui.lines()
             .filter(|l| !l.trim_start().starts_with("//"))

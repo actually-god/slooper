@@ -424,7 +424,7 @@ fn v1250_synth_pick_floor_wheel_and_thumb_reach_all_rows() {
 /// neither the instrument rows nor the folder block create a second owner.
 #[test]
 fn v1250_synth_pick_scroll_owner_completeness_audit() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let s = prod.find(concat!("fn synth_pick_", "scrolled(")).expect("wrapper");
     let e = prod.find(concat!("fn plugin_folders_", "block(")).expect("folder block");

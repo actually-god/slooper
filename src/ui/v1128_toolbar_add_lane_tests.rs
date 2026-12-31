@@ -93,7 +93,7 @@ fn v1128_toolbar_add_lane_hide_leaves_strip_plus_working() {
 
 #[test]
 fn v1128_strip_plus_routes_through_the_shared_seam() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("production boundary")];
     let strip = v86_fn_region(prod, "fn mixer_strip(");
     let seam = v86_fn_region(prod, "fn add_child_lane(");
