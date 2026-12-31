@@ -3634,8 +3634,7 @@ mod tests {
             eprintln!("skip: SLOOPER_VST_SMOKE=1 + DISPLAY required");
             return None;
         }
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path = std::path::PathBuf::from(format!("{home}/.vst/DragonflyHallReverb-vst.so"));
+        let path = dirs_home().join(".vst/DragonflyHallReverb-vst.so");
         if !path.is_file() {
             eprintln!("skip: Dragonfly VST2 not installed");
             return None;
