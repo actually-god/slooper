@@ -866,36 +866,9 @@ fn v107_mcp_socket_roundtrip_e2e() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// v107: the app binary for the bridge-child test. PRIORITY: the
-/// CI-staged `SLOOPER_PROBE_EXE` (Windows suite steps) then
-/// `CARGO_BIN_EXE_slooper` (Linux slow tier, exported in ci.yml — cargo
-/// injects it for INTEGRATION tests only, `--lib` never does); last
-/// resort is the sibling-bin derive (`target/<profile>/deps/slooper-
-/// <hash>` -> one up). Never the harness; the caller's wait is bounded.
+/// The app binary for the bridge-child test (see `test_app_exe`).
 fn app_binary() -> std::path::PathBuf {
-    // W12e rule, learned the hard way on the Windows full-suite runner:
-    // the pins that spawn the APP must ride the CI-STAGED exe —
-    // SLOOPER_PROBE_EXE (both Windows suite steps export it; Linux slow
-    // tier exports CARGO_BIN_EXE_slooper, ci.yml). The derive-below
-    // fallback holds on Linux dev loops but NOT on the runner: there the
-    // libtest harness can sit somewhere the sibling exe never was, and
-    // execing a build-dir sibling that IS the harness would recurse.
-    for var in ["SLOOPER_PROBE_EXE", "CARGO_BIN_EXE_slooper"] {
-        if let Some(p) = std::env::var_os(var).filter(|p| !p.is_empty()) {
-            return p.into();
-        }
-    }
-    let exe = std::env::current_exe().expect("test exe path");
-    let dir = exe.parent().and_then(|p| p.parent()).expect("deps parent");
-    let name = if cfg!(windows) { "slooper.exe" } else { "slooper" };
-    let p = dir.join(name);
-    assert!(
-        p.exists(),
-        "no staged app exe (SLOOPER_PROBE_EXE / CARGO_BIN_EXE_slooper) \
-         and no sibling bin at {} — export one before running this pin",
-        p.display()
-    );
-    p
+    crate::test_app_exe().expect("no app binary: run `cargo build --bins` in this profile first")
 }
 
 /// v107: resolver priority pin — the STAGED env exe always wins (both

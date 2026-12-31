@@ -46908,6 +46908,19 @@ mod tests {
         app.track_synth_inst[t].is_some()
     }
 
+    /// A plugin's window opens after its safety check, which runs on a
+    /// thread of its own (v23). Wait for that verdict.
+    fn pump_window_check(app: &mut App) {
+        for _ in 0..400 {
+            logic_tick(app);
+            if app.editor_probes.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("the window check never finished: {}", app.status);
+    }
+
     /// Create an App with null audio, a private data/config sandbox and
     /// a rack folder containing a generated kick.wav.
     pub(crate) fn headless_app(tag: &str) -> App {
@@ -51325,8 +51338,8 @@ mod tests {
             return;
         }
         let home = real_home();
-        let vst3dir = format!("{home}/.vst3");
-        if !std::path::Path::new(&format!("{vst3dir}/wolf-shaper.vst3")).exists() {
+        let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
+        if !std::path::Path::new(&wolf).exists() {
             eprintln!("skip: wolf-shaper.vst3 not installed");
             return;
         }
@@ -51334,10 +51347,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = headless_app("v12v3pin");
-        // Isolate the default scan dirs; scan ONLY the VST3 folder so the
-        // picker lists one wolf-shaper entry and nothing else can win.
+        // Isolate the default scan dirs; scan ONLY a folder with this one
+        // plugin, so its row is in view in the picker's scrolling list.
         std::env::set_var("HOME", &dir);
-        app.vst_dirs = vec![vst3dir.clone()];
+        let only = dir.join("only");
+        std::fs::create_dir_all(&only).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&wolf, only.join("wolf-shaper.vst3")).unwrap();
+        app.vst_dirs = vec![only.to_string_lossy().into_owned()];
         let ctx = egui::Context::default();
 
         frame(&mut app, &ctx, vec![]);
@@ -51420,6 +51437,7 @@ mod tests {
         std::env::set_var("HOME", &home);
 
         assert!(loaded, "VST3 loaded into the chain slot");
+        pump_window_check(&mut app);
         // v0.12: the plugin's OWN window opened on add and PAINTS (the
         // shadow-instance path end to end: load, attach, verify, decorate).
         let mut editor = app
@@ -53906,6 +53924,7 @@ mod tests {
         app.set_track_synth_stem(0, &stem);
         // v33: the bind loads async — pump the loader like the event loop.
         assert!(pump_synth_bind(&mut app, 0), "async bind never landed");
+        pump_window_check(&mut app);
         // EXACTLY ONE surface takes over a plugin binding: the plugin's
         // own window when its editor is available, the slider window as
         // the fallback when it is not. Never both, never neither.
@@ -54188,8 +54207,7 @@ mod tests {
         );
         assert_eq!(app.track_synth[1].as_deref(), Some("sampler"));
 
-        let plugin = std::path::PathBuf::from(std::env::var("HOME").unwrap())
-            .join(".vst/wolf-shaper-vst.so");
+        let plugin = std::path::PathBuf::from(real_home()).join(".vst/wolf-shaper-vst.so");
         if std::env::var_os("SLOOPER_VST_SMOKE").is_none() || !plugin.exists() {
             eprintln!("skip: SLOOPER_VST_SMOKE unset or no wolf-shaper");
             return;
@@ -54202,6 +54220,7 @@ mod tests {
         app.set_track_synth_stem(0, &stem);
         // v33: pump the async loader before asserting the landed state.
         assert!(pump_synth_bind(&mut app, 0), "async bind never landed");
+        pump_window_check(&mut app);
         // Editor-first: bound, editor open, NO slider window.
         assert!(
             app.track_synth_inst[0].is_some(),
@@ -111724,8 +111743,7 @@ mod tests {
             eprintln!("skip: SLOOPER_VST_SMOKE=1 + DISPLAY required");
             return;
         }
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).expect("HOME");
-        let path = home.join(".vst3/wolf-shaper.vst3");
+        let path = std::path::PathBuf::from(real_home()).join(".vst3/wolf-shaper.vst3");
         if !path.exists() {
             eprintln!("skip: no {}", path.display());
             return;
