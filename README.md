@@ -133,7 +133,7 @@ Each package carries the binary, desktop entry, icon and bundled samples.
 is currently closed, and the maintainer plans to upload the package once it
 reopens. Until then, install the `tar.zst` above, or build a package from the
 in-repo [PKGBUILD](packaging/aur/PKGBUILD) (needs `git` and `base-devel`).
-It downloads the v0.25.0 source.
+It downloads the v0.26.0 source.
 
 ```sh
 git clone https://github.com/actually-god/slooper
