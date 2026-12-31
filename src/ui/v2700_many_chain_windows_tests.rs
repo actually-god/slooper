@@ -314,16 +314,20 @@ fn v2700_a_window_layout_brings_all_of_them_back() {
         }
         assert!(is_docked(&rig.app, rig.index(FX_MASTER)), "{round}");
     }
-    // A layout without one of them closes that one only.
-    let i = rig.index(0);
-    set_visible(&mut rig.app, i, false);
-    capture_win_layout(&mut rig.app, "two".into());
-    set_visible(&mut rig.app, i, true);
-    rig.frames(2);
-    assert_eq!(rig.shown(), ALL);
-    apply_win_layout(&mut rig.app, "two");
-    rig.frames(2);
-    assert_eq!(rig.shown(), [1, FX_MASTER]);
+    // A layout without one of them closes that one only, whichever it is.
+    for gone in ALL {
+        let i = rig.index(gone);
+        set_visible(&mut rig.app, i, false);
+        capture_win_layout(&mut rig.app, "two".into());
+        set_visible(&mut rig.app, i, true);
+        rig.frames(2);
+        assert_eq!(rig.shown(), ALL);
+        apply_win_layout(&mut rig.app, "two");
+        rig.frames(2);
+        assert!(rig.shown().into_iter().eq(ALL.into_iter().filter(|&t| t != gone)), "{gone}: {:?}", rig.shown());
+        set_visible(&mut rig.app, i, true);
+        rig.frames(2);
+    }
     // A layout that names a track this project does not have.
     rig.app.n_tracks = 1;
     rig.frames(2);
@@ -465,16 +469,22 @@ fn v2700_a_window_closes_only_with_its_track_or_project() {
 #[test]
 fn v2700_new_windows_do_not_cover_each_other() {
     let mut rig = Rig::new("v2700place");
-    for t in ALL {
+    let apart = |rig: &Rig, what: &str| {
+        let open = rig.shown();
+        for (n, &t) in open.iter().enumerate() {
+            for &o in &open[..n] {
+                let d = rig.rect(t).min - rig.rect(o).min;
+                assert!(d.x.abs() > 12.0 || d.y.abs() > 12.0, "{what}: {t} covers {o}: {:?} {:?}", rig.rect(t), rig.rect(o));
+            }
+        }
+    };
+    // More than fit side by side.
+    for t in (0..7).chain([FX_MASTER]) {
         rig.app.open_chain_window(t);
         rig.frames(4);
     }
-    for (n, &t) in ALL.iter().enumerate() {
-        for &o in &ALL[..n] {
-            let d = rig.rect(t).min - rig.rect(o).min;
-            assert!(d.x.abs() > 12.0 || d.y.abs() > 12.0, "{t} covers {o}: {:?} {:?}", rig.rect(t), rig.rect(o));
-        }
-    }
+    assert_eq!(rig.shown().len(), 8);
+    apart(&rig, "new");
     // Reopened, a window returns to where it was.
     let was = rig.rect(1);
     let i = rig.index(1);
@@ -483,4 +493,11 @@ fn v2700_new_windows_do_not_cover_each_other() {
     set_visible(&mut rig.app, i, true);
     rig.frames(3);
     assert!((rig.rect(1).min - was.min).length() < 2.0, "{was:?} {:?}", rig.rect(1));
+    // Its place was taken meanwhile.
+    set_visible(&mut rig.app, i, false);
+    rig.frames(2);
+    rig.place(0, [was.min.x, was.min.y, was.width(), was.height()]);
+    set_visible(&mut rig.app, i, true);
+    rig.frames(3);
+    apart(&rig, "reopened");
 }

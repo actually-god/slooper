@@ -48585,13 +48585,7 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
 /// uses the kit's floating scrollbar in both the floating and docked layouts.
 /// v1249: the slot rows, add controls and footer all share this viewport;
 /// the kit reserves the gutter on overflow, including at the 240×120 floor.
-/// v2700: docked windows share one parent, so every widget is told apart by
-/// the chain it is in.
 fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
-    ui.push_id(("chain_win", loop_i), |ui| chain_win_scroll(ui, app, loop_i));
-}
-
-fn chain_win_scroll(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     if !ui.available_size().is_finite() {
         return chain_win_body(ui, app, loop_i);
     }
