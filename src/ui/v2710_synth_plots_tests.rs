@@ -298,12 +298,27 @@ fn v2710_many_windows_take_turns_to_analyze() {
     let mut rig = Rig::new("v2710many", &["tri_osc"; N]);
     for t in 0..N {
         rig.place(t, [5.0 + (t % 5) as f32 * 286.0, 50.0 + (t / 5) as f32 * 400.0, 280.0, 390.0]);
-        rig.hold(t, 48 + 3 * t as u8);
     }
     assert_eq!(rig.taps(), (0..N).collect::<Vec<_>>());
     let counts = |rig: &Rig| -> Vec<u64> {
         (0..N).map(|t| rig.app.synth_window(t).unwrap().output.spectrum_refreshes()).collect()
     };
+    // Silent windows take no turn from the ones that play.
+    for t in 0..4 {
+        rig.hold(t, 48 + 3 * t as u8);
+    }
+    rig.listen();
+    let start = counts(&rig);
+    for _ in 0..20 {
+        rig.blocks(2);
+        rig.frames(1);
+    }
+    let turns: Vec<u64> = counts(&rig).iter().zip(&start).map(|(a, b)| a - b).collect();
+    assert_eq!(turns, [20, 20, 20, 20, 0, 0, 0, 0, 0, 0], "four play");
+
+    for t in 4..N {
+        rig.hold(t, 48 + 3 * t as u8);
+    }
     rig.listen();
     let start = counts(&rig);
     let mut before = start.clone();

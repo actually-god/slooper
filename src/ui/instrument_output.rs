@@ -29,6 +29,7 @@ impl InstrumentOutput {
     }
 
     fn clear_plots(&mut self) {
+        self.wait = false;
         self.spectrum = None;
         self.waveform.clear();
         self.quiet_frames = 0;
@@ -46,10 +47,11 @@ impl InstrumentOutput {
         open
     }
 
-    /// v2710: one spectrum costs the GUI about 1 ms, so with many windows they
-    /// take turns, the one that waited longest first. Waveforms never wait.
+    /// v2710: one spectrum costs the GUI about 1 ms, so when many windows have
+    /// sound to show they take turns, the one that waited longest first.
+    /// Waveforms never wait.
     pub(super) fn take_turns<'a>(windows: impl Iterator<Item = &'a mut Self>) {
-        let mut all: Vec<_> = windows.collect();
+        let mut all: Vec<_> = windows.filter(|w| w.spectrum.is_some()).collect();
         all.sort_by_key(|w| (std::cmp::Reverse(w.pending_frames), w.turn));
         let mut turn = all.iter().map(|w| w.turn).max().unwrap_or(0);
         for (n, w) in all.into_iter().enumerate() {
