@@ -4,7 +4,7 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
-## [Unreleased] — v0.26.0
+## [0.26.0] — 2026-12-31
 
 One undo for the whole project, any number of synth and effect windows at once,
 exports that play your automation, and working startup and sound on more

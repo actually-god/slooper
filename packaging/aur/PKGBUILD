@@ -2,7 +2,7 @@
 # In-repo copy. sha256sums is SKIP here because a file inside the release tag
 # cannot contain that tag's own checksum; the AUR copy carries the real one.
 pkgname=slooper
-pkgver=0.25.0
+pkgver=0.26.0
 pkgrel=1
 pkgdesc="Clip-based DAW for JACK/PipeWire with MIDI, live effects and VST/CLAP plugins"
 arch=(x86_64)

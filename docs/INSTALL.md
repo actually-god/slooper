@@ -20,7 +20,7 @@ then there are two ways to install:
   `pipewire-jack` (or `jack2`) and `rust` from the official repos.
 - **As a pacman package:** build the in-repo
   [PKGBUILD](../packaging/aur/PKGBUILD) (needs `git` and `base-devel`). It
-  downloads the v0.25.0 source.
+  downloads the v0.26.0 source.
 
 ```sh
 git clone https://github.com/actually-god/slooper
