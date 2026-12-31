@@ -9818,9 +9818,9 @@ impl App {
     /// Select every placed clip on every configured track.
     fn select_all_clips(&mut self) {
         let mut ids = Vec::new();
-        for t in 0..self.n_tracks {
-            for k in 0..self.arr.tracks[t].lanes.len() {
-                for c in 0..self.arr.tracks[t].lanes[k].clips.len() {
+        for (t, tr) in self.arr.tracks[..self.n_tracks].iter().enumerate() {
+            for (k, lane) in tr.lanes.iter().enumerate() {
+                for c in 0..lane.clips.len() {
                     ids.push((t, k, c));
                 }
             }
@@ -16382,9 +16382,9 @@ impl App {
                         continue;
                     }
                     let mut held = f32::MIN;
-                    for c in c0..c1 {
-                        if ms.pk_hold_db[c] > held {
-                            held = ms.pk_hold_db[c];
+                    for &db in &ms.pk_hold_db[c0..c1] {
+                        if db > held {
+                            held = db;
                         }
                     }
                     if held < -118.0 {
@@ -56841,10 +56841,10 @@ mod tests {
         app.poll_vst_opens();
 
         // Rows 0,1 reached their TRUE status: ready (entry landed, channel spent).
-        for r in 0..2usize {
+        for (r, row) in app.fx_rows[0][..2].iter().enumerate() {
             assert!(
                 matches!(
-                    &app.fx_rows[0][r],
+                    row,
                     ChainRow::Vst {
                         entry: Some(_),
                         open_rx: None,
@@ -56858,10 +56858,10 @@ mod tests {
         // survive the tick. PRE-FIX the track-scoped `opened` flag (set by rows
         // 0,1) cleared their open_rx here, orphaning the concurrent load => a
         // false "failed" for a plugin that opens fine (card t_09d5aa4e).
-        for r in 2..4usize {
+        for (r, row) in app.fx_rows[0][..4].iter().enumerate().skip(2) {
             assert!(
                 !matches!(
-                    &app.fx_rows[0][r],
+                    row,
                     ChainRow::Vst {
                         entry: None,
                         open_rx: None,
@@ -58432,8 +58432,8 @@ mod tests {
             key_up(egui::Key::S, egui::Modifiers::NONE),
         ]);
         assert_eq!(app.sel_clips, vec![(0, 0, 3), (1, 0, 3)], "walk #3 on both tracks");
-        for t in 0..2 {
-            let lane = &app.arr.tracks[t].lanes[0];
+        for (t, tr) in app.arr.tracks[..2].iter().enumerate() {
+            let lane = &tr.lanes[0];
             assert_eq!(lane.clips.len(), 4, "track {t} walked to four pieces");
             assert_eq!(
                 lane.clips.iter().map(|c| c.pos).collect::<Vec<_>>(),
@@ -69148,8 +69148,8 @@ mod tests {
         assert_eq!(app.assets.len(), 1, "asset table shrank");
         assert_eq!(app.assets[0].name, "later", "id remap: later is now 0");
         let mut clips = Vec::new();
-        for t in 0..MAX_LOOPS {
-            for (li, ln) in app.arr.tracks[t].lanes.iter().enumerate() {
+        for (t, tr) in app.arr.tracks[..MAX_LOOPS].iter().enumerate() {
+            for (li, ln) in tr.lanes.iter().enumerate() {
                 for c in &ln.clips {
                     clips.push((t, li, c.asset));
                 }
@@ -95355,8 +95355,8 @@ mod tests {
             let c0 = spec_bar_first_cell(j, npts, n_bars);
             let c1 = spec_bar_first_cell(j + 1, npts, n_bars);
             let mut mx = f32::MIN;
-            for c in c0..c1 {
-                mx = mx.max(mm.disp_db[c]);
+            for &db in &mm.disp_db[c0..c1] {
+                mx = mx.max(db);
             }
             if mx >= -118.0 {
                 // the painter's draw threshold
@@ -123579,8 +123579,7 @@ mod tests {
         // The v820 occlusion contract: a window STACKED OVER the mixer
         // draws after the mixer's layer (occludes the tape/cheeks).
         let mut bb = egui::Rect::NOTHING;
-        for t in 0..app.mix_geom.column.len() {
-            let c = app.mix_geom.column[t];
+        for &c in &app.mix_geom.column {
             if c.is_finite() && c.width() > 1.0 {
                 bb.extend_with(c.center());
             }
@@ -129515,8 +129514,8 @@ mod tests {
     fn v475_rig(tag: &str, edge: i16, size: f32, n: usize) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
-        for k in 0..MAX_LOOPS {
-            app.trk_color[k] = Some((k % 6) as u8);
+        for (k, col) in app.trk_color.iter_mut().enumerate() {
+            *col = Some((k % 6) as u8);
         }
         clear_canvas(&mut app);
         app.show_master = false;

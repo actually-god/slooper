@@ -3,6 +3,7 @@
 Upstream: https://github.com/HelgeSverre/rust-vst3-host/ v0.10.0
 Vendored: 2026-11-25, card t_8d4e7e7a (v165), for slooper.
 Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH` — 5 sites).
+`Cargo.toml`: `homepage` dropped, it repeats `repository` and cargo warns about it.
 
 ## Bug (upstream)
 
