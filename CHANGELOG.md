@@ -6,22 +6,21 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased] — v0.26.0
 
-One undo for the whole project, any number of synth and effect windows open at
-once, exports that play your automation, and fixes that let slooper start and
-play sound on more Windows PCs.
+One undo for the whole project, any number of synth and effect windows at once,
+exports that play your automation, and working startup and sound on more
+Windows PCs.
 
 ### Before you update
 
 - **The default piano sounds different**, also in existing projects. It is now
   synthesized instead of played from recordings, and held notes ring longer.
-  Check any mix that uses it.
 - **Fades in the clip row are now the sample's fades.** Changing one affects
   every clip that uses the sample. Clip fades in older projects still play, and
   MIDI clips keep their own.
 - **Exports can sound different from 0.25.0.** They now include automation and
   the pitch curves you drew for plugin instruments.
-- **A key you had already given to copy, paste or another edit action** is now
-  the only key for it. Check **Settings ▸ MIDI + KEYBOARD BINDINGS**.
+- **Your own key for copy, paste or another edit action** now replaces the
+  standard one instead of adding to it.
 
 ### Added
 
@@ -38,26 +37,24 @@ play sound on more Windows PCs.
 - **Shortcuts with Ctrl and Shift.** Give any action a key such as `Ctrl+J`.
   Copy, cut, paste, duplicate, merge, select all, delete, save, rack search,
   zoom and the command palette can now be changed too, and hints show your keys.
-- **Choose what the clip row shows.** Right-click the row above the timeline to
-  show or hide each control. **Edit sample** now comes first.
-- **Sample fades of any shape.** Drag the dot on a fade curve to bend it, then
-  save the curve by name for other samples. Every number in the sample editor
-  has a slider as well.
-- **Granular** has a *start %* slider, much wider ranges, and dots on the
-  waveform to drag. Automation and MIDI bindings you already made keep the old
-  range and are marked *(old range)*.
+- **Choose what the clip row shows.** Right-click the row above the timeline.
+  **Edit sample** now comes first.
+- **Sample fades of any shape.** Drag the dot on a fade curve to bend it, and
+  save curves by name. The sample editor's numbers have sliders too.
+- **Granular** has a *start %* slider, much wider ranges, and dots to drag on the
+  waveform. Existing automation and MIDI bindings keep the *(old range)*.
 
 ### Changed
 
 - **Dropdowns with names replace number sliders** for the tri-osc waveform and
   octave, the Pitch shifter mode, Convolver impulses, and choices in Auto Pan,
-  Stereo Spread, Chorus and Flanger. Scripts can use them too.
+  Stereo Spread, Chorus and Flanger.
 - **Piano roll:** a click places a note as long as your last one, and dragging
   the edge of a selected note resizes the whole selection.
 - **Parametric EQ** opens zoomed all the way out.
 - **Piano license.** The new piano is MIT-licensed, adapted from
-  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).
-  The GPL-2 samples are gone.
+  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis),
+  and replaces the GPL-2 samples.
 
 ### Fixed
 
@@ -95,9 +92,9 @@ play sound on more Windows PCs.
 ### Known limitations
 
 - **Pitch curves on some plugin instruments.** Playback and previews still send
-  a curve as MIDI pitch bend, so an instrument that uses the wheel for something
-  else does not change pitch: Delay Lama changes its vowel. Exports bend the
-  sound itself and follow the curve.
+  a curve as MIDI pitch bend. An instrument that uses the wheel for something
+  else does not change pitch: Delay Lama changes its vowel. Exports follow the
+  curve.
 
 ## [0.25.0] — 2026-12-28
 
