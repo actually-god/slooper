@@ -113,9 +113,18 @@ fn v2790_every_way_to_remove_it_says_so() {
         let k = at(&app, &gone).unwrap();
         app.arr.insert(0, 0, Clip::new(k as u32, 4_800));
         app.request_asset_removal(k);
-        let p = app.pending_confirm.take().expect("clips would go, so it asks");
+        assert!(app.pending_confirm.is_some(), "clips would go, so it asks");
+        run(&mut app, &ctx, vec![]);
+        let shown = texts(&run(&mut app, &ctx, vec![]));
         assert_eq!(slots(&app, 0).len(), 3, "nothing goes before the answer");
-        apply_confirm(&mut app, p, crate::kit::Confirm::Yes);
+        // Windows paint last, so the last "Remove" is the dialog's.
+        let pos = shown.iter().rev().find(|(t, _)| t == "Remove").expect("the dialog").1.center();
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            let click = egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            run(&mut app, &ctx, vec![egui::Event::PointerMoved(pos), click]);
+        }
+        assert!(app.pending_confirm.is_none(), "answered");
         assert!(app.status.ends_with(dropped), "{}", app.status);
         assert_gone(&mut app, &ctx, &gone, &keep);
     }
