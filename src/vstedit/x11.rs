@@ -3085,9 +3085,7 @@ mod tests {
     }
 
     fn dirs_home() -> std::path::PathBuf {
-        std::env::var("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default()
+        crate::test_real_home().into()
     }
 
     /// v10.1 pin (originally the amsynth blank-panel report; that plugin
@@ -3158,6 +3156,7 @@ mod tests {
     /// `inject_shadow_edit` wrote the cell itself and could never catch
     /// this class of dead-live-path bug.
     #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
     fn v24_model_only_edit_reaches_cells_live() {
         if !x11_available() {
             eprintln!("skip: no X display");
@@ -3246,6 +3245,7 @@ mod tests {
     /// "unmapped" is the contract; the probe-child e2e test pins that
     /// unmapped still reproduces vendor crashes (ADLplug SIGSEGV).
     #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
     fn v24_probe_windows_are_never_viewable() {
         if !x11_available() {
             eprintln!("skip: no X display");
@@ -3634,8 +3634,7 @@ mod tests {
             eprintln!("skip: SLOOPER_VST_SMOKE=1 + DISPLAY required");
             return None;
         }
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path = std::path::PathBuf::from(format!("{home}/.vst/DragonflyHallReverb-vst.so"));
+        let path = dirs_home().join(".vst/DragonflyHallReverb-vst.so");
         if !path.is_file() {
             eprintln!("skip: Dragonfly VST2 not installed");
             return None;

@@ -6518,11 +6518,7 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v17_bound_instrument_survives_rescan() {
-        let home = match std::env::var("HOME") {
-            Ok(h) => h,
-            Err(_) => return,
-        };
-        let bundle = std::path::PathBuf::from(format!("{home}/.vst3/vitalium.vst3"));
+        let bundle = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/vitalium.vst3");
         if !bundle.is_dir() {
             eprintln!("skip: no vitalium on this host");
             return;
@@ -6564,9 +6560,9 @@ mod tests {
     /// drain call with Post Gain → 0 and require the processed output to
     /// go silent. (RED on HEAD.)
     #[test]
+    #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v20_vst3_cell_write_reaches_sound() {
-        let wolf = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".vst3/wolf-shaper.vst3");
+        let wolf = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
             eprintln!("skip: no wolf-shaper.vst3 on this host");
             return;
@@ -6641,8 +6637,7 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: plugin dlopen (hang class)"]
     fn v20_vst3_open_with_state_restores() {
-        let wolf = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".vst3/wolf-shaper.vst3");
+        let wolf = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
             eprintln!("skip: no wolf-shaper.vst3 on this host");
             return;
@@ -7182,18 +7177,11 @@ mod tests {
     /// preferred (waveshaper, no internal latency), else VST2 Dragonfly.
     /// `None` when nothing is installed (CI skip).
     fn v16_test_plugin() -> Option<(PathBuf, VstKind)> {
-        let found = scan(&default_vst_dirs());
-        let pick = |needle: &str, kind: VstKind| -> Option<(PathBuf, VstKind)> {
-            // Filter on kind too: `~/.vst` sorts before `~/.vst3`, and the
-            // VST2 wolf-shaper .so opened as a VST3 dies with "no ModuleEntry".
-            found
-                .iter()
-                .find(|e| {
-                    e.error.is_none() && e.kind == kind && e.path.to_string_lossy().contains(needle)
-                })
-                .map(|e| (e.path.clone(), kind))
-        };
-        pick("wolf-shaper", VstKind::V3).or_else(|| pick("wolf-shaper", VstKind::V2))
+        let home = PathBuf::from(crate::test_real_home());
+        [(".vst3/wolf-shaper.vst3", VstKind::V3), (".vst/wolf-shaper-vst.so", VstKind::V2)]
+            .into_iter()
+            .map(|(file, kind)| (home.join(file), kind))
+            .find(|(path, _)| path.exists())
     }
 
     /// v16 helper: GUI-pump iterations per second over a sampling window
@@ -8533,18 +8521,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "slow-tier: spawns the app as a probe child"]
     fn w7_child_real_exe_probes_fixture() {
         // End-to-end proof of the re-exec protocol against the REAL
         // binary: `--slooper-probe` interception in main, probe body in a
         // fresh process, JSON line on stdout — the same child Windows CI
         // will run against native `.dll` files.
-        let exe = std::path::PathBuf::from(env!("SLOOPER_EXE_PATH"));
-        if !exe.is_file() {
-            eprintln!("skip: {} missing (needs a built binary)", exe.display());
-            return;
-        }
+        let exe = crate::test_app_exe()
+            .expect("no app binary: run `cargo build --bins` in this profile first");
         let saved = w7_save_env();
-        std::env::remove_var("SLOOPER_PROBE_EXE");
+        std::env::set_var("SLOOPER_PROBE_EXE", exe);
         std::env::remove_var("SLOOPER_SCAN_INLINE");
         let out = probe_child::spawn_probe(&w6_fixture("w6-vst2.so"), VstKind::V2);
         w7_restore_env(&saved);
@@ -8638,9 +8624,7 @@ mod tests {
         // SLOOPER_PROBE_EXE is HONORED, not removed: CI stages the app exe
         // there because `cargo test` rebuilds/claims target/<p>/slooper.exe
         // for the bin harness and may prune it mid-step. The env > baked >
-        // current_exe ORDER is pinned by the protocol pins; the baked-only
-        // fallback gets live proof on Linux (w7_child_real_exe_probes_fixture
-        // drives the same probe_child_exe()).
+        // current_exe ORDER is pinned by the protocol pins.
         let saved = w7_save_env();
         std::env::remove_var("SLOOPER_SCAN_INLINE");
         let helper = probe_child::probe_child_exe();
@@ -9054,7 +9038,7 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: dlopen real-world plugin (~2s)"]
     fn v261_sc_real_surge_effects_opens_with_sc_bus() {
-        let rig = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        let rig = std::path::PathBuf::from(crate::test_real_home())
             .join("AudioFOSS")
             .join("vst3")
             .join("Surge XT Effects.vst3");
@@ -9545,25 +9529,8 @@ mod tests {
             eprintln!("SKIP: the editor probe needs an X display");
             return;
         }
-        // SAME-PROFILE resolver: the profile-correct app binary is the
-        // sibling of OUR OWN deps dir (`target/<profile>/slooper`), so it
-        // is by construction built from the tree under test. The
-        // build.rs-baked SLOOPER_EXE_PATH is NOT usable here: it carries
-        // whichever profile was built LAST in this target dir (measured:
-        // a citest run happily spawned a stale release/slooper and passed
-        // vacuously off another build's binary). The current_exe-derived
-        // path is also the W12e-recursion-safe choice (never the harness).
-        let self_exe = std::env::current_exe().expect("current_exe");
-        let exe = self_exe
-            .parent() // target/<profile>/deps
-            .and_then(|d| d.parent()) // target/<profile>
-            .map(|d| d.join("slooper"))
-            .expect("derive app path");
-        assert!(
-            exe.is_file(),
-            "v73 pin needs the same-profile app binary at {exe:?} — \
-             run it through `cargo test` (bin target built), not a raw harness"
-        );
+        let exe = crate::test_app_exe()
+            .expect("no app binary: run `cargo build --bins` in this profile first");
         let mut child = Command::new(&exe)
             .env("SLOOPER_EDITOR_PROBE", "V3")
             .env("SLOOPER_EDITOR_PROBE_PATH", SFIZZ)

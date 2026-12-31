@@ -190,28 +190,15 @@ fn v410_cli_out_file_and_exit_sidecar() {
 
 // ── slow tier: the real app binary as the child ─────────────────────────
 
-/// SLOOPER_PROBE_EXE (CI-staged, W12e rule) -> CARGO_BIN_EXE_slooper ->
-/// sibling-of-deps derive. Never the build.rs-baked path / the harness.
-fn app_binary() -> std::path::PathBuf {
-    for var in ["SLOOPER_PROBE_EXE", "CARGO_BIN_EXE_slooper"] {
-        if let Some(p) = std::env::var_os(var).filter(|p| !p.is_empty()) {
-            return p.into();
-        }
-    }
-    let exe = std::env::current_exe().expect("test exe path");
-    let dir = exe.parent().and_then(|p| p.parent()).expect("deps parent");
-    let p = dir.join(if cfg!(windows) { "slooper.exe" } else { "slooper" });
-    assert!(p.exists(), "no staged app exe (SLOOPER_PROBE_EXE / CARGO_BIN_EXE_slooper) and no sibling bin at {}", p.display());
-    p
-}
-
 /// Run `slooper --run-script <script file> <extra…>` as a child while this
 /// thread plays the frame loop (draining the MCP queue). Bounded: a child
 /// that never exits is KILLED and FAILS the pin. Returns (exit, stdout).
 fn run_child(app: &mut crate::ui::App, dir: &std::path::Path, script: &str, extra: &[&str]) -> (i32, String) {
     let f = dir.join("t.slscript");
     std::fs::write(&f, script).unwrap();
-    let mut child = std::process::Command::new(app_binary())
+    let mut child = std::process::Command::new(
+        crate::test_app_exe().expect("no app binary: run `cargo build --bins` in this profile first"),
+    )
         .arg("--run-script")
         .arg(&f)
         .args(extra)

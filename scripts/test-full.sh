@@ -111,7 +111,7 @@ run_step gnullvm-check 900 cargo check --target x86_64-pc-windows-gnullvm --all-
 echo
 echo "== version-drift (informational) =="
 ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-tag=$(git tag -l 'v[0-9]*' 2>/dev/null | sort -V | tail -1)
+tag=$(git tag -l 'v[0-9]*' 2>/dev/null | grep -xE 'v[0-9]+(\.[0-9]+){2}' | sort -V | tail -1)
 top=$(grep -m1 '^## \[' CHANGELOG.md | sed -E 's/^## \[([^]]*)\].*/\1/')
 echo "   Cargo.toml=$ver  CHANGELOG-top=${top:-<none>}  newest-tag=${tag:-<none>}"
 pending=$(find changelog.d -name '*.md' ! -name README.md 2>/dev/null | wc -l)
