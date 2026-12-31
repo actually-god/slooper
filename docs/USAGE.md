@@ -465,7 +465,7 @@ on the clip). Three buttons then act on the selected asset:
 | --- | --- |
 | **Quantize** | snaps the asset's content start/end onto the current quantize subdivision grid (see [Quantize & trim](#quantize--trim)) |
 | **Trim** | clips silence off the start and end (short edge fades prevent clicks) |
-| **Remove** | drops the asset **and every clip that references it** (the file on disk is untouched) |
+| **Remove** | drops the asset **and every clip that references it**, takes its slots out of every sampler key map and silences the drum pads that play it (the file on disk is untouched) |
 
 - **Merge two assets**: click one asset to select it, then right-click
   another of the SAME kind and pick **merge into "…"**. Audio assets are

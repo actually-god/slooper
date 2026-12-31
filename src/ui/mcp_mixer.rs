@@ -231,7 +231,8 @@ pub fn register(v: &mut Vec<ToolDef>) {
         description: "Delete by table id (`asset`: table-only removal, ids remap \u{2014} the \
                       remove_asset_at seam) or by file `path` (the rack \u{2715} seam \u{2014} \
                       deletes from disk, REFUSED unless the file sits inside a scanned \
-                      rack folder: foreign files are never mutated).",
+                      rack folder: foreign files are never mutated). Either way its clips, \
+                      sampler key-map slots and drum pad sounds go too.",
         schema: json!({
             "type": "object",
             "properties": {
@@ -1297,9 +1298,9 @@ fn assets_remove(app: &mut App, args: &Value) -> ToolResult {
             )));
         }
         let name = app.assets[k].name.clone();
-        app.remove_asset_at(k); // remaps referencing views (its own contract)
+        let note = app.remove_asset_at(k); // remaps referencing views (its own contract)
         app.save_config();
-        app.status = format!("MCP: removed asset \u{201c}{name}\u{201d}");
+        app.status = format!("MCP: removed asset \u{201c}{name}\u{201d}{note}");
         return Ok(json!({
             "table_removal": true,
             "name": name,
