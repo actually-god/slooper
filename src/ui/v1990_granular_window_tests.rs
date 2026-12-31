@@ -178,9 +178,7 @@ fn v1990_granular_sample_choices_never_make_a_map() {
     assert!(slots.is_empty() && !exists, "granular is never sent a map: {slots:?}");
 }
 
-/// Save as `name` in this test's own folder and return the file. The default
-/// projects folder follows `USERPROFILE` on Windows, which the test app leaves
-/// alone, so a name saved there by an earlier run stops at the overwrite prompt.
+/// Save as `name` in this test's own folder and return the file.
 fn v1990_save(app: &mut App, tag: &str, name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("projects");
     app.project_dir = dir.to_string_lossy().into_owned();

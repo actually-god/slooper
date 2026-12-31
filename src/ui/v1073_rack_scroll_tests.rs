@@ -67,8 +67,7 @@ fn rack_rig(tag: &str, many_rows: bool) -> (App, egui::Context, std::path::PathB
         }
     }
     let mut app = headless_app(tag);
-    // Windows resolves the default projects folder through USERPROFILE,
-    // not the HOME sandbox. Unrelated saves add rows below the samples.
+    // Saved projects would add rows below the samples.
     let projects = dir.join(".projects");
     std::fs::create_dir(&projects).unwrap();
     app.project_dir = projects.to_string_lossy().into_owned();

@@ -178,6 +178,12 @@ pub fn impulses_dir() -> PathBuf {
 /// `<home>/slooper-projects` — the default projects folder when
 /// `Config.project_dir` is unset.
 pub fn default_projects_dir() -> PathBuf {
+    // Test apps move `HOME` only. Without this, every test on Windows shares
+    // the account's folder and sees the projects other tests saved there.
+    #[cfg(all(test, windows))]
+    if let Some(home) = env_path("HOME") {
+        return home.join("slooper-projects");
+    }
     home_dir().join("slooper-projects")
 }
 

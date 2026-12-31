@@ -45438,7 +45438,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .on_hover_text(
                         "restore every shortcut to its shipped default AND \
                          clear every app-global MIDI binding and knob \
-                         calibration \u{b7} cannot be undone \u{b7} the \
+                         calibration \u{b7} undo brings them back \u{b7} the \
                          project MIDI BINDINGS window is untouched",
                     )
                     .clicked()
@@ -75823,7 +75823,8 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("MIDI binding")
                     && t.contains("calibration")
-                    && t.contains("cannot be undone")),
+                    && t.contains("undo brings them back")
+                    && !t.contains("cannot be undone")),
             "v181: the reset hover must name all three victims; galleys: {texts:?}"
         );
         app.sett_filter = "audio ports".into();
@@ -120329,6 +120330,7 @@ mod tests {
     fn v365_delete_key_removes_hovered_automation_node() {
         let mut app = headless_app("v365auto");
         let ctx = egui::Context::default();
+        clear_canvas(&mut app); // no rack rows under the scan clicks
         frame(&mut app, &ctx, vec![]);
         app.open_auto_editor(None);
         frame(&mut app, &ctx, vec![]);
@@ -120398,6 +120400,23 @@ mod tests {
         frame(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         assert_eq!(app.auto_edit.as_ref().unwrap().nodes.len(), n0);
+    }
+
+    /// v2840 (card t_e66400f6): a test app saves into its own folder on every
+    /// OS, so no test sees the projects of another one.
+    #[test]
+    fn v2840_test_apps_keep_their_projects_apart() {
+        let dirs = ["v2840a", "v2840b"].map(|tag| {
+            let mut app = headless_app(tag);
+            let own = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+            assert!(app.projects_dir().starts_with(&own), "{:?}", app.projects_dir());
+            assert!(crate::project::list_projects(&app.projects_dir()).is_empty());
+            app.do_save("mine");
+            assert!(app.pending_confirm.is_none());
+            assert_eq!(crate::project::list_projects(&app.projects_dir()).len(), 1, "{}", app.status);
+            app.projects_dir()
+        });
+        assert_ne!(dirs[0], dirs[1]);
     }
 
     /// Roll glide: Delete/Backspace with a glide SELECTED and no selected
