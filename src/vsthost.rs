@@ -6471,7 +6471,7 @@ mod tests {
         let home = crate::test_real_home();
         let src = std::path::PathBuf::from(format!("{home}/.vst/wolf-shaper-vst.so"));
         if !src.is_file() {
-            eprintln!("skip: no wolf-shaper VST2 on this host");
+            eprintln!("skip: {} is not installed", src.display());
             return;
         }
         let dir = std::env::temp_dir().join(format!("sp-live-{}", std::process::id()));
@@ -6520,7 +6520,7 @@ mod tests {
     fn v17_bound_instrument_survives_rescan() {
         let bundle = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/vitalium.vst3");
         if !bundle.is_dir() {
-            eprintln!("skip: no vitalium on this host");
+            eprintln!("skip: {} is not installed", bundle.display());
             return;
         }
         let load = open(&bundle, VstKind::V3, 48_000, None).expect("open vitalium");
@@ -6564,7 +6564,7 @@ mod tests {
     fn v20_vst3_cell_write_reaches_sound() {
         let wolf = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
-            eprintln!("skip: no wolf-shaper.vst3 on this host");
+            eprintln!("skip: {} is not installed", wolf.display());
             return;
         }
         let load = match open(&wolf, VstKind::V3, 48_000, None) {
@@ -6639,7 +6639,7 @@ mod tests {
     fn v20_vst3_open_with_state_restores() {
         let wolf = std::path::PathBuf::from(crate::test_real_home()).join(".vst3/wolf-shaper.vst3");
         if !wolf.is_dir() {
-            eprintln!("skip: no wolf-shaper.vst3 on this host");
+            eprintln!("skip: {} is not installed", wolf.display());
             return;
         }
         // Capture a chunk from a raw crate instance: one distinctive edit,
@@ -6924,7 +6924,7 @@ mod tests {
         let home = crate::test_real_home();
         let src = std::path::PathBuf::from(&home).join(".vst/wolf-shaper-vst.so");
         if !src.is_file() {
-            eprintln!("skip: no wolf-shaper on this host");
+            eprintln!("skip: {} is not installed", src.display());
             return;
         }
         // Loose .so
@@ -7158,7 +7158,7 @@ mod tests {
         let home = crate::test_real_home();
         let p = std::path::PathBuf::from(&home).join(".vst/wolf-shaper-vst.so");
         if !p.is_file() {
-            eprintln!("skip: no wolf-shaper on this host");
+            eprintln!("skip: {} is not installed", p.display());
             return;
         }
         let load = open(&p, VstKind::V2, 48_000, None).expect("open wolf-shaper effect");
@@ -7215,7 +7215,7 @@ mod tests {
         let home = crate::test_real_home();
         let path = std::path::Path::new(&home).join(".vst/DragonflyHallReverb-vst.so");
         if !path.is_file() {
-            eprintln!("skip AC1: Dragonfly VST2 not installed");
+            eprintln!("skip: {} is not installed", path.display());
             return;
         }
         let load = open(&path, VstKind::V2, 48_000, None).expect("open dragonfly");
@@ -7317,7 +7317,8 @@ mod tests {
 
         // -- Plugin-backed: finite passthrough + post-flush echo reset.
         let Some((path, kind)) = v16_test_plugin() else {
-            eprintln!("skip AC6 plugin half: no local test plugin");
+            let home = crate::test_real_home();
+            eprintln!("skip: {home}/.vst3/wolf-shaper.vst3 or {home}/.vst/wolf-shaper-vst.so is not installed");
             return;
         };
         const N: usize = 512 * 24;
@@ -7506,7 +7507,9 @@ mod tests {
             checked += 1;
         }
         if checked == 0 {
-            eprintln!("skip: no huge-plugin test subject installed");
+            eprintln!(
+                "skip: {home}/.vst3/Surge XT.vst3 or {home}/.vst3/Overtonium.vst3 or {home}/.vst3/Ultramaster KR-106.vst3 is not installed"
+            );
         }
     }
 
@@ -7525,7 +7528,7 @@ mod tests {
             .join(".vst3")
             .join("Ultramaster KR-106.vst3");
         if !kr.is_dir() {
-            eprintln!("skip: no KR-106 on this host");
+            eprintln!("skip: {} is not installed", kr.display());
             return;
         }
         // The REAL vendor chunk: raw-load, save_state immediately (the
@@ -7581,7 +7584,10 @@ mod tests {
             }),
         ) {
             Ok(l) => l,
-            Err(_) => return,
+            Err(e) => {
+                eprintln!("skip: KR-106 would not reopen from its state ({e})");
+                return;
+            }
         };
         let descs = bare.entry.descs();
         let id2idx: std::collections::HashMap<u32, usize> =
@@ -7642,6 +7648,7 @@ mod tests {
         let home = crate::test_real_home();
         let adl = std::path::Path::new(&home).join(".vst/ADLplug.so");
         if !adl.is_file() {
+            eprintln!("skip: {} is not installed", adl.display());
             return;
         }
         match probe_editor(&adl, VstKind::V2, None) {
@@ -7674,7 +7681,7 @@ mod tests {
     #[ignore = "slow-tier: plugin dlopen/probe (hang class)"]
     fn v37_scan_survives_crashing_probe() {
         let Some(fixture) = crate::claphost::tests::fixture_clap() else {
-            eprintln!("no cc / clap fixture — skip");
+            eprintln!("skip: no C compiler for the CLAP fixture");
             return;
         };
         let dir = std::env::temp_dir().join(format!("v37-scan-{}", std::process::id()));
@@ -9045,7 +9052,7 @@ mod tests {
         // Linux .vst3 is a BUNDLE DIRECTORY; open() resolves the
         // Contents/x86_64-linux module internally (vst3-host's loader).
         if !rig.is_dir() {
-            eprintln!("skip: rig not installed at {rig:?}");
+            eprintln!("skip: {} is not installed", rig.display());
             return;
         }
         let load = match open(rig.as_path(), VstKind::V3, 48_000, None) {
@@ -9522,11 +9529,11 @@ mod tests {
         use std::process::{Command, Stdio};
         const SFIZZ: &str = "/usr/lib/vst3/sfizz.vst3";
         if !std::path::Path::new(SFIZZ).exists() {
-            eprintln!("SKIP: no sfizz on this host");
+            eprintln!("skip: {SFIZZ} is not installed");
             return;
         }
         if std::env::var_os("DISPLAY").is_none() {
-            eprintln!("SKIP: the editor probe needs an X display");
+            eprintln!("skip: no X display");
             return;
         }
         let exe = crate::test_app_exe()

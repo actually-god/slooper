@@ -51005,7 +51005,7 @@ mod tests {
         let home = real_home();
         let plugin = std::path::PathBuf::from(format!("{home}/.vst/DragonflyHallReverb-vst.so"));
         if !plugin.is_file() {
-            eprintln!("skipping chain plugin pin: no VST2 test plugin installed");
+            eprintln!("skip: {} is not installed", plugin.display());
             return;
         }
         let dir = std::env::temp_dir().join(format!("sp-vstpin-{}", std::process::id()));
@@ -51203,7 +51203,9 @@ mod tests {
         let fx_src = std::path::PathBuf::from(format!("{home}/.vst/DragonflyHallReverb-vst.so"));
         let ins_src = std::path::PathBuf::from(format!("{home}/.vst3/Geonkick.vst3"));
         if !fx_src.is_file() || !ins_src.is_dir() {
-            eprintln!("skipping v19 fx-menu pin: need Dragonfly VST2 + Geonkick VST3 local");
+            for src in [&fx_src, &ins_src].into_iter().filter(|p| !p.exists()) {
+                eprintln!("skip: {} is not installed", src.display());
+            }
             return;
         }
         let dir = std::env::temp_dir().join(format!("sp-fxmenu-{}", std::process::id()));
@@ -51340,7 +51342,7 @@ mod tests {
         let home = real_home();
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         if !std::path::Path::new(&wolf).exists() {
-            eprintln!("skip: wolf-shaper.vst3 not installed");
+            eprintln!("skip: {wolf} is not installed");
             return;
         }
         let dir = std::env::temp_dir().join(format!("sp-v12v3-{}", std::process::id()));
@@ -51479,7 +51481,7 @@ mod tests {
         let home = real_home();
         let plugin = std::path::PathBuf::from(format!("{home}/.vst/DragonflyHallReverb-vst.so"));
         if !plugin.is_file() {
-            eprintln!("skip v16 ui pin: no VST2 test plugin installed");
+            eprintln!("skip: {} is not installed", plugin.display());
             return None;
         }
         let dir = std::env::temp_dir().join(format!("sp-v16{tag}-{}", std::process::id()));
@@ -53910,7 +53912,7 @@ mod tests {
         // (1) convention on effEditOpen — exactly what used to be refused.
         let p = std::path::PathBuf::from(&home).join(".vst/wolf-shaper-vst.so");
         if !p.is_file() {
-            eprintln!("skip: wolf-shaper not installed");
+            eprintln!("skip: {} is not installed", p.display());
             return;
         }
         // (Opened standalone first: pins the SAME has_editor answer the UI
@@ -54208,8 +54210,12 @@ mod tests {
         assert_eq!(app.track_synth[1].as_deref(), Some("sampler"));
 
         let plugin = std::path::PathBuf::from(real_home()).join(".vst/wolf-shaper-vst.so");
-        if std::env::var_os("SLOOPER_VST_SMOKE").is_none() || !plugin.exists() {
-            eprintln!("skip: SLOOPER_VST_SMOKE unset or no wolf-shaper");
+        if std::env::var_os("SLOOPER_VST_SMOKE").is_none() {
+            eprintln!("skip: SLOOPER_VST_SMOKE unset");
+            return;
+        }
+        if !plugin.exists() {
+            eprintln!("skip: {} is not installed", plugin.display());
             return;
         }
         if std::env::var_os("DISPLAY").is_none() {
@@ -57541,7 +57547,7 @@ mod tests {
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         let p = std::path::Path::new(&wolf);
         if !p.is_dir() {
-            eprintln!("skip: no wolf-shaper");
+            eprintln!("skip: {wolf} is not installed");
             return;
         }
         let mut app = headless_app("v41gate");
@@ -57966,7 +57972,7 @@ mod tests {
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         let p = std::path::Path::new(&wolf);
         if !p.is_dir() {
-            eprintln!("skip: no wolf-shaper");
+            eprintln!("skip: {wolf} is not installed");
             return;
         }
         let mut app = headless_app("v23ban");
@@ -58478,6 +58484,7 @@ mod tests {
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         let p = std::path::Path::new(&wolf);
         if !p.is_dir() {
+            eprintln!("skip: {wolf} is not installed");
             return;
         }
         let mut app = headless_app("v23safe");
@@ -58526,7 +58533,7 @@ mod tests {
         let home = real_home();
         let kr = format!("{home}/.vst3/Ultramaster KR-106.vst3");
         if !std::path::Path::new(&kr).is_dir() {
-            eprintln!("skip: no KR-106");
+            eprintln!("skip: {kr} is not installed");
             return;
         }
         let mut app = headless_app("v23kr");
@@ -83212,7 +83219,7 @@ mod tests {
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         let p = std::path::Path::new(&wolf);
         if !p.is_dir() {
-            eprintln!("skip: wolf-shaper not installed");
+            eprintln!("skip: {wolf} is not installed");
             return;
         }
         let mut app = headless_app("v85echo");
@@ -111745,7 +111752,7 @@ mod tests {
         }
         let path = std::path::PathBuf::from(real_home()).join(".vst3/wolf-shaper.vst3");
         if !path.exists() {
-            eprintln!("skip: no {}", path.display());
+            eprintln!("skip: {} is not installed", path.display());
             return;
         }
         let mut app = headless_app("v258ed");

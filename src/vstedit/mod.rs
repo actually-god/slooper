@@ -1557,7 +1557,7 @@ mod seam_tests {
             }
         };
         if !path.is_file() {
-            eprintln!("skip: no real CLAP at {}", path.display());
+            eprintln!("skip: {} is not installed", path.display());
             return;
         }
         let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)

@@ -1933,7 +1933,7 @@ mod tests {
         let home = crate::test_real_home();
         let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
         if !std::path::Path::new(&wolf).is_dir() {
-            eprintln!("skip: no wolf-shaper");
+            eprintln!("skip: {wolf} is not installed");
             return;
         }
         let mut app = headless_app("v305params");
