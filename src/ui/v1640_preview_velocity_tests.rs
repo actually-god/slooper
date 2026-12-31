@@ -101,7 +101,7 @@ fn v1640_note_preview_uses_note_velocity_several_tracks() {
 fn v1640_sampler_map_key_stays_at_100() {
     let (mut app, ctx) = v56_open_sampler_map("v1640smap");
     app.sample_rate = 44_100;
-    let (kx, ky, ..) = app.smap_probe.expect("map painted");
+    let (kx, ky, ..) = app.smap().probe.expect("map painted");
     let p = egui::pos2(smap_note_center(kx, 12), ky + 10.0);
     frame(&mut app, &ctx, vec![moved(p)]);
     click_pt(&mut app, &ctx, p);

@@ -113,13 +113,13 @@ fn v1307_sampler_key_plays_the_selection_and_keeps_the_picker_set() {
     let (mut app, ctx) = v56_open_sampler_map("v1307smap");
     app.sample_rate = 44_100;
     app.preview_tracks = vec![1];
-    let (kx, ky, ..) = app.smap_probe.expect("map painted");
+    let (kx, ky, ..) = app.smap().probe.expect("map painted");
     let p = egui::pos2(smap_note_center(kx, 12), ky + 10.0);
     app.select_track_click(2, true, false);
     assert_eq!(app.track_sel, vec![0, 2], "fixture: the selection");
     frame(&mut app, &ctx, vec![moved(p)]);
     click_pt(&mut app, &ctx, p);
-    assert_eq!(app.smap_hold, Some(12), "the key press arms the audition: {}", app.status);
+    assert_eq!(app.smap_note(0), Some(12), "the key press arms the audition: {}", app.status);
     assert_eq!(v1307_voices(&app), vec![0, 2], "key through the whole selection");
     assert_eq!(app.preview_tracks, vec![1], "the picker's set is not overwritten");
     for _ in 0..60 {

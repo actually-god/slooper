@@ -305,6 +305,9 @@ src/            application source (Rust 2021 edition)
   ui/synth_windows.rs
                   v2630: the open windows of built-in synths, one per track:
                   open, close, preset names and lists, target of a dropped file
+  ui/sampler_windows.rs
+                  v2660: what one sampler window owns: selected layer, name
+                  boxes, and the notes its keys preview
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")

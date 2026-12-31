@@ -121,7 +121,7 @@ fn v1990_sampler_window_is_unchanged() {
         assert!(!texts.iter().any(|(t, _)| t == gone), "the sampler shows no {gone:?}");
     }
     assert!(app.sampler_maps[0].is_some(), "opening the sampler seeds its map");
-    assert_eq!(app.sampler_editor_open(), Some(0));
+    assert!(app.is_sampler_window(0));
 }
 
 #[test]

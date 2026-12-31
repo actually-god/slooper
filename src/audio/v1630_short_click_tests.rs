@@ -58,7 +58,7 @@ fn v1630_press(r: &mut V1313Rig, route: &str, note: u8, own: &Arc<V1313Synth>) -
         "plugin" => r.e.play_audition(0, v1520_hold(note), None),
         "copy" => r.e.play_audition(0, v1520_hold(note), inst),
         _ => r.e.play_audition(AUD_PV, v1520_hold(note), inst),
-    }
+    };
     if route == "plugin" {
         r.synth[0].clone()
     } else {

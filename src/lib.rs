@@ -363,6 +363,18 @@ mod hygiene_tests {
             "vendored winit lost its SLOOPER PATCH markers (FocusIn/FocusOut IM handlers) \
              — a blind re-vendor reverted the v11 fix"
         );
+        // v2660: both drop paths report where the pointer is.
+        let win = std::fs::read_to_string(
+            root.join("vendor/winit/src/platform_impl/windows/drop_handler.rs"),
+        )
+        .expect("vendored Windows drop_handler.rs vanished");
+        let sent = |src: &str, needle: &str| {
+            src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count()
+        };
+        let xdnd = ep.split_once("atoms[XdndPosition]").expect("XDND handler").1;
+        let xdnd = xdnd.split_once("atoms[XdndDrop]").expect("XDND drop").0;
+        assert_eq!(sent(xdnd, "WindowEvent::CursorMoved"), 1, "X11 drags lost their pointer");
+        assert_eq!(sent(&win, "drop_handler.send_cursor()"), 2, "Windows drags lost their pointer");
     }
 
     /// v369: the package manifest must carry the clip-based DAW positioning
