@@ -348,3 +348,77 @@ fn v2650_loading_a_project_opens_no_window() {
     }
     closes(&old);
 }
+
+/// v2730 (card t_a80782ed): USAGE.md, "Synth, effect and chain windows": all
+/// kinds open together, then a JACK restart, hidden tracks and a project load.
+#[test]
+fn v2730_usage_says_what_closes_a_window() {
+    use super::tests::frame_keys;
+    let usage = include_str!("../../docs/USAGE.md");
+    let (_, s) = usage.split_once("\n#### Synth, effect and chain windows\n").expect("section");
+    let s = s.split_once("\n**Custom themes**").expect("next topic").0.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "Any number of these can be open at once",
+        "Loading a project replaces the tracks with their instruments and effects, so all these windows close. \
+         If you untick **Effects setup** when you import it, your effects and their windows stay.",
+        "Lowering **tracks:** in Settings only hides tracks. It closes their synth, **PARAMETERS** and chain windows. \
+         Effect editors and plugins' own windows stay.",
+        "If the JACK server restarts, instrument plugins load again and their own windows close.",
+    ] {
+        assert!(s.contains(claim), "USAGE.md lost: {claim}");
+    }
+    assert_eq!(usage.matches("(#synth-effect-and-chain-windows)").count(), 3, "links from synths, chains and editors");
+
+    let mut rig = Rig::new("v2730");
+    let ctx = rig.ctx.clone();
+    let [effect, synth, again] = [("a.so", VstKind::V2, 101), ("b.vst3", VstKind::V3, 102), ("b.vst3", VstKind::V3, 103)]
+        .map(|(file, kind, w)| rig.plugin(file, kind, w));
+    rig.add_effect(1, &effect);
+    rig.app.add_fx_script(1, "chorus");
+    rig.bind_synth(1, &synth);
+    rig.app.set_track_synth_stem(2, "piano");
+    rig.app.vst_row_gui(1, 0);
+    rig.app.toggle_synth_gui(1);
+    rig.app.open_fx_editor(1, 1);
+    let open_rest = |app: &mut App| {
+        app.open_params_window(GuiTarget::Synth(1));
+        app.open_params_window(GuiTarget::Chain(1, 0));
+        app.open_synth_window(2);
+        app.open_chain_window(1);
+    };
+    open_rest(&mut rig.app);
+    // (plugins' own, effect editors, PARAMETERS, synths, chains)
+    let count = |rig: &mut Rig| {
+        for _ in 0..3 {
+            frame_keys(&mut rig.app, &ctx, vec![]);
+        }
+        let own = rig.open().len();
+        let a = &rig.app;
+        (own, a.fx_editors.len(), a.params_wins.len(), a.synth_wins.len(), a.chain_wins.len())
+    };
+    assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "all open at once");
+
+    // The server is back: the instrument loads again.
+    rig.app.handle_evt(Evt::Ready { client_name: "slooper".into(), sample_rate: 48_000 });
+    let (load, rx) = std::sync::mpsc::channel();
+    let stem = rig.app.track_synth[1].clone().unwrap();
+    rig.app.vst_synth_open[1] = Some((stem, rx, false));
+    assert_eq!(count(&mut rig), (1, 1, 2, 1, 1), "its own window closes, no other");
+    load.send(Ok(again.clone())).unwrap();
+    assert_eq!(count(&mut rig), (1, 1, 2, 1, 1), "and stays closed");
+    rig.app.toggle_synth_gui(1);
+    assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "the GUI button reopens it");
+
+    let tracks = std::mem::replace(&mut rig.app.n_tracks, 1);
+    assert_eq!(count(&mut rig), (2, 1, 0, 0, 0), "tracks hidden");
+    rig.app.n_tracks = tracks;
+    open_rest(&mut rig.app);
+    assert_eq!(count(&mut rig), (2, 1, 2, 1, 1), "shown again");
+
+    // A project with the same tracks, instruments and effects.
+    let (dir, project) = (rig.dir.clone(), rig.app.build_project("v2730".into()));
+    rig.app.apply_load(&dir, &project, &LoadSel { fx: false, ..LoadSel::all() });
+    assert_eq!(count(&mut rig), (1, 1, 1, 0, 1), "without its effects: the windows of the effects stay");
+    rig.app.apply_load(&dir, &project, &LoadSel::all());
+    assert_eq!(count(&mut rig), (0, 0, 0, 0, 0), "a whole project");
+}
