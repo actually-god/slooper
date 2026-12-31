@@ -166,7 +166,7 @@ fn v1248_drum_grid_has_one_scroll_owner() { scroll_contract(Kind::Drums); }
 
 #[test]
 fn v1248_native_instrument_scroll_completeness_audit() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     for (start, end) in [
         (concat!("fn drum_win_", "body("), concat!("fn drum_step_", "off(")),
         (concat!("fn sampler_map_", "inline("), concat!("fn audio_assets_", "snapshot(")),

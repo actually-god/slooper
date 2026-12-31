@@ -238,7 +238,7 @@ fn v1135_minimum_instrument_windows_keep_the_scroll_path() {
 
 #[test]
 fn v1135_alignment_inventory_uses_the_shared_layouts() {
-    let prod = include_str!("../ui.rs").split("\nmod tests").next().unwrap();
+    let prod = crate::ui::ui_src().split("\nmod tests").next().unwrap();
     let between = |from, to| prod.split_once(from).unwrap().1.split_once(to).unwrap().0;
     let synth = between("fn synth_sliders_body(", "fn auto_open_synth_gui(");
     let sampler = between("fn sampler_map_inline(", "fn synth_sliders_window(");

@@ -155,7 +155,7 @@ fn v2150_edit_sample_absent_for_automation() {
 /// the clip menu's key/name derivation (the clip menu itself is untouched).
 #[test]
 fn v1102_header_edit_sample_source_pin() {
-    let srcs = include_str!("../ui.rs");
+    let srcs = crate::ui::ui_src();
     let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
     let region = v86_fn_region(prod, "fn clip_props_strip(");
     assert!(

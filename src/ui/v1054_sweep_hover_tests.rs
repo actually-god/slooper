@@ -18,8 +18,7 @@
 
 #[test]
 fn v1054_sweep_hover_names_the_legacy_glide_case() {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"))
-        .expect("own source");
+    let src = crate::ui::ui_src();
     let prod = src
         .split("\nmod tests {")
         .next()

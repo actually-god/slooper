@@ -11,7 +11,7 @@
 
     #[test]
     fn v1094_route_badge_shared_renderer_inventory() {
-        let source = include_str!("../ui.rs");
+        let source = crate::ui::ui_src();
         let prod = source.split_once("\nmod tests").expect("production boundary").0;
         let active = |region: &str| {
             region.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")

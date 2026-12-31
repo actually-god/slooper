@@ -398,7 +398,7 @@ fn v293_export_module_rides_do_export_seam() {
     assert!(active.contains(concat!("app.do_", "export()")), "must call the window's body");
     assert!(active.contains(concat!("app.select_track", "_plain(")), "the Track radio's selection seam");
     // do_export / do_export_tracks both mark the job (the status seam) — exactly once each.
-    let ui = include_str!("../../ui.rs");
+    let ui = crate::ui::ui_src();
     let ui_prod = ui.split("\nmod tests").next().unwrap();
     let ui_active = active_lines(ui_prod).join("\n");
     assert_eq!(

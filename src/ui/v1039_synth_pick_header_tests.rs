@@ -160,7 +160,7 @@ fn v1039_synth_pick_scan_adds_no_row_at_default() {
 /// Source pin: the caption is the FIRST thing inside a horizontal row.
 #[test]
 fn v1039_synth_pick_caption_in_horizontal_row_source() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let s = prod.find("fn synth_pick_body(").unwrap();
     let body = &prod[s..];

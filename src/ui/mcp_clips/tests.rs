@@ -632,7 +632,7 @@ fn v291_clips_module_never_pokes_clip_fields_directly() {
 fn v291_clips_gui_paths_share_the_extracted_seams() {
     // The S key + Delete route through the extracted fns, and the
     // edge-resize drag calls apply_clip_edge instead of carrying its own math.
-    let ui = include_str!("../../ui.rs");
+    let ui = crate::ui::ui_src();
     let prod = ui.split("\nmod tests").next().expect("tests module boundary");
     let active = active_lines(prod).join("\n");
     for need in [

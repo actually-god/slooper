@@ -214,7 +214,7 @@ fn v594_bindings_search_combo_bind_share_one_row() {
 /// built INSIDE the first wrapped (search) row.
 #[test]
 fn v594_header_source_shape() {
-    let src = include_str!("../ui.rs");
+    let src = crate::ui::ui_src();
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     // v1028 retarget (mirror rule): the binds body's CONTENT moved into
     // `value_binds_inner` when the wrapper adopted kit::floating_scroll (card

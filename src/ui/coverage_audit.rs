@@ -1142,7 +1142,7 @@ fn dump_candidates(files: &[AF], lines: &[String], spans: &[FnSpan]) -> String {
 fn load_all() -> Vec<(&'static str, Vec<String>, Vec<FnSpan>)> {
     let mut v = Vec::new();
     for (name, raw) in [
-        ("ui.rs", include_str!("../ui.rs")),
+        ("ui.rs", crate::ui::ui_src()),
         ("presetbar.rs", include_str!("../presetbar.rs")),
         ("kit.rs", include_str!("../kit.rs")),
     ] {
@@ -1316,7 +1316,7 @@ fn v173_surface_roster_scan() {
 /// hover within 25 lines. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
-    let raw = include_str!("../ui.rs");
+    let raw = crate::ui::ui_src();
     let prod = match raw.find("\nmod tests") {
         Some(i) => &raw[..i],
         None => raw,
