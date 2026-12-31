@@ -88,8 +88,9 @@ and a Linux tarball.
   channel has its own effect chain, peak/RMS/LUFS meters
   and an inspectable spectrum (hold-click readout, peak hold); the mixer
   window flips between strip and column layouts on `F9`.
-- **Dock everything** — panels dock to any edge, float, or tab-group; named
-  layout templates and a `Ctrl+K` command palette.
+- **Dock everything** — panels dock to any edge, float, or tab-group, with any
+  number of synth, effect and plugin windows open at once; named layout
+  templates and a `Ctrl+K` command palette.
 - **Projects** — the whole session (tracks, clips, FX chains, synths,
   bindings) saves to a single `.slooper` JSON file; audio is never embedded.
 - **Undo / redo** — one history for the whole project: clips, notes, automation
@@ -98,15 +99,15 @@ and a Linux tarball.
   `Ctrl+Shift+Z` redoes, up to 100 steps —
   [what it covers](docs/USAGE.md#undo-and-redo).
 - **MIDI binding & shortcuts** — every action binds to a live-captured MIDI
-  note/CC/PC or key; everything rebindable and persistent.
+  note/CC/PC or a key, alone or with Ctrl and Shift; saved with your settings.
 - **Agent control over MCP (optional)** — a built-in, loopback-only MCP
   server lets Claude Desktop or a coding agent drive the running instance;
   off by default, with a read-only latch — [docs/MCP.md](docs/MCP.md).
   `slooper --run-script` runs repeatable automation files —
   [docs/SCRIPTING.md](docs/SCRIPTING.md).
 - **Export** — a single track, every track as its own file, the whole
-  project, or just the current selection as WAV/FLAC (built in) or MP3/OGG
-  (via ffmpeg).
+  project, or just the current selection, automation included, as WAV/FLAC
+  (built in) or MP3/OGG (via ffmpeg).
 - **Custom themes** — the built-in UI stays compiled in; a one-file
   `<id>.theme.jsonc` in your themes folder restyles it (colors, spacing,
   rounding, text scale) and folds secondary chrome away — flat buttons, one

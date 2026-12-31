@@ -211,8 +211,14 @@ installer (Start-menu group, uninstall entry, desktop shortcut option) —
 or **`slooper-win64.zip`**: unzip anywhere and run `slooper.exe`, no
 installer, no admin rights. Both are the same app: no console window, the
 app icon is embedded in the exe. Windows 10+ x64.
-Config in `%APPDATA%\slooper\config.json`, data (effects, synths, cache,
-projects) under `%LOCALAPPDATA%\slooper`.
+Config in `%APPDATA%\slooper\config.json`, data (effects, synths, samples,
+presets) under `%LOCALAPPDATA%\slooper`, projects in
+`%USERPROFILE%\slooper-projects`.
+
+**Graphics:** slooper draws with OpenGL 2.0 or later. Where Windows has none (a
+virtual machine, Remote Desktop, no GPU driver) it uses Direct3D 12 instead,
+which can be slow without a real GPU. If neither starts, a message says why.
+v0.25.0 and older need OpenGL 2.0. <!-- Pin: w15_windows_renderer_*. -->
 
 **Scripted effects/synths need a linker:** effects and synth scripts are
 compiled at runtime with `rustc`, and on Windows `rustc` needs a linker —
