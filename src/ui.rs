@@ -3726,7 +3726,6 @@ pub struct App {
     track_synth_inst: Vec<Option<Arc<crate::audio::SynthHandle>>>,
     /// The open synth windows (`ui/synth_windows.rs`).
     synth_wins: Vec<synth_windows::SynthWin>,
-    synth_output: instrument_output::InstrumentOutput,
     /// v1279: the drum machine window's output plots (preview voice).
     drum_output: instrument_output::InstrumentOutput,
     /// v18: files dropped from the OS file manager into the window,
@@ -4804,7 +4803,6 @@ impl App {
             track_synth_params,
             track_synth_inst,
             synth_wins: Vec::new(),
-            synth_output: Default::default(),
             drum_output: Default::default(),
             os_drops: Vec::new(),
             synth_pick: None,
@@ -25583,7 +25581,7 @@ impl App {
             "tri_osc" => tri_view::show(ui, &desc, &vals),
             _ => {}
         }
-        self.synth_output.show(ui, &self.backend.engine, t, &inst);
+        self.synth_wins[win].output.show(ui, &self.backend.engine, t, &inst);
         for (k, pd) in desc.params.iter().enumerate() {
             if picks_sample && k == 0 {
                 continue; // the picker replaces the raw id slider
@@ -30900,17 +30898,9 @@ impl App {
         // after every window has painted; existing owners keep their claim.
         Self::modifier_cursor_pass(self, ui.ctx());
         self.tool_cursor_pass(ui.ctx());
-        // The native instrument owner is now settled for both docked and
-        // floating windows, including any close action in this frame. There is
-        // one output tap: the last opened window has it.
-        let synth_output_owner = self.synth_wins.last().map(|w| w.track).and_then(|t| {
-            match self.track_synth_inst.get(t).and_then(|h| h.as_deref()) {
-                Some(SynthHandle::Script(inst)) => Some((t, inst)),
-                _ => None,
-            }
-        });
-        self.synth_output.select(&self.backend.engine, synth_output_owner);
-        self.drum_output.settle_preview(&self.backend.engine);
+        // Every docked and floating window has painted by now, and any close
+        // action of this frame is done.
+        self.settle_output_taps();
         // v64: the roll keep-focus flag lives exactly one frame — whatever
         // pass order a click took this frame, no stale suppression may
         // reach the user's NEXT click.
@@ -59488,11 +59478,11 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(app.backend.engine.synth_output_track(), None);
+        assert!(app.backend.engine.synth_output_tracks().is_empty());
         let gui = *galleys_all(&mut app, &ctx, "GUI").first().expect("mixer instrument GUI button");
         click_pt(&mut app, &ctx, gui);
         assert_eq!(app.synth_tracks(), [0], "real mixer button opened the native window");
-        assert_eq!(app.backend.engine.synth_output_track(), Some(0));
+        assert_eq!(app.backend.engine.synth_output_tracks(), [0]);
 
         // Close via the docked header to exercise the second window path;
         // docking itself must neither change the owner nor stop capture.
@@ -59502,14 +59492,14 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(app.backend.engine.synth_output_track(), Some(0));
+        assert_eq!(app.backend.engine.synth_output_tracks(), [0]);
         let [x, y, w, _] = app.dock_rects[idx];
         let close = galleys_all(&mut app, &ctx, "x").into_iter()
             .find(|p| p.x > x + w - 90.0 && p.x < x + w && p.y >= y && p.y < y + 40.0)
             .expect("docked instrument close button");
         click_pt(&mut app, &ctx, close);
         assert!(app.synth_wins.is_empty(), "real dock close cleared the instrument window");
-        assert_eq!(app.backend.engine.synth_output_track(), None);
+        assert!(app.backend.engine.synth_output_tracks().is_empty());
     }
 
     // ---- R1: OS file drag & drop into the MAIN window ---------------------
