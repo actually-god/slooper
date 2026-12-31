@@ -13375,11 +13375,11 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let allocs = crate::testing_alloc::allocs_during(|| proc.process_block(n, &mut events, &io));
         assert_eq!(allocs, 0, "listening to every track costs the audio thread no allocation");
         let mut heard = Vec::new();
-        for t in 0..MAX_LOOPS {
+        for (t, own) in proc.midi_scratch.iter().enumerate() {
             let mut samples = Vec::new();
             assert_eq!(e.drain_synth_output(t, &mut samples, n), n, "track {t} is clocked");
             if [0, 1, last].contains(&t) {
-                assert_eq!(samples, proc.midi_scratch[t][..n], "track {t}: its own signal");
+                assert_eq!(samples, own[..n], "track {t}: its own signal");
                 assert!(samples.iter().any(|x| x.abs() > 1e-4), "track {t} sounds");
                 heard.push(samples);
             } else {
