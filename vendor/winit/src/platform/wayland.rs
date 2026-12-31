@@ -21,6 +21,8 @@ use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
 use crate::window::{Window, WindowAttributes};
 
+// SLOOPER PATCH: for `vendor/smithay-clipboard`.
+pub use crate::platform_impl::wayland::SeatClipboard;
 pub use crate::window::Theme;
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.

@@ -397,6 +397,9 @@ effects/        effect-script authoring kit: template.rs (start here),
                 (docs/EFFECT-SUITE.md is the roster: 23 shipping effects)
 vendor/vst2/    in-tree patched VST2 crate (see VENDOR-NOTES.md; keep the
                 entry-name + chunk patches when vendoring anything newer)
+vendor/winit/, vendor/smithay-clipboard/
+                patched window and Wayland clipboard crates; they share one
+                data device (see the VENDOR-NOTES.md of each)
 examples/       live dev probes run via `cargo run --example <name>`.
                 ROSTER — every file in examples/ MUST appear here AND be
                 named (`examples/<stem>`) from src/tests/docs/scripts:
