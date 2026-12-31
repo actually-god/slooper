@@ -4,213 +4,97 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
-## [Unreleased]
+## [Unreleased] — v0.26.0
 
-### Changed
-
-- **The fade sliders in the clip row are now the sample's fades.** Fade in and
-  fade out show the same length and curve as the sample editor, and a change in
-  either place affects every clip that uses the sample. MIDI clips keep their
-  own fades. Clip fades saved in older projects still play, and **reset**
-  clears them. Right-click the row's **sample** caption to hide either fade.
-  Merged clips that are not saved yet now each keep their own sample settings.
-- **Copy, cut and paste use the key shown in Settings.** The three rows now
-  start at `Ctrl+C`, `Ctrl+X` and `Ctrl+V`, and changing one changes it for
-  clips, piano roll notes and automation nodes. If you had already given a row
-  its own key, that key is now the only one. Text fields keep the system keys.
-- **Duplicate, merge, select all, delete and the command palette do too.** Their
-  rows now start at `Ctrl+D`, `Ctrl+M`, `Ctrl+A`, `Delete` and `Ctrl+K`, and the
-  old key stops when you change one. `Backspace` always deletes.
-- **Save, save as, rack search and interface zoom have rows too.** They start at
-  `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+F` and `Ctrl` with `=`, `-` and `0`, and can
-  also run from a MIDI pad.
-- **Status lines and hovers name your own keys.** Move undo to `Ctrl+U` and the
-  piano roll says `Ctrl+U undoes the stroke`. Clear a key and it is no longer
-  mentioned.
-
-### Added
-
-- **Several effect editors can stay open at once.** Opening one no longer closes
-  another. Clicking the row of an open editor brings its window to the front,
-  and a new window does not open on top of another one's title bar. An editor
-  stays open, in its place, while you add, move or mute effects, pick a
-  sidechain source, undo a chain change or start the audio. It closes when you
-  close it, when its effect is removed or its script is gone, and when a project
-  or a track template replaces the chain.
-- **Keyboard shortcuts can include Ctrl and Shift.** Click a key cell in
-  Settings and press, for example, `Ctrl+J`. `J` and `Ctrl+J` can run different
-  actions. Existing shortcuts are kept.
-- **Undo covers effect chains.** `Ctrl+Z` reverts adding, removing, moving or
-  muting an effect or plugin. A removed plugin comes back in its slot with its
-  settings.
-- **Undo covers instruments.** `Ctrl+Z` reverts choosing, swapping or removing a
-  track's instrument. The previous one comes back with its settings, also when
-  it is a plugin.
-- **Undo covers track templates and track colors.** One `Ctrl+Z` after loading a
-  template brings back the instrument, effect chain, volume, pan, gain and color
-  the track had. It also works while the template window is still open.
-- **Undo covers the project tempo.** `Ctrl+Z` takes back a change to bpm or beats,
-  made in the top bar, in the bar 1 marker on the ruler, with "Set value" or over
-  MCP. Tempo moves from a MIDI knob or a tempo curve are not undo steps.
-- **The ruler's tempo marker keeps what you typed.** Clicking a beat value button
-  right after typing a bpm no longer drops the bpm, and an open marker follows
-  the tempo when a MIDI knob moves it.
-- **Undo covers the sample editor.** `Ctrl+Z` takes back a change to a sample's
-  fades, pitch, stretch, loop, trims or envelope, a sample reset and **apply to
-  all**, and to **Trim** and **Quantize** on a rack asset. One drag is one step.
-  The source file is never changed. Trimming or quantizing an edited sample now
-  keeps the result when you change a setting afterwards.
-- **Undo covers automation curves.** `Ctrl+Z` takes back the latest curve edit in
-  order with your other changes. It used to work only with the pointer over the
-  curve. A freehand stroke is one step. Saved edits can still be undone after you
-  close the automation window; closing without saving discards them.
-- **Undo covers VST2, VST3 and CLAP plugins.** `Ctrl+Z` takes back a knob you
-  turned in the plugin's own window or in slooper's parameter window. One drag
-  is one step.
-- **Undo, redo, copy, cut and paste work inside plugin windows.** Turn a knob in
-  a VST2, VST3 or CLAP window and press `Ctrl+Z` right there. The keys are the
-  ones shown in Settings, and they act on your project even if the plugin has
-  its own undo or a text box. All other keys still go to the plugin.
-
-### Fixed
-
-- **Hiding tracks closes all their windows.** Lowering **tracks:** in Settings
-  left effect editors and plugins' own windows of the hidden tracks open. They
-  now close too, and the plugins keep their settings. A number you type there
-  counts when you press Enter or leave the field, not after each digit.
-- **A click on a window no longer reaches the effect graph behind it.** A script
-  effect's own graph and knobs used to take clicks and drags through a window
-  stacked over them.
-- **No more hum from effects on a selected track while it plays.** With an audio
-  input connected, slooper ran the track's effects twice, once for the clips
-  and once for the input, which added a low buzz to many VST2, VST3 and CLAP
-  plugins and disturbed built-in effects too. Clips and live input now go
-  through the effects together. During a preview bounce (**p**) you hear your
-  input without that track's effects.
-- **Effects past the eighth slot of a chain work.** With eight slots already in
-  use, a built-in effect added below them was silently skipped: it did not
-  change the sound, and clicking it opened nothing. Every slot now plays and
-  opens, on tracks and on the master.
-- **Dragging a clip you hadn't selected no longer moves it to another track.**
-  Pressing it showed the clip row, which pushed the grid down under the
-  pointer. The row now waits until you let go of the button.
-- **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
-  machines, Remote Desktop, no GPU driver) by drawing with Direct3D 12. It
-  used to exit at launch without any message; a startup failure now shows one.
-- **Windows:** with Rust installed, slooper no longer opens an empty console
-  window while it builds its effects and instruments.
-- **Effects and instruments survive a power cut.** If the computer went down
-  just after slooper built one, it could stay unavailable ("invalid ELF
-  header") or crash slooper at every start. slooper now builds it again.
-- **Exports play your mixer automation.** Automation clips for track volume,
-  gain, pan and mute, and for the master volume, were missing from every
-  exported file. They now sound as in playback, for the whole project, single
-  tracks, every track and a selection. A selection uses only the automation
-  clips you selected.
-- **Exports play your plugin automation too.** Automation clips for instrument
-  and effect parameters, built in or VST/CLAP, were missing from every exported
-  file. The export plays them on its own copies, so your open plugins keep their
-  settings.
-- **An export no longer depends on the playhead.** Playing a project with
-  automation moved faders, tempo and plugin knobs, and the next export started
-  from wherever they had stopped. It now uses the values you set, so the same
-  project gives the same file whether you export stopped, playing or after
-  moving the playhead.
-- **Exports use the preset a VST2 or CLAP plugin is playing.** After you picked
-  a preset in the plugin's own window, an export could play the old sound,
-  because it copied the knob positions but not the rest of the patch.
-- **The Granular window has its own controls again.** It hid the gain slider and
-  the preset bar and showed the sampler's key map, which Granular never plays.
-  An audio file dropped from your file manager while the window is open now
-  becomes its sample; it used to land in that map and change nothing.
-- **A CLAP plugin reopened from its saved state keeps that state's knob
-  values.** slooper used to send it the default ones.
-- **Piano roll:** a click places a note as long as the last one you drew or
-  resized, also after a restart. With snap off it used to be almost too short
-  to see.
-- **Piano roll:** dragging the start or end of a selected note now changes every
-  selected note by the same amount. It used to change only the note you dragged.
-- **Granular synth previews in the piano roll no longer stall or click.** Each
-  key you pressed or dragged across made a private copy of the whole sample,
-  which could drop out the audio with samples of a few minutes. Letting go of
-  a held key, or dragging to another row, now fades over 5 ms instead of
-  cutting mid-wave; this applies to every instrument that previews on its own
-  copy. Previews with short, sparse grains now sound like playback, and a held
-  key keeps sounding on a track whose play button is off.
-- **Sampler previews in the piano roll no longer stall on long samples.** Each
-  key copied every sample in the key map first, which could drop out the audio
-  with a few minutes of samples in total. The sampler now plays them from the
-  rack without copying, and sounds the same.
+One undo for the whole project, any number of synth and effect windows at once,
+exports that play your automation, and working startup and sound on more
+Windows PCs.
 
 ### Before you update
 
-- **The default piano sounds different**, including in existing projects that
-  use it. It is now synthesized instead of played from recordings, so it sounds
-  more synthetic. Held notes stay louder for the first few seconds, then keep
-  fading instead of settling into a quiet loop. Check any mix that uses it.
+- **The default piano sounds different**, also in existing projects. It is now
+  synthesized instead of played from recordings, and held notes ring longer.
+- **Fades in the clip row are now the sample's fades.** Changing one affects
+  every clip that uses the sample. Clip fades in older projects still play, and
+  MIDI clips keep their own.
+- **Exports can sound different from 0.25.0.** They now include automation and
+  the pitch curves you drew for plugin instruments.
+- **Your own key for copy, paste or another edit action** now replaces the
+  standard one instead of adding to it.
 
 ### Added
 
-- **Granular: a *start %* slider** moves where grains read the sample, from
-  -100% to +100% of its length, counted from the spot each key picks. Held
-  notes follow it. Existing projects and presets keep their sound.
-- **Granular: drag on the waveform.** The grain window has dots for start (on
-  its line), grain length (at the grain's end) and spray (at either edge of the
-  shading). Dragging one moves that setting's slider, and is saved, recorded as
-  automation and undone the same way.
-- **Granular: much wider settings.** Grain 1 to 2000 ms, density 0.1 to 500 Hz,
-  spray up to 2000 ms, pitch ±48 semitones, scatter up to 48, and scan speed -4
-  to 4, where negative moves backwards. Grain, density and spray have
-  logarithmic sliders, so small values stay easy to set. Existing projects keep
-  their sound: automation curves and MIDI bindings made before this keep the
-  old range and are marked *(old range)*. Make a new one to reach the full range.
+- **One undo for the whole project.** `Ctrl+Z` takes back the latest change,
+  whichever window you made it in: notes, automation curves, mixer, tempo,
+  sample edits, effect chains, instruments, track templates, and the knobs and
+  presets of built-in and VST2, VST3 or CLAP plugins. It works inside a plugin's
+  own window too. Moves from a MIDI controller are not recorded.
+  [What it covers](docs/USAGE.md#undo-and-redo)
+- **Any number of windows at once.** Synths, effect editors, plugin
+  **PARAMETERS** and FX chains no longer close each other, and each synth window
+  shows its own live waveform and spectrum.
+  [What closes one](docs/USAGE.md#synth-effect-and-chain-windows)
+- **Shortcuts with Ctrl and Shift.** Give any action a key such as `Ctrl+J`.
+  Copy, cut, paste, duplicate, merge, select all, delete, save, rack search,
+  zoom and the command palette can now be changed too, and hints show your keys.
+- **Choose what the clip row shows.** Right-click the row above the timeline.
+  **Edit sample** now comes first.
+- **Sample fades of any shape.** Drag the dot on a fade curve to bend it, and
+  save curves by name. The sample editor's numbers have sliders too.
+- **Granular** has a *start %* slider, much wider ranges, and dots to drag on the
+  waveform. Existing automation and MIDI bindings keep the *(old range)*.
 
 ### Changed
 
-- **One undo for the project and the piano roll.** `Ctrl+Z` takes back the
-  latest change whichever window you are in, note edits included. It used to
-  reach notes only while the roll had focus. Saved note edits can still be
-  undone after you close the roll; closing without saving discards them.
-- **Ctrl+Z covers the mixer.** Volume, gain, pan, mute, solo, sidechain keys and
-  their levels, routing and the master volume can be undone and redone. One
-  fader drag is one step. Moves from a MIDI controller are not recorded.
-- **Undo covers built-in effects and instruments.** `Ctrl+Z` takes back a slider
-  you moved, a value you typed or a preset you loaded, in order with your other
-  edits. Knobs you turn on a MIDI controller are not added to the history.
-- **Sliders in the sample editor.** Pitch, pitch bend, fades, attack skip, tail
-  cut and the envelope now have a slider next to the box you type in. The fade,
-  skip and cut sliders end at the length of the sample.
-- **Piano license.** The new piano is MIT-licensed, like slooper itself. Its
-  string model is adapted from
-  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).
-  It replaces the GPL-2 TimGM6mb samples, and slooper no longer bundles any
-  recorded piano samples.
-- **Windows:** WASAPI audio now works. A wrong system class ID, a rejected
-  device format and a stream that was never started each left it silent, with
-  the playhead stuck.
-- **A recorded pitch wheel survives saving and reloading.** After two reloads
-  most of the ride was gone: it became glides, then one short pitch curve. It
-  now stays as recorded, also when you edit notes or curves in the same
-  pattern. Files saved by 0.25.0 get the recording back if only that first
-  conversion had happened.
-- **A saved pitch curve no longer adds pitch-wheel messages.** One was left at
-  the end of the note after a reload, and it reached the plugin.
-- **The playhead is easy to drag back to the start.** Dragging past the left
-  edge of the ruler now takes it to that edge instead of leaving it short, and
-  with snap on it snaps to the start from less than a 32nd note away.
-- **Merging MIDI clips keeps each note's pitch curve.**
-- **Parametric EQ opens zoomed all the way out**, showing +30 to -120 dB
-  instead of ±30 dB. Zoom in with **+** or `Ctrl`/`Cmd` + wheel.
-- **Pitch shifter mode is a dropdown** with *shift*, *correct* and *tune*,
-  instead of a slider from 0 to 2. Effect scripts can draw the same dropdown
-  with `gui_picker`.
-- **More effect settings are dropdowns** instead of sliders: Auto Pan *pan
-  shape*, *vol shape* and *host*, Stereo Spread *flip R*, and *voices* in the
-  Chorus and the Flanger. Dropdowns in the standard effect and plugin parameter
-  windows now show the name of their setting.
-- **Convolver impulses are picked by file name** from a dropdown, instead of a
-  slider from 0 to 7. Only impulses that loaded are listed, and the plot title
-  shows the same name.
+- **Dropdowns with names replace number sliders** for the tri-osc waveform and
+  octave, the Pitch shifter mode, Convolver impulses, and choices in Auto Pan,
+  Stereo Spread, Chorus and Flanger.
+- **Piano roll:** a click places a note as long as your last one, and dragging
+  the edge of a selected note resizes the whole selection.
+- **Parametric EQ** opens zoomed all the way out.
+- **Piano license.** The new piano is MIT-licensed, adapted from
+  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis),
+  and replaces the GPL-2 samples.
+
+### Fixed
+
+- **Windows:** slooper starts on PCs without OpenGL 2.0, such as virtual
+  machines, WASAPI audio plays, and no console windows open while effects are
+  built. If slooper cannot start, it now says why.
+- **Exports** play volume, gain, pan, mute, plugin and tempo automation. They no
+  longer depend on where the playhead is, they use the preset you picked in a
+  VST2 or CLAP plugin, and plugin effects keep their place in the song.
+- **Dropping files** from a file manager works on Wayland, GNOME included, and
+  the file goes to the window under the pointer.
+- **Clips and timeline:** a dragged clip stays under the point you grabbed and
+  no longer slips to another track, the playhead drags back to the start easily,
+  the ruler's tempo marker keeps a tempo you typed, merged MIDI clips keep their
+  pitch curves, and selecting a clip no longer rounds its gain or fades.
+- **Samples:** a project with a missing sample can be saved. A removed sample
+  stays removed and no longer changes what other synths play. An edited sample
+  is not loaded twice, and clips merged before saving keep separate edits.
+- **Pitch:** a recorded pitch wheel survives saving and reloading, and a saved
+  pitch curve no longer leaves a wheel message after its note.
+- **Effects:** those past the eighth slot of a chain play and open, a selected
+  track with a live input no longer hums during playback, and clicks on a window
+  no longer reach the effect graph behind it.
+- **Piano-roll previews** of Granular and sampler notes no longer stall on long
+  samples, end without a click, and keep sounding on a track whose play button
+  is off.
+- **Plugins and synths:** every plugin you add opens its window, instrument
+  windows come back after a JACK restart, hidden tracks close theirs, and
+  sampler windows no longer share selections or cut off each other's previews.
+  The Granular window has its gain and presets back, instrument plugins follow a
+  tempo curve on time, and a reopened CLAP plugin keeps its saved knob values.
+- **After a power cut,** damaged effects and instruments are built again instead
+  of staying unavailable or crashing slooper.
+
+### Known limitations
+
+- **Pitch curves on some plugin instruments.** Playback and previews still send
+  a curve as MIDI pitch bend. An instrument that uses the wheel for something
+  else does not change pitch: Delay Lama changes its vowel. Exports follow the
+  curve.
 
 ## [0.25.0] — 2026-12-28
 
