@@ -4658,8 +4658,9 @@ fn v298_igraph_live_sibling_detection_and_edges() {
 // Live probe against the real server. pw-link prints PipeWire NODE names
 // while the JACK client name is the node DESCRIPTION, so names cannot be
 // joined — the pin compares per-direction PORT COUNTS (`pw-link -o` /
-// `-i`) with the snapshot's, ignoring our own client, dummy clients, and
-// `v4l2` video nodes (PipeWire ports the JACK server never exposes).
+// `-i`) with the snapshot's, ignoring dummy clients and `v4l2` video nodes
+// (PipeWire ports the JACK server never exposes). Our own ports count on
+// both sides: beside another open slooper, both nodes are named `slooper`.
 // Skips without JACK / pw-link, and when a disabled-device filter is
 // active (its client names are descriptions and cannot be mapped).
 
@@ -4678,7 +4679,6 @@ fn v430_route_all_live_snapshot_matches_pw_link() {
                 .filter(|l| {
                     let c = l.split(':').next().unwrap_or("");
                     !l.is_empty()
-                        && !l.starts_with(&format!("{name_a}:"))
                         && !c.starts_with("v4l2")
                         && !slooper::ports::is_dummy_client(c)
                 })
@@ -4700,12 +4700,11 @@ fn v430_route_all_live_snapshot_matches_pw_link() {
             _ => None,
         })
         .expect("graph snapshot");
-    let (mut got_out, mut got_in) = (0, 0);
-    for n in snap
-        .nodes
-        .iter()
-        .filter(|n| n.client != name_a && !slooper::ports::is_dummy_client(&n.client))
-    {
+    let (mut got_out, mut got_in, mut foreign) = (0, 0, 0);
+    for n in snap.nodes.iter().filter(|n| !slooper::ports::is_dummy_client(&n.client)) {
+        if n.client != name_a {
+            foreign += n.ports.len();
+        }
         for p in &n.ports {
             if p.is_output {
                 got_out += 1;
@@ -4718,7 +4717,7 @@ fn v430_route_all_live_snapshot_matches_pw_link() {
         "DIAG v430 pw-link out/in {want_out}/{want_in} snapshot out/in {got_out}/{got_in} nodes {}",
         snap.nodes.len()
     );
-    assert!(got_out + got_in > 0, "a live server shows at least one foreign port");
+    assert!(foreign > 0, "a live server shows at least one foreign port");
     assert_eq!((got_out, got_in), (want_out, want_in));
 }
 
