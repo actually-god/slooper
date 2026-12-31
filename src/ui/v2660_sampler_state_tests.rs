@@ -104,7 +104,7 @@ fn rect(app: &App, t: usize) -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
 }
 
-fn map(app: &App, t: usize) -> &SmapEdit {
+fn map(app: &App, t: usize) -> &sampler_windows::SmapEdit {
     &app.synth_window(t).unwrap_or_else(|| panic!("no window for track {t}")).map
 }
 

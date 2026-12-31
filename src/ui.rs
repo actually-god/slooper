@@ -107,8 +107,6 @@ mod save_patches;
 mod chain_edits;
 mod fx_editors;
 mod sampler_windows;
-#[cfg(test)]
-use sampler_windows::SmapEdit;
 mod synth_windows;
 use chain_edits::ChainOp;
 mod instrument_undo;
