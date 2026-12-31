@@ -18,7 +18,7 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
     for item in ["Sample fade in", "Sample fade out"] {
         v1140_text(&mut app, &ctx, item);
     }
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
     assert!(!app.sample_edits.contains_key(&key), "showing the fades never edits the sample");
     let clip = app.arr.tracks[0].lanes[0].clips[0];

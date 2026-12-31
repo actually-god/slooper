@@ -59,7 +59,7 @@ fn v1141_pitch_tools_are_independent_opt_in_preferences() {
     v1141_picker_item(&mut app, &ctx, "Pitch bend");
     assert_eq!(crate::config::Config::load().sample_header_tools, ["pitch"]);
     assert!(app.status.ends_with("Pitch bend hidden"));
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     assert!(v1141_header_pt(&mut app, &ctx, "pitch").is_some());
     assert!(v1141_header_pt(&mut app, &ctx, "Pitch bend").is_none());
     assert!(v1141_header_pt(&mut app, &ctx, "Edit sample").is_some());

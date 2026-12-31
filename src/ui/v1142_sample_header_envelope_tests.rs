@@ -74,7 +74,7 @@ fn v1142_header_envelope_shares_values_and_restores_inherited_defaults() {
         v1142_click(&mut app, &ctx, label);
         assert!(app.status.contains(&format!("{label} shown")), "independent picker entry: {}", app.status);
     }
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
     assert_eq!(v1079_five(&app.sample_edits[&key]), (None, None, None, None, None));
     assert_eq!(crate::config::Config::load().sample_header_tools, ["envelope_adsr", "envelope_auto", "envelope_curve"]);
