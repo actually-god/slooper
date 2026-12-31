@@ -17,8 +17,9 @@ pub(super) struct ChainWin {
 }
 
 impl App {
-    /// Whether there is a chain `t`: of a visible track, or of MASTER.
-    fn has_chain(&self, t: usize) -> bool {
+    /// Whether `t` is a visible track, or MASTER. Hidden tracks keep their
+    /// instrument and effects, but none of their windows.
+    pub(super) fn shows_track(&self, t: usize) -> bool {
         t < self.n_tracks || t == FX_MASTER
     }
 
@@ -35,7 +36,7 @@ impl App {
     pub(super) fn open_chain_window(&mut self, t: usize) {
         if let Some(w) = self.chain_wins.iter_mut().find(|w| w.track == t) {
             w.raise = true;
-        } else if self.has_chain(t) {
+        } else if self.shows_track(t) {
             self.chain_wins.push(ChainWin { track: t, raise: true, fresh: true, ..Default::default() });
         }
     }
@@ -47,7 +48,7 @@ impl App {
             self.close_chain_window(t);
         } else if let Some(w) = self.chain_wins.iter_mut().find(|w| w.track == t) {
             (w.raise, w.fresh) = (false, false);
-        } else if self.has_chain(t) {
+        } else if self.shows_track(t) {
             self.chain_wins.push(ChainWin { track: t, ..Default::default() });
         }
     }
@@ -61,7 +62,7 @@ impl App {
     /// the background paints no body.
     pub(super) fn prune_chain_windows(&mut self) {
         let mut wins = std::mem::take(&mut self.chain_wins);
-        wins.retain(|w| self.has_chain(w.track));
+        wins.retain(|w| self.shows_track(w.track));
         self.chain_wins = wins;
     }
 

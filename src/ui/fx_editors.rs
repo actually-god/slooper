@@ -25,6 +25,13 @@ impl App {
         self.fx_editors.retain(|e| e.loop_i != t);
     }
 
+    /// Close the editors of tracks that are no longer there. Runs every frame.
+    pub(super) fn prune_fx_editors(&mut self) {
+        let mut open = std::mem::take(&mut self.fx_editors);
+        open.retain(|e| self.shows_track(e.loop_i));
+        self.fx_editors = open;
+    }
+
     /// Bring window `idx` to the front: it was just opened, or asked for again.
     pub(super) fn reveal_window(&mut self, ctx: &egui::Context, idx: usize, id: egui::Id) {
         if is_docked(self, idx) {
