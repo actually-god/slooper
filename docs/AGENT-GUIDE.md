@@ -472,7 +472,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 | --- | --- |
 | `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~26 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
-| `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
+| `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + a skip check (red when a test skipped a plugin this host has, `scripts/skip-guard.py`) + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
 | `python3 scripts/changelog-fold.py --check` | validates `changelog.d/`. A user-facing PR adds one `changelog.d/<branch>.md` and does not edit `CHANGELOG.md`; release prep folds them with `python3 scripts/changelog-fold.py X.Y.Z` before the tag. Format and steps: [changelog.d/README.md](../changelog.d/README.md) |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
 | `cargo test --release` | the release suite is the clean reference — the DEBUG lib suite has a known intermittent glibc `corrupted size vs. prev_size` abort inside dlopen (~15–30 % of runs) unrelated to correctness; verify with `--release` before chasing |
@@ -489,8 +489,11 @@ that drive the real UI, not the implementer directly — run `cargo test
 vNN_` first. **New pins are quick-tier by default**; add
 `#[ignore = "slow-tier: <why>"]` only when a test dlopens a plugin binary,
 spawns probe/editor processes, or sleeps in real time beyond ~2 s — then
-`test-full.sh` and CI still gate it. The e2e tests drive real JACK clients
-in real time (transport,
+`test-full.sh` and CI still gate it. A test that needs an installed plugin
+looks in `crate::test_real_home()` and, when the file is missing, prints
+`skip: <absolute path> is not installed` before it returns. The release check
+fails on wording it does not know, but it cannot see a test that returns
+without printing. The e2e tests drive real JACK clients in real time (transport,
 seek, loop wrap, metronome grid, record→take, MIDI capture + sinco fire, VST
 processing in export, export, MIDI monitor, mixing/routing). **Never remove
 the `E2E_LOCK` mutex serialization in `tests/e2e.rs`** — concurrent e2e runs
