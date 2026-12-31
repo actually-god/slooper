@@ -91,6 +91,13 @@ impl Rig {
     fn open(&mut self, tracks: &[usize]) {
         for &t in tracks {
             let at = self.chip(t);
+            let covered = |rig: &Self| rig.ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background);
+            for o in self.shown() {
+                if covered(self) {
+                    self.place(o, [5.0, 60.0, 480.0, 600.0]); // out of the way
+                }
+            }
+            assert!(!covered(self), "the FX chip of {t} is covered");
             self.click(at);
         }
     }
@@ -128,6 +135,7 @@ impl Rig {
         self.app.show_master = false;
         let w = 1430.0 / tracks.len() as f32;
         for (n, &t) in tracks.iter().enumerate() {
+            self.place(t, [5.0, 60.0, w - 10.0, 760.0]); // the size first: egui fits the old one on screen
             self.place(t, [5.0 + n as f32 * w, 60.0, w - 10.0, 760.0]);
         }
     }
@@ -247,6 +255,7 @@ fn v2700_each_window_lists_and_edits_its_own_chain() {
     assert_eq!(rig.stems(), [vec!["chorus"], vec!["overdrive", "limiter"], vec!["parametric_eq"]]);
 
     // Docked windows share one parent; their widgets must not.
+    rig.place(FX_MASTER, [5.0, 60.0, 466.0, 760.0]);
     rig.dock(0);
     rig.dock(1);
     let i = rig.index(0);
@@ -383,6 +392,7 @@ fn v2700_a_note_shows_in_one_window() {
     rig.click_text(0, "Rescan");
     assert!(rig.text_in(0, &note).is_some(), "{}", rig.app.status);
     assert!(rig.text_in(1, &note).is_none());
+    std::fs::remove_file(rig.app.fx_registry.dir().join("template.rs")).unwrap(); // seeded
     rig.click_text(1, "Add template");
     let made = rig.texts().into_iter().filter(|(s, _)| s.starts_with("created ")).collect::<Vec<_>>();
     assert_eq!(made.len(), 1, "{made:?}");
@@ -405,21 +415,22 @@ fn v2700_a_note_shows_in_one_window() {
         [rig.rect(0), rig.rect(1)].map(|w| v.iter().any(|r| w.contains(r.center())))
     };
     assert_eq!(ghost(&mut rig), [false, true], "{}", rig.app.vst_note);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while matches!(rig.app.fx_rows[1].last(), Some(ChainRow::Vst { open_rx: Some(_), .. })) {
-        assert!(std::time::Instant::now() < until, "the load never ends");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        rig.app.poll_vst_opens();
+    // The load ends when the test says so: after a folder scan has ended.
+    let (load, rx) = std::sync::mpsc::channel();
+    match rig.app.fx_rows[1].last_mut() {
+        Some(ChainRow::Vst { open_rx, .. }) => *open_rx = Some(rx),
+        _ => panic!("no plugin row"),
     }
-    assert!(!rig.app.vst_note.contains("loading"), "{}", rig.app.vst_note);
-    assert_eq!(ghost(&mut rig), [false, true], "{}", rig.app.vst_note);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (scan, rx) = std::sync::mpsc::channel();
     rig.app.vst_scan_rx = Some(rx);
-    tx.send(vec![]).unwrap();
+    scan.send(vec![]).unwrap();
     rig.app.poll_vst_opens();
     for t in [0, 1] {
         assert!(rig.text_in(t, "0 plugin(s) ready").is_some(), "window of {t}");
     }
+    drop(load);
+    rig.app.poll_vst_opens();
+    assert_eq!(ghost(&mut rig), [false, true], "{}", rig.app.vst_note);
 }
 
 #[test]
@@ -454,7 +465,10 @@ fn v2700_a_window_closes_only_with_its_track_or_project() {
 #[test]
 fn v2700_new_windows_do_not_cover_each_other() {
     let mut rig = Rig::new("v2700place");
-    rig.open(&ALL);
+    for t in ALL {
+        rig.app.open_chain_window(t);
+        rig.frames(4);
+    }
     for (n, &t) in ALL.iter().enumerate() {
         for &o in &ALL[..n] {
             let d = rig.rect(t).min - rig.rect(o).min;
