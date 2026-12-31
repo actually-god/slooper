@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 /// Marker line in `ui.rs`, and the file that now holds the code.
 const MOVED: &[(&str, &str)] = &[
+    ("    // Moved to src/ui/auto_inner.rs: fn auto_inner\n", include_str!("auto_inner.rs")),
     ("    // Moved to src/ui/sample_edit_window.rs: fn sample_edit_window\n", include_str!("sample_edit_window.rs")),
     ("    // Moved to src/ui/roll_body.rs: fn roll_body\n", include_str!("roll_body.rs")),
 ];
@@ -72,4 +73,22 @@ fn v2760_source_pins_still_see_the_sample_editor() {
     ];
     assert!(order.is_sorted(), "{order:?}");
     assert!(!include_str!("../ui.rs").contains(concat!("\n    fn sample_edit", "_window(")), "one home");
+}
+
+#[test]
+fn v2770_source_pins_still_see_auto_inner() {
+    let prod = &ui_src()[..ui_src().find("\nmod tests").expect("tests module")];
+    let at = |needle: &str| {
+        assert_eq!(prod.matches(needle).count(), 1, "{needle:?}");
+        prod.find(needle).unwrap()
+    };
+    // Same neighbours as before the move, so region scans keep their ends.
+    let order = [
+        at("\n    fn auto_scrolled("),
+        at("\n    fn auto_inner("),
+        at("const AUTO_HINT: &str ="),
+        at("\n    fn auto_commit("),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(!include_str!("../ui.rs").contains(concat!("\n    fn auto", "_inner(")), "one home");
 }
