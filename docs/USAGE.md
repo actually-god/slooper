@@ -313,8 +313,8 @@ what it shows is removed or replaced:
   all these windows close. If you untick **Effects setup** when you import it,
   your effects and their windows stay.
 - There is no command that removes a single track. Lowering **tracks:** in
-  Settings only hides tracks. It closes their synth, **PARAMETERS** and chain
-  windows. Effect editors and plugins' own windows stay.
+  Settings only hides tracks. All their windows close; their instruments and
+  effects keep their settings. MASTER's windows stay.
 - If the JACK server restarts, instrument plugins load again. Their own windows
   close while they load and then open again. One you had closed stays closed.
 - Applying a layout template reopens the synth and chain windows saved in it
@@ -322,7 +322,7 @@ what it shows is removed or replaced:
 - Asking for a window that is already open brings it to the front. For a
   plugin's own window, the same click closes it.
 
-<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730, v2780. -->
+<!-- Pins: v2500, v2520, v2620, v2630, v2650, v2670, v2700, v2730, v2780, v2820. -->
 
 <!-- UI sweep: #611 (v593), #615 (v594), #724 (v1036), #737 (v1028), #822 (v1083). -->
 

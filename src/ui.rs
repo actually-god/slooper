@@ -7620,6 +7620,9 @@ impl App {
 
     /// Is `target` still hosting the plugin that was probed?
     fn target_alive(&self, target: GuiTarget, probed: &dyn crate::vsthost::StageEntry) -> bool {
+        if !self.shows_track(target.track()) {
+            return false;
+        }
         match (target, self.target_entry(target)) {
             (_, Some(e)) => same_plugin(&*e, probed),
             // A chain row without a live entry still names its plugin file.
@@ -8741,8 +8744,8 @@ impl App {
                     self.vst_pending_gui.push((t, row));
                     continue;
                 }
-                Some(ChainRow::Vst { entry: Some(e), .. }) if e.has_editor() => e.clone(),
-                _ => continue, // failed, or no window of its own
+                Some(ChainRow::Vst { entry: Some(e), .. }) if e.has_editor() && self.shows_track(t) => e.clone(),
+                _ => continue, // failed, no window of its own, or a hidden track
             };
             if self.editor_probes.iter().any(|(_, _, _, probed)| same_plugin(&**probed, &*entry)) {
                 self.vst_pending_gui.push((t, row));
@@ -8785,7 +8788,7 @@ impl App {
                     let mut msg = format!("{}: synth {label} loaded", self.trk_phrase(t));
                     // v41: an open landing after an explicit bind (♪ pick
                     // is the only path with open_gui=true) is user intent.
-                    if open_gui && !self.synth_gui_open(t, true) {
+                    if open_gui && self.shows_track(t) && !self.synth_gui_open(t, true) {
                         // auto_open records WHY in the status line; keep
                         // it visible alongside the bind message.
                         let why = std::mem::take(&mut self.status);
@@ -21418,8 +21421,6 @@ impl App {
         );
     }
 
-    /// Remove closed or failed editors and handles whose plugin path no
-    /// longer matches the current track or chain row.
     /// v1290: a native plugin window already open follows a rename (or its
     /// undo). Waits for first paint, so the open-time title cannot land late.
     fn retitle_plugin_windows(&mut self) {
@@ -21440,6 +21441,8 @@ impl App {
         }
     }
 
+    /// Remove closed or failed editors, and close those whose track is hidden
+    /// or no longer hosts their plugin. The plugin's settings are collected.
     fn reap_vst_editors(&mut self) {
         let mut closed: Vec<usize> = Vec::new();
         // v85: WHO refused to draw — the echo must name every dead editor
@@ -21453,12 +21456,14 @@ impl App {
             if w.open_failed() {
                 refused.push(w.identity().to_string());
             }
-            if w.is_closed() || w.open_failed() || !self.hosts_plugin(GuiTarget::Chain(*t, *r), w.path(), w.plugin_id()) {
+            let gone = !self.shows_track(*t) || !self.hosts_plugin(GuiTarget::Chain(*t, *r), w.path(), w.plugin_id());
+            if w.is_closed() || w.open_failed() || gone {
                 fx_closed.push((*t, *r));
             }
         }
         for k in fx_closed {
             if let Some(mut w) = self.fx_vst_editors.remove(&k) {
+                w.close(); // v2820: closing collects the last patch
                 if self.hosts_plugin(GuiTarget::Chain(k.0, k.1), w.path(), w.plugin_id()) {
                     self.harvest_chain_state(k.0, k.1, &mut w);
                 }
@@ -21468,12 +21473,14 @@ impl App {
             if w.open_failed() {
                 refused.push(w.identity().to_string());
             }
-            if w.is_closed() || w.open_failed() || !self.hosts_plugin(GuiTarget::Synth(*t), w.path(), w.plugin_id()) {
+            let gone = !self.shows_track(*t) || !self.hosts_plugin(GuiTarget::Synth(*t), w.path(), w.plugin_id());
+            if w.is_closed() || w.open_failed() || gone {
                 closed.push(*t);
             }
         }
         for t in closed {
             if let Some(mut w) = self.vst_editors.remove(&t) {
+                w.close();
                 if self.hosts_plugin(GuiTarget::Synth(t), w.path(), w.plugin_id()) {
                     self.harvest_synth_state(t, &mut w);
                 }
@@ -25665,6 +25672,7 @@ impl App {
         }
         self.prune_synth_windows();
         self.prune_chain_windows();
+        self.prune_fx_editors();
         if !self.os_drops.is_empty() {
             let target = self.synth_window_for_drop(ui.ctx());
             if let Some(t) = target.filter(|&t| self.is_sampler_window(t)) {
@@ -44915,6 +44923,9 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 let r = ui.add(
                     egui::DragValue::new(&mut n)
                         .range(1..=MAX_LOOPS as i64)
+                        // v2820: typing 32 must not pass through 3 tracks,
+                        // which closes the windows of the others.
+                        .update_while_editing(false)
                         .speed(1),
                 )
                 .on_hover_text(format!(
