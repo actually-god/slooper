@@ -773,7 +773,8 @@ child lanes, or fade the halves around a cut.
 
 ## Editing samples
 
-Select one clip (or an asset in the rack) and press **Edit sample** — a
+Select one audio clip and press **Edit sample**, right after its name and
+length in the row above the timeline (or right-click a sample in the rack) — a
 sample-properties window for that asset: **reverse**, **ping-pong**,
 **fade in / fade out**, **pitch** and **bend**, and **time stretch**.
 The audition button is next to the sample information at the top. In a
