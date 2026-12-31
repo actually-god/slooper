@@ -153,7 +153,7 @@ impl Rig {
 
     /// A chain window too small for slot 8.
     fn open_chain(&mut self, t: usize) {
-        self.app.fx_window = Some(t);
+        self.app.open_chain_window(t);
         self.frames(1);
         let at = self.app.dyn_wins.iter().position(|d| d.kind == DynKind::Chain(t)).unwrap();
         let r = [40.0, 420.0, 520.0, 160.0];

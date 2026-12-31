@@ -86,7 +86,7 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
     let sz = egui::vec2(1440.0, 853.0);
     app.vst_scanned = true;
     app.fx_rows[0] = chain_rows();
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     frame(&mut app, &ctx, vec![]);
     let kind = DynKind::Chain(0);
     let at = app.dyn_wins.iter().position(|d| d.kind == kind).expect("chain registered");
@@ -235,7 +235,7 @@ fn v1249_chain_scroll_case(tag: &str, width: f32, height: f32) {
     let ctx = egui::Context::default();
     let screen = egui::vec2(1440.0, 853.0);
     app.vst_scanned = true;
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     let slot_count = 44;
     app.fx_rows[0] = (0..slot_count).map(|i| ChainRow::Script {
         stem: slot_name(i), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0,

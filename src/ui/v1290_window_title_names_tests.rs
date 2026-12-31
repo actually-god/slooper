@@ -28,13 +28,13 @@ fn v1290_shows(app: &mut App, ctx: &egui::Context, needle: &str) -> bool {
 #[test]
 fn v1290_chain_and_picker_windows_follow_a_rename_even_when_closed() {
     let (mut app, ctx) = v1290_app("v1290chain");
-    app.fx_window = Some(1);
+    app.open_chain_window(1);
     assert!(v1290_shows(&mut app, &ctx, "MIXER CHAIN — track 2"));
     app.arr.set_track_name(1, "Bass");
     assert!(v1290_shows(&mut app, &ctx, "MIXER CHAIN — Bass"));
 
     // A closed window stays listed; its row must not keep the old name.
-    app.fx_window = None;
+    app.chain_wins.clear();
     frame(&mut app, &ctx, vec![]);
     app.arr.set_track_name(1, "Sub");
     assert_eq!(v1290_title(&app, DynKind::Chain(1)), "MIXER CHAIN — Sub");
@@ -48,7 +48,7 @@ fn v1290_chain_and_picker_windows_follow_a_rename_even_when_closed() {
 #[test]
 fn v1290_long_name_does_not_resize_the_floating_windows() {
     let (mut app, ctx) = v1290_app("v1290long");
-    app.fx_window = Some(0);
+    app.open_chain_window(0);
     app.synth_pick = Some(1);
     app.set_track_synth_stem(2, "piano");
     app.open_synth_window(2);

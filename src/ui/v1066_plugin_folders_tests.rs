@@ -66,7 +66,7 @@ fn open(which: &str, tag: &str) -> (App, egui::Context) {
     if which == "picker" {
         app.synth_pick = Some(0);
     } else {
-        app.fx_window = Some(0);
+        app.open_chain_window(0);
     }
     (app, ctx)
 }
@@ -147,7 +147,10 @@ fn v1066_remove_in_either_window_syncs_and_echoes() {
         );
         // The OTHER window paints the updated shared list.
         app.synth_pick = if other == "picker" { Some(0) } else { None };
-        app.fx_window = if other == "chain" { Some(0) } else { None };
+        app.chain_wins.clear();
+        if other == "chain" {
+            app.open_chain_window(0);
+        }
         app.vst_scanned = true;
         let all = settle(&mut app, &ctx);
         assert!(find(&all, "/tmp/v1066-keep").is_some(), "{other}: kept folder still listed");

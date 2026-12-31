@@ -1662,7 +1662,10 @@ by default — classic single-channel setups are byte-for-byte unchanged.
 
 Each track has **one ordered mixer chain** — runtime-compiled Rust effect
 scripts and binary VST2/VST3 plugins interleaved in the same list (top of
-the list = first in the signal path). Open it with the strip's **FX** chip:
+the list = first in the signal path). Open it with the strip's **FX** chip.
+You can keep the chain windows of any number of tracks and MASTER open at
+once; one closes when you close it, its track goes, or a project with its own
+effects is loaded. In each window:
 
 - **Chain (top = first)** — one row per slot: **↑ / ↓** reorder, **×**
   remove. A slot whose file vanished or failed to load stays visible as
