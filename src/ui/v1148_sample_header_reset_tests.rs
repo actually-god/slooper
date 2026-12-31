@@ -35,8 +35,7 @@ fn v1148_header_reset_matches_editor_without_resetting_clip_props() {
         let other_audio = app.assets[other].data.clone();
         let cl = &mut app.arr.tracks[0].lanes[0].clips[0];
         (cl.gain, cl.fade_in, cl.fade_out) = (0.5, 480, 960);
-        // The clip sliders quantize on paint. Compare against the values
-        // shown by the real strip, not the unquantized fixture input.
+        // Compare against the values left after the strip has painted.
         frame(&mut app, &ctx, vec![]);
         let cl = app.arr.tracks[0].lanes[0].clips[0];
         let clip_values = (cl.gain, cl.fade_in, cl.fade_out);
@@ -50,11 +49,11 @@ fn v1148_header_reset_matches_editor_without_resetting_clip_props() {
             let item = label_center(&mut app, &ctx, "Reset sample").expect("Reset sample checklist entry");
             click_pt(&mut app, &ctx, item);
             assert_eq!(app.status, "Sample tools: Reset sample shown");
-            click_pt(&mut app, &ctx, anchor);
+            v2740_escape(&mut app, &ctx);
             let button = label_center(&mut app, &ctx, "Reset sample").expect("Reset sample header button");
             v1105_secondary_click(&mut app, &ctx, button);
             assert!(label_center(&mut app, &ctx, "sample tools").is_some(), "RMB on Reset sample opens the picker");
-            click_pt(&mut app, &ctx, anchor);
+            v2740_escape(&mut app, &ctx);
             label_center(&mut app, &ctx, "Reset sample").expect("Reset sample remains after closing the picker")
         } else {
             let open = label_center(&mut app, &ctx, "Edit sample").expect("Edit sample button");

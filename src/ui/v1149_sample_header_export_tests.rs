@@ -35,7 +35,7 @@ fn v1149_header_export_matches_editor_name_render_and_destination() {
     click_last_exact(&mut app, &ctx, "Save as new asset");
     assert!(app.status.contains("Save as new asset shown"));
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "showing the tool does not export");
-    click_pt(&mut app, &ctx, anchor);
+    v2740_escape(&mut app, &ctx);
     frame(&mut app, &ctx, vec![]);
 
     let custom = "copy: rendered";
@@ -113,7 +113,7 @@ fn v1171_assert_export_scope_hover(show_header: bool) {
         let anchor = v1105_sample_anchor(&mut app, &ctx);
         v1105_secondary_click(&mut app, &ctx, anchor);
         click_last_exact(&mut app, &ctx, "Save as new asset");
-        click_pt(&mut app, &ctx, anchor);
+        v2740_escape(&mut app, &ctx);
     } else {
         click_last_exact(&mut app, &ctx, "Edit sample");
         assert!(app.sample_edit_win.is_some());

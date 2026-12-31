@@ -38,8 +38,7 @@ fn v1217_verify_reset_availability(tag: &str, header: bool) {
     if header {
         v1105_secondary_click(&mut app, &ctx, reset);
         assert!(label_center(&mut app, &ctx, "sample tools").is_some(), "disabled Reset still opens the checklist on RMB");
-        let anchor = label_center(&mut app, &ctx, "sample").expect("Sample caption");
-        click_pt(&mut app, &ctx, anchor);
+        v2740_escape(&mut app, &ctx);
     }
 
     let reverse = v170_click_target(&mut app, &ctx, "reverse");

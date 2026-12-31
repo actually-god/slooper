@@ -1,7 +1,7 @@
 //! v1105 (card t_f5effa73): the configurable "sample" tool group in the
 //! selected-clip header strip (`clip_props_strip`). A registry of sample-editor
-//! controls with STABLE ids; the user right-clicks the group to show/hide
-//! each one. Membership is pure visibility (the checklist never edits a
+//! controls with STABLE ids; the user right-clicks the strip to show/hide
+//! each one, and the clip's own controls (`CLIP_TOOLS`). Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
 //! uses. Edits commit through `App::se_commit`; audition uses the existing
 //! preview action, and export shares the editor's per-asset draft and save action.
@@ -10,7 +10,7 @@ mod fade_curves;
 
 use super::App;
 use crate::sample_edit::{Curve, FadeShape, SampleEdit};
-use egui::{Popup, PopupCloseBehavior, Response, SetOpenCommand, Ui};
+use egui::{Popup, PopupCloseBehavior, Response, Ui};
 
 pub(super) struct Tool {
     /// Stable preference key, independent of label and order.
@@ -184,6 +184,25 @@ pub(super) const TOOLS: &[Tool] = &[
     },
 ];
 
+/// v2740 (card t_4b242b68): the clip's own controls, which `clip_props_strip`
+/// draws itself, as (id, label, help). Saved in the same list as `TOOLS`.
+pub(super) const GAIN: &str = "gain";
+pub(super) const CLIP_RESET: &str = "clip-reset";
+const CLIP_TOOLS: &[(&str, &str, &str)] = &[
+    (GAIN, "Gain", "This clip's own gain"),
+    ("clip-fade-in", "Clip fade in", "This clip's own fade, on top of the sample's"),
+    ("clip-fade-out", "Clip fade out", "This clip's own fade, on top of the sample's"),
+    ("plain-fade-in", "Clip fade in", "Fade up at the start of this clip"),
+    ("plain-fade-out", "Clip fade out", "Fade down at the end of this clip"),
+    (CLIP_RESET, "Reset clip", "Appears once the clip has a gain or fade of its own"),
+];
+
+/// A clip without a sample has no other fades, so its own start visible. The
+/// two kinds of clip keep separate choices.
+pub(super) fn clip_fade_ids(has_sample: bool) -> [&'static str; 2] {
+    if has_sample { ["clip-fade-in", "clip-fade-out"] } else { ["plain-fade-in", "plain-fade-out"] }
+}
+
 #[cfg(test)]
 pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
     use egui::Id;
@@ -236,7 +255,7 @@ pub(super) fn export_controls(ui: &mut Ui, key: &str, name: &mut String) -> (Res
     (name, save)
 }
 
-fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
+fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) {
     let sp = ui.spacing();
     let button_text = ui.painter().layout_no_wrap(
         EXPORT_LABEL.to_owned(), egui::TextStyle::Button.resolve(ui.style()), ui.visuals().text_color(),
@@ -244,7 +263,7 @@ fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence:
     let button_w = (button_text.size().x.ceil() + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
     let width = crate::kit::SE_EXPORT_NAME_W + sp.item_spacing.x + button_w;
     let name = app.se_export_name(key, asset_name);
-    let (field, button) = ui.allocate_ui_with_layout(
+    let (_, button) = ui.allocate_ui_with_layout(
         egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| export_controls(ui, key, name),
@@ -252,7 +271,6 @@ fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence:
     if button.clicked() {
         app.se_save_draft(key);
     }
-    field.secondary_clicked() || button.secondary_clicked()
 }
 
 /// The editor and header use the same value-entry widget and limits.
@@ -299,14 +317,6 @@ pub(super) fn stretch_cell(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         stretch_ratio(ui, ed)
     }).inner
-}
-
-// Hover-only captions and the drag-only slider rails do not report a
-// secondary click. Hit-test their visible rects without claiming clicks
-// over the value field or stealing its primary click-to-type gesture.
-fn secondary_on(ui: &Ui, response: &Response) -> bool {
-    ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
-        && ui.rect_contains_pointer(response.rect)
 }
 
 /// One number in the sample editor: a slider rail for quick changes and a box
@@ -505,10 +515,10 @@ fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     button
 }
 
-/// v2290 (card t_40eb5ad7): the tools that show until the user hides them.
-/// The strip draws them beside gain, in `draw_fades`.
+/// The controls that show until the user hides them. Of `TOOLS` that is the
+/// two fades (v2290), which the strip draws beside gain, in `draw_fades`.
 fn default_on(id: &str) -> bool {
-    matches!(id, "fade-in" | "fade-out")
+    matches!(id, "fade-in" | "fade-out" | GAIN | CLIP_RESET) || clip_fade_ids(false).contains(&id)
 }
 
 /// Saved in place of an id to record that a default tool is hidden, so an
@@ -518,9 +528,7 @@ fn hidden_id(id: &str) -> String {
 }
 
 /// The strip's two fades ARE the editor's rows, on the same edit record.
-/// Returns whether either was right-clicked, which opens the checklist.
-pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) -> bool {
-    let mut right = false;
+pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) {
     for tool in TOOLS.iter().filter(|t| default_on(t.id)) {
         let ToolDraw::Timed(draw) = tool.draw else { continue };
         if !is_enabled(app, tool.id) {
@@ -528,14 +536,11 @@ pub(super) fn draw_fades(ui: &mut Ui, app: &mut App, asset: usize, key: &str) ->
         }
         let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
         let len_ms = app.se_len_ms(app.assets[asset].data.len());
-        let r = draw(ui, &mut ed, len_ms);
-        right |= r.secondary_clicked() || secondary_on(ui, &r);
-        if r.changed() {
+        if draw(ui, &mut ed, len_ms).changed() {
             app.se_user_commit(ui.ctx(), key, ed, false);
         }
     }
     echo_fade_curves(app, ui.ctx());
-    right
 }
 
 /// Put what the fades' curve menus had to say on the status line.
@@ -735,8 +740,9 @@ fn loop_trim_ms(ui: &mut Ui, ms: &mut f32, len_ms: f32, help: &str) -> Response 
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
 /// newer build or a hand edit never errors); `[]` stays empty.
 pub(super) fn load_ids(ids: &[String]) -> std::collections::BTreeSet<String> {
+    let known = || TOOLS.iter().map(|t| t.id).chain(CLIP_TOOLS.iter().map(|t| t.0));
     ids.iter()
-        .filter(|i| TOOLS.iter().any(|t| t.id == i.as_str() || (default_on(t.id) && **i == hidden_id(t.id))))
+        .filter(|i| known().any(|id| id == i.as_str() || (default_on(id) && **i == hidden_id(id))))
         .cloned()
         .collect()
 }
@@ -754,9 +760,8 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
 }
 
 /// Draw the enabled tools for this asset. Edits commit through `se_commit`;
-/// audition and export use their own actions. A right-click opens the checklist.
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
-    let mut right = false;
+/// audition and export use their own actions.
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) {
     for tool in tools(ui) {
         if default_on(tool.id) || !is_enabled(app, tool.id) {
             continue;
@@ -801,7 +806,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 (r, None)
             }
             ToolDraw::Export => {
-                right |= header_export(ui, app, key, asset_name, fence);
+                header_export(ui, app, key, asset_name, fence);
                 continue;
             }
             ToolDraw::Reset => {
@@ -812,9 +817,6 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 (r, None)
             }
         };
-        // Slider rails, stretch's captions, and disabled buttons such as Auto
-        // can open the checklist without a secondary-click response.
-        right |= r.secondary_clicked() || secondary_on(ui, &r);
         if let Some(ed) = edit.filter(|_| r.changed()) {
             app.se_user_commit(ui.ctx(), key, ed, false);
         }
@@ -825,12 +827,10 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
         }
         if let Some(asset) = app.se_asset(key).map(|i| &app.assets[i]) {
             let (source, edited) = app.se_duration_captions(key, asset.data.len());
-            let source = crate::kit::caption(ui, source, false).on_hover_text("Original sample duration");
-            let edited = crate::kit::caption(ui, edited, false).on_hover_text("Rendered sample duration, after all edits");
-            right |= secondary_on(ui, &source) || secondary_on(ui, &edited);
+            crate::kit::caption(ui, source, false).on_hover_text("Original sample duration");
+            crate::kit::caption(ui, edited, false).on_hover_text("Rendered sample duration, after all edits");
         }
     }
-    right
 }
 
 fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, key: &str) -> Response {
@@ -851,55 +851,45 @@ fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, 
     r
 }
 
-/// The right-click checklist. Anchored on the group's caption (always
-/// present, so it opens with zero tools enabled); `right_clicked` is any
-/// group member's secondary click this frame.
-pub(super) fn picker(app: &mut App, anchor: &Response, right_clicked: bool) {
-    let open = right_clicked.then_some(SetOpenCommand::Bool(true));
-    Popup::menu(anchor)
-        .id(egui::Id::new("sample_header_tool_picker"))
-        .open_memory(open)
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(crate::kit::scrolled(|ui| {
+/// The strip's right-click checklist. `band` is the whole strip, so it opens
+/// from empty space and with every control hidden.
+pub(super) fn picker(app: &mut App, band: &Response, over_strip: bool, has_sample: bool) {
+    super::main_toolbar::checklist(band, over_strip, "sample_header_tool_picker", |ui| {
+        crate::kit::caption(ui, "clip controls", false);
+        let other_kind = clip_fade_ids(!has_sample);
+        for (id, label, help) in CLIP_TOOLS.iter().filter(|t| !other_kind.contains(&t.0)) {
+            let help = format!("Show or hide this control in the clip row. Does not change the clip \u{b7} {help}");
+            choice(ui, app, "Clip row", id, label, help);
+        }
+        if has_sample {
             crate::kit::caption(ui, "sample tools", false);
             for tool in TOOLS {
-                let mut on = is_enabled(app, tool.id);
-                if ui
-                    .checkbox(&mut on, tool.label)
-                    .on_hover_text(format!(
-                        "Show or hide this tool in the header. Does not change the sample \
-                         \u{b7} {}",
-                        tool.help
-                    ))
-                    .changed()
-                {
-                    if default_on(tool.id) {
-                        app.sample_header_tools.remove(tool.id);
-                        if on {
-                            app.sample_header_tools.remove(&hidden_id(tool.id));
-                        } else {
-                            app.sample_header_tools.insert(hidden_id(tool.id));
-                        }
-                    } else if on {
-                        app.sample_header_tools.insert(tool.id.to_owned());
-                    } else {
-                        app.sample_header_tools.remove(tool.id);
-                    }
-                    app.save_config();
-                    app.status = format!(
-                        "Sample tools: {} {}",
-                        tool.label,
-                        if on { "shown" } else { "hidden" }
-                    );
-                }
+                let help = format!("Show or hide this tool in the clip row. Does not change the sample \u{b7} {}", tool.help);
+                choice(ui, app, "Sample tools", tool.id, tool.label, help);
             }
-        }));
+        }
+    });
+}
+
+/// One checklist row. Only a choice that differs from the default is saved.
+fn choice(ui: &mut Ui, app: &mut App, group: &str, id: &str, label: &str, help: String) {
+    let mut on = is_enabled(app, id);
+    if !ui.checkbox(&mut on, label).on_hover_text(help).changed() {
+        return;
+    }
+    app.sample_header_tools.remove(id);
+    app.sample_header_tools.remove(&hidden_id(id));
+    if on != default_on(id) {
+        app.sample_header_tools.insert(if on { id.to_owned() } else { hidden_id(id) });
+    }
+    app.save_config();
+    app.status = format!("{group}: {label} {}", if on { "shown" } else { "hidden" });
 }
 
 #[test]
 fn v1105_sample_tool_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
-    for t in TOOLS {
-        assert!(!t.id.is_empty() && ids.insert(t.id), "bad/duplicate tool id {}", t.id);
+    for id in TOOLS.iter().map(|t| t.id).chain(CLIP_TOOLS.iter().map(|t| t.0)) {
+        assert!(!id.is_empty() && ids.insert(id), "bad/duplicate tool id {id}");
     }
 }
