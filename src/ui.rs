@@ -7792,6 +7792,8 @@ impl App {
                         self.save_config();
                     }
                     if self.target_alive(target, &*entry) {
+                        // The plugin may have been loaded again meanwhile.
+                        let entry = self.target_entry(target).unwrap_or(entry);
                         self.open_plugin_gui_now(target, &entry);
                     } else {
                         self.status = format!(
@@ -7822,6 +7824,8 @@ impl App {
                     // No X11 / no child possible: the honest open path
                     // reports its own error; never ban on a skip.
                     if self.target_alive(target, &*entry) {
+                        // The plugin may have been loaded again meanwhile.
+                        let entry = self.target_entry(target).unwrap_or(entry);
                         self.open_plugin_gui_now(target, &entry);
                     }
                 }
@@ -14157,6 +14161,30 @@ impl App {
         self.restore_synth_samples();
         for t in 0..MAX_LOOPS {
             self.rebuild_track_synth(t);
+        }
+    }
+
+    /// v2780: the audio server is back, maybe at another rate, so every
+    /// instrument loads again. A plugin's own window belongs to the outgoing
+    /// instance: it hands over its patch and closes, and opens again on the new
+    /// one. So does a window that was still on its way.
+    fn reload_synths_keeping_windows(&mut self) {
+        self.reap_vst_editors(); // the ones the user closed
+        let windows = std::mem::take(&mut self.vst_editors);
+        let mut show: Vec<usize> = windows.keys().copied().collect();
+        for (t, mut w) in windows {
+            w.close();
+            self.harvest_synth_state(t, &mut w);
+        }
+        show.extend((0..MAX_LOOPS).filter(|&t| {
+            self.vst_synth_open[t].as_ref().is_some_and(|load| load.2)
+                || self.editor_probes.iter().any(|probe| probe.0 == GuiTarget::Synth(t))
+        }));
+        self.rebuild_all_synths();
+        for t in show {
+            if let Some((_, _, open_gui)) = &mut self.vst_synth_open[t] {
+                *open_gui = true;
+            }
         }
     }
 
@@ -26008,7 +26036,8 @@ impl App {
     /// guard enabled an unknown verdict is only probed on a user request
     /// (`v41_auto_open_never_arms_probe` covers the shared guard).
     /// Open from the Edit control or when an explicit synth pick lands.
-    /// Rebuilding a restored binding does not request an editor open.
+    /// Rebuilding a restored binding does not request an editor open, unless
+    /// the window was open when the audio server restarted.
     /// Pass the caller's intent through to the editor crash guard.
     fn synth_gui_open(&mut self, t: usize, user_initiated: bool) -> bool {
         // Close a previous editor before requesting an open. Explicit
@@ -28949,7 +28978,7 @@ impl App {
                 self.publish_tempo(); // v424: compile the map for this rate
                 // Synth instances need the rate: create the default piano
                 // and every bound track synth now.
-                self.rebuild_all_synths();
+                self.reload_synths_keeping_windows();
                 // v25: honest readiness — if saved ports are being restored,
                 // don't tell the user to go pick ports.
                 self.status = if self.applied_ports.is_some() {
