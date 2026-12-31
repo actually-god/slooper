@@ -45438,7 +45438,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .on_hover_text(
                         "restore every shortcut to its shipped default AND \
                          clear every app-global MIDI binding and knob \
-                         calibration \u{b7} cannot be undone \u{b7} the \
+                         calibration \u{b7} undo brings them back \u{b7} the \
                          project MIDI BINDINGS window is untouched",
                     )
                     .clicked()
@@ -75823,7 +75823,8 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("MIDI binding")
                     && t.contains("calibration")
-                    && t.contains("cannot be undone")),
+                    && t.contains("undo brings them back")
+                    && !t.contains("cannot be undone")),
             "v181: the reset hover must name all three victims; galleys: {texts:?}"
         );
         app.sett_filter = "audio ports".into();

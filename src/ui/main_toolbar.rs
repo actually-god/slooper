@@ -172,7 +172,7 @@ const ACTIONS: &[Action] = &[
     Action {
         id: "undo",
         label: "Undo",
-        help: "Undo the latest edit: clips, piano roll notes, effect chains, tempo, bindings. The automation editor keeps its own undo.",
+        help: "Undo the latest change, whichever window it was made in: clips, notes, automation curves, mixer, effects, samples, tempo, bindings.",
         default_visible: false,
         paint: paint_undo,
         shortcut: |app| {
