@@ -227,6 +227,8 @@ either **docked** into a screen edge or a **free-floating** window:
   where to drop it. Move onto the strip and ONE blue **ghost slot** shows
   exactly where the window will land and how big it will be; release to dock
   (dropping further along an edge re-orders the windows stacked there).
+  The window follows only once you drag a few points, so a click or an
+  unsteady hold never moves it.
   Released anywhere else, also just beside the strip or outside slooper, it
   does not dock: a free window stays where you dropped it and a docked one
   returns to its slot. (To make a docked window float: its float button, the

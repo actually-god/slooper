@@ -6084,7 +6084,7 @@ impl App {
     /// `Off` for that frame: see [`apply_forced_rect`].
     fn put_back<'a>(&mut self, idx: usize, w: egui::Window<'a>) -> egui::Window<'a> {
         match self.carry_back.take_if(|(i, _)| *i == idx) {
-            Some((_, at)) => w.current_pos(at).drag_area(egui::WindowDrag::Off),
+            Some((_, at)) => place_at(w, at.into()),
             None => w,
         }
     }
@@ -26881,7 +26881,7 @@ impl App {
                 .default_height(r[3]);
         }
         if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
+            w = place_at(w, egui::pos2(self.drag_pos[0], self.drag_pos[1]));
         } else {
             w = self.put_back(idx, w);
         }
@@ -30008,14 +30008,16 @@ fn note_float_layer(app: &mut App, idx: usize, layer: Option<egui::LayerId>) {
 ///   COVERED, and it yields the gesture ENTIRELY (neither consumes,
 ///   carries nor menus it).
 ///
-/// Deliberately Middle-only: Foreground-layer bleed (another window's dock
-/// chip, the corner map, the theme canvas) is the sibling PAINT cards'
-/// class (t_7064e4d8 / t_20298af0 / t_56ff16c1) — gating input on it here
-/// would tie gesture ownership to painters this card does not own.
+/// Foreground layers that are only painted (dock chips, corner map, theme
+/// canvas) register no area, so `layer_id_at` never names them; a popup or
+/// menu does, and it keeps the gesture (v3560).
 fn gesture_layer_owns(ctx: &egui::Context, app: &App, idx: usize, p: egui::Pos2) -> bool {
     let top = ctx.layer_id_at(p);
-    if !top.is_some_and(|t| t.order == egui::Order::Middle) {
-        return true;
+    match top.map(|t| t.order) {
+        Some(egui::Order::Middle) => {}
+        // v3560: a menu or popup above the point keeps its own press.
+        Some(egui::Order::Foreground) => return false,
+        _ => return true,
     }
     match app.win_float_layers.get(idx).copied().flatten() {
         Some(own) => top == Some(own),
@@ -30149,12 +30151,12 @@ fn detach_tab(app: &mut App, idx: usize) {
 }
 
 /// A press sitting on a painted tab of window `m` (tab_rects refreshed by
-/// `docked_head`). Topmost (last painted) wins.
-fn tab_hit(app: &App, pt: egui::Pos2) -> Option<usize> {
+/// `docked_head`). Topmost (last painted) wins; a covered tab answers nothing.
+fn tab_hit(ctx: &egui::Context, app: &App, pt: egui::Pos2) -> Option<usize> {
     app.tab_rects.iter().rev().find_map(|(m, q)| {
         let r =
             egui::Rect::from_min_max(egui::pos2(q[0], q[1]), egui::pos2(q[0] + q[2], q[1] + q[3]));
-        r.contains(pt).then_some(*m)
+        (r.contains(pt) && gesture_layer_owns(ctx, app, *m, pt)).then_some(*m)
     })
 }
 
@@ -31149,6 +31151,15 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             app.win_float_layers[idx] = None;
         }
     }
+    // v3560: only the carry below moves a floating window. egui's own drag
+    // moved it on a long press, from the painted title-bar buttons and, on
+    // touch screens, from its controls. What still owns a drag after this
+    // (a resize edge, a divider) keeps the press.
+    let own_move = |id: egui::Id| app.win_float_layers.iter().flatten()
+        .any(|l| id == l.id.with("move") || id == l.id.with("__title_click"));
+    if ui.ctx().dragged_id().is_some_and(own_move) {
+        ui.ctx().stop_dragging();
+    }
     /// The title-bar band of a visible window (docked or floating), if
     /// `pt` is on it. Top-down so the visually topmost header wins.
     fn header_hit(
@@ -31160,7 +31171,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         // v47 R1: a tab IS a title bar — map the point onto the member
         // that owns the tab before any shared group header geometry.
         if !floats_only {
-            if let Some(m) = tab_hit(app, pt) {
+            if let Some(m) = tab_hit(ctx, app, pt) {
                 return Some(m);
             }
         }
@@ -31243,11 +31254,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         }
     }
     // v44 R3: before ANY carry, a press on a free window's title-bar dock
-    // button re-docks that window and is consumed here (the carry never
-    // sees it). Geometry comes from the same `win_dock_btn_rect` the paint
+    // button is consumed here (the carry never sees it). v3560: it re-docks
+    // on the click, so dragging off it does nothing. Geometry comes from the same `win_dock_btn_rect` the paint
     // pass uses; topmost (highest idx) wins like the header loop below.
     let mut btn_hit = false;
-    if pressed {
+    let clicked = ui.ctx().input(|i| i.pointer.primary_clicked());
+    if pressed || clicked {
         if let Some(p) = pos {
             for idx in (0..win_count(app)).rev() {
                 if !win_visible(app, idx) || is_docked(app, idx) {
@@ -31264,18 +31276,22 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 if !gesture_layer_owns(ui.ctx(), app, idx, p) {
                     continue;
                 }
-                // v277 (card t_e780ec9c): a press on the mixer float's link
-                // chip flips the bit and is consumed here (the carry never
-                // sees it) — the same consume-before-carry law as the dock
+                // v277 (card t_e780ec9c): a click on the mixer float's link
+                // chip flips the bit; its press is consumed here (the carry
+                // never sees it) — the same consume-before-carry law as the dock
                 // button below, the same rect fn the paint pass uses.
                 if idx == 3 && win_link_chip_rect(&r).expand(2.0).contains(p) {
-                    mixer_link_flip(app);
+                    if clicked {
+                        mixer_link_flip(app);
+                    }
                     app.win_menu = None;
                     btn_hit = true;
                     break;
                 }
                 if win_dock_btn_rect(&r).expand(2.0).contains(p) {
-                    dock_last(app, idx);
+                    if clicked {
+                        dock_last(app, idx);
+                    }
                     app.win_menu = None;
                     btn_hit = true;
                     break;
@@ -31284,7 +31300,8 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         }
     }
     let now = ui.ctx().input(|i| i.time);
-    if pressed && down && app.free_drag.is_none() && !dbl && !btn_hit {
+    let taken = ui.ctx().dragged_id().is_some();
+    if pressed && down && app.free_drag.is_none() && !dbl && !btn_hit && !taken {
         // v321: a repeated press within DOCK_CARRY_ARM_PX keeps the
         // original hold timer. A farther press starts a new candidate.
         let same_pending = app.drag_pending.is_some_and(|(_, _, _)| {
@@ -31295,7 +31312,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         // v47 R1: pressing a TAB carries THAT window — the tab is its
         // title bar; the grab offset comes from the group's shared header
         // so a float-out lands under the pointer like any title drag.
-        if let Some(m) = tab_hit(app, press_pos) {
+        if let Some(m) = tab_hit(ui.ctx(), app, press_pos) {
             let grp = tab_group_drawn(app, m);
             let rep = group_rep(app, &grp).unwrap_or(m);
             let r = app.dock_rects[rep];
@@ -31348,7 +31365,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             .unwrap_or(0.0);
         if !down {
             app.drag_pending = None;
-            if let Some(m) = pos.and_then(|p| tab_hit(app, p)) {
+            if let Some(m) = pos.and_then(|p| tab_hit(ui.ctx(), app, p)) {
                 if is_docked(app, m) {
                     set_group_active(app, m);
                 }
@@ -31357,9 +31374,6 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             app.drag_pending = None;
             app.carry_back = None;
             app.free_drag = Some((idx, grab));
-            if let Some(p) = pos {
-                app.drag_pos = [p.x - grab[0], p.y - grab[1]];
-            }
         } else {
             let left = (t0 + DOCK_CARRY_ARM_S - now).max(0.0);
             ui.ctx()
@@ -31385,7 +31399,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 // group's active window (the press started the member's
                 // carry; a tap is the switch gesture, VSCode-style).
                 if let Some(p) = pos.or(Some(pt)) {
-                    if let Some(m) = tab_hit(app, p) {
+                    if let Some(m) = tab_hit(ui.ctx(), app, p) {
                         if is_docked(app, m) {
                             set_group_active(app, m);
                         }
@@ -31415,7 +31429,15 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             }
             app.free_drag = None;
         } else if let Some(p) = pos {
-            app.drag_pos = [p.x - grab[0], p.y - grab[1]];
+            // v3560: a hold arms the carry (v321), but the window stays put
+            // until the pointer has left the slop once.
+            let press = egui::pos2(app.drag_press_pt[0], app.drag_press_pt[1]);
+            let start = press - egui::vec2(grab[0], grab[1]);
+            if p.distance(press) > DOCK_CARRY_ARM_PX
+                || start.distance(egui::pos2(app.drag_pos[0], app.drag_pos[1])) > 0.5
+            {
+                app.drag_pos = [p.x - grab[0], p.y - grab[1]];
+            }
         }
     }
 }
@@ -32630,6 +32652,11 @@ const COL_DOCK_TAB_BG: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
 /// window is carried — same chrome family, one shared value.
 const COL_CARRY_CHIP: egui::Color32 = COL_DOCK_TAB_BG;
 
+/// Draw `w` at `at` for this frame. `Off`: see [`apply_forced_rect`].
+fn place_at(w: egui::Window<'_>, at: egui::Pos2) -> egui::Window<'_> {
+    w.current_pos(at).drag_area(egui::WindowDrag::Off)
+}
+
 /// v305 (card t_34178526): convert a staged forced float rect
 /// ([x, y, w, h]) into the ONLY two public egui levers that can move an
 /// ALREADY-DRAWN window:
@@ -32643,14 +32670,13 @@ const COL_CARRY_CHIP: egui::Color32 = COL_DOCK_TAB_BG;
 ///   the target and the window remains user-resizable. No window-id
 ///   salting, so descendant ids never churn (scroll/focus survive).
 fn apply_forced_rect(w: egui::Window, r: [f32; 4]) -> egui::Window {
-    w.current_pos(egui::pos2(r[0], r[1]))
+    place_at(w, egui::pos2(r[0], r[1]))
         // v305: the default drag mode resolves to TitleBar on non-touch
         // inputs, and the title-bar path re-applies the PRE-BEGIN pivot
         // after `Area::begin` — which would clobber `current_pos` back to
         // the stale position. `Off` for the one forced frame lifts the
         // clobber (and the constrain that rides with it); the next frame
         // is a normal title-bar window again.
-        .drag_area(egui::WindowDrag::Off)
         .min_size(egui::vec2(r[2], r[3]))
         .max_size(egui::vec2(r[2], r[3]))
 }
@@ -32794,9 +32820,8 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         .min_width(ms[0])
         .min_height(ms[1]);
     if dragging {
-        // The docking pass owns the drag — pin the window under the
-        // pointer so egui's own drag cannot fight it.
-        w = w.current_pos(egui::pos2(pos[0], pos[1]));
+        // The docking pass owns the drag.
+        w = place_at(w, egui::pos2(pos[0], pos[1]));
     } else {
         w = w
             .default_pos(egui::pos2(pos[0], pos[1]))
@@ -64055,13 +64080,14 @@ mod tests {
             3,
             "all three free_drag_pass consumer loops route through the ONE gate"
         );
-        // The gate has no other caller: definition + the three above + the
+        // The gate has no other caller: definition + the three above, the
         // v428 paint-side helper `win_chip_occluded` (the chip cull reads the
-        // SAME record through the SAME gate instead of its own heuristic).
+        // SAME record through the SAME gate instead of its own heuristic) and
+        // `tab_hit` (v3560: a covered docked tab answers no press either).
         assert_eq!(
             prod.matches(concat!("gesture_layer_owns", "(")).count(),
-            5,
-            "the gate is defined once and called from the three consumer loops + the v428 chip-cull helper"
+            6,
+            "the gate is defined once and called from the three consumer loops, the v428 chip-cull helper and tab_hit (v3560)"
         );
         // ONE writer per float paint site — a window class that forgets it
         // owns no layer, so the gate yields its gestures (fail-closed).
@@ -115280,7 +115306,7 @@ mod tests {
         let prep = region("dyn_float_prep");
         for must in [
             concat!("free_drag", ".map(|(i, _)| i == idx)"),
-            concat!("current", "_pos("),
+            concat!("place", "_at(w, egui::pos2(self.drag_pos"),
             concat!("take_float_rect", "_req(idx)"),
             concat!("apply_forced", "_rect(w, p)"),
         ] {

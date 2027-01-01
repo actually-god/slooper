@@ -336,3 +336,6 @@
 
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
+
+// v3560: only a deliberate title-bar drag moves or docks a window.
+#[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
