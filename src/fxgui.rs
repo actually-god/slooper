@@ -445,10 +445,29 @@ pub(crate) const PICKER_TIP: &str = "pick a choice \u{b7} right-click: automatio
 
 /// The dropdown for named choices: the auto grid, the hosted PARAMETERS
 /// window, the script canvas and the synth window all draw this one.
+/// v3140: the open list has a search box; `idx` is always the choice's own
+/// index, never its place in the narrowed list.
 fn picker(ui: &mut Ui, id: Id, width: f32, names: &[String], idx: &mut usize) -> egui::Response {
-    ComboBox::from_id_salt(id)
+    let mut picked = false;
+    let mut r = ComboBox::from_id_salt(id)
         .width(width)
-        .show_index(ui, idx, names.len(), |i| names[i].clone())
+        .selected_text(names[*idx].as_str())
+        .show_ui(
+            ui,
+            crate::kit::searchable(|ui, find| {
+                for (i, name) in names.iter().enumerate() {
+                    if find.shows(name) && ui.selectable_label(i == *idx, name.as_str()).clicked() {
+                        *idx = i;
+                        picked = true;
+                    }
+                }
+            }),
+        )
+        .response;
+    if picked {
+        r.mark_changed();
+    }
+    r
 }
 
 /// [`picker`] with the param's name after it, as on a slider. `ui` lays out

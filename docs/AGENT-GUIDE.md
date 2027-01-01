@@ -123,7 +123,10 @@ src/            application source (Rust 2021 edition)
   automation.rs   automation sources (LFO / step / curve) bound to any
                   plugin param, synth param, mixer or FX control;
                   v2950: `Automation::extended` gives a curve more time
-                  (a clip longer than its curve repeats it instead)
+                  (a clip longer than its curve repeats it instead).
+                  `Automation::in_clip` is the one clip-time rule (playback +
+                  export): v3090 reads a stretched clip's curve slower or
+                  faster; it never edits the shared nodes or length
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
@@ -193,7 +196,9 @@ src/            application source (Rust 2021 edition)
                   a surface the theme's set): never hand-write an accent
                   RGB again, import it from here. Data palettes (clip/note/
                   grid colors) deliberately live with their owning painter —
-                  they encode meaning, not theme.
+                  they encode meaning, not theme. Also the shared menu
+                  bodies: `scrolled` (every menu) and `searchable` (v2970:
+                  the search box of a dropdown that lists choices).
   theme/          v302 (THEME-2) the custom-theme ENGINE: `jsonc.rs` (position-
                   carrying JSONC parser), `expr.rs` (pure expression language),
                   `schema.rs` (TOKENS/SURFACES tables = single source of the
@@ -334,6 +339,11 @@ src/            application source (Rust 2021 edition)
                   v2710: the live output plots of each synth window and of the
                   drum machine; audio/synth_output.rs has a tap for every track,
                   open only while its window paints the plots
+  audio/bus_waveform.rs
+                  v2950: what leaves each track (after effects, gain, pan and
+                  mute, before the master) as min/max columns of 256 frames.
+                  `set_bus_waveform_tracks` picks the tracks to record,
+                  `bus_waveform` copies the newest columns
   ui/sampler_windows.rs
                   v2660: what one sampler window owns: selected layer, name
                   boxes, and the notes its keys preview
