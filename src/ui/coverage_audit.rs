@@ -923,6 +923,7 @@ const EXEMPTIONS: &[Ex] = &[
     // the same PR (the pin goes RED on a stale row).
     Ex { kind: "fn", site: "ui.rs\tset_auto_xf\tset_auto_xf", n: 1, why: "skip:helper-owned — v3290 (card t_79199012) writes the setting and hands it to the engine; its caller, the settings apply path, echoes the value (settings.set status line)" },
     Ex { kind: "fn", site: "ui.rs\tset_bpm_box\tset_bpm_box", n: 1, why: "skip:helper-owned — its callers echo the tempo they commit; the bpm box shows it" },
+    Ex { kind: "fn", site: "ui.rs\topen_settings\topen_settings", n: 1, why: "skip:window-open — v3490 (card t_f7a1ffcf) opens SETTINGS or brings it to the front; the window appearing is the feedback (v72 open_*)" },
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -973,7 +974,6 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\twindows_menu_body\tapp.palette = Some((String::new(), 0));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\ttop_bar\tapp.show_settings = !app.show_settings;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tview_buttons\tapp.show_export = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\ttrack_head_menu\tapp.tpl_track = t;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tvalue_menu_items\tapp.value_dialog = Some((", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -1202,11 +1202,11 @@ fn v173_echo_program_scan() {
         "echo scan classified only {} command fns — broken scan (current main carries ~87)",
         ea.fn_checked
     );
-    // Only blocks WITHOUT an echo are counted: 35 today. Fixing one, or moving
+    // Only blocks WITHOUT an echo are counted: 34 today. Fixing one, or moving
     // it into a method, lowers this number together with its exemption row.
     assert!(
-        ea.blk_checked >= 35,
-        "echo scan classified only {} clicked-block seams — broken scan (35 expected)",
+        ea.blk_checked >= 34,
+        "echo scan classified only {} clicked-block seams — broken scan (34 expected)",
         ea.blk_checked
     );
     let mut offenders = Vec::new();

@@ -121,6 +121,7 @@ mod tempo_undo;
 mod sample_undo;
 mod params_windows;
 mod chain_windows;
+mod track_guard;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -3047,6 +3048,11 @@ pub struct App {
     /// GUI zoom factor (Settings → GUI); 1.0 = default UI size.
     gui_scale: f32,
     show_settings: bool,
+    /// v3490: a trigger asked for Settings; the next paint brings it forward.
+    settings_raise: bool,
+    /// v3490: a text field had the keyboard when SETTINGS last painted. egui
+    /// takes its focus away on Escape before the shortcuts run.
+    settings_typing: bool,
     /// v25: Settings ▸ GUI panel-visibility toggles (persisted). Hidden
     /// docks occupy no space and paint no heading.
     show_rack: bool,
@@ -4579,6 +4585,8 @@ impl App {
             master_midi: cfg.master_vol.min(127),
             gui_scale: cfg.gui_scale.clamp(0.7, 1.6),
             show_settings: false,
+            settings_raise: false,
+            settings_typing: false,
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
             main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
@@ -5725,7 +5733,7 @@ impl App {
         // frame), a held button means a gesture is mid-flight, and the roll's
         // own block clears ITS notes while it owns the keyboard.
         if pressed_keys.contains(&egui::Key::Escape)
-            && self.escape_clear_selection(ctx)
+            && (self.escape_clear_selection(ctx) || self.escape_settings(ctx))
         {
             return; // swallow the key
         }
@@ -6242,6 +6250,9 @@ impl App {
             }
             return;
         }
+        if self.refuse_read_only_selection("nudge") {
+            return;
+        }
         let (unit, name) = if coarse {
             (self.bar_samples() as f64, "1 bar".to_string())
         } else if self.snap_on {
@@ -6310,6 +6321,9 @@ impl App {
             || self.drag_clip.is_some()
             || self.clip_resize.is_some()
         {
+            return;
+        }
+        if self.refuse_read_only_selection("quantize") {
             return;
         }
         let mut n = 0usize;
@@ -6933,6 +6947,9 @@ impl App {
     /// the track default / built-in kind color). Audio, MIDI and
     /// automation clips all follow one rule — see [`clip_paint_color`].
     fn color_selection(&mut self, col: Option<u8>) {
+        if self.refuse_read_only_selection("color") {
+            return;
+        }
         let mut n = 0usize;
         for &(t, k, c) in self.sel_clips.iter() {
             if let Some(cl) = self
@@ -6977,6 +6994,9 @@ impl App {
     /// whole selection) and undoable the same way. The engine cards
     /// (tm-toggle-midi/-audio) read `Clip.follow`; this is the GUI's write.
     fn follow_selection(&mut self, f: crate::tempo::Follow) {
+        if self.refuse_read_only_selection("follow tempo") {
+            return;
+        }
         let mut n = 0usize;
         for &(t, k, c) in self.sel_clips.iter() {
             if let Some(cl) = self
@@ -9795,6 +9815,10 @@ impl App {
         if movers.is_empty() {
             return;
         }
+        let tracks: Vec<usize> = movers.iter().map(|m| self.row_at(m.1).0).collect();
+        if self.refuse_read_only("move", tracks) {
+            return;
+        }
         // Phase A: lift every mover BEFORE inserting anything, in
         // DESCENDING id order so a removal never shifts a pending
         // removal's index. Every tracked id behind a removal in the same
@@ -10328,6 +10352,9 @@ impl App {
         if self.sel_clips.is_empty() {
             return;
         }
+        if self.refuse_read_only_selection("delete") {
+            return;
+        }
         let n = self.sel_clips.len();
         let ids = self.sel_clips.clone();
         self.delete_clips(&ids);
@@ -10343,6 +10370,7 @@ impl App {
     fn delete_clips(&mut self, ids: &[(usize, usize, usize)]) -> usize {
         self.cancel_grid_gestures();
         let mut ids = ids.to_vec();
+        ids.retain(|id| !self.track_read_only(id.0));
         ids.sort();
         ids.dedup();
         let mut n = 0usize;
@@ -10368,6 +10396,9 @@ impl App {
         if self.sel_clips.is_empty() {
             let key = echo_key(&self.short_keys, MidiAction::SplitSelection, "splits at the playhead");
             self.status = format!("split: select a clip first{key}");
+            return;
+        }
+        if self.refuse_read_only_selection("split") {
             return;
         }
         let ph = self.backend.engine.pos();
@@ -10462,6 +10493,9 @@ impl App {
         if t >= self.n_tracks.min(self.arr.tracks.len()) {
             return;
         }
+        if self.refuse_read_only("add lane", [t]) {
+            return;
+        }
         self.arr.add_lane(t);
         self.push_project();
         self.status = format!(
@@ -10538,6 +10572,9 @@ impl App {
                 return;
             }
         };
+        if self.refuse_read_only_selection("merge") {
+            return;
+        }
         let mut ids = self.sel_clips.clone();
         ids.sort();
         let resolved: Vec<_> = ids.iter().filter_map(|&(t, k, c)| {
@@ -10767,7 +10804,7 @@ impl App {
     fn clipboard_cut(&mut self) {
         if self.sel_clips.is_empty() {
             self.status = "cut: select clips first".into();
-        } else {
+        } else if !self.refuse_read_only_selection("cut") {
             self.clipboard_copy();
             self.delete_selection();
         }
@@ -10856,6 +10893,11 @@ impl App {
             return;
         };
         let t_target = self.playhead_target_track();
+        let tracks: Vec<usize> =
+            cb.items.iter().map(|it| (t_target + it.t_off).min(self.n_tracks - 1)).collect();
+        if self.refuse_read_only("paste", tracks) {
+            return;
+        }
         let pos = self.backend.engine.pos();
         let mut sel: Vec<(usize, usize, usize)> = Vec::new();
         // v0.15 bug hunt: asset ids inside the clipboard are kept in sync
@@ -10928,6 +10970,9 @@ impl App {
         let Some((id, asset, span)) = self.selected_placeable_asset() else { return };
         let name = asset.name.clone();
         let t = self.playhead_target_track();
+        if self.refuse_read_only("place asset", [t]) {
+            return;
+        }
         let pos = self.backend.engine.pos();
         let clip = Clip { spill: true, ..self.new_clip(id, pos) };
         let placed = self.insert_on_free_lane(t, clip, span);
@@ -11031,6 +11076,9 @@ impl App {
     /// v1252: press on lane `(t, k)` - the first copy lands in the grid cell
     /// under the pointer.
     fn paint_begin(&mut self, t: usize, k: usize, at: u64) {
+        if self.refuse_read_only("paint", [t]) {
+            return;
+        }
         let Some((asset, len)) = self.paint_asset() else { return };
         let pos = self.paint_line(at, false);
         let mut s = PaintStroke { t, k, asset, len, lo: pos, hi: pos, placed: 0 };
@@ -13026,7 +13074,11 @@ impl App {
     /// `remove_asset_at`) and the FILE is unlinked.
     fn rack_del(&mut self, path: &str) {
         let p = PathBuf::from(path);
-        let note = match self.assets.iter().position(|a| a.path == p) {
+        let k = self.assets.iter().position(|a| a.path == p);
+        if k.is_some_and(|k| self.refuse_read_only_asset(k)) {
+            return;
+        }
+        let note = match k {
             Some(k) => self.remove_asset_at(k),
             None => String::new(),
         };
@@ -14080,7 +14132,7 @@ impl App {
         }
         if self.auto_rec[i].armed {
             self.commit_auto_rec(i);
-        } else {
+        } else if !self.refuse_read_only("record", [i]) {
             // v1312: recorders are per track, like the audio and MIDI takes.
             self.auto_rec[i] = AutoRecState {
                 armed: true,
@@ -14179,21 +14231,19 @@ impl App {
         );
         self.last_auto_asset = Some(id); // v34 R1
         let pos = self.snap_to(start);
-        let lane = self.arr.place_auto(
-                i,
-                self.new_clip(id, pos),
-                len as u64,
-                &arr_alen(&self.assets, self.sample_rate),
-            );
+        let lane = self.place_take(i, self.new_clip(id, pos), len as u64);
         self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
-        self.status = format!(
-            "{}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
-            self.trk_phrase(i),
-            crate::automation::describe_target(&target),
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "{}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
+                self.trk_phrase(i),
+                crate::automation::describe_target(&target),
+                lane + 1
+            ),
+            None => self.saved_without_clip(i, id),
+        };
     }
 
     /// v0.15: apply a "Set value" dialog entry to the control it belongs
@@ -14772,6 +14822,11 @@ impl App {
     fn drum_commit(&mut self) {
         self.drum_resolve();
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
+        if let Some(why) = self.read_only_reason("drums", [t]) {
+            self.drum_commit_note = Some(why.clone());
+            self.status = why;
+            return;
+        }
         let step = self.drum.step_samples(self.bar_samples(), self.beats());
         let base = self.snap_to(self.backend.engine.pos());
         let n_pads = self.kit(t).len();
@@ -15588,6 +15643,54 @@ impl App {
             |app, ui| app.master_win_scrolled(ui),
         );
         self.show_master = open;
+    }
+
+    /// v3490: every Settings trigger opens the one window, or brings it
+    /// forward when it is already open.
+    fn open_settings(&mut self) {
+        self.show_settings = true;
+        self.settings_raise = true;
+    }
+
+    /// v3490: SETTINGS is a dockable window like the others. It opens
+    /// floating under the top bar, so the arranger keeps its size.
+    fn settings_window(&mut self, ui: &mut egui::Ui) {
+        let idx = self.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
+        let id = egui::Id::new(SETTINGS_WIN_ID);
+        if std::mem::take(&mut self.settings_raise) {
+            self.reveal_window(ui.ctx(), idx, id);
+        }
+        let top = TOPBAR_H + 2.0;
+        let room = ui.ctx().content_rect().height() - top;
+        let (open, _) = self.dyn_window(
+            ui.ctx(),
+            idx,
+            true,
+            RichText::new(SETTINGS_TITLE).strong(),
+            id,
+            // Right of the docked rack, below the top bar in a short window too.
+            |w| w.default_pos([360.0, top]).default_size([SETTINGS_W, def_h(idx).min(room)]),
+            true,
+            |app, ui| settings_panel(ui, app),
+        );
+        self.show_settings = open;
+        self.settings_typing = ui.ctx().text_edit_focused();
+    }
+
+    /// v3490: Escape closes a floating SETTINGS whose title bar is in view.
+    /// Menus, text fields, tools and selections take the key before this.
+    fn escape_settings(&mut self, ctx: &egui::Context) -> bool {
+        let floating = |&i: &usize| self.show_settings && !self.settings_typing && !is_docked(self, i);
+        let Some(idx) = win_slot(self, "settings").filter(floating) else {
+            return false;
+        };
+        let chip = win_dock_btn_rect(&win_rect(self, idx));
+        if ctx.input(|i| i.pointer.any_down()) || win_chip_occluded(ctx, self, idx, chip) {
+            return false;
+        }
+        self.show_settings = false;
+        self.status = "settings closed".into();
+        true
     }
 
     /// v123: the ONE clip-LED clear seam — "reset I", the small clip LED
@@ -16950,8 +17053,8 @@ impl App {
     /// v293: the manager's "Save as new asset + clip" body with an optional
     /// explicit clip start (`None` = the playhead snapped to the grid, the
     /// GUI's own rule; MCP `automation.write` passes the agent's position).
-    /// Returns `(asset id, lane)` when the file was written and the clip
-    /// placed.
+    /// Returns `(asset id, lane)` when the file was written; the lane is `None`
+    /// when a read-only track took no clip.
     pub(crate) fn create_auto_asset_at(
         &mut self,
         auto: &crate::automation::Automation,
@@ -16959,7 +17062,7 @@ impl App {
         name: &str,
         track: usize,
         at: Option<u64>,
-    ) -> Option<(u32, usize)> {
+    ) -> Option<(u32, Option<usize>)> {
         let dir = self.record_dir();
         let base: String = name
             .chars()
@@ -17012,21 +17115,17 @@ impl App {
         );
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
         let pos = at.unwrap_or_else(|| self.snap_to(self.backend.engine.pos()));
-        let lane = self
-            .arr
-            .place_auto(
-                track,
-                self.new_clip(id, pos),
-                auto.len_samples as u64,
-                &arr_alen(&self.assets, self.sample_rate),
-            );
+        let lane = self.place_take(track, self.new_clip(id, pos), auto.len_samples as u64);
         self.rack_reindex_after_write(Some(0));
         self.push_project();
-        self.status = format!(
-            "automation \u{201c}{name}\u{201d} > {} lane {} \u{b7} AUTO on the clip edits it",
-            self.trk_phrase(track),
-            lane + 1,
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "automation \u{201c}{name}\u{201d} > {} lane {} \u{b7} AUTO on the clip edits it",
+                self.trk_phrase(track),
+                lane + 1,
+            ),
+            None => self.saved_without_clip(track, id),
+        };
         Some((id, lane))
     }
 
@@ -17046,11 +17145,10 @@ impl App {
             self.status = "MIDI rec: wait for the audio engine".into();
             return;
         }
-        let armed = &mut self.midi_rec[i];
-        if armed.armed {
+        if self.midi_rec[i].armed {
             self.commit_midi_rec(i, at);
-        } else {
-            *armed = MidiRecState {
+        } else if !self.refuse_read_only("record", [i]) {
+            self.midi_rec[i] = MidiRecState {
                 armed: true,
                 start: at,
                 evs: Vec::new(),
@@ -17309,16 +17407,19 @@ impl App {
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
         let pos = self.snap_to(start);
-        let lane = self.arr.place_auto(t, self.new_clip(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
+        let lane = self.place_take(t, self.new_clip(id, pos), len);
         // Re-scan so the rack shows the new file instantly.
         self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
-        self.status = format!(
-            "{}: MIDI take · clip in lane {} (“{name}”)",
-            self.trk_phrase(t),
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "{}: MIDI take · clip in lane {} (“{name}”)",
+                self.trk_phrase(t),
+                lane + 1
+            ),
+            None => self.saved_without_clip(t, id),
+        };
     }
 
     /// The default script synth instance used when no track is picked for
@@ -19058,19 +19159,17 @@ impl App {
         );
         let pos = self.snap_to(self.backend.engine.pos());
         let track = track.min(self.n_tracks - 1);
-        let lane = self.arr.place_auto(
-            track,
-            self.new_clip(id, pos),
-            len,
-            &arr_alen(&self.assets, self.sample_rate),
-        );
+        let lane = self.place_take(track, self.new_clip(id, pos), len);
         self.rack_reindex_after_write(Some(0));
         self.push_project();
-        self.status = format!(
-            "piano roll: saved \u{201c}{name}\u{201d} > {}, lane {}",
-            self.trk_phrase(track),
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "piano roll: saved \u{201c}{name}\u{201d} > {}, lane {}",
+                self.trk_phrase(track),
+                lane + 1
+            ),
+            None => self.saved_without_clip(track, id),
+        };
         Some(id)
     }
 
@@ -22376,9 +22475,14 @@ impl App {
     /// Arm every ticked source on each of `tracks`; a track with none ticked
     /// is skipped and named.
     fn record_start(&mut self, tracks: &[usize]) {
-        let (armed, skipped): (Vec<usize>, Vec<usize>) = tracks
-            .iter()
-            .copied()
+        // v3520: a read-only track takes no take; the others still record.
+        let (locked, open): (Vec<usize>, Vec<usize>) =
+            tracks.iter().copied().partition(|&t| self.track_read_only(t));
+        if open.is_empty() && self.refuse_read_only("record", locked.iter().copied()) {
+            return;
+        }
+        let (armed, skipped): (Vec<usize>, Vec<usize>) = open
+            .into_iter()
             .filter(|&t| t < self.rec_src.len())
             .partition(|&t| {
                 let s = self.rec_src[t];
@@ -22463,6 +22567,9 @@ impl App {
                     self.rec_names(&skipped)
                 ));
             }
+            if !locked.is_empty() {
+                echo.push_str(&format!(" \u{b7} skipped {} (read-only)", self.rec_names(&locked)));
+            }
             if !a_over_p.is_empty() {
                 echo.push_str(&format!(
                     " \u{b7} 'a' wins over 'p' on {}",
@@ -22477,6 +22584,9 @@ impl App {
     }
 
     fn clear_track(&mut self, i: usize) {
+        if self.refuse_read_only("clear", [i]) {
+            return;
+        }
         self.arr.clear_track(i);
         self.cancel_grid_gestures();
         self.sel_clips.clear();
@@ -22593,23 +22703,21 @@ impl App {
         } else {
             at
         };
-        let lane = self.arr.place_auto(
-            track,
-            self.new_clip(id, pos),
-            len,
-            &arr_alen(&self.assets, self.sample_rate),
-        );
+        let lane = self.place_take(track, self.new_clip(id, pos), len);
         self.push_project();
-        self.status = format!(
-            "{}: {} · clip in lane {}",
-            self.trk_phrase(track),
-            if preview {
-                "preview bounced"
-            } else {
-                "recorded"
-            },
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "{}: {} · clip in lane {}",
+                self.trk_phrase(track),
+                if preview {
+                    "preview bounced"
+                } else {
+                    "recorded"
+                },
+                lane + 1
+            ),
+            None => self.saved_without_clip(track, id),
+        };
     }
 
     /// v42: merge the selected asset with asset `j` into a NEW asset.
@@ -26341,12 +26449,6 @@ impl App {
         }
 
         top_bar(ui, self);
-        // Left panels stack outward in add order, so rendering SETTINGS
-        // before the rack pops it up to the rack's LEFT; the rack and the
-        // timeline simply shift right while it is open.
-        if self.show_settings {
-            settings_panel(ui, self);
-        }
         // v30-batch-2: rack / bindings / monitor / MIXER all draw through
         // ONE docking pass: docked windows claim their edge slots (outer
         // order first), floats ride on top. Must precede central_panels
@@ -26421,6 +26523,9 @@ impl App {
         }
         if self.show_master {
             self.master_out_window(ui);
+        }
+        if self.show_settings {
+            self.settings_window(ui);
         }
         let open: Vec<_> = self.synth_wins.iter().map(|w| w.track).collect();
         for t in open {
@@ -27120,7 +27225,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
                 if resp.on_hover_text("Settings").clicked() {
-                    app.show_settings = !app.show_settings;
+                    app.open_settings();
                 }
 
                 ui.separator();
@@ -28927,6 +29032,8 @@ pub(crate) enum DynKind {
     Drums,
     /// v39: MASTER OUT — master volume + stereo meters + LUFS + spectrum.
     Master,
+    /// v3490: SETTINGS.
+    Settings,
     Roll,
     Auto,
     Synths(usize),
@@ -28951,7 +29058,7 @@ pub(crate) struct DynWin {
 
 impl DynKind {
     /// Stable config key (v35 persistence): "params:synth:<track>"
-    /// | "params:chain:<track>:<row>" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
+    /// | "params:chain:<track>:<row>" | "settings" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
     fn key(self) -> String {
         match self {
             DynKind::Params(None) => "params".into(),
@@ -28961,6 +29068,7 @@ impl DynKind {
             DynKind::Fx(t, r) => format!("fx:{t}:{r}"),
             DynKind::Drums => "drums".into(),
             DynKind::Master => "master".into(),
+            DynKind::Settings => "settings".into(),
             DynKind::Roll => "roll".into(),
             DynKind::Auto => "auto".into(),
             DynKind::Synths(t) => format!("synths:{t}"),
@@ -28995,6 +29103,7 @@ impl DynKind {
             ("params", _) => DynKind::Params(None),
             ("drums", _) => DynKind::Drums,
             ("master", _) => DynKind::Master,
+            ("settings", _) => DynKind::Settings,
             ("roll", _) => DynKind::Roll,
             ("auto", _) => DynKind::Auto,
             ("chain", Some(t)) => DynKind::Chain(t),
@@ -29037,6 +29146,7 @@ fn dyn_open(app: &App, k: DynKind) -> bool {
         DynKind::Fx(t, r) => app.fx_editor(t, r).is_some(),
         DynKind::Drums => app.show_drums,
         DynKind::Master => app.show_master,
+        DynKind::Settings => app.show_settings,
         DynKind::Roll => app.piano_roll.is_some(),
         DynKind::Auto => app.auto_edit.is_some(),
         DynKind::Synths(t) => app.synth_pick == Some(t),
@@ -29085,6 +29195,8 @@ fn dyn_set(app: &mut App, k: DynKind, v: bool) {
         }
         DynKind::Drums => app.show_drums = v,
         DynKind::Master => app.show_master = v,
+        DynKind::Settings if v => app.open_settings(),
+        DynKind::Settings => app.show_settings = false,
         DynKind::Roll => app.piano_roll = if v { app.piano_roll.take() } else { None },
         DynKind::Auto => app.auto_edit = if v { app.auto_edit.take() } else { None },
         DynKind::Synths(_) => app.synth_pick = if v { app.synth_pick } else { None },
@@ -29610,6 +29722,10 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 /// Piano-roll window ID shared by the floating builder and the local and
 /// global wheel routers. See `v385_wheel_gate_single_home`.
 const ROLL_WIN_ID: &str = "piano_roll_win";
+const SETTINGS_WIN_ID: &str = "settings_window";
+const SETTINGS_TITLE: &str = "SETTINGS";
+/// Opening width of SETTINGS: its longest key-binding row fits.
+const SETTINGS_W: f32 = 620.0;
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 const AUTO_SCROLL_EXTENT: &str = "auto_scroll_extent";
@@ -29623,8 +29739,7 @@ const TOOLBAR_ROW_H: f32 = 19.0;
 const SE_SCROLL_EXTENT: &str = "se_scroll_extent";
 /// v1028 (card t_940aba7f, UI sweep settings-scroll): ctx temp-data keys of
 /// the MIDI BINDINGS / MIDI MONITOR body scroll extents (content, viewport),
-/// read by the v1028 pins. (SETTINGS keeps its pre-existing plain area —
-/// no extent to publish there; see `settings_panel`.)
+/// read by the v1028 pins.
 const VB_SCROLL_EXTENT: &str = "vb_scroll_extent";
 const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
@@ -29757,6 +29872,7 @@ fn docked_dyn_win_at(app: &App, p: egui::Pos2) -> bool {
             app.dyn_wins[i - 4].kind,
             DynKind::Roll
                 | DynKind::Drums
+                | DynKind::Settings
                 | DynKind::Params(_)
                 | DynKind::Synth(_)
                 | DynKind::Vst(_)
@@ -30636,7 +30752,8 @@ fn dock_all_windows(app: &mut App) {
         .dyn_wins
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.dock[0] != 1)
+        // v3490: a closed SETTINGS keeps opening over the arranger.
+        .filter(|(_, w)| w.dock[0] != 1 && (w.kind != DynKind::Settings || app.show_settings))
         .map(|(n, _)| n)
         .collect();
     let dyn_n = dyn_floats.len();
@@ -30721,7 +30838,8 @@ fn reset_window_layout(app: &mut App) {
         // Re-dock every dynamic window onto the RIGHT edge (its stock
         // home, next to the MIXER); float rects survive for later.
         // v47: distinct orders + cleared tab flags dissolve every group.
-        w.dock = [1, 1, 1 + n as i16];
+        // v3490: SETTINGS floats in the stock arrangement.
+        w.dock = [(w.kind != DynKind::Settings) as i16, 1, 1 + n as i16];
         w.tab_act = false;
     }
     for c in app.dock_collapsed.iter_mut() {
@@ -30835,6 +30953,7 @@ fn reopen_dyn(app: &mut App, k: DynKind, on: bool) {
     match k {
         DynKind::Drums => app.show_drums = on,
         DynKind::Master => app.show_master = on,
+        DynKind::Settings => app.show_settings = on,
         DynKind::Chain(t) => app.restore_chain_window(t, on),
         DynKind::Synth(t) => app.restore_synth_window(t, on),
         DynKind::Synths(t) => app.synth_pick = if on { Some(t) } else { None },
@@ -31323,6 +31442,7 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         DynKind::Auto => app.auto_pass(ui, idx, true),
         DynKind::Drums => app.drum_win_scrolled(ui),
         DynKind::Master => app.master_win_scrolled(ui),
+        DynKind::Settings => settings_panel(ui, app),
         DynKind::Synth(t) => app.synth_sliders_scrolled(ui, t),
         DynKind::Fx(t, r) => app.fx_editor_body(ui, t, r),
         // W8b p2-b: native (embedded Win32) editor chrome — the SAME body
@@ -31852,9 +31972,15 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     };
     // ---- command list (rebuilt every frame — the window inventory moves) ----
     let mut cmds: Vec<(String, &'static str, Act)> = Vec::new();
+    let mut hide_settings = None;
     for i in 0..win_count(app) {
         let vis = win_visible(app, i);
         let t = win_title(app, i);
+        // v3490: "open settings" below stays the first match for "settings".
+        if i >= 4 && app.dyn_wins[i - 4].kind == DynKind::Settings {
+            hide_settings = vis.then(|| (format!("hide window {t}"), "window", Act::ToggleWin(i)));
+            continue;
+        }
         // The Windows popup and the palette both hide closed plugin
         // windows that cannot be reopened without a live instance (v1083).
         if win_unreachable(app, i) {
@@ -31877,6 +32003,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ));
     }
     cmds.push(("open settings".into(), "settings", Act::Settings(None)));
+    cmds.extend(hide_settings);
     for (name, q) in SETTINGS_CHIPS {
         cmds.push((
             format!("settings \u{b7} {name}"),
@@ -32050,7 +32177,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 apply_win_layout(app, &name);
             }
             Act::Settings(q) => {
-                app.show_settings = true;
+                app.open_settings();
                 app.sett_filter = q.clone().unwrap_or_default();
             }
             Act::Theme => {
@@ -39948,6 +40075,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         return;
     };
     let name = a.name.clone();
+    let locked = app.track_read_only(t);
     let sr = app.sample_rate.max(1) as f64;
     let alen = a.timeline_len(app.sample_rate);
     let span = cl.span(alen);
@@ -40047,12 +40175,12 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 "This clip's own gain in dB \u{b7} other clips of the same asset keep their own \
                  \u{b7} commits when you release the slider",
             );
-            if p_changed(&r, before_g, &mut db) {
+            if p_changed(&r, before_g, &mut db) && !app.refuse_read_only("gain", [t]) {
                 if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
                     cl.gain = 10f32.powf(db / 20.0);
                 }
             }
-            if r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
+            if !locked && r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
                 app.status = format!("{name}: gain {db:+.1} dB");
                 app.push_project();
             }
@@ -40098,7 +40226,8 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             // Leaving the box without typing hands back its rounded text.
             let edited = p_changed(&r, before_f, &mut percent)
                 && len > 0
-                && percent != sample_header_tools::fade_percent_shown(ms(cur), ms(len));
+                && percent != sample_header_tools::fade_percent_shown(ms(cur), ms(len))
+                && !app.refuse_read_only(label, [t]);
             let mut now = cur;
             if edited {
                 now = (f64::from(percent) / 100.0 * len as f64).round() as u64;
@@ -40111,7 +40240,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 }
             }
             // A typed number has no release: it commits at once.
-            if (edited && !r.dragged()) || (r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary)) {
+            if (edited && !r.dragged())
+                || (!locked && r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary))
+            {
                 app.status = format!("{name}: {label} {}", sample_header_tools::fade_length(ms(now.min(len)), ms(len)));
                 app.push_project();
             }
@@ -40126,6 +40257,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                     "Unity gain, no fades"
                 })
                 .clicked()
+            && !app.refuse_read_only("reset", [t])
         {
             if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
                 cl.gain = 1.0;
@@ -40989,6 +41121,10 @@ fn track_block(
     let lane_h = th / nl as f32;
     let block_top = ui.cursor().min;
     for k in 0..nl {
+        // v3520: a menu on an earlier lane may just have removed this one.
+        if k >= app.arr.tracks[t].lanes.len() {
+            break;
+        }
         lane_row(ui, app, t, k, w, px, sr, lane_h, vis, cull_ok);
     }
     // v280 (card t_804a3ae8): the CHILD-lane dividers — the boundaries
@@ -41146,6 +41282,9 @@ fn lane_row(
     }
     let x0 = rect.min.x - app.hscroll;
     let snapu = app.snap_unit();
+    // v3520: on a read-only track a press still selects clips and seeks; the
+    // handles that change a clip are off.
+    let locked = app.track_read_only(t);
     let clips: Vec<(Clip, String)> = app.arr.tracks[t].lanes[k]
         .clips
         .iter()
@@ -41213,6 +41352,9 @@ fn lane_row(
     // rule made the feature undiscoverable and read as broken).
     const EDGE_PX: f32 = GRAB_EDGE_LANE;
     let edge_at = |app: &App, pt: egui::Pos2| -> Option<(usize, u8)> {
+        if locked {
+            return None;
+        }
         let mut best: Option<(f32, usize, u8)> = None;
         for (ci, (c, _)) in clips.iter().enumerate() {
             let alen = app.asset_len(c.asset);
@@ -41335,7 +41477,7 @@ fn lane_row(
                     }
                     prev = Some(p);
                 }
-                if hover_pt.is_some() {
+                if hover_pt.is_some() && !locked {
                     for (i, nd) in auto.nodes.iter().enumerate() {
                         if let Some(p) = auto_node_center(app, c, nd, x0, sr, px, cres) {
                             app.auto_node_pts.push((c.asset as usize, i, p));
@@ -41501,7 +41643,7 @@ fn lane_row(
     }
     // Rack drag: ghost preview while a native egui drag hovers this strip
     // (contains_pointer keeps working even while the source is dragged).
-    let drop_in: Option<usize> = resp.dnd_hover_payload::<usize>().map(|a| *a);
+    let drop_in: Option<usize> = resp.dnd_hover_payload::<usize>().map(|a| *a).filter(|_| !locked);
     if let (Some(a), Some(pt)) = (drop_in, ui.input(|i| i.pointer.hover_pos())) {
         let pt = pt.clamp(
             egui::pos2(rect.min.x, rect.min.y),
@@ -41627,7 +41769,7 @@ fn lane_row(
     // the release target is unmistakable.
     let drop_in_flight =
         !app.os_drops.is_empty() || egui::DragAndDrop::payload::<usize>(ui.ctx()).is_some();
-    if drop_in_flight && hover_pt.is_some_and(|p| rect.contains(p)) {
+    if drop_in_flight && !locked && hover_pt.is_some_and(|p| rect.contains(p)) {
         ui.painter().rect_stroke(
             lane_clip_rect(rect, rect.min.x + 1.0, rect.max.x - 1.0),
             2.0,
@@ -41640,7 +41782,7 @@ fn lane_row(
     // receives it directly; the old manual cross-panel handoff never did).
     if let Some(a) = resp.dnd_release_payload::<usize>().map(|a| *a) {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
-            if rect.contains(pt) {
+            if rect.contains(pt) && !app.refuse_read_only("drop", [t]) {
                 let ns = app.snap_to(s_at(x0, pt.x, sr, px));
                 let nc = app.new_clip(a as u32, ns);
                 app.arr.insert(t, k, nc);
@@ -41665,6 +41807,9 @@ fn lane_row(
     if !app.os_drops.is_empty() {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) && !over_side_window(app, pt) {
+                if app.refuse_read_only("drop", [t]) {
+                    app.os_drops.clear();
+                }
                 let pos = app.snap_to(s_at(x0, pt.x, sr, px));
                 let mut placed: Vec<(usize, usize, usize)> = Vec::new();
                 let mut names: Vec<String> = Vec::new();
@@ -41838,7 +41983,7 @@ fn lane_row(
                     .iter()
                     .enumerate()
                     .filter(|(_, (c, _))| {
-                        app.assets
+                        !locked && app.assets
                             .get(c.asset as usize)
                             .is_some_and(|a| a.is_auto())
                     })
@@ -42026,7 +42171,11 @@ fn lane_row(
                         });
                     }
                 }
-            } else if let Some(d) = app.drag_clip.clone() {
+            } else if let Some(d) = app
+                .drag_clip
+                .clone()
+                .filter(|d| !app.refuse_read_only("move", d.items.iter().map(|i| i.0)))
+            {
                 let new_base = drag_base(app, &d, s_at_signed(x0, pt.x, sr, px));
                 let dx = new_base as i64 - d.base0 as i64;
                 // Also with dx 0: the pointer may have come back.
@@ -42049,7 +42198,9 @@ fn lane_row(
                 if d.lane0.is_some() {
                     let (tt, cur, cc, _, _) = d.items[0];
                     let target_t = app.track_at_y(t, &track_rect, pt.y);
-                    let moved = if target_t != tt {
+                    let moved = if target_t != tt && app.refuse_read_only("move", [target_t]) {
+                        None
+                    } else if target_t != tt {
                         // v34 R17: inside the TARGET track the pointer's Y
                         // picks the lane — drop onto the parent or any
                         // child, not the lane the old keep-the-slot rule
@@ -42127,7 +42278,8 @@ fn lane_row(
     // the wheel over a node bends its curvature (and is consumed so the
     // scroll area never scrolls instead).
     let shift_erase = app.paint_erase.is_some_and(|s| s.owns_click());
-    if app.auto_node.is_none()
+    if !locked
+        && app.auto_node.is_none()
         && app.drag_clip.is_none()
         && app.clip_resize.is_none()
         && app.marquee.is_none()
@@ -42805,8 +42957,7 @@ fn grid_context_menu(
             ui.close();
         }
         if ui.button(cut).on_hover_text("copy the selection, then delete it").clicked() {
-            app.clipboard_copy();
-            app.delete_selection();
+            app.clipboard_cut();
             ui.close();
         }
         if ui.button(dup).on_hover_text("copy the selection into new clips in place").clicked() {
@@ -42937,6 +43088,11 @@ fn grid_context_menu(
                 // Descending so removals never invalidate later indices.
                 ids.sort_unstable();
                 ids.reverse();
+                let tracks: Vec<usize> = ids.iter().map(|i| i.0).chain([tt]).collect();
+                if app.refuse_read_only("move", tracks) {
+                    ui.close();
+                    return;
+                }
                 app.sel_clips.clear();
                 let mut moved = Vec::new();
                 for (ft, fl, fc) in ids {
@@ -45221,12 +45377,15 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
 }
 
 fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
-    egui::Panel::left("settings").resizable(true).default_size(410.0).min_size(330.0).show(ui, |ui| {
-        // Keep horizontal layout while scrolling Settings vertically:
-        // the binding rows use their natural width. See
-        // v1028_settings_footer_reaches_wheel for footer reachability.
-        crate::kit::floating_scroll(ui, |a| a.hscroll(false), |ui| {
-
+    // Text wraps to the window. The binding rows keep their natural width and
+    // scroll sideways when it is narrower. See v1028_settings_footer_reaches_wheel
+    // for footer reachability.
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    crate::kit::floating_scroll(
+        ui,
+        |a| a.id_salt("settings_body_scroll").auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(ui.max_rect().width().min(w));
             // ---- v43 R5: navigation -----------------------------------------
             // The panel is one long scroll otherwise; finding (say) the MPE
             // switch means hunting every section. A query — typed or from a
@@ -45236,19 +45395,14 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // "clear" button that rode this row is RETIRED - a duplicate of
             // the always-visible "all" chip below, which clears the SAME
             // `sett_filter` field (one verb, one home).
-            // v594 (card t_957d44de, UI sweep settings-header): the title and
-            // the search box share ONE row (the heading used to sit alone on
-            // its own row above the search row); the chip row is unchanged.
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(crate::kit::dialog_title("SETTINGS"));
-                crate::kit::dialog_field(
-                    ui,
-                    &mut app.sett_filter,
-                    190.0,
-                    false,
-                    Some("search settings\u{2026}"),
-                );
-            });
+            // v3490: the title is in the window's own title bar or dock header.
+            crate::kit::dialog_field(
+                ui,
+                &mut app.sett_filter,
+                190.0,
+                false,
+                Some("search settings\u{2026}"),
+            );
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(app.sett_filter.is_empty(), "all")
@@ -46480,8 +46634,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                  metadata). The public version also shows under the \
                  project name at the top of the window.",
             );
-        });
-    });
+        },
+    );
 }
 
 /// v43 R5: one SETTINGS section gate. A section shows when the filter is
@@ -46865,6 +47019,9 @@ impl App {
         if k == 0 {
             return; // base lane only — nothing to remove
         }
+        if self.refuse_read_only("remove lane", [t]) {
+            return;
+        }
         let n = self.arr.tracks[t].lanes[k].clips.len();
         if n == 0 || self.lane_rm_never_warn {
             self.do_remove_lane(t, false);
@@ -46901,6 +47058,10 @@ impl App {
     pub(crate) fn request_rack_delete(&mut self, path: &str) {
         if self.pending_confirm.is_some() {
             return; // one modal at a time
+        }
+        let k = self.assets.iter().position(|a| a.path == std::path::Path::new(path));
+        if k.is_some_and(|k| self.refuse_read_only_asset(k)) {
+            return;
         }
         let stem = PathBuf::from(path)
             .file_stem()
@@ -46950,6 +47111,9 @@ impl App {
     pub(crate) fn request_asset_removal(&mut self, k: usize) {
         if self.pending_confirm.is_some() {
             return; // one modal at a time
+        }
+        if self.refuse_read_only_asset(k) {
+            return;
         }
         let name = match self.assets.get(k) {
             Some(a) => a.name.clone(),
@@ -47077,6 +47241,9 @@ impl App {
         if nl <= 1 {
             return; // base lane only — nothing to remove
         }
+        if self.refuse_read_only("remove lane", [t]) {
+            return;
+        }
         if !self.arr.remove_lane(t, nl - 1) {
             return;
         }
@@ -47138,7 +47305,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
-                    if asset < app.assets.len() {
+                    if asset < app.assets.len() && !app.refuse_read_only_asset(asset) {
                         let name = app.assets[asset].name.clone();
                         let note = app.remove_asset_at(asset);
                         app.status = format!(
@@ -47457,6 +47624,17 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// v3490: SETTINGS docked alone on the left edge: one full-height column
+    /// whatever the viewport, painted from the first frame. For the tests of
+    /// what is IN it; `v3490_settings_window_tests` has the window itself.
+    pub(in crate::ui) fn dock_settings(app: &mut App) {
+        app.side_wins.dock[0] = [1, 1, 9];
+        let i = app.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
+        app.dyn_wins[i - 4].dock = [1, 0, 0];
+        app.dyn_wins[i - 4].rect = [0.0, TOPBAR_H, SETTINGS_W, 0.0];
+        app.show_settings = true;
+    }
+
     pub(super) fn moved(p: egui::Pos2) -> egui::Event {
         egui::Event::PointerMoved(p)
     }
@@ -47683,55 +47861,6 @@ mod tests {
         );
     }
 
-    /// SETTINGS must dock to the LEFT of the asset rack (add-order test:
-    /// both panels are left panels; whichever is added first sits outermost,
-    /// so its heading text renders further left).
-    #[test]
-    fn settings_panel_pops_up_left_of_the_rack() {
-        // SETTINGS docks to the LEFT of the asset rack. v30-batch-2: with
-        // the rack DOCKED (the default), opening SETTINGS stacks left and
-        // shifts the docked rack right; a FLOATING rack never moves.
-        let mut app = headless_app("settings");
-        let ctx = egui::Context::default();
-        app.show_binds = false;
-        app.show_midi = false;
-        app.show_settings = false;
-        frame(&mut app, &ctx, vec![]); // windows paint their content from frame 2
-        let rack0 = galley_centers(&mut app, &ctx, "ASSET RACK", true);
-        assert!(!rack0.is_empty(), "rack heading painted");
-        app.show_settings = true;
-        let rack = galley_centers(&mut app, &ctx, "ASSET RACK", true);
-        let settings = galley_centers(&mut app, &ctx, "SETTINGS", true);
-        assert!(!settings.is_empty(), "settings heading painted");
-        assert!(!rack.is_empty(), "rack still painted with settings open");
-        assert!(
-            settings[0].x < rack[0].x,
-            "SETTINGS must sit left of the rack: {} vs {}",
-            settings[0].x,
-            rack[0].x
-        );
-        assert!(
-            rack[0].x > rack0[0].x + 50.0,
-            "dock-stacking must shift the docked rack right: {} -> {}",
-            rack0[0].x,
-            rack[0].x
-        );
-        // ... and the FREE window ignores panel stacking entirely.
-        app.side_wins.dock[0][0] = 0;
-        app.side_wins.rack = [700.0, 300.0, 340.0, 400.0];
-        frame(&mut app, &ctx, vec![]);
-        let f0 = galley_centers(&mut app, &ctx, "ASSET RACK", false);
-        assert_eq!(f0.len(), 1, "floating rack title painted alone");
-        app.show_settings = false;
-        let f1 = galley_centers(&mut app, &ctx, "ASSET RACK", false);
-        assert!(
-            (f1[0].x - f0[0].x).abs() < 0.5,
-            "opening/closing settings moved the FREE rack window: {} -> {}",
-            f0[0].x,
-            f1[0].x
-        );
-    }
-
     /// W9: `Evt::MidiInputs` (Windows-only in practice) must land in the
     /// picker's available-device list. The handler itself is OS-neutral,
     /// so this half of the seam is pinned on every OS.
@@ -47808,7 +47937,7 @@ mod tests {
         app.show_binds = false;
         app.show_midi = false;
         frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
+        dock_settings(&mut app);
         app.avail_midi = vec!["MIDI Keyboard".into()];
         let mut painted = || galley_centers(&mut app, &ctx, "MIDI INPUTS", true);
         if cfg!(windows) {
@@ -47862,7 +47991,7 @@ mod tests {
         app.show_binds = false;
         app.show_midi = false;
         frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
+        dock_settings(&mut app);
         app.win_backend = "jack".into();
         let mut painted = || galley_centers(&mut app, &ctx, "AUDIO BACKEND", true);
         if cfg!(windows) {
@@ -49246,7 +49375,7 @@ mod tests {
             app.monitor_enabled,
             "monitoring defaults on (current behavior)"
         );
-        app.show_settings = true;
+        dock_settings(&mut app);
         let p = label_center(&mut app, &ctx, "live input monitoring")
             .expect("monitoring checkbox is painted in settings");
         frame(
@@ -59250,7 +59379,7 @@ mod tests {
             dark
         };
         assert!(dark_now(&mut app, &ctx), "dark by default");
-        app.show_settings = true;
+        dock_settings(&mut app);
         // The theme control is a combo showing the current value; open it
         // and pick "light".
         let p = galley_at(&mut app, &ctx, "dark")
@@ -59324,7 +59453,7 @@ mod tests {
         let mut app = headless_app("v302comboA");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        app.show_settings = true;
+        dock_settings(&mut app);
         // The picker shows the built-in choice; open it and pick the theme.
         let p = galley_at(&mut app, &ctx, "built-in")
             .map(|r| r.center())
@@ -59358,7 +59487,7 @@ mod tests {
         let mut app = headless_app("v302row");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        app.show_settings = true;
+        dock_settings(&mut app);
         for _ in 0..2 {
             theme_frame(&mut app, &ctx);
         }
@@ -61634,7 +61763,7 @@ mod tests {
         // never paint in ANY theme state, and the primary footer row (the
         // sole version row) always stays. The footer sits BELOW the 853 px
         // fold — probe with the tall-viewport galley_centers.
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         assert!(
@@ -61688,7 +61817,7 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
-        app.show_settings = true;
+        dock_settings(&mut app);
         // 1) version_row folded -> the Settings footer carries the version.
         app.ui_theme = "version".to_string();
         frame(&mut app, &ctx, vec![]);
@@ -62435,7 +62564,7 @@ mod tests {
             !v25_hits(&mut app, &ctx, "MIXER").is_empty(),
             "mixer default on"
         );
-        app.show_settings = true;
+        dock_settings(&mut app);
         let p = label_center(&mut app, &ctx, "asset rack").expect("rack checkbox");
         click_pt(&mut app, &ctx, p);
         let p = label_center(&mut app, &ctx, "mixer dock").expect("mixer checkbox");
@@ -62510,7 +62639,7 @@ mod tests {
         app.status_at = std::time::Instant::now();
         frame(&mut app, &ctx, vec![]);
         assert_eq!(v25_hits(&mut app, &ctx, "applied: 1 in / 2 out").len(), 1);
-        app.show_settings = true;
+        dock_settings(&mut app);
         // Audio Ports is below the standard viewport fold. Use the same
         // tall viewport for locating the control and for the click itself.
         let big = egui::RawInput {
@@ -68071,7 +68200,7 @@ mod tests {
     fn v32_settings_binding_menu_globals_only() {
         let mut app = headless_app("v32bindmenu");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         // The settings panel is a ScrollArea; its lower rows (the whole
         // MIDI-bindings section lives below the fold) are laid out but not
@@ -69436,7 +69565,7 @@ mod tests {
     fn v43_settings_search_filters_sections() {
         let mut app = headless_app("v43sfilter");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         assert!(
             !galley_centers(&mut app, &ctx, "MONITORING", false).is_empty(),
@@ -73947,6 +74076,7 @@ mod tests {
     include!("ui/v1681_pitch_curve_range_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
+    include!("ui/v3520_read_only_guard_tests.rs");
     include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
@@ -85591,7 +85721,7 @@ mod tests {
                 "{gone:?} must not paint while settings is closed"
             );
         }
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         let want = format!(
             "version: v{} \u{00b7} build {}",
@@ -85675,7 +85805,7 @@ mod tests {
         assert!(stamp.len() >= 4, "realistic stamp: {stamp:?}");
         let mut app = headless_app("v217stamp");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         let want = format!(
             "version: v{} \u{00b7} build {}",
@@ -85816,7 +85946,7 @@ mod tests {
             "footer row must not paint while settings is closed"
         );
         // Settings open (tall scan: the footer sits below the 853 px fold).
-        app.show_settings = true;
+        dock_settings(&mut app);
         let hits = v91_scan(&mut app, &ctx, 3600.0);
         let band: Vec<(String, egui::Rect)> = hits
             .into_iter()
@@ -99217,9 +99347,8 @@ mod tests {
             hi: 99,
         });
         frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
-        // The panel takes its final width on its second frame. The narrower
-        // first one wraps more text, which can push the button out of view.
+        dock_settings(&mut app);
+        // Let the layout settle before reading where the button is.
         frame(&mut app, &ctx, vec![]);
         let p = label_center(&mut app, &ctx, "Reset to Defaults").expect("reset button");
         click_pt(&mut app, &ctx, p);
@@ -103754,7 +103883,7 @@ mod tests {
     fn v210_settings_lists_goto_and_editing_rows() {
         let mut app = headless_app("v210rows");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
         let wheel = egui::Event::MouseWheel {
@@ -103812,7 +103941,7 @@ mod tests {
     fn v210_keybind_roundtrip_goto_start() {
         let mut app = headless_app("v210rt");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
         let wheel = egui::Event::MouseWheel {
@@ -110524,7 +110653,7 @@ mod tests {
     fn v255_retired_knob_rows_never_paint() {
         let mut app = headless_app("v255knobrows");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         app.show_binds = true;
         // Float the BIND window into the viewport: by default it is a docked
         // tab and a non-active tab's body NEVER PAINTS (v47 tab law) — a
@@ -114385,7 +114514,7 @@ mod tests {
         // explicit "jack" survives a missing DLL => the Live view on EVERY
         // OS (Windows CI has no JACK DLL, auto would degrade).
         app.win_backend = "jack".into();
-        app.show_settings = true;
+        dock_settings(&mut app);
         v301_tall(&mut app, &ctx, vec![]);
         (app, ctx)
     }
@@ -116229,7 +116358,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "MIDI BINDINGS").is_some(), "the bindings window paints");
         app.show_binds = false;
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
         let wheel = egui::Event::MouseWheel {
@@ -127066,7 +127195,7 @@ mod tests {
         let mut app = headless_app("v1050lat");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         // (a) the row sits below the 853-px fold: tall scan, panel band.
         let hits = v91_scan(&mut app, &ctx, 3600.0);

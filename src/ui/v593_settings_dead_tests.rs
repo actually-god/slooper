@@ -11,7 +11,7 @@ fn v593_settings_clear_button_retired_all_chip_clears() {
     let mut app = headless_app("v593sclr");
     let ctx = egui::Context::default();
     ctx.global_style_mut(|s| s.animation_time = 0.0);
-    app.show_settings = true;
+    super::tests::dock_settings(&mut app);
     frame(&mut app, &ctx, vec![]);
     let f = galley_at(&mut app, &ctx, "search settings").expect("filter box");
     click_pt(&mut app, &ctx, f.center());

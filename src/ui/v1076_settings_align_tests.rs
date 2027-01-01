@@ -25,7 +25,7 @@ fn v1076_frame(sz: egui::Vec2) -> V1076Run {
     app.show_binds = false;
     app.show_midi = false;
     app.show_mixer = false;
-    app.show_settings = true;
+    super::tests::dock_settings(&mut app);
     (sz, v1042_frame(&mut app, &ctx, sz))
 }
 
