@@ -736,8 +736,9 @@ its key to the tracks it started on, even if you change the selection first:
   what you hear.
 - **crossfades and loops** — where key zones or velocity layers overlap, the
   map blends them along an **xf curve** (linear, sine, cosine, exp in, exp
-  out, or a custom curve you save as a named preset; a live shape preview
-  sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
+  out, or a custom curve you save as a named preset; the picker opens with a
+  search box and a live shape preview sits beside it —
+  [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
   trim controls for one sample live in [Editing samples](#editing-samples).
 - **granular** — plays clouds of short grains from one rack sample, chosen or
   dropped like the sampler's. It has no key map: the key you play picks where in
