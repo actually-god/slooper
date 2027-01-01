@@ -1713,7 +1713,7 @@ next/prev (clamped), **play all**, **stop all**, **save**, **save as**, **export
 search**, **interface zoom** in / out / 100 %, and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
 **cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**,
-**audition clip from playhead** (no default key).
+**audition clip from playhead** and **run script file** (no default key).
 Each runs only from the key in its row, and one key serves clips, piano-roll
 notes and automation nodes. Two fixed keys stay as well: `Backspace` always
 deletes and `F9` always flips the mixer layout. The keys of the command palette,
@@ -2031,6 +2031,11 @@ sampler/drum maps, MIDI patterns, clips, tempo, automation, transport,
 projects and export. Off by default; the switch applies immediately, no
 restart. For repeatable jobs without an agent, `slooper --run-script` runs
 automation files: [SCRIPTING.md](SCRIPTING.md).
+
+To run such a file on the open project without MCP, choose **run script file…**
+in the command palette, or give it a key under Settings. slooper checks the
+file, shows what it will do and asks before it runs anything. Use the same
+action again to stop a running script.
 
 The port and a bearer token are written to **`mcp-endpoint.json`** in the
 data folder (`~/.local/share/slooper/` on Linux,

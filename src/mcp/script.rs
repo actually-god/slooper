@@ -3,11 +3,10 @@
 //!
 //! A script is DATA (JSON Lines): a header + `call` / `set` / `assert`
 //! steps that drive the SAME surface the MCP exposes. The interpreter is
-//! generic over a [`Transport`]; the in-process test transport (`InProcess`, in
-//! `script/tests.rs`) runs it through the real dispatcher (`rpc::dispatch`) on a
-//! live `App` — never around it. The
-//! HTTP transport and the `--run-script` CLI shim live in `script_cli.rs`
-//! (t_68f91f62); `for`/`poll` loops are parsed here.
+//! generic over a [`Transport`]. Both transports live in `script_cli.rs`: HTTP
+//! for `--run-script` (t_68f91f62), and `InProcess`, which runs it through the
+//! real dispatcher (`rpc::dispatch`) on a live `App` — never around it.
+//! `for`/`poll` loops are parsed here.
 //!
 //! Pipeline: [`parse`] (line numbers kept) → [`plan`] (= full static
 //! validation: tool table, schema, mode, self-protection, variables; also
@@ -927,7 +926,7 @@ pub struct Plan {
 
 impl Plan {
     /// The most calls a run can make (each `poll` counts once).
-    fn max_calls(&self) -> usize {
+    pub(crate) fn max_calls(&self) -> usize {
         self.steps.iter().map(|s| s.each.iter().map(|l| l.max).product::<usize>()).sum()
     }
 
@@ -1323,8 +1322,8 @@ fn classify(resp: &Value) -> Result<Value, (ExitCode, Value)> {
 }
 
 /// The runner's ONLY use of the clock (pacing between poll attempts; design
-/// §4). Injected so the interpreter stays clock-free: the CLI supplies a
-/// real sleeper, tests a recording one, and [`run`] a [`NoSleep`].
+/// §4). Injected so the interpreter stays clock-free: `script_cli`
+/// supplies a real sleeper, tests a recording one, and [`run`] a [`NoSleep`].
 pub(crate) trait Sleeper {
     fn sleep_ms(&mut self, ms: u64);
 }

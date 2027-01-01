@@ -25,7 +25,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::bridge;
-use super::script::{self, ExitCode, LogMode, Mode, Plan, ScriptError, Transport, TransportError};
+use super::script::{self, ExitCode, LogMode, Mode, Plan, ScriptError, Sleeper, Transport, TransportError};
 use super::tools::{self, ToolDef};
 
 /// `-32001` retries after the first attempt, and their fixed pacing gap.
@@ -48,6 +48,22 @@ pub struct Cli {
     pub endpoint: Option<PathBuf>,
 }
 
+impl Cli {
+    /// A run of `file` with every option at its default.
+    pub(crate) fn new(file: String) -> Cli {
+        Cli {
+            file,
+            dry_run: false,
+            live: false,
+            vars: BTreeMap::new(),
+            max_mode: Mode::Write,
+            log: LogMode::Full,
+            out: None,
+            endpoint: None,
+        }
+    }
+}
+
 /// `--var name=value`: the value is JSON when it parses as JSON (so `2`
 /// is a number, `true` a bool, `"a b"` a string) and a plain string
 /// otherwise (`/tmp/x`). The name must be a script identifier.
@@ -67,16 +83,7 @@ fn parse_var(s: &str) -> Result<(String, Value), String> {
 
 /// Parse everything after the program name. `Err` = usage error (exit 2).
 pub(crate) fn parse_args(args: &[String]) -> Result<Cli, String> {
-    let mut cli = Cli {
-        file: String::new(),
-        dry_run: false,
-        live: false,
-        vars: BTreeMap::new(),
-        max_mode: Mode::Write,
-        log: LogMode::Full,
-        out: None,
-        endpoint: None,
-    };
+    let mut cli = Cli::new(String::new());
     let mut have_file = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -190,6 +197,25 @@ impl Transport for HttpTransport {
     }
 }
 
+/// The MCP dispatcher on a live `App`, on the UI thread. The app's own
+/// "run script file" action (v3580) and the pins use it.
+pub(crate) struct InProcess<'a>(pub &'a mut crate::ui::App);
+
+impl Transport for InProcess<'_> {
+    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
+        super::rpc::dispatch(req, self.0).ok_or_else(|| TransportError::Failed("the dispatcher returned no reply".into()))
+    }
+}
+
+/// Waits `every_ms`, for every script a user runs.
+pub(crate) struct RealSleep;
+
+impl Sleeper for RealSleep {
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 // ── the run ─────────────────────────────────────────────────────────────
 
 /// Everything a run produced; `main_entry` only moves bytes.
@@ -285,7 +311,8 @@ pub fn execute(cli: &Cli, script_text: &str, tools: &[ToolDef], transport: &mut 
         }
         return Outcome { stdout: out, stderr: String::new(), exit: 0 };
     }
-    let report = script::run(&parsed, tools, &cli.vars, cli.max_mode, transport);
+    let report =
+        script::run_with_sleeper(&parsed, tools, &cli.vars, cli.max_mode, transport, &mut RealSleep);
     let mut log = report.render(cli.log);
     let mut stderr = String::new();
     if let Some(e) = &report.error {

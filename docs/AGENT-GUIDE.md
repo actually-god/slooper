@@ -372,6 +372,10 @@ src/            application source (Rust 2021 edition)
                   path that writes clips asks `refuse_read_only` (MCP:
                   `mcp_clips::writable`); `v3520_every_clip_writer_asks_the_guard`
                   fails on a new one that does not
+  ui/script_action.rs
+                  v3580: "run script file": pick, dry-run, ask, then run a
+                  `.slscript` on its own thread, one call per frame
+                  (docs/SCRIPTING-DESIGN.md §11)
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")
@@ -602,7 +606,7 @@ so concurrent additions survive. Do not add new registrations or pin
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 117). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 118). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s

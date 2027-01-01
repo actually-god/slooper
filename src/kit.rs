@@ -1586,6 +1586,7 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
                 // These are in the undo history.
                 let hover = match ask.kind {
                     "sample_reset" | "env_apply_all" | "bindings_reset" | "lane_rm" => "do it now",
+                    "script_run" => "run it on the open project",
                     _ => "do it now \u{2014} this cannot be undone",
                 };
                 if dialog_primary(ui, ask.confirm_label, hover)
