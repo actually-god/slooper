@@ -209,15 +209,25 @@ impl From<(f32, f32)> for NBPt {
     }
 }
 
-/// Point cap the engine enforces on top of the UI's (the freehand-stroke
-/// RDP simplification lives in `ui::rdp_simplify`; the engine still
-/// refuses to evaluate runaway tables).
-pub const NB_MAX_PTS: usize = 16;
+/// Most points a curve can hold: far more than strokes need, so a redrawn
+/// part always has room.
+pub const NB_MAX_PTS: usize = 1001;
+/// Most points one freehand stroke is fitted with.
+pub const NB_FIT_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
 /// Two points closer than this in `t` could be stored at the same time: the
-/// file keeps 1/1000 steps. The rest is room for f32 rounding.
-const NB_MIN_DT: f32 = 1.001e-3;
+/// file keeps whole [`nb_step`]s. The rest is room for f32 rounding.
+const NB_MIN_DT: f32 = 1.2e-6;
+/// Width of the jump between the old pitch and the pen at a stroke's edge.
+const NB_JOIN_DT: f32 = 1e-3;
+/// Most cents a redraw may move the curve outside the stroke.
+const NB_KEEP_EPS: f32 = 1.0;
+
+/// A point's time as the file keeps it: in 1/1,000,000 of the note.
+fn nb_step(t: f32) -> u32 {
+    (t as f64 * 1e6).round() as u32
+}
 /// Widest curvature of a note-curve segment (±2 = near-instant).
 pub const NB_MAX_C: f32 = 2.0;
 
@@ -245,7 +255,7 @@ impl NoteBend {
         }
         self.pts
             .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-        self.pts.dedup_by(|a, b| (a.t - b.t).abs() < 1e-5);
+        self.pts.dedup_by(|a, b| nb_step(a.t) == nb_step(b.t));
         while self.pts.len() > NB_MAX_PTS {
             // Uniform-ish decimation: drop the middle point each pass.
             self.pts.remove(self.pts.len() / 2);
@@ -260,8 +270,14 @@ impl NoteBend {
     /// unshaped segments use the straight lerp). Both are monotone and
     /// never overshoot the control values.
     pub fn cents_at(&self, t: f32) -> f32 {
+        self.cents_with(t, self.shaped())
+    }
+
+    /// [`Self::cents_at`] for a caller that evaluates many times and already
+    /// asked whether the curve is [`Self::shaped`].
+    pub fn cents_with(&self, t: f32, shaped: bool) -> f32 {
         let p = &self.pts;
-        if self.shaped() {
+        if shaped {
             return match p.len() {
                 0 => 0.0,
                 1 => p[0].cents,
@@ -269,14 +285,11 @@ impl NoteBend {
                     if t <= p[0].t {
                         return p[0].cents;
                     }
-                    let n = p.len().min(NB_MAX_PTS);
+                    let n = p.len();
                     if t >= p[n - 1].t {
                         return p[n - 1].cents;
                     }
-                    let mut k = 0usize;
-                    while k + 1 < n - 1 && t > p[k + 1].t {
-                        k += 1;
-                    }
+                    let k = p[1..n - 1].partition_point(|q| q.t < t);
                     let h = p[k + 1].t - p[k].t;
                     let s = ((t - p[k].t) / h).clamp(0.0, 1.0);
                     let sp = match p[k + 1].c {
@@ -302,48 +315,45 @@ impl NoteBend {
                 p[0].cents + (p[1].cents - p[0].cents) * ((t - p[0].t) / (p[1].t - p[0].t))
             }
             _ => {
-                let n = p.len().min(NB_MAX_PTS);
+                let n = p.len();
                 if t <= p[0].t {
                     return p[0].cents;
                 }
                 if t >= p[n - 1].t {
                     return p[n - 1].cents;
                 }
-                // Secant slopes d[i] over [i, i+1].
-                let mut d = [0f32; NB_MAX_PTS];
-                for i in 0..n - 1 {
-                    d[i] = (p[i + 1].cents - p[i].cents) / (p[i + 1].t - p[i].t);
-                }
                 // Segment k with p[k].t < t <= p[k+1].t.
-                let mut k = 0usize;
-                while k + 1 < n - 1 && t > p[k + 1].t {
-                    k += 1;
-                }
+                let k = p[1..n - 1].partition_point(|q| q.t < t);
+                // Secant slope over [i, i+1].
+                let d = |i: usize| (p[i + 1].cents - p[i].cents) / (p[i + 1].t - p[i].t);
                 // Fritsch–Carlson monotone tangents: simple ends, interior
                 // zero at sign changes else weighted harmonic mean of the
                 // adjacent secants — guarantees no overshoot.
-                let mut m = [0f32; NB_MAX_PTS];
-                m[0] = d[0];
-                m[n - 1] = d[n - 2];
-                for i in 1..n - 1 {
-                    m[i] = if d[i - 1] * d[i] <= 0.0 {
-                        0.0
-                    } else {
-                        let h0 = p[i].t - p[i - 1].t;
-                        let h1 = p[i + 1].t - p[i].t;
-                        let w1 = 2.0 * h1 + h0;
-                        let w2 = h1 + 2.0 * h0;
-                        (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
-                    };
-                }
+                let m = |i: usize| {
+                    if i == 0 {
+                        return d(0);
+                    }
+                    if i == n - 1 {
+                        return d(n - 2);
+                    }
+                    let (before, after) = (d(i - 1), d(i));
+                    if before * after <= 0.0 {
+                        return 0.0;
+                    }
+                    let h0 = p[i].t - p[i - 1].t;
+                    let h1 = p[i + 1].t - p[i].t;
+                    let w1 = 2.0 * h1 + h0;
+                    let w2 = h1 + 2.0 * h0;
+                    (w1 + w2) / (w1 / before + w2 / after)
+                };
                 let h = p[k + 1].t - p[k].t;
                 let s = (t - p[k].t) / h;
                 let s2 = s * s;
                 let s3 = s2 * s;
                 ((2.0 * s3 - 3.0 * s2 + 1.0) * p[k].cents
-                    + (s3 - 2.0 * s2 + s) * h * m[k]
+                    + (s3 - 2.0 * s2 + s) * h * m(k)
                     + (-2.0 * s3 + 3.0 * s2) * p[k + 1].cents
-                    + (s3 - s2) * h * m[k + 1])
+                    + (s3 - s2) * h * m(k + 1))
                     .clamp(-NB_MAX_CENTS, NB_MAX_CENTS)
             }
         }
@@ -386,37 +396,81 @@ impl NoteBend {
     /// fractions, in either order; `c` belongs to the later point in time.
     /// Use an empty bend for an unbent note. `None` means leave it alone:
     /// never sanitize away points to make an edit fit.
+    ///
+    /// Nothing outside the stroke moves by more than [`NB_KEEP_EPS`]. An edge
+    /// the file cannot place beside an old point, or that leaves too little
+    /// of a steep segment to rebuild, moves INTO the stroke until it can.
     pub fn splice(&self, stroke: &[NBPt]) -> Option<Self> {
         if !(2..=NB_MAX_PTS).contains(&stroke.len()) || self.pts.len() > NB_MAX_PTS {
             return None;
         }
         let mut draw = stroke.to_vec();
         draw.sort_by(|a, b| a.t.total_cmp(&b.t));
-        let last = draw.len() - 1;
-        let (lo, hi) = (draw[0].t, draw[last].t);
-        let valid = |pts: &[NBPt]| {
-            pts.iter().all(|p| (0.0..=1.0).contains(&p.t) && p.cents.abs() <= NB_MAX_CENTS
-                && p.c.is_none_or(|c| c.abs() <= NB_MAX_C))
-                && pts.windows(2).all(|w| w[1].t - w[0].t >= 1e-5
-                    && (w[0].t * 1000.0).round() < (w[1].t * 1000.0).round())
-        };
-        if !valid(&draw) || !valid(&self.pts) {
+        if !Self::storable(&draw) || !Self::storable(&self.pts) {
             return None;
         }
-        if lo == 0.0 && hi == 1.0 {
+        let last = draw.len() - 1;
+        if draw[0].t == 0.0 && draw[last].t == 1.0 {
             return Some(Self { pts: draw });
         }
+        // An edge that sits on the old curve stays on it when it moves.
+        let on = [0, last].map(|i| draw[i].cents == self.cents_at(draw[i].t));
+        let edge = [draw[0].t, draw[last].t];
+        let mut shift = [0.0f32; 2];
+        loop {
+            for (k, i) in [0, last].into_iter().enumerate() {
+                let inward = if k == 0 { 1.0 } else { -1.0 };
+                let mut t = edge[k] + inward * shift[k];
+                if edge[k] > 0.0 && edge[k] < 1.0 {
+                    // Twice: stepping off one point can meet the next.
+                    for _ in 0..2 {
+                        let near = self.pts.iter().map(|p| p.t).find(|p| *p != t && (p - t).abs() < NB_MIN_DT);
+                        if let Some(p) = near {
+                            t = if (p - t) * inward > 0.0 { p } else { p + inward * NB_MIN_DT };
+                        }
+                    }
+                }
+                draw[i].t = t;
+                if on[k] {
+                    draw[i].cents = self.cents_at(t);
+                }
+            }
+            if !Self::storable(&draw) {
+                return None;
+            }
+            match self.splice_at(&draw) {
+                Ok(nb) => return Some(nb),
+                Err(None) => return None,
+                Err(Some(side)) => shift[side] = (shift[side] * 2.0).max(NB_MIN_DT),
+            }
+        }
+    }
+
+    /// In range, in order, and no two at the same time in the file.
+    fn storable(pts: &[NBPt]) -> bool {
+        pts.iter().all(|p| (0.0..=1.0).contains(&p.t) && p.cents.abs() <= NB_MAX_CENTS
+            && p.c.is_none_or(|c| c.abs() <= NB_MAX_C))
+            && pts.windows(2).all(|w| nb_step(w[0].t) < nb_step(w[1].t))
+    }
+
+    /// [`Self::splice`] with the edges as given, in time order. `Err` holds
+    /// the side (0 = start, 1 = end) where the old curve could not be kept,
+    /// or `None` when the stroke itself does not fit.
+    fn splice_at(&self, stroke: &[NBPt]) -> Result<Self, Option<usize>> {
+        let mut draw = stroke.to_vec();
+        let last = draw.len() - 1;
+        let (lo, hi) = (draw[0].t, draw[last].t);
 
         // The old pitch owns each interior cut. If the pencil starts or
         // ends at a different pitch, put the short join INSIDE the edit.
-        let mut pts = Vec::with_capacity(NB_MAX_PTS);
+        let mut pts = Vec::with_capacity(self.pts.len() + draw.len() + 2);
         pts.extend(self.pts.iter().copied().take_while(|p| p.t < lo));
         if lo > 0.0 {
             let left = self.pts.iter().find(|p| p.t == lo).copied()
                 .unwrap_or_else(|| NBPt::plain(lo, self.cents_at(lo)));
             if left.cents != draw[0].cents {
                 pts.push(left);
-                draw[0] = NBPt::plain(lo + NB_MIN_DT, draw[0].cents);
+                draw[0] = NBPt::plain(lo + NB_JOIN_DT, draw[0].cents);
             } else {
                 draw[0] = left;
             }
@@ -424,15 +478,15 @@ impl NoteBend {
         let right = self.cents_at(hi);
         let join = hi < 1.0 && right != draw[last].cents;
         if join {
-            draw[last].t -= NB_MIN_DT;
+            draw[last].t -= NB_JOIN_DT;
         }
         pts.extend(draw);
         if join {
             pts.push(NBPt::plain(hi, right));
         }
         pts.extend(self.pts.iter().copied().filter(|p| p.t > hi));
-        if pts.len() > NB_MAX_PTS || !valid(&pts) {
-            return None;
+        if pts.len() > NB_MAX_PTS || !Self::storable(&pts) {
+            return Err(None);
         }
         let mut edited = Self { pts };
         // On a flat note the join would turn a two-point straight glide
@@ -441,14 +495,16 @@ impl NoteBend {
             edited.pts[1].c = Some(0.0);
         }
         edited.keep_straight(self);
-        edited.fit_outside(self, lo, hi)?;
-        Some(edited)
+        edited.fit_outside(self, lo, hi).map_err(Some)?;
+        Ok(edited)
     }
 
     // PCHIP depends on neighbours and one shaped point switches the entire
     // bend to warp interpolation. Check each retained span separately so a
     // narrow peak cannot disappear between samples of a note-wide grid.
-    fn fit_outside(&mut self, old: &Self, lo: f32, hi: f32) -> Option<()> {
+    // `Err` is the side of the stroke where the curve could not be kept.
+    fn fit_outside(&mut self, old: &Self, lo: f32, hi: f32) -> Result<(), usize> {
+        let (shaped, old_shaped) = (self.shaped(), old.shaped());
         let mut i = 1;
         while i < self.pts.len() {
             let (a, b) = (self.pts[i - 1], self.pts[i]);
@@ -459,33 +515,41 @@ impl NoteBend {
                 let error = |nb: &Self| (1..=64).flat_map(|k| {
                     let u = 0.5 * (k as f32 / 64.0).powi(2);
                     [at(u), at(1.0 - u)]
-                }).map(|t| (t, (nb.cents_at(t) - old.cents_at(t)).abs()))
+                }).map(|t| (t, (nb.cents_with(t, shaped) - old.cents_with(t, old_shaped)).abs()))
                     .max_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
                 let mut worst = error(self);
-                // Leave a margin below the 4-cent fit budget between probes.
-                if worst.1 > 3.9 && self.shaped() && a.cents != b.cents {
+                // A better curvature costs no point.
+                if worst.1 > 0.1 * NB_KEEP_EPS && shaped && a.cents != b.cents {
                     // Match a truncated warp at half its pitch change, not
                     // half its duration (already flat for steep curves).
                     let span = old.pts.windows(2).find(|w| w[0].t <= a.t && b.t <= w[1].t);
                     self.pts[i].c = Some(match span {
-                        Some([p, q]) if old.shaped() => {
+                        Some([p, q]) if old_shaped => {
                             let u = |t| (t - p.t) / (q.t - p.t);
                             part_curvature(q.c.unwrap_or_default(), u(a.t), u(b.t))
                         }
                         _ => {
                             let mid = (old.cents_at(at(0.5)) - a.cents) / (b.cents - a.cents);
-                            crate::automation::curvature_through(mid)
+                            // Rounded to the 1/1000 step the file stores.
+                            (crate::automation::curvature_through(mid) * 1000.0).round() / 1000.0
                         }
                     });
-                    worst = error(self);
-                }
-                if worst.1 > 3.9 {
-                    // Bisect shaped spans: their largest residual may hug
-                    // one end, wasting the entire budget on tiny slivers.
-                    let t = if self.shaped() { at(0.5) } else { worst.0 };
-                    if self.pts.len() == NB_MAX_PTS || t - a.t < NB_MIN_DT || b.t - t < NB_MIN_DT {
-                        return None;
+                    let refit = error(self);
+                    if refit.1 < worst.1 {
+                        worst = refit;
+                    } else {
+                        self.pts[i].c = b.c;
                     }
+                }
+                // Leave a margin for what lies between the probes.
+                if worst.1 > 0.95 * NB_KEEP_EPS {
+                    if self.pts.len() == NB_MAX_PTS || b.t - a.t < 2.0 * NB_MIN_DT {
+                        return Err((a.t >= hi) as usize);
+                    }
+                    // Bisect shaped spans: their largest residual may hug
+                    // one end, which would make many tiny slivers.
+                    let t = if shaped { at(0.5) } else { worst.0 };
+                    let t = t.clamp(a.t + NB_MIN_DT, b.t - NB_MIN_DT);
                     self.pts.insert(i, NBPt::plain(t, old.cents_at(t)));
                     // A new PCHIP tangent can also change the preceding span.
                     i = i.saturating_sub(1).max(1);
@@ -494,13 +558,13 @@ impl NoteBend {
             }
             i += 1;
         }
-        Some(())
+        Ok(())
     }
 
     /// Cut the curve at `t` (inside 0..1) for a note cut in two there. Each
     /// half is its own part of the curve, stretched to 0..=1. A straight part
     /// is exact; a curved one gets extra points where it would be more than
-    /// 4 cents off, as far as [`NB_MAX_PTS`] allows.
+    /// 4 cents off.
     pub fn split_at(&self, t: f32) -> [NoteBend; 2] {
         let mut all = self.clone();
         let cut = all.insert_on_curve(t);
@@ -1320,8 +1384,13 @@ impl Pattern {
         // t in 1/1000 note-length units, cents in 1/100 cent (exact
         // round-trip at UI-representable resolutions). Entries unowned
         // in RAM simply never get written → the table self-compacts.
+        // v3010: a time between those steps also goes to its own record,
+        // which older readers ignore: <entry>:<pt-i>,<t>x1000000 with the
+        // entries counted in the order of the npb record.
         {
             let mut s = String::new();
+            let mut fine = String::new();
+            let mut entry = 0;
             for n in &self.notes {
                 let Some(i) = n.bend else { continue };
                 let Some(nb) = self.note_bends.get(i as usize) else { continue };
@@ -1346,10 +1415,17 @@ impl Pattern {
                         (p.t * 1000.0).round() as u32,
                         (p.cents * 100.0).round() as i32
                     ));
+                    if !nb_step(p.t).is_multiple_of(1000) {
+                        fine.push_str(&format!(" {entry}:{k},{}", nb_step(p.t)));
+                    }
                 }
+                entry += 1;
             }
-            if !s.is_empty() {
-                let s = format!("slooper-npb {s}");
+            for (name, s) in [("slooper-npb ", s), ("slooper-nbt", fine)] {
+                if s.is_empty() {
+                    continue;
+                }
+                let s = format!("{name}{s}");
                 tr.extend_from_slice(&vlq(0));
                 tr.push(0xFF);
                 tr.push(0x01);
@@ -1474,6 +1550,8 @@ impl Pattern {
         let mut nb_links: Vec<(u8, u8, u32, u32)> = Vec::new();
         // v264 (card t_0dc36e26): deferred (ch,pitch,start,pt_i,curvature).
         let mut nb_shapes: Vec<(u8, u8, u32, usize, f32)> = Vec::new();
+        // v3010: finer point times (curve, point, t), applied with the links.
+        let mut nb_times: Vec<(usize, usize, f32)> = Vec::new();
         // The recorded wheel, when the file keeps it apart (`slooper-whl`).
         let mut wheel: Option<Vec<Bend>> = None;
         let mut pos = 14usize;
@@ -1605,6 +1683,14 @@ impl Pattern {
                                         cv as f32 / 1000.0,
                                     ));
                                 }
+                            } else if let Some(rest) = txt.strip_prefix("slooper-nbt") {
+                                for g in rest.split_whitespace() {
+                                    let Some((e, p)) = g.split_once(':') else { continue };
+                                    let Some((pi, t)) = p.split_once(',') else { continue };
+                                    if let (Ok(e), Ok(pi), Ok(t)) = (e.parse(), pi.parse(), t.parse::<u32>()) {
+                                        nb_times.push((e, pi, (t as f64 / 1e6) as f32));
+                                    }
+                                }
                             } else if let Some(rest) = txt.strip_prefix("slooper-npb") {
                                 // v101 (pb-2): in-roll per-note pitch curves.
                                 for g in rest.split_whitespace() {
@@ -1628,10 +1714,11 @@ impl Pattern {
                                         if let (Ok(tt), Ok(cc)) =
                                             (t[0].parse::<u32>(), t[1].parse::<i32>())
                                         {
-                                            pts.push((tt as f32 / 1000.0, cc as f32 / 100.0));
+                                            pts.push(NBPt::plain(tt as f32 / 1000.0, cc as f32 / 100.0));
                                         }
                                     }
-                                    let nb = NoteBend::new(pts);
+                                    // Sanitized once the finer times are in.
+                                    let nb = NoteBend { pts };
                                     if !nb.active() {
                                         continue;
                                     }
@@ -1784,6 +1871,16 @@ impl Pattern {
                 n.press = p.val;
             }
         }
+        // v3010: finer times before sanitizing, or points less than 1/1000
+        // apart would count as one. Each only refines the time it has.
+        for (e, pi, t) in nb_times {
+            if let Some(p) = pat.note_bends.get_mut(e).and_then(|nb| nb.pts.get_mut(pi)) {
+                if (p.t - t).abs() < 0.51e-3 {
+                    p.t = t;
+                }
+            }
+        }
+        pat.note_bends.iter_mut().for_each(NoteBend::sanitize);
         // v101 (pb-2): attach parsed curves to their owning notes by the
         // exact (ch, pitch, start) key (the meta is written per OWNING
         // note, so the key is the author identity; first match wins).
@@ -2329,6 +2426,7 @@ mod tests {
         for i in 1..40 {
             pts.push((i as f32 / 60.0, 10.0));
         }
+        pts.extend((0..1100).map(|i| (i as f32 / 1100.0, 5.0)));
         let c = NoteBend::new(pts);
         assert!(c.pts.len() <= NB_MAX_PTS, "cap enforced");
         for w in c.pts.windows(2) {
@@ -2973,22 +3071,29 @@ mod tests {
 
     #[test]
     fn v2890_splice_reuses_only_the_covered_slots() {
-        let full = NoteBend::new((0..NB_MAX_PTS).map(|i| {
+        let sixteen = NoteBend::new((0..16).map(|i| {
             NBPt::shaped(i as f32 / 16.0, if i % 2 == 0 { 0.0 } else { 300.0 }, 0.5)
         }));
-        let mut stroke = full.pts[6..=8].to_vec();
+        let mut stroke = sixteen.pts[6..=8].to_vec();
         stroke[1].cents = -200.0;
-        let mut want = full.clone();
+        let mut want = sixteen.clone();
         want.pts[7].cents = -200.0;
-        assert_eq!(full.splice(&stroke), Some(want));
+        assert_eq!(sixteen.splice(&stroke), Some(want.clone()));
+        // v3010: one more point than it covers is simply added.
         stroke.insert(1, NBPt::plain(0.4, 500.0));
-        assert_eq!(full.splice(&stroke), None, "must not decimate");
+        want.pts.insert(7, stroke[1]);
+        assert_eq!(sixteen.splice(&stroke), Some(want));
+        // A full curve: a stroke still fits.
+        let full = NoteBend::new((0..NB_MAX_PTS).map(|i| (i as f32 / 1000.0, (i % 2) as f32)));
+        assert_eq!(full.pts.len(), NB_MAX_PTS);
+        let stroke = [full.pts[400], NBPt::plain(0.45, 300.0), full.pts[500]];
+        assert!(full.splice(&stroke).is_some_and(|nb| nb.pts.len() < NB_MAX_PTS));
     }
 
     #[test]
     fn v2890_splice_rejects_colliding_and_invalid_points() {
         let old = NoteBend::new([(0.0, 0.0), (0.3, 200.0), (1.0, 0.0)]);
-        for start in [0.3001, 0.5, f32::NAN, -0.1] {
+        for start in [0.4999999, 0.5, f32::NAN, -0.1] {
             assert_eq!(old.splice(&[NBPt::plain(start, 300.0), NBPt::plain(0.5, 200.0)]), None);
         }
     }
@@ -3028,6 +3133,36 @@ mod tests {
         assert_eq!(new.cents_at(0.1), 0.0);
         assert!((new.cents_at(0.5) - 250.0).abs() < 2.0, "straight glide: {new:?}");
         assert_eq!(new.cents_at(0.8), 0.0);
+    }
+
+    /// v3010: points under 1/1000 of the note apart survive the file, each
+    /// with its own curvature, and only they need the finer times.
+    #[test]
+    fn v3010_close_points_roundtrip_through_mid() {
+        let mut p = Pattern::new(120);
+        for (note, pts) in [
+            (60, vec![NBPt::plain(0.0, 0.0), NBPt::plain(0.25, 50.0), NBPt::plain(1.0, 0.0)]),
+            (62, vec![
+                NBPt::plain(0.0, 0.0), NBPt::plain(0.5001, 100.0), NBPt::shaped(0.500102, 900.0, 0.5),
+                NBPt::shaped(0.5004, -300.0, -1.5), NBPt::plain(1.0, 0.0),
+            ]),
+        ] {
+            p.note_bends.push(NoteBend::new(pts));
+            let bend = Some(p.note_bends.len() as u32 - 1);
+            p.notes.push(Note { ch: 0, note, vel: 100, press: 0, start: 0, len: PPQ as u32 * 4, bend });
+        }
+        let f = std::env::temp_dir().join(format!("sp-v3010-close-{}.mid", std::process::id()));
+        p.save_mid(&f).unwrap();
+        let (q, raw) = (Pattern::load_mid(&f).unwrap(), std::fs::read(&f).unwrap());
+        std::fs::remove_file(&f).ok();
+        for (a, b) in p.note_bends.iter().zip(&q.note_bends) {
+            assert_eq!(a.pts.len(), b.pts.len(), "{b:?}");
+            for (x, y) in a.pts.iter().zip(&b.pts) {
+                assert!((nb_step(x.t), x.cents, x.c) == (nb_step(y.t), y.cents, y.c), "{x:?} {y:?}");
+            }
+        }
+        let has = |w: &[u8]| raw.windows(w.len()).any(|x| x == w);
+        assert!(has(b"slooper-nbt 1:1,500100 1:2,500102 1:3,500400"), "only the times that need it");
     }
 
     /// v1690 (card t_3da04092): a point added on the curve sits on it, leaves
@@ -3097,13 +3232,11 @@ mod tests {
                 for (half, (a, b)) in whole.split_at(cut).iter().zip([(0.0, cut), (cut, 1.0)]) {
                     let n = half.pts.len();
                     assert!((2..=NB_MAX_PTS).contains(&n), "curve {k} at {cut}: {half:?}");
-                    assert!(half.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "curve {k} at {cut}: {half:?}");
-                    // A full half has no room for the points that fix its shape.
-                    let max = if n == NB_MAX_PTS { 12.0 } else { 4.5 };
+                    assert!(half.pts.windows(2).all(|w| nb_step(w[1].t) > nb_step(w[0].t)), "curve {k} at {cut}: {half:?}");
                     for i in 1..100 {
                         let u = i as f32 / 100.0;
                         let d = (half.cents_at(u) - whole.cents_at(a + u * (b - a))).abs();
-                        assert!(d < max, "curve {k} at {cut}, {a}..{b}: {d} cents off at {u}: {half:?}");
+                        assert!(d < 4.5, "curve {k} at {cut}, {a}..{b}: {d} cents off at {u}: {half:?}");
                     }
                 }
             }
@@ -3125,7 +3258,7 @@ mod tests {
         let wide = NoteBend::new((0..16).map(|i| NBPt::shaped(i as f32 / 15.0, i as f32 * 10.0, 0.5)));
         for k in [0.01, 0.0005] {
             let nb = wide.squeezed(k);
-            assert!(nb.pts.len() >= 2 && nb.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "{k}: {nb:?}");
+            assert!(nb.pts.len() >= 2 && nb.pts.windows(2).all(|w| nb_step(w[1].t) > nb_step(w[0].t)), "{k}: {nb:?}");
             assert_eq!((nb.pts[0].cents, nb.pts.last().unwrap().cents), (0.0, 150.0), "{k}: both ends stay");
         }
     }

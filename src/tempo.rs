@@ -760,8 +760,10 @@ impl CompiledMap {
 ///
 /// Cut handling: `Clip.cut` is samples of pattern time; the walk starts at
 /// `cl.pos` with the cut converted to ticks at the pattern's own bpm, and
-/// every helper returns PATTERN-relative sample offsets (cut included) so
-/// the stagers' `s0 < cut` / `base + s0` laws stay untouched.
+/// `at` / `len_of` / `alen` count PATTERN samples (cut included).
+/// v3130: [`Self::place`] and [`Self::place_note`] turn those into timeline
+/// samples. They alone apply the clip's trim, position and stretch, so every
+/// reader of a MIDI clip agrees on them.
 /// v429: the per-clip Time/Rhythm toggle gates this — only `Rhythm` clips
 /// walk the map; `Time` clips (default) stay on the legacy path.
 #[derive(Clone, Copy)]
@@ -810,9 +812,8 @@ impl<'a> TickCtx<'a> {
     }
 
     /// Pattern-relative sample of tick `ticks` for clip `cl`; `0` for
-    /// ticks before the clip's cut (the caller's `s0 < cut` test drops
-    /// them, exactly like the legacy path).
-    pub fn at(
+    /// ticks before the clip's cut ([`Self::place`] drops those).
+    fn at(
         &self,
         pat: &crate::midipat::Pattern,
         cl: &crate::arrange::Clip,
@@ -831,7 +832,7 @@ impl<'a> TickCtx<'a> {
 
     /// Wall-clock length of a note `len` ticks long starting at tick
     /// `start` (a note straddling a section boundary spans both tempos).
-    pub fn len_of(
+    fn len_of(
         &self,
         pat: &crate::midipat::Pattern,
         cl: &crate::arrange::Clip,
@@ -846,6 +847,40 @@ impl<'a> TickCtx<'a> {
         let a = m.walk_ticks(cl.pos, start.saturating_sub(ct));
         let b = m.walk_ticks(cl.pos, start.saturating_add(len).saturating_sub(ct));
         b - a
+    }
+
+    /// v3130: timeline sample where clip `cl` plays tick `ticks`. `None` when
+    /// it is trimmed away or not before the clip's end. `span` is the clip's
+    /// [`crate::arrange::Clip::span`].
+    pub fn place(
+        &self,
+        pat: &crate::midipat::Pattern,
+        cl: &crate::arrange::Clip,
+        ticks: u32,
+        span: u64,
+        sr: u32,
+    ) -> Option<u64> {
+        let src = self.at(pat, cl, ticks, sr).checked_sub(cl.cut)?;
+        let off = cl.stretch.to_timeline(src);
+        (off < span).then(|| cl.pos.saturating_add(off))
+    }
+
+    /// v3130: [`Self::place`] for a note: where it starts on the timeline and
+    /// how long it lasts there (at least one sample). Notes that touch in the
+    /// pattern still touch in a stretched clip.
+    pub fn place_note(
+        &self,
+        pat: &crate::midipat::Pattern,
+        cl: &crate::arrange::Clip,
+        note: &crate::midipat::Note,
+        span: u64,
+        sr: u32,
+    ) -> Option<(u64, u64)> {
+        let on = self.place(pat, cl, note.start, span, sr)?;
+        let len = self.len_of(pat, cl, note.start, note.len, sr);
+        let src_end = self.at(pat, cl, note.start, sr) - cl.cut + len;
+        let end = cl.pos.saturating_add(cl.stretch.to_timeline(src_end));
+        Some((on, end.saturating_sub(on).max(1)))
     }
 
     /// Pattern-relative end sample of the whole pattern for clip `cl`

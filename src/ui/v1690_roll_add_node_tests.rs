@@ -102,10 +102,10 @@ fn v1690_undo_restores_the_curve_without_the_point() {
 #[test]
 fn v1690_refusals_change_nothing_and_say_why() {
     // Dots 600 cents up, so the note's own row is free of them.
-    let full: Vec<_> = (0..16).map(|i| (i as f32 / 15.0, 600.0)).collect();
+    let full: Vec<_> = (0..=1000).map(|i| (i as f32 / 1000.0, 600.0)).collect();
     let three = [(0.0, 600.0), (0.5, 600.0), (1.0, 600.0)];
     for (tag, pts, x, why) in [
-        ("full", &full[..], 69.0, "maximum of 16 points"),
+        ("full", &full[..], 69.0, "maximum of 1001 points"),
         ("same-time", &three[..], 80.0, "already a point at this time"),
         ("same-start", &three[..], 0.0, "already a point at this time"),
         ("same-end", &three[..], 160.0, "already a point at this time"),

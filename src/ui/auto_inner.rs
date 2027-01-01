@@ -25,15 +25,10 @@ impl App {
         use crate::automation::{Automation, Node};
         let (rmin, rmax) = crate::automation::target_range(&ed.target);
         let len = ed.len_samples.max(1);
-        // v23: target list can be thousands deep (plugin params)
-        // — search box drives the combo's contents.
-        // v584 (card t_5c35b3de): header rows 4 -> 3 (the lone Select-value +
-        // draw-mode row merged into the search row; wrapped so a narrow
-        // dock folds instead of clipping). Law 3: the draw-mode selector
-        // stays in the TOP config rows.
-        let mut q = String::new();
+        // v584 (card t_5c35b3de): three header rows, this one wrapped so a
+        // narrow dock folds instead of clipping. Law 3: the draw-mode
+        // selector stays in the TOP config rows.
         ui.horizontal_wrapped(|ui| {
-            q = target_search_inline(ui, "filter automation target");
             if ui
                 .button("Select value\u{2026}")
                 .on_hover_text(
@@ -71,7 +66,6 @@ impl App {
                 }
             }
         });
-        let shown = filtered_targets(targets, &q);
         ui.horizontal(|ui| {
                     // v588: field captions ride kit::caption (law 6/7).
                     crate::kit::caption_col(ui, "target");
@@ -104,8 +98,9 @@ impl App {
                     egui::ComboBox::from_id_salt("auto_target")
                         .selected_text(shown_cur)
                         .width(tgt_w)
-                        .show_ui(ui, |ui| {
-                            for (id, label) in shown.iter() {
+                        // v3230: the open list has the shared search box.
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            for (id, label) in target_rows(targets, |l| find.shows(l)) {
                                 // v0.15: switching outputs RESCALES the
                                 // curve — the asset's min/max follow the
                                 // selected output's limits automatically.
@@ -135,7 +130,7 @@ impl App {
                                     );
                                 }
                             }
-                        })
+                        }))
                         .response
                         .on_hover_text(format!(
                             "bound target: {cur} \u{b7} {id} \u{b7} switching outputs rescales the curve",
@@ -165,7 +160,7 @@ impl App {
                     }
                     // v394 (custom snap fractions 4/4): the ONE shared
                     // selector body (law 6) — built-ins, the shared saved
-                    // fractions, the `1 / N` entry row.
+                    // fractions, the `1 / N` entry row. v3210: with a search.
                     let fit = (self.sample_rate, self.bpm());
                     let mut a_changed = false;
                     let mut a_del: Option<u32> = None;
@@ -173,9 +168,10 @@ impl App {
                         .selected_text(ed.snap_label())
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .height(snap_popup_h())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
                             a_changed = snap_selector_body(
                                 ui,
+                                find,
                                 &mut ed.snap_sub,
                                 &mut ed.snap_custom,
                                 &mut self.snap_custom_presets,
@@ -185,7 +181,7 @@ impl App {
                                 &|l| format!("automation snap \u{b7} {l}"),
                                 &mut a_del,
                             );
-                        })
+                        }))
                         .response
                         .on_hover_text(
                             "node snap subdivision (beats per grid step) \u{b7} type a 1/N \
@@ -213,10 +209,12 @@ impl App {
                     crate::kit::caption(ui, "length", false);
                     egui::ComboBox::from_id_salt("auto_len_unit")
                         .selected_text(if ed.len_bars { "bars" } else { "sec" })
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
                             let was = ed.len_bars;
-                            ui.selectable_value(&mut ed.len_bars, false, "sec");
-                            if ui
+                            if find.shows("sec") {
+                                ui.selectable_value(&mut ed.len_bars, false, "sec");
+                            }
+                            if find.shows("bars") && ui
                                 .selectable_value(&mut ed.len_bars, true, "bars")
                                 .changed()
                                 && !was
@@ -227,7 +225,7 @@ impl App {
                                     .round() as i64;
                                 ed.changed = true;
                             }
-                        })
+                        }))
                         .response
                         .on_hover_text(
                             "length unit: seconds, or metronome bars (lengths quantize to beats)",
