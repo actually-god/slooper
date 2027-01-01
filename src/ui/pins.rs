@@ -336,6 +336,8 @@
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
+// v3680: the global crossfade switch and curve in Settings.
+#[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
