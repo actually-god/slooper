@@ -49,6 +49,7 @@ pub mod note_route;
 pub mod bent_note;
 /// v2380: which notes of a hosted track are bent, and what the plugin still plays.
 mod bent_track;
+mod bus_waveform;
 /// v2510: automation clips read at timeline positions, for exports.
 mod export_clock;
 mod export_curves;
@@ -64,6 +65,7 @@ mod rt_recovery;
 mod synth_output;
 
 use crate::arrange::Arrangement;
+pub use bus_waveform::{BUS_WAVE_COLS, BUS_WAVE_FRAMES};
 use export_clock::Clock;
 use export_curves::{drive, drive_plugin, ExportCurves, Level, ParamCurve, CURVE_STEP};
 
@@ -1582,6 +1584,8 @@ pub struct Engine {
     synth_output: synth_output::TrackOutputs,
     /// v1279: the drum window's tap on the asset-preview voice.
     preview_output: synth_output::SynthOutput,
+    /// v2950: what leaves each track, for lanes that draw it.
+    bus_waveforms: bus_waveform::BusWaveforms,
 
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
@@ -1973,6 +1977,7 @@ impl Engine {
             sample_rate: AtomicU32::new(0),
             synth_output: synth_output::TrackOutputs::new(),
             preview_output: synth_output::SynthOutput::new(),
+            bus_waveforms: bus_waveform::BusWaveforms::new(),
             count_in_req: AtomicU32::new(0),
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
@@ -3117,6 +3122,23 @@ impl Engine {
     /// thread. Clears `out`; a track nobody listens to returns 0 frames.
     pub fn drain_synth_output(&self, track: usize, out: &mut Vec<f32>, max_frames: usize) -> usize {
         self.synth_output.drain(track, out, max_frames)
+    }
+
+    /// Record the output waveform of these tracks (bit t = track t) and of no
+    /// others. A track that stays in the set keeps its waveform; taking it out
+    /// and putting it back starts it empty. GUI thread only.
+    pub fn set_bus_waveform_tracks(&self, tracks: u128) {
+        self.bus_waveforms.listen(tracks);
+    }
+
+    /// Copy the newest `max_cols` columns (at most [`BUS_WAVE_COLS`]) of what
+    /// leaves `track` after its effects, gain, pan and mute, before the
+    /// master. Each column is the [lowest, highest] sample of both channels
+    /// over [`BUS_WAVE_FRAMES`] frames, oldest first. Returns how many columns
+    /// were recorded since the track was put in the set, so the last one in
+    /// `out` has that number less one; 0 for a track that is not in it.
+    pub fn bus_waveform(&self, track: usize, out: &mut Vec<[f32; 2]>, max_cols: usize) -> u64 {
+        self.bus_waveforms.read(track, out, max_cols)
     }
 
     pub fn assets(&self) -> Arc<AssetTable> {
@@ -7175,6 +7197,8 @@ struct Proc {
     meter: Arc<crate::meter::MeterRing>,
     /// v39: scratch buffer holding one block's interleaved tap pairs.
     tap_buf: Vec<f32>,
+    /// v2950: folds the output of the tracks the GUI draws into columns.
+    bus_fold: bus_waveform::BusFold,
     engine: Arc<Engine>,
     // RT-local take-capture state (audio thread only).
     prev_rec: [u8; MAX_LOOPS],
@@ -7563,6 +7587,7 @@ fn new_proc(
         peak: peak.clone(),
         meter,
         tap_buf: Vec::new(),
+        bus_fold: bus_waveform::BusFold::new(),
         engine: engine.clone(),
         prev_rec: [TR_IDLE; MAX_LOOPS],
         rec_full: 0,
@@ -9071,6 +9096,7 @@ impl Proc {
         });
         let env_held = env_mask != 0;
         let metro_on = self.engine.metro().0;
+        self.bus_fold.begin(&self.engine.bus_waveforms);
         if in_mask == 0
             && (out_mask_l | out_mask_r) == 0
             && !any_rec
@@ -9090,6 +9116,7 @@ impl Proc {
             if let Some(request) = self.engine.preview_output.target() {
                 self.engine.preview_output.publish(request, &[], n);
             }
+            self.bus_fold.finish(&self.engine.bus_waveforms, n);
             return; // nothing connected, nothing playing: idle
         }
 
@@ -10290,6 +10317,10 @@ impl Proc {
                         for &d in &self.rt_dsts[self.rt_off[si] as usize..self.rt_off[si + 1] as usize] {
                             rt_in[d as usize][i] += v;
                         }
+                        // v2950: all that leaves a track kept off the master.
+                        if !self.rt_master[si] {
+                            self.bus_fold.add(&self.engine.bus_waveforms, si, i, v * F1S2, v * F1S2);
+                        }
                     }
                 }
                 for &tt in &mix_list[..nmix] {
@@ -10368,6 +10399,7 @@ impl Proc {
                         if self.rt_master[t] {
                             play_l += pl;
                             play_r += pr;
+                            self.bus_fold.add(&self.engine.bus_waveforms, t, i, pl, pr);
                         }
                     }
                 }
@@ -10529,8 +10561,10 @@ impl Proc {
                         }
                     };
                     let fade = m.fade + m.fade_step * i as f32;
-                    mon.0 += m.pre.0 * pgl[t] * fade;
-                    mon.1 += m.pre.1 * pgr[t] * fade;
+                    let (l, r) = (m.pre.0 * pgl[t] * fade, m.pre.1 * pgr[t] * fade);
+                    mon.0 += l;
+                    mon.1 += r;
+                    self.bus_fold.add(&self.engine.bus_waveforms, t, i, l, r);
                 }
             }
             let clickc = click * F1S2;
@@ -10609,6 +10643,7 @@ impl Proc {
                     if rt_fold {
                         mix_l[i] += l;
                         mix_r[i] += r;
+                        self.bus_fold.add(&self.engine.bus_waveforms, t, i, l, r);
                     }
                     if pvt
                         && self.engine.rec_sample(t, (l + r) * F1S2)
@@ -10650,11 +10685,14 @@ impl Proc {
                 }
                 for i in 0..n {
                     let fade = m.fade + m.fade_step * i as f32;
-                    mix_l[i] += buf[i] * pgl[t] * fade;
-                    mix_r[i] += buf2[i] * pgr[t] * fade;
+                    let (l, r) = (buf[i] * pgl[t] * fade, buf2[i] * pgr[t] * fade);
+                    mix_l[i] += l;
+                    mix_r[i] += r;
+                    self.bus_fold.add(&self.engine.bus_waveforms, t, i, l, r);
                 }
             }
         }
+        self.bus_fold.finish(&self.engine.bus_waveforms, n);
 
         // v272 (card t_caf1b643): the MASTER channel stage — the sum of
         // everything routed to MASTER (scripted folds inside the sample
@@ -16076,6 +16114,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 
     include!("v1306_monitor_selection_tests.rs");
     include!("v2470_one_chain_pass_tests.rs");
+    include!("v2950_bus_waveform_tests.rs");
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
@@ -17720,6 +17759,16 @@ mod w12g_tests {
         pub(in crate::audio) got: std::sync::Mutex<Vec<Vec<f32>>>,
         /// v2470: the audio each process call received.
         pub(in crate::audio) heard: std::sync::Mutex<Vec<Vec<f32>>>,
+        /// v2950: gain on top of unity (f32 bits).
+        pub(in crate::audio) boost: std::sync::atomic::AtomicU32,
+    }
+    impl V261Probe {
+        fn copy(&self, i: &[f32], o: &mut [f32]) {
+            let gain = 1.0 + f32::from_bits(self.boost.load(std::sync::atomic::Ordering::Relaxed));
+            for (o, i) in o.iter_mut().zip(i) {
+                *o = i * gain;
+            }
+        }
     }
     impl crate::vsthost::StageEntry for V261Probe {
         fn name(&self) -> &str {
@@ -17755,14 +17804,12 @@ mod w12g_tests {
         fn process(&self, i: &[f32], o: &mut [f32]) {
             self.got.lock().unwrap().push(Vec::new());
             self.heard.lock().unwrap().push(i.to_vec());
-            let n = i.len().min(o.len());
-            o[..n].copy_from_slice(&i[..n]);
+            self.copy(i, o);
         }
         fn process_with_sc(&self, i: &[f32], sc: &[f32], o: &mut [f32]) {
             self.got.lock().unwrap().push(sc.to_vec());
             self.heard.lock().unwrap().push(i.to_vec());
-            let n = i.len().min(o.len());
-            o[..n].copy_from_slice(&i[..n]);
+            self.copy(i, o);
         }
         fn process_with_midi(&self, i: &[f32], o: &mut [f32], _e: &[(usize, [u8; 3])]) {
             self.process(i, o);
