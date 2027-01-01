@@ -131,7 +131,9 @@ playhead line, and tall lanes meant for stacking lots of clips.
 Resizing a track changes only the **blank space** in its mixer strip —
 every control keeps its size and position, top-anchored (the
 fixed-interactables law, v327; a theme can opt back into proportional
-scaling with `layout.scale_interactables`). **Right-click a lane** for its
+scaling with `layout.scale_interactables`). A strip too short for all six
+rows shows the top ones that fit; with no room for any, click it to select
+the track. **Right-click a lane** for its
 menu: a clip has the clip commands, and empty space has **Paste here** and
 **Track color**. Both have **Select all clips** and **Clear this track's
 clips**.
@@ -1280,9 +1282,11 @@ click its volume fader in the picker.
   (3 px/s) a maximised window shows ~100 measures, the default sits near
   the slider centre, and the right end edits at the sample level.
 - **Resize a track**: drag the **separation bar** under it. Only that track
-  changes; its lanes (parent + children) always share the height equally.
-  A new child lane never shrinks the others — the track grows by one lane's
-  worth of height instead. Heights persist in the config.
+  changes; its lanes (parent + children) always share the height equally, and
+  adding or removing a lane does not change a height you set. A track can go
+  down to 1 pixel; the bar under it stays, so drag it down to get the track
+  back. On short tracks, text and controls that no longer fit are left
+  out. Heights are saved with the project.
 - **Play all / Stop all** are also separate MIDI/keyboard actions
   (`MidiAction::PlayAll` / `StopAll`) — `Space` toggles, `StopAll` always
   parks. Per-track **play gates** (on/mute) and per-track

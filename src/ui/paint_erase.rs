@@ -48,10 +48,7 @@ fn crossed(app: &App, a: egui::Pos2, b: egui::Pos2) -> Vec<ClipId> {
         let x0 = lane_rect.min.x - app.hscroll;
         for (c, clip) in lane.clips.iter().enumerate() {
             let end = clip.end(app.asset_len(clip.asset));
-            let body = egui::Rect::from_min_max(
-                egui::pos2(x_of(x0, clip.pos, sr, px), lane_rect.min.y + 1.0),
-                egui::pos2(x_of(x0, end, sr, px), lane_rect.max.y - 1.0),
-            );
+            let body = lane_clip_rect(*lane_rect, x_of(x0, clip.pos, sr, px), x_of(x0, end, sr, px));
             if roll_segment_hits_rect(a, b, body.intersect(seen)) {
                 ids.push((*t, *k, c));
             }
