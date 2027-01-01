@@ -1273,8 +1273,10 @@ click its volume fader in the picker.
 - **MIDI-to-value bindings** map a controller knob or button onto a
   project value (e.g. a hardware fader → track volume, a pad → mute).
   Open the dockable **MIDI bindings** window (Windows menu or Settings →
-  GUI). The search, **bind to** picker and **bind knob…** or **bind switch**
-  button are grouped above the bound controls. Knobs read the raw 0–127;
+  GUI). The **bind to** dropdown and the **bind knob…** or **bind switch**
+  button are above the bound controls. The dropdown opens with a search box:
+  type part of a target's name and click the match; `Esc` closes it and
+  changes nothing. Knobs read the raw 0–127;
   switches toggle. Scroll to reach bound controls that don't fit in the
   window. Each bound row carries **relearn** and an **✕** to unbind. These
   bindings save with the project, separately from global action bindings.
