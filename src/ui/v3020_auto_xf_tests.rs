@@ -95,12 +95,14 @@ fn v3020_project_curves_ignore_the_global_prefs() {
     for tr in old["tracks"].as_array_mut().unwrap() {
         let tr = tr.as_object_mut().unwrap();
         assert!(tr.remove("clip_xf").is_some(), "the save stores a curve per track");
+        tr.remove("clip_xf_global");
         tr.remove("clip_xf_name");
     }
     let p_old = p.with_file_name("v3020old.slooper");
     std::fs::write(&p_old, old.to_string()).unwrap();
 
-    let sine = crate::xfcurve::XfCurve::Sine.id();
+    // v3290: nobody picked a curve in that file and it has no overlap.
+    let global = crate::xfcurve::XF_GLOBAL_ID;
     for (on, curve) in [(true, "root"), (true, "cosine"), (false, "root")] {
         v3020_set(&mut app, "auto_xf", json!(on));
         v3020_set(&mut app, "auto_xf_curve", json!(curve));
@@ -112,7 +114,7 @@ fn v3020_project_curves_ignore_the_global_prefs() {
         }
         app.test_load_all(&p_old);
         for (t, xf) in app.track_xf.iter().take(picks.len()).enumerate() {
-            assert_eq!(xf.0, sine, "{on} {curve} older project, track {t}");
+            assert_eq!(xf.0, global, "{on} {curve} older project, track {t}");
         }
     }
 }

@@ -85,9 +85,11 @@ src/            application source (Rust 2021 edition)
                   insert/move/remove, snap, edge-trim math, auto child-lane
                   on overlap, lane removal rules. v3060: `auto_fades`
                   derives the automatic crossfades of a track on demand,
-                  a stored `fade_in` / `fade_out` overrides them; `Clip::spill`
+                  a stored `fade_in` / `fade_out` multiplies them; `Clip::spill`
                   marks a clip that only sits on a child lane because
-                  `place_auto` found the base lane busy
+                  `place_auto` found the base lane busy. v3290: playback
+                  (`xf_table`), exports and merge (`ClipXfTable::track` in
+                  audio/mod.rs) all take their crossfades from `auto_pairs`
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
                   into the primary folder, name resolution
   midipat.rs      SMF format-0 MIDI pattern model (PPQ 480; notes with

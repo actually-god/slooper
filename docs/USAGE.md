@@ -514,10 +514,14 @@ on the clip). Three buttons then act on the selected asset:
   point you grabbed. Drag it **over the lane lines** to move it to another
   lane; straight up or down keeps its time. Clips on a track in
   different lanes **add together**, and child lanes always stack additively.
-  Two clips that overlap on the same lane **crossfade** across the overlap
-  instead of hard-summing: right-click the track head → **Clip crossfade**
-  picks the curve (linear, sine — the default — cosine, exp in, exp out,
-  log, or one of your sampler crossfade presets). Nothing is ever replaced.
+  Two audio clips that overlap on the same lane **crossfade** instead: the
+  earlier one fades out and the later one fades in over exactly the part they
+  share, in playback and in exports. A clip that paste, place or a file drop
+  had to move to a child lane because its own was busy crossfades too. The
+  curve is **root** (equal power) unless you change the global setting
+  (`auto_xf_curve`; `auto_xf` turns automatic crossfades off). Right-click the
+  track head → **Clip crossfade** to give one track a curve of its own. A fade
+  you set by hand stays and plays on top of the automatic one.
 - **Paint copies**: right-click the arranger toolbar, enable **Paint** in the
   checklist, select a rack asset and click the brush icon. Press on a lane
   and drag: copies land back to back along that lane, spaced by the asset

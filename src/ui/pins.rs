@@ -279,3 +279,6 @@
 #[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
+
+// v3290: overlaps crossfade by the global setting in playback and exports.
+#[path = "v3290_auto_xfade_tests.rs"] mod v3290_auto_xfade_pins;

@@ -169,6 +169,11 @@ pub struct ProjTrack {
     /// name degrades to linear — the SAMPLER-XFADE § 4 law).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clip_xf_name: String,
+    /// v3290: the track follows the global crossfade curve (`clip_xf` is then
+    /// only what an older build plays). `None`: saved before this existed,
+    /// when `clip_xf` said sine whether or not anyone had picked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_xf_global: Option<bool>,
 }
 
 /// v219: the pre-v219-file default — equal power (sine), id 1.
@@ -604,6 +609,7 @@ mod tests {
                 read_only: false,
                 clip_xf: 1,          // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
+                clip_xf_global: None,
                 fx: vec![TrackFxSave {
                     stem: "template".into(),
                     params: vec![1.0],
@@ -923,6 +929,7 @@ mod tests {
                 read_only: false,
                 clip_xf: 1, // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
+                clip_xf_global: None,
             }],
             assets: vec![ProjAsset {
                 name: "kick".into(),

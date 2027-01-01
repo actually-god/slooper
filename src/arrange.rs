@@ -22,6 +22,7 @@ use std::borrow::Cow;
 
 use crate::audio::MAX_LOOPS;
 use crate::quantize::round_up_to;
+use crate::xfcurve::{XfCurve, XfNode};
 
 /// v2960: how long a clip plays its source, as an exact fraction
 /// `timeline samples : source samples` (`2/1` = twice as long). A fraction
@@ -438,73 +439,54 @@ impl Track {
     }
 }
 
-// ---- v219 (CLIP-XF): same-lane overlap detection -------------------------
-// The crossfade LAW lives in `xfcurve::weights`; these helpers only find
-// WHERE it applies: pairs of clips in ONE lane whose DATA-BACKED timeline
-// spans overlap. The span mirrors the live path's window math EXACTLY
-// (`collect_clips`: window `[data_start, min(data_end, end))`), so a
-// sample the engine actually plays is crossfaded iff it lies in a pair's
-// `[s, e)` — and MIDI/dangling clips (empty audio asset) never pair.
-// `i < j` is LANE WALK ORDER (clips' Vec order): the EARLIER row fades
-// OUT (its weight is `w_lo`), the later fades IN (`w_hi`). Ties in `pos`
-// keep that deterministic order — the later row still wins the tail.
+// ---- v3060 / v3290: automatic crossfades ---------------------------------
+// WHERE clips crossfade is decided by `Arrangement::auto_pairs` and nowhere
+// else: playback, export and merge all read it. The curve itself lives in
+// `xfcurve::weights`.
 
-/// The data-backed timeline span of one clip against its asset length:
-/// `[data_start, read_end(alen))`. `alen == 0` (MIDI /
-/// dangling audio id) yields `None` — such clips contribute nothing here.
+/// The timeline span `[start, end)` in which a clip has audio of its own.
+/// `alen == 0` (MIDI, automation, a missing file) gives `None`.
 fn data_span(cl: &Clip, alen: u64) -> Option<(u64, u64)> {
     if alen == 0 {
         return None;
     }
     let s = cl.data_start();
-    let e = cl.read_end(alen);
-    if e > s {
-        Some((s, e))
-    } else {
-        None
-    }
+    let e = s.saturating_add(cl.playable_len(alen));
+    (e > s).then_some((s, e))
 }
 
-/// Overlap pairs of ONE lane, indexed by position in `lane.clips`:
-/// `(i, j, s, e)` with `i < j` and `[s, e)` = the shared data-backed
-/// span. Strict overlap only — clips that merely touch (`s == e`) do
-/// NOT pair (adjacent placement stays bit-identical to plain playback).
-pub fn lane_xf_pairs(lane: &Lane, alen: &dyn Fn(u32) -> u64) -> Vec<(usize, usize, u64, u64)> {
-    let keys: Vec<u32> = vec![0; lane.clips.len()];
-    clips_xf_pairs(&lane.clips, &keys, alen)
+/// One crossfade: `from` fades out while `to` fades in, over `[start, end)`.
+/// Clips are addressed as (lane, clip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XfPair {
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+    pub start: u64,
+    pub end: u64,
 }
 
-/// The same law for an ARBITRARY clip list plus a lane key per clip:
-/// pairs only form within one key (selection renders carry the real
-/// lane id so a cross-lane selection is never crossfaded together).
-pub fn clips_xf_pairs(
-    clips: &[Clip],
-    lane_key: &[u32],
-    alen: &dyn Fn(u32) -> u64,
-) -> Vec<(usize, usize, u64, u64)> {
-    let mut out = Vec::new();
-    let spans: Vec<Option<(u64, u64)>> =
-        clips.iter().map(|c| data_span(c, alen(c.asset))).collect();
-    for i in 0..spans.len() {
-        for j in (i + 1)..spans.len() {
-            if lane_key.get(i) != lane_key.get(j) {
-                continue;
-            }
-            if let (Some((s0, e0)), Some((s1, e1))) = (spans[i], spans[j]) {
-                let (s, e) = (s0.max(s1), e0.min(e1));
-                if s < e {
-                    out.push((i, j, s, e));
-                }
-            }
-        }
+/// Gain of one automatic fade at timeline sample `s`; 1 outside its range.
+/// Allocates nothing: the audio callback calls it per sample.
+#[inline]
+pub fn xf_ramp(
+    curve: XfCurve,
+    nodes: &[XfNode],
+    (start, end): (u64, u64),
+    fade_in: bool,
+    s: u64,
+) -> f32 {
+    if s < start || s >= end {
+        return 1.0;
     }
-    out
+    let t = (s - start) as f32 / (end - start) as f32;
+    let (fade_out_gain, fade_in_gain) = crate::xfcurve::weights(curve, nodes, t);
+    if fade_in { fade_in_gain } else { fade_out_gain }
 }
 
 /// v3060: the automatic fades of one clip, as absolute timeline ranges
 /// `[start, end)`; outside them the automatic gain is 1. They are derived,
 /// never stored. A value the user set (`Clip::fade_in` / `fade_out`) stays as
-/// it is and replaces the automatic fades on that side of that clip.
+/// it is and is its own gain: the mixers multiply both.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AutoFades {
     pub fade_in: Option<(u64, u64)>,
@@ -513,86 +495,89 @@ pub struct AutoFades {
     pub fade_out: Vec<(u64, u64)>,
 }
 
-/// v229 (OPT-R2): one row of the live pair table as the RT holds it:
-/// `(track, serial_a, serial_b, s, e)` — `[s, e)` is the shared span,
-/// the earlier serial fades out (`w_lo`), the later fades in (`w_hi`).
-pub type XfPair = (u8, u32, u32, u64, u64);
+impl AutoFades {
+    /// Gain at timeline sample `s`. Ask in rising order and keep `next` (0 to
+    /// begin with): it skips fade-outs already over, so a long clip with many
+    /// short ones inside stays cheap to render.
+    pub fn gain(&self, curve: XfCurve, nodes: &[XfNode], s: u64, next: &mut usize) -> f32 {
+        let mut g = self.fade_in.map_or(1.0, |r| xf_ramp(curve, nodes, r, true, s));
+        while self.fade_out.get(*next).is_some_and(|r| r.1 <= s) {
+            *next += 1;
+        }
+        for r in self.fade_out[*next..].iter().take_while(|r| r.0 <= s) {
+            g *= xf_ramp(curve, nodes, *r, false, s);
+        }
+        g
+    }
+}
+
+/// v3290: one automatic fade as the audio callback holds it. `clip` counts
+/// every clip of the track, lane by lane: the order `collect_clips` walks in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XfRow {
+    pub track: u8,
+    pub clip: u32,
+    pub range: (u64, u64),
+    pub fade_in: bool,
+}
+
+/// v3290: the rows of one clip that can touch `[from, to)`, as an index range
+/// of a table built by [`Arrangement::xf_table`]. Allocates nothing.
+pub fn xf_rows(table: &[XfRow], track: u8, clip: u32, from: u64, to: u64) -> (usize, usize) {
+    let a = table.partition_point(|r| (r.track, r.clip) < (track, clip));
+    let (mut first, mut end) = (a, a);
+    for (i, r) in table.iter().enumerate().skip(a) {
+        if (r.track, r.clip) != (track, clip) || r.range.0 >= to {
+            break; // a clip's rows are in start order
+        }
+        if r.range.1 > from {
+            if end == a {
+                first = i;
+            }
+            end = i + 1;
+        }
+    }
+    (first, end)
+}
 
 impl Arrangement {
-    /// v229 (OPT-R2): the WHOLE project's pair table, pre-built for the
-    /// RT snapshot — one output Vec, per lane a position-sorted sweep
-    /// with early exit (skip MIDI/dangling rows, `break` past the last
-    /// possible overlap) instead of the naive all-pairs walk. Output is
-    /// EXACTLY the flat map of `track_xf_serial_pairs` over all tracks,
-    /// pair order included (lane pairs are re-sorted by serial), so the
-    /// first-`MAX_XF_R` truncation in `collect_clips` sees the identical
-    /// sequence. Build it OFF the RT thread (v219 rebuild-in-process
-    /// starved blocks on dense-lane clip drags).
-    pub fn xf_pair_table(&self, alen: &dyn Fn(u32) -> u64) -> Vec<XfPair> {
-        let mut out: Vec<XfPair> = Vec::new();
-        // Reused per lane (the builder runs at user-edit rate, but a
-        // drag fires it at frame rate — amortize the bookkeeping).
-        let mut spans: Vec<(u64, u64, u32)> = Vec::new();
-        let mut lane_pairs: Vec<(u32, u32, u64, u64)> = Vec::new();
-        for t in 0..MAX_LOOPS {
-            let Some(tr) = self.tracks.get(t) else { continue };
-            let mut serial = 0u32;
-            for lane in &tr.lanes {
-                spans.clear();
-                for cl in &lane.clips {
-                    // Serial counts EVERY clip (the `track_xf_serial_pairs`
-                    // walk law); only data-backed rows join the sweep.
-                    if let Some((s, e)) = data_span(cl, alen(cl.asset)) {
-                        spans.push((s, e, serial));
-                    }
-                    serial += 1;
-                }
-                // Sort by start (serial tie-break = deterministic): the
-                // inner sweep stops at the first clip starting past the
-                // current end — no overlap exists beyond it.
-                spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
-                lane_pairs.clear();
-                for i in 0..spans.len() {
-                    for j in (i + 1)..spans.len() {
-                        if spans[j].0 >= spans[i].1 {
-                            break;
-                        }
-                        // Sorted starts ⇒ the shared span starts at j's
-                        // start; normalize serials to walk order (the
-                        // earlier clip fades out).
-                        let (a, b) = if spans[i].2 < spans[j].2 {
-                            (spans[i].2, spans[j].2)
-                        } else {
-                            (spans[j].2, spans[i].2)
-                        };
-                        lane_pairs.push((a, b, spans[j].0, spans[i].1.min(spans[j].1)));
-                    }
-                }
-                // Restore walk order (lexicographic by serial) so the
-                // flat table equals the pinned per-track scan's output.
-                lane_pairs.sort_unstable();
-                out.extend(lane_pairs.drain(..).map(|(a, b, s, e)| (t as u8, a, b, s, e)));
+    /// v3290: every automatic fade of the project for the audio callback,
+    /// ordered by track, clip and start ([`xf_rows`] searches it). Sorts and
+    /// allocates: build it off the audio thread.
+    pub fn xf_table(&self, alen: &dyn Fn(u32) -> u64) -> Vec<XfRow> {
+        let mut out = Vec::new();
+        for t in 0..self.tracks.len() {
+            for (clip, f) in self.auto_fades(t, alen).into_iter().flatten().enumerate() {
+                let row = |range, fade_in| XfRow { track: t as u8, clip: clip as u32, range, fade_in };
+                // A clip fades in from its first sample, so that row is first.
+                out.extend(f.fade_in.map(|r| row(r, true)));
+                out.extend(f.fade_out.into_iter().map(|r| row(r, false)));
             }
         }
         out
     }
 
-    /// v3060: the automatic crossfades of track `t`, as `fades[lane][clip]`.
-    /// Where a clip takes over from the one before it, the earlier fades out
-    /// and the later fades in over exactly the samples they share.
+    /// v3060: the automatic crossfades of track `t` in time order. Where a
+    /// clip takes over from the one before it, the earlier fades out and the
+    /// later fades in over exactly the samples they share.
     ///
     /// Clips form one line when they sit in the same lane; a `spill` clip
     /// counts as lane 0. Lines are layers and never fade each other. Each clip
     /// pairs with the clip before it that sounds longest. `alen` must give 0
-    /// for anything but audio (`Asset::samples`, not `timeline_len`).
-    pub fn auto_fades(&self, t: usize, alen: &dyn Fn(u32) -> u64) -> Vec<Vec<AutoFades>> {
+    /// for anything but audio (`Asset::samples`, not `timeline_len`). Clips
+    /// `keep(lane, clip)` refuses count as absent: a selection is rendered
+    /// without its neighbours.
+    pub fn auto_pairs(
+        &self,
+        t: usize,
+        alen: &dyn Fn(u32) -> u64,
+        keep: &dyn Fn(usize, usize) -> bool,
+    ) -> Vec<XfPair> {
         let Some(tr) = self.tracks.get(t) else { return Vec::new() };
-        let mut out: Vec<Vec<AutoFades>> =
-            tr.lanes.iter().map(|l| vec![AutoFades::default(); l.clips.len()]).collect();
-        // (line, start, longest first, lane, clip, end)
+        // (line, start, longest first, lane, clip)
         let mut spans = Vec::new();
         for (k, lane) in tr.lanes.iter().enumerate() {
-            for (c, cl) in lane.clips.iter().enumerate() {
+            for (c, cl) in lane.clips.iter().enumerate().filter(|(c, _)| keep(k, *c)) {
                 if let Some((s, e)) = data_span(cl, alen(cl.asset)) {
                     let line = if cl.spill { 0 } else { k };
                     spans.push((line, s, std::cmp::Reverse(e), k, c));
@@ -600,62 +585,43 @@ impl Arrangement {
             }
         }
         spans.sort_unstable();
-        // The clip that currently carries the line: (line, end, lane, clip).
-        let mut cur: Option<(usize, u64, usize, usize)> = None;
-        for (line, s, std::cmp::Reverse(e), k, c) in spans {
-            if let Some((_, end, ck, cc)) = cur.filter(|x| x.0 == line) {
-                let shared = (s, e.min(end));
-                if s < end {
-                    // A manual fade overrides its own side only.
-                    if tr.lanes[ck].clips[cc].fade_out == 0 {
-                        out[ck][cc].fade_out.push(shared);
-                    }
-                    if tr.lanes[k].clips[c].fade_in == 0 {
-                        out[k][c].fade_in = Some(shared);
-                    }
+        let mut out = Vec::new();
+        // The clip that currently carries the line: (line, end, clip).
+        let mut cur: Option<(usize, u64, (usize, usize))> = None;
+        for (line, start, std::cmp::Reverse(e), k, c) in spans {
+            if let Some((_, end, from)) = cur.filter(|x| x.0 == line) {
+                if start < end {
+                    out.push(XfPair { from, to: (k, c), start, end: e.min(end) });
                 }
                 if e <= end {
                     continue; // wholly inside: the longer clip carries on
                 }
             }
-            cur = Some((line, e, k, c));
+            cur = Some((line, e, (k, c)));
         }
         out
     }
 
-    /// v219: overlap pairs of one track across ALL its lanes, keyed by
-    /// clip SERIAL — the walk order `for lane in lanes { for cl in
-    /// lane.clips }` with serial counting EVERY clip (audio, MIDI,
-    /// dangling alike). The live table and `collect_clips` share that
-    /// exact walk, so serials match entries with no side channel. Clips
-    /// in DIFFERENT lanes never pair (cross-lane stacking stays
-    /// additively stacked — the documented lane law). v229: the live
-    /// table now builds through `xf_pair_table` (off-thread); this scan
-    /// stays the pinned detection law the sweep twins against.
-    pub fn track_xf_serial_pairs(
+    /// v3060: what [`Arrangement::auto_pairs`] does to each clip, as
+    /// `fades[lane][clip]`.
+    pub fn auto_fades(&self, t: usize, alen: &dyn Fn(u32) -> u64) -> Vec<Vec<AutoFades>> {
+        self.auto_fades_among(t, alen, &|_, _| true)
+    }
+
+    /// v3290: [`Arrangement::auto_fades`] among the clips `keep` accepts.
+    pub fn auto_fades_among(
         &self,
         t: usize,
         alen: &dyn Fn(u32) -> u64,
-    ) -> Vec<(u32, u32, u64, u64)> {
-        let mut out = Vec::new();
-        let Some(tr) = self.tracks.get(t) else { return out };
-        let mut serial = 0u32;
-        for lane in &tr.lanes {
-            let mut spans: Vec<(Option<(u64, u64)>, u32)> = Vec::with_capacity(lane.clips.len());
-            for cl in &lane.clips {
-                spans.push((data_span(cl, alen(cl.asset)), serial));
-                serial += 1;
-            }
-            for i in 0..spans.len() {
-                for j in (i + 1)..spans.len() {
-                    if let (Some((s0, e0)), Some((s1, e1))) = (spans[i].0, spans[j].0) {
-                        let (s, e) = (s0.max(s1), e0.min(e1));
-                        if s < e {
-                            out.push((spans[i].1, spans[j].1, s, e));
-                        }
-                    }
-                }
-            }
+        keep: &dyn Fn(usize, usize) -> bool,
+    ) -> Vec<Vec<AutoFades>> {
+        let Some(tr) = self.tracks.get(t) else { return Vec::new() };
+        let mut out: Vec<Vec<AutoFades>> =
+            tr.lanes.iter().map(|l| vec![AutoFades::default(); l.clips.len()]).collect();
+        for p in self.auto_pairs(t, alen, keep) {
+            let ((fk, fc), (tk, tc)) = (p.from, p.to);
+            out[fk][fc].fade_out.push((p.start, p.end));
+            out[tk][tc].fade_in = Some((p.start, p.end));
         }
         out
     }
@@ -1112,32 +1078,20 @@ mod tests {
         assert_eq!(a.auto_fades(0, &alen)[0], [io(None, &[]), io(None, &[])], "neighbour removed");
     }
 
-    /// v3060: a manual fade is kept and replaces the automatic one on its own
-    /// side; the other clip of the pair, and the same clip's other edge,
-    /// still fade automatically. Clearing it brings the automatic one back.
+    /// A manual fade is kept and the automatic ones stay beside it: each is
+    /// its own gain (v3290).
     #[test]
-    fn v3060_manual_fade_overrides_one_side() {
+    fn v3060_manual_fades_leave_the_automatic_ones_alone() {
         let mut a = Arrangement::new();
         for pos in [0, 900, 1_600] {
             a.insert(0, 0, Clip::new(0, pos));
         }
         let auto = a.auto_fades(0, &alen);
-        a.tracks[0].lanes[0].clips[0].fade_out = 9;
-        let before = a.clone();
-        let f = a.auto_fades(0, &alen);
-        assert_eq!(a, before, "the stored value is unchanged");
-        assert_eq!(f[0][0], io(None, &[]), "manual fade-out wins");
-        assert_eq!(f[0][1..], auto[0][1..], "the later clip still fades in");
-
         let c = &mut a.tracks[0].lanes[0].clips;
-        (c[0].fade_out, c[1].fade_in) = (0, 7);
-        let f = a.auto_fades(0, &alen);
-        assert_eq!(f[0][0], io(None, &[(900, 1_000)]), "the earlier clip still fades out");
-        assert_eq!(f[0][1], io(None, &[(1_600, 1_900)]), "only the fade-in is manual");
-        assert_eq!(a.tracks[0].lanes[0].clips[1].fade_in, 7);
-
-        a.tracks[0].lanes[0].clips[1].fade_in = 0;
+        (c[0].fade_out, c[1].fade_in) = (9, 7);
+        let before = a.clone();
         assert_eq!(a.auto_fades(0, &alen), auto);
+        assert_eq!(a, before, "the stored values are unchanged");
     }
 
     /// v3060: silence pads are not part of an overlap, and only audio fades.
@@ -1433,137 +1387,61 @@ mod tests {
     }
 
     #[test]
-    fn v219_lane_pairs_span_order_and_guards() {
-        // v219 (CLIP-XF): pair detection law. Two overlapping audio clips
-        // in ONE lane pair with the EXACT shared data span and walk-order
-        // (i < j); a non-overlapping third stays out.
-        let alen = |id: u32| -> u64 { if id < 2 { 2000 } else { 0 } };
-        let mut lane = Lane::default();
-        lane.clips.push(Clip::new(0, 0)); // data [0,2000)
-        lane.clips.push(Clip::new(1, 1000)); // data [1000,3000)
-        lane.clips.push(Clip::new(1, 5000)); // data [5000,7000) — disjoint
-        assert_eq!(
-            lane_xf_pairs(&lane, &alen),
-            vec![(0, 1, 1000, 2000)],
-            "pair = walk order, strict data-span intersection, disjoint excluded"
-        );
-        // Touching placement (s == e) is NOT an overlap: adjacent clips
-        // stay bit-identical plain playback (no crossfade of silence).
-        let mut touch = Lane::default();
-        touch.clips.push(Clip::new(0, 0));
-        touch.clips.push(Clip::new(1, 2000));
-        assert!(lane_xf_pairs(&touch, &alen).is_empty(), "adjacent placement never crossfades");
-        // Dangling / MIDI-backed clips (alen == 0 on the AUDIO table) never
-        // pair — the same guard the live window skip uses.
-        let mut mid = Lane::default();
-        mid.clips.push(Clip::new(0, 0));
-        mid.clips.push(Clip::new(9, 500));
-        assert_eq!(lane_xf_pairs(&mid, &alen), vec![]);
-        // Fully trimmed clip (cut at/past the source end) has no data span:
-        let mut stub = Lane::default();
-        stub.clips.push(Clip::new(0, 0));
-        stub.clips.push(Clip { cut: 2000, ..Clip::new(1, 500) });
-        assert_eq!(lane_xf_pairs(&stub, &alen), vec![], "zero-data clip has no span to pair");
-        // Triple overlap = three pairwise pairs (the product law for N-way
-        // overlaps is documented at the mix site; detection stays pairwise).
-        let mut tri = Lane::default();
-        tri.clips.push(Clip::new(0, 0)); // [0,2000)
-        tri.clips.push(Clip::new(1, 500)); // [500,2500)
-        tri.clips.push(Clip::new(1, 1000)); // [1000,3000)
-        assert_eq!(
-            lane_xf_pairs(&tri, &alen),
-            vec![(0, 1, 500, 2000), (0, 2, 1000, 2000), (1, 2, 1000, 2500)]
-        );
-    }
-
-    #[test]
-    fn v219_serial_pairs_lane_isolation_and_walk_parity() {
-        // Serial keying counts EVERY clip in the walk `lanes × clips`
-        // (MIDI/dangling consume a serial too — collect_clips walks the
-        // same way, so entry serials match with no side channel), and
-        // clips in DIFFERENT lanes never pair.
-        let alen = |id: u32| -> u64 { if id < 4 { 1000 } else { 0 } };
-        let mut arr = Arrangement::new();
-        arr.insert(3, 0, Clip::new(0, 0)); // serial 0: [0,1000)
-        arr.insert(3, 0, Clip::new(1, 500)); // serial 1: [500,1500)
-        arr.insert(3, 1, Clip::new(2, 0)); // serial 2: same span as 0, OTHER lane
-        arr.insert(3, 1, Clip::new(3, 500)); // serial 3
-        assert_eq!(
-            arr.track_xf_serial_pairs(3, &alen),
-            vec![(0, 1, 500, 1000), (2, 3, 500, 1000)],
-            "within-lane pairs only; serials count across lanes"
-        );
-        let mut b = Arrangement::new();
-        b.insert(5, 0, Clip::new(9, 0)); // serial 0, alen 0 (MIDI/dangling)
-        b.insert(5, 0, Clip::new(0, 100)); // serial 1: [100,1100)
-        b.insert(5, 0, Clip::new(1, 500)); // serial 2: [500,1500)
-        assert_eq!(
-            b.track_xf_serial_pairs(5, &alen),
-            vec![(1, 2, 500, 1100)],
-            "serials survive a skipped MIDI row (1,2 not 0,1)"
-        );
-    }
-
-    #[test]
-    fn v229_dense_pair_table_twin() {
-        // v229 (OPT-R2): the position-sorted sweep builder is
-        // pair-for-pair AND ORDER-equal to the pinned per-track scan
-        // across randomized content — dense and sparse lanes, child
-        // lanes, MIDI/dangling serial holes, left trims past the
-        // source, play_len padding, touching placements, and one
-        // 300-clip dense lane (the drag-starvation fixture class).
-        // Order equality matters: `collect_clips` keeps only the
-        // first MAX_XF_R pairs per clip, in table order.
+    fn v3290_table_and_lookup_match_the_fades() {
+        // v3290 (twins v229): for random lanes the callback's table says what
+        // `auto_fades` says, and `xf_rows` finds a clip's fades in any window.
         let mut st = 0x5EED_2290_1201_1129u64;
-        let mut rnd = move || {
+        let mut rnd = move |n: u64| {
             st ^= st << 13;
             st ^= st >> 7;
             st ^= st << 17;
-            st
+            st % n
         };
-        let lens: [u64; 6] = [0, 1, 300, 1000, 5000, 100_000];
-        let alen = |id: u32| -> u64 { lens[(id as usize) % lens.len()] };
-        for trial in 0..40u32 {
+        let alen = |id: u32| [0, 1, 300, 1_000, 5_000][id as usize % 5];
+        let mut most = 0;
+        for _ in 0..20 {
             let mut arr = Arrangement::new();
-            let ntracks = 1 + (rnd() % 16) as usize;
-            for t in 0..ntracks {
-                for _ in 1..(rnd() % 3) {
-                    arr.add_lane(t);
+            for (t, k) in (0..4).flat_map(|t| (0..3).map(move |k| (t, k))) {
+                for _ in 0..rnd(40) {
+                    let mut cl = Clip::new(rnd(8) as u32, rnd(9_000));
+                    (cl.cut, cl.spill) = (rnd(4) * 200, rnd(2) == 0);
+                    cl.play_len = (rnd(4) == 0).then(|| rnd(6_000));
+                    arr.insert(t, k, cl);
                 }
-                let nlane = arr.tracks[t].lanes.len();
-                for lane in 0..nlane {
-                    let nclips = if trial == 0 && t == 0 && lane == 0 {
-                        300 // dense-lane class: 44k all-pair tests the old way
-                    } else {
-                        (rnd() % 14) as usize
-                    };
-                    for _ in 0..nclips {
-                        let mut cl = Clip::new((rnd() % 8) as u32, rnd() % 6000);
-                        if rnd() % 4 == 0 {
-                            cl.cut = rnd() % 7000; // may zero the span
-                        }
-                        if rnd() % 5 == 0 {
-                            cl.play_len = Some(rnd() % 8000);
-                        }
-                        arr.insert(t, lane, cl);
+            }
+            let table = arr.xf_table(&alen);
+            let mut seen = 0;
+            for t in 0..4 {
+                for (c, f) in arr.auto_fades(t, &alen).into_iter().flatten().enumerate() {
+                    most = most.max(f.fade_out.len());
+                    let (from, far) = (rnd(9_000), 9_000 + rnd(3_000));
+                    for (from, to) in [(0, u64::MAX), (from, from + 64), (from, far)] {
+                        let (a, b) = xf_rows(&table, t as u8, c as u32, from, to);
+                        assert!(table[a..b].iter().all(|r| (r.track, r.clip) == (t as u8, c as u32)));
+                        let hit = |r: &(u64, u64)| r.0 < to && r.1 > from;
+                        let of = |fade_in| {
+                            let rows = table[a..b].iter().filter(move |r| r.fade_in == fade_in);
+                            rows.map(|r| r.range).filter(hit).collect::<Vec<_>>()
+                        };
+                        let outs: Vec<_> = f.fade_out.iter().copied().filter(hit).collect();
+                        assert_eq!(of(false), outs);
+                        assert_eq!(of(true), f.fade_in.into_iter().filter(hit).collect::<Vec<_>>());
+                        seen += if to == u64::MAX { b - a } else { 0 };
                     }
                 }
             }
-            let want: Vec<XfPair> = (0..MAX_LOOPS)
-                .flat_map(|t| {
-                    arr.track_xf_serial_pairs(t, &alen)
-                        .into_iter()
-                        .map(move |(a, b, s, e)| (t as u8, a, b, s, e))
-                })
-                .collect();
-            let got = arr.xf_pair_table(&alen);
-            assert_eq!(got, want, "trial {trial}: sweep diverged from the pinned scan");
-            // Sanity: a table exists at all (the randomizer does place
-            // overlaps — a silently-empty twin would prove nothing).
-            if trial == 0 {
-                assert!(got.len() > 50, "fixture lost its overlaps? {} pairs", got.len());
-            }
+            assert_eq!(seen, table.len(), "every row belongs to a clip");
         }
+        assert!(most > 4, "some clips have many fade-outs, got {most}");
+    }
+
+    /// v3290: a stretched clip fades over what it really plays.
+    #[test]
+    fn v3290_stretched_clip_pairs_over_its_stretched_length() {
+        let mut a = Arrangement::new();
+        a.insert(0, 0, Clip::new(0, 0).stretch_right_to(2_000, 1_000));
+        a.insert(0, 0, Clip::new(0, 1_500));
+        assert_eq!(a.auto_fades(0, &alen)[0][0], io(None, &[(1_500, 2_000)]));
     }
 
     /// v345 (card t_096e194e) dead-pub-surface pin: `clips_of` stays

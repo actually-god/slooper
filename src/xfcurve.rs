@@ -36,6 +36,11 @@ pub const XF_MAX_NODES: usize = 32;
 /// u8 id of the `Custom` arm on the bit transport (§ 3).
 pub const XF_CUSTOM_ID: u8 = 255;
 
+/// v3290: a track whose clip crossfades follow the global setting
+/// (`Config::auto_xf_curve`) instead of a curve of its own. Not an arm: the
+/// audio engine resolves it. Projects store `ProjTrack::clip_xf_global`.
+pub const XF_GLOBAL_ID: u8 = 254;
+
 /// The built-in crossfade blend shapes (+ the custom node model).
 /// Serialization is the lowercase string form; the PERSISTED field in
 /// `config::SamplerMapSave::xf_curve` is the u8 id (SAMPLER-XFADE § 4).
@@ -254,7 +259,7 @@ pub fn table_ok(nodes: &[XfNode]) -> bool {
 /// Returns `None` (degrade to linear, § 4) for degenerate tables: fewer
 /// than 2 nodes. v234 (OPT-R2): finiteness is NO LONGER re-scanned here —
 /// `eval_custom` runs once per SAMPLE inside RT overlap windows
-/// (`clip_xf_gain` / `pair_xf_gain`); the publish seams validate ONCE via
+/// (`arrange::xf_ramp`); the publish seams validate ONCE via
 /// `table_ok` (`Engine::set_clip_xf` gate + the sampler seam's normalize),
 /// so a non-finite table can never reach the RT or the offline renders.
 /// Allocation-free, RT-safe: O(log n), zero per-node validation.
