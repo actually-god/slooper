@@ -58,7 +58,7 @@ use windows::core::PCWSTR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -318,26 +318,6 @@ pub fn set_container_visible(handle: u64, show: bool) -> bool {
     }
 }
 
-/// W8b p2-b: the embed parent's client-area origin in PHYSICAL screen
-/// coordinates. The chrome computes container rects from egui's logical
-/// screen points (× pixels_per_point), but [`set_container_rect`] positions
-/// a child in the parent's CLIENT space — the delta between the two worlds
-/// is exactly this origin, so the sync pass subtracts it. `(0, 0)` for a
-/// null/invalid handle (an honest no-op: no embed machinery exists then).
-pub fn embed_parent_origin(handle: u64) -> (i32, i32) {
-    if handle == 0 {
-        return (0, 0);
-    }
-    let win = hwnd_of(handle);
-    let mut pt = POINT { x: 0, y: 0 };
-    unsafe {
-        if !IsWindow(Some(win)).as_bool() || !ClientToScreen(win, &mut pt).as_bool() {
-            return (0, 0);
-        }
-    }
-    (pt.x, pt.y)
-}
-
 // ------------------------------------------------------- detach / re-dock (W8b p2-c)
 //
 // The SetParent toggle between the egui embed chrome and a native top-level
@@ -577,20 +557,6 @@ fn parent_of(win: HWND) -> Option<HWND> {
 /// `WM_GETMINMAXINFO` must agree with this single constant).
 fn frame_style() -> WINDOW_STYLE {
     WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
-}
-
-/// The adjust style for `AdjustWindowRect` on THIS container: a W8b embed
-/// child has no non-client area (client rect == window rect), a top-level
-/// follows [`frame_style`].
-unsafe fn style_of(win: HWND) -> WINDOW_STYLE {
-    unsafe {
-        let s = WINDOW_STYLE(GetWindowLongW(win, GWL_STYLE) as u32);
-        if s.0 & WS_CHILD.0 != 0 {
-            WINDOW_STYLE(WS_CHILD.0)
-        } else {
-            frame_style()
-        }
-    }
 }
 
 /// The style a container is created with (pure — see
@@ -1018,18 +984,25 @@ unsafe fn container_painted(win: HWND) -> bool {
     }
 }
 
-/// Resize so the CLIENT area is exactly `(w, h)` (plugin rects are client
-/// rects; Win32 window sizes are frame rects — embed children have no
-/// frame, see [`style_of`]).
+/// Resize a top-level so its CLIENT area is exactly `(w, h)` (plugin rects
+/// are client rects, Win32 window sizes are frame rects) without moving it.
+///
+/// An embedded child is left alone: the chrome owns its rect. The plugin's
+/// size reaches the chrome through `Shared`, and `embed_sync_pass` only
+/// re-lands a slot that CHANGED, so a container moved or grown from here
+/// would stay outside its slot.
 unsafe fn set_client_size(win: HWND, w: i32, h: i32) {
     unsafe {
+        if GetWindowLongW(win, GWL_STYLE) as u32 & WS_CHILD.0 != 0 {
+            return;
+        }
         let mut r = RECT {
             left: 0,
             top: 0,
             right: w.max(8),
             bottom: h.max(8),
         };
-        if AdjustWindowRect(&mut r, style_of(win), false).is_ok() {
+        if AdjustWindowRect(&mut r, frame_style(), false).is_ok() {
             let _ = SetWindowPos(
                 win,
                 None,
@@ -1037,7 +1010,7 @@ unsafe fn set_client_size(win: HWND, w: i32, h: i32) {
                 0,
                 r.right - r.left,
                 r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }
@@ -3036,20 +3009,72 @@ mod embed_tests {
         assert!(!set_container_visible(0, false), "null handle refuses hide");
     }
 
+    /// Window rect as (screen x, screen y, width, height).
+    fn placed(win: HWND) -> (i32, i32, i32, i32) {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(win, &mut r) }.expect("window rect");
+        (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
+
+    /// The chrome owns an embedded container's rect. The plugin's own size
+    /// changes (attach, resize request, fixed-size snapback) must neither
+    /// move it to the main window's corner nor grow it past its slot.
     #[test]
-    fn w8b_embed_parent_origin_is_client_to_screen() {
+    fn v3070_embedded_container_stays_in_its_chrome_slot() {
         let p = make_parent();
-        let (x, y) = embed_parent_origin(p.0 .0 as u64);
-        // The function IS the ClientToScreen answer the sync pass subtracts
-        // — compare against the module's own client-origin source of truth.
-        assert_eq!((x, y), client_origin(p.0), "origin == parent client origin");
-        // The stand-in parent lives off-screen (20000, 20000): a real
-        // translation, never an accidental (0, 0).
-        assert!(
-            x.abs() + y.abs() > 0,
-            "off-screen parent has a non-zero origin"
+        set_embed_parent(p.0 .0 as u64);
+        let win = unsafe { create_container("V3070", (480, 256)) }.expect("embedded container");
+        set_embed_parent(0);
+        let _c = Ctx(win);
+        let (ox, oy) = client_origin(p.0);
+        assert_ne!((ox, oy), (0, 0), "the parent must not sit at the screen origin");
+
+        // The slot is window-relative: on screen it starts at the client
+        // origin PLUS the slot, never at the slot itself.
+        let (x, y, w, h) = crate::vstedit::embed_container_px([120.0, 57.0, 480.0, 256.0], 1.0);
+        assert!(set_container_rect(win.0 as u64, x, y, w, h));
+        let slot = (ox + 120, oy + 57, 480, 256);
+        assert_eq!(placed(win), slot, "lands on the slot the chrome drew");
+
+        unsafe { set_client_size(win, 480, 256) };
+        assert_eq!(placed(win), slot, "attach at the same size");
+        unsafe { set_client_size(win, 920, 345) };
+        assert_eq!(placed(win), slot, "the plugin grew");
+        lock_wm_size(win, Some((920, 345)));
+        assert_eq!(placed(win), slot, "fixed-size snapback");
+        assert!(set_container_rect(win.0 as u64, 200, 90, 300, 160));
+        assert_eq!(
+            placed(win),
+            (ox + 200, oy + 90, 300, 160),
+            "a fixed-size editor still follows its slot"
         );
-        assert_eq!(embed_parent_origin(0), (0, 0), "null handle answers zero");
+    }
+
+    /// A top-level editor (detached by the user, or never embedded) follows
+    /// the plugin's size and stays where it is on screen.
+    #[test]
+    fn v3070_top_level_resize_keeps_its_position() {
+        let p = make_parent();
+        set_embed_parent(p.0 .0 as u64);
+        let win = unsafe { create_container("V3070", (320, 200)) }.expect("embedded container");
+        set_embed_parent(0);
+        let _c = Ctx(win);
+        assert!(set_container_rect(win.0 as u64, 40, 30, 320, 200));
+        assert!(detach_to_toplevel(win.0 as u64), "detach accepted");
+        let (x, y, ..) = placed(win);
+        assert_ne!((x, y), (0, 0), "detached away from the screen origin");
+        let client = || {
+            let mut r = RECT::default();
+            unsafe { GetClientRect(win, &mut r) }.expect("client rect");
+            (r.right, r.bottom)
+        };
+
+        unsafe { set_client_size(win, 500, 300) };
+        assert_eq!(client(), (500, 300), "follows the plugin's size");
+        assert_eq!((placed(win).0, placed(win).1), (x, y), "resize does not move it");
+        lock_wm_size(win, Some((420, 260)));
+        assert_eq!(client(), (420, 260), "the fixed size applies");
+        assert_eq!((placed(win).0, placed(win).1), (x, y), "the pin does not move it");
     }
 
     #[test]
