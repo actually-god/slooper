@@ -15746,14 +15746,7 @@ impl App {
                               \u{b7} dim = quiet \u{b7} bright = loud \
                               \u{b7} hold left click: freq + level at the cursor \
                               \u{b7} keep peaks: permanent max-hold \u{b7} clear: wipe held peaks";
-    /// v39/v44 R4: MASTER OUT — THE master section (the mixer does not
-    /// duplicate it). ONE body shared by the floating window and the
-    /// docked panel. Order of importance left to right:
-    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`.
-    /// Fold rules: the spectrum rides inline when there is width, drops
-    /// below the controls when there is height, and is omitted when there
-    /// is neither; the compact LUFS column (`lufs_lean`) keeps momentary,
-    /// integrated and reset. Every readout is the LIVE master output.
+
     /// v3020: below its smallest layout the body keeps that size and scrolls
     /// (a dock edge never widens for it).
     fn master_win_scrolled(&mut self, ui: &mut egui::Ui) {
@@ -15771,6 +15764,14 @@ impl App {
         );
     }
 
+    /// v39/v44 R4: MASTER OUT — THE master section (the mixer does not
+    /// duplicate it). ONE body shared by the floating window and the
+    /// docked panel. Order of importance left to right:
+    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`.
+    /// Fold rules: the spectrum rides inline when there is width, drops
+    /// below the controls when there is height, and is omitted when there
+    /// is neither; the compact LUFS column (`lufs_lean`) keeps momentary,
+    /// integrated and reset. Every readout is the LIVE master output.
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
         let footprints = self.mix_geom.protected.begin(ui);
         // v249 (card t_0ebc1af5): this body is the ONE consumer of the
