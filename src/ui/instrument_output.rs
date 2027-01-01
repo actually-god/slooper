@@ -165,17 +165,25 @@ fn paint_waveform(ui: &egui::Ui, rect: egui::Rect, samples: &[f32]) {
     p.hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, pal.spec_grid));
     let rect = rect.shrink(2.0);
     let cols = (rect.width().floor() as usize).min(samples.len());
-    let scale = rect.height() * 0.5;
-    let y = |sample: f32| rect.center().y - scale * sample.clamp(-1.0, 1.0);
     // Peak-preserving columns keep transients visible at any plot width.
-    for i in 0..cols {
+    let peaks = (0..cols).map(|i| {
         let samples = &samples[i * samples.len() / cols..(i + 1) * samples.len() / cols];
         let (mut lo, mut hi) = (1.0_f32, -1.0_f32);
         for &sample in samples {
             lo = lo.min(sample);
             hi = hi.max(sample);
         }
-        let x = rect.left() + (i as f32 + 0.5) * rect.width() / cols as f32;
-        p.vline(x, y(hi)..=y(lo).max(y(hi) + 1.0), egui::Stroke::new(1.0, pal.spec_trace));
+        [lo, hi]
+    });
+    paint_columns(&p, rect, rect.width() / cols as f32, peaks);
+}
+
+/// `[lowest, highest]` columns from the left edge of `rect`, `step` points
+/// apart; 1.0 is the top of `rect` and -1.0 its bottom.
+pub(super) fn paint_columns(p: &egui::Painter, rect: egui::Rect, step: f32, cols: impl IntoIterator<Item = [f32; 2]>) {
+    let stroke = egui::Stroke::new(1.0, kit::active_palette().spec_trace);
+    let y = |sample: f32| rect.center().y - rect.height() * 0.5 * sample.clamp(-1.0, 1.0);
+    for (i, [lo, hi]) in cols.into_iter().enumerate() {
+        p.vline(rect.left() + (i as f32 + 0.5) * step, y(hi)..=y(lo).max(y(hi) + 1.0), stroke);
     }
 }

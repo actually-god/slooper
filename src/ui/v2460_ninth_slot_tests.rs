@@ -63,7 +63,7 @@ impl StageEntry for GainHost {
     }
 }
 
-fn hosted(slot: usize) -> ChainRow {
+pub(super) fn hosted(slot: usize) -> ChainRow {
     let desc = VstParamDesc {
         id: 1,
         name: "Host gain".into(),
@@ -101,7 +101,7 @@ const LOOP: u64 = 48_000 * 20;
 /// publishes go through the real manager loop.
 pub(super) struct Rig {
     pub(super) app: App,
-    ctx: egui::Context,
+    pub(super) ctx: egui::Context,
     cmds: Receiver<Cmd>,
 }
 

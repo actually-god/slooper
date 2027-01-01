@@ -122,6 +122,7 @@ mod sample_undo;
 mod params_windows;
 mod chain_windows;
 mod track_guard;
+mod bus_view;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -39900,6 +39901,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 // per-event handlers keep reading the Vec (the source of truth).
                 app.sel_clips_set.clear();
                 app.sel_clips_set.extend(app.sel_clips.iter().copied());
+                bus_view::listen(app);
                 for t in 0..app.n_tracks {
                     track_block(ui, app, t, avail, px, sr, grid_area, cull_ok);
                 }
@@ -41120,6 +41122,11 @@ fn track_block(
     let nl = app.arr.tracks[t].lanes.len().max(1);
     let lane_h = th / nl as f32;
     let block_top = ui.cursor().min;
+    // v3590: one picture behind all lanes of a read-only track.
+    let live = app.track_read_only(t);
+    if live {
+        bus_view::paint(ui, app, t, egui::Rect::from_min_size(block_top, egui::vec2(w, th)));
+    }
     for k in 0..nl {
         // v3520: a menu on an earlier lane may just have removed this one.
         if k >= app.arr.tracks[t].lanes.len() {
@@ -41140,7 +41147,7 @@ fn track_block(
     // AND separation bars), so playhead continuity is untouched.
     // v3430: lanes shorter than two dividers go without, or the dividers
     // would hide the clips and reach past the track.
-    let dividers = if lane_h < 2.0 * TRACK_SEP { 1 } else { nl };
+    let dividers = if live || lane_h < 2.0 * TRACK_SEP { 1 } else { nl };
     for k in 1..dividers {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
@@ -41283,7 +41290,8 @@ fn lane_row(
     let x0 = rect.min.x - app.hscroll;
     let snapu = app.snap_unit();
     // v3520: on a read-only track a press still selects clips and seeks; the
-    // handles that change a clip are off.
+    // handles that change a clip are off. v3590: the track shows its live
+    // output, and of its clips only the outline of a selected one.
     let locked = app.track_read_only(t);
     let clips: Vec<(Clip, String)> = app.arr.tracks[t].lanes[k]
         .clips
@@ -41378,8 +41386,10 @@ fn lane_row(
     ui.shrink_clip_rect(rect);
     // v330 (card t_61687f01): the lane canvas wears the track's tint when a
     // color is set (ONE home: track_tint; None = SPEC_BG byte-for-byte).
-    let lane_tint = track_tint(app, t, TintSurface::Lane, crate::kit::SPEC_BG);
-    paint_grid(ui, app, rect, px, sr, false, x0, lane_tint);
+    if !locked {
+        let lane_tint = track_tint(app, t, TintSurface::Lane, crate::kit::SPEC_BG);
+        paint_grid(ui, app, rect, px, sr, false, x0, lane_tint);
+    }
     // Lane tag rides inside the strip's left edge: it must NOT take layout
     // room, or the lane grids would sit right of the ruler's.
     // v58: a track-color chip leads the tag when the track has a default
@@ -41390,7 +41400,7 @@ fn lane_row(
         .copied()
         .flatten()
         .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
-        .filter(|_| rect.height() >= 12.0);
+        .filter(|_| rect.height() >= 12.0 && !(locked && k > 0));
     if let Some(sw) = chip {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::vec2(7.0, 7.0)),
@@ -41402,14 +41412,18 @@ fn lane_row(
     // selection x can YIELD below it (`lane_yield_y`) instead of overprinting
     // it when a clip starts under / ends near the strip's left edge.
     let tag_g = ui.painter().layout_no_wrap(
-        format!("{} {}", app.trk_tag(t), if k == 0 { "track" } else { "child" }),
+        format!("{} {}", app.trk_tag(t), if locked { "live output" } else if k == 0 { "track" } else { "child" }),
         egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
         crate::kit::active_palette().muted,
     );
     let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
     let tag_rect = egui::Rect::from_min_size(tag_pos, tag_g.size());
     // v3430: text that a short lane would cut is left out.
-    if tag_rect.max.y <= rect.max.y {
+    if tag_rect.max.y <= rect.max.y && !(locked && k > 0) {
+        if locked {
+            // Loud sound must not run through the text.
+            ui.painter().rect_filled(tag_rect, 0.0, bus_view::bed(app, t));
+        }
         ui.painter().galley(tag_pos, tag_g, crate::kit::active_palette().muted);
     }
     for (ci, (c, name)) in clips.iter().enumerate() {
@@ -41421,6 +41435,13 @@ fn lane_row(
         }
         let sel = app.sel_clips_set.contains(&(t, k, ci));
         let cres = lane_clip_rect(rect, cx0, cx1);
+        if locked {
+            if sel {
+                let outline = egui::Stroke::new(2.0, COL_CLIP_SEL);
+                ui.painter().rect_stroke(cres, 2.0, outline, egui::StrokeKind::Inside);
+            }
+            continue;
+        }
         // Paint window = the VISIBLE slice of the source (span ∩ data),
         // never the full `avail`: passing avail made the whole remaining
         // asset scale into the trimmed rect, i.e. the content STRETCHED
@@ -41663,7 +41684,7 @@ fn lane_row(
     // Paint the rolling audio/preview take on the track's last lane.
     // Progress events grow it; the final take clears it before placing the
     // real clip (v169_ghost_grows_take_replaces).
-    if k + 1 == app.arr.tracks[t].lanes.len().max(1) {
+    if !locked && k + 1 == app.arr.tracks[t].lanes.len().max(1) {
         if let Some(live) = app.live_takes.get(t).and_then(|o| o.as_ref()) {
             let lx0 = x_of(x0, live.at, sr, px);
             let lx1 = x_of(x0, live.at + live.frames.len() as u64, sr, px);
@@ -74077,6 +74098,7 @@ mod tests {
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
     include!("ui/v3520_read_only_guard_tests.rs");
+    include!("ui/v3590_bus_view_tests.rs");
     include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
