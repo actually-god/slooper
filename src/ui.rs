@@ -14774,8 +14774,9 @@ impl App {
     fn drum_commit(&mut self) {
         self.drum_resolve();
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
-        if self.refuse_read_only("drums", [t]) {
-            self.drum_commit_note = Some(self.status.clone());
+        if let Some(why) = self.read_only_reason("drums", [t]) {
+            self.drum_commit_note = Some(why.clone());
+            self.status = why;
             return;
         }
         let step = self.drum.step_samples(self.bar_samples(), self.beats());

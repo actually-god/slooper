@@ -12,12 +12,11 @@ impl App {
         self.arr.tracks.get(t).is_some_and(|tr| tr.read_only)
     }
 
-    /// True when one of `tracks` is read-only. The status line then says so
-    /// and the caller must change nothing.
-    pub(super) fn refuse_read_only(&mut self, what: &str, tracks: impl IntoIterator<Item = usize>) -> bool {
+    /// Why `what` must change nothing: one of `tracks` is read-only.
+    pub(super) fn read_only_reason(&self, what: &str, tracks: impl IntoIterator<Item = usize>) -> Option<String> {
         let mut locked: Vec<usize> = tracks.into_iter().filter(|&t| self.track_read_only(t)).collect();
         if locked.is_empty() {
-            return false;
+            return None;
         }
         locked.sort_unstable();
         locked.dedup();
@@ -25,8 +24,18 @@ impl App {
             [t] => (self.trk_phrase(t).into_owned(), "is"),
             _ => (self.arr.tracks_phrase(&locked), "are"),
         };
-        self.status = format!("{what}: {who} {verb} read-only \u{b7} nothing was changed");
-        true
+        Some(format!("{what}: {who} {verb} read-only \u{b7} nothing was changed"))
+    }
+
+    /// True when one of `tracks` is read-only. The status line then says so
+    /// and the caller must change nothing.
+    pub(super) fn refuse_read_only(&mut self, what: &str, tracks: impl IntoIterator<Item = usize>) -> bool {
+        let why = self.read_only_reason(what, tracks);
+        let refused = why.is_some();
+        if let Some(why) = why {
+            self.status = why;
+        }
+        refused
     }
 
     /// [`Self::refuse_read_only`] for an edit of the selected clips.
