@@ -1224,9 +1224,8 @@ fn windows_vst3_binary(dir: &Path) -> Option<PathBuf> {
 
 /// Scan the given folders for VST2/VST3 plugins. Each folder is searched
 /// directly plus one level of subdirectories (the "label pack" layout).
-/// VST3 probes load the factory without instantiating; VST2 probes
-/// instantiate once (required for metadata) and drop again — both safe on
-/// a UI thread but slow, so this runs only on explicit user rescans.
+/// VST2 and single-plugin VST3 probes start the plugin once, in a child
+/// process: besides the metadata, that finds the ones that crash on start.
 pub fn scan(dirs: &[PathBuf]) -> Vec<VstEntry> {
     // Production default: honour the wine-free-scan switch if set.
     scan_with(dirs, std::env::var("SLOOPER_SKIP_BRIDGED").is_ok())
@@ -1244,7 +1243,7 @@ fn scan_with(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
     // in-app Rescans and the v36 smokes). Every dlopen probe now runs in a
     // forked child that writes its rows through a pipe and `_exit`s; a
     // crashing child costs one greyed row, nothing else. The loader lock is
-    // held across each fork+collect so the child can never race a parent
+    // held across every fork+collect so a child can never race a parent
     // dlopen for glibc's loader lock (the one fork-unsafe lock in play).
     let _loader = vst_loader_lock();
     scan_inner(dirs, skip_bridged)
@@ -1258,7 +1257,9 @@ fn scan_canon_key(p: &Path) -> PathBuf {
 }
 
 fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
-    let mut out = Vec::new();
+    // One slot per file in walk order; `jobs` names the slots still to fill.
+    let mut out: Vec<Vec<VstEntry>> = Vec::new();
+    let mut jobs: Vec<ProbeJob> = Vec::new();
     // v310: de-duplicate by CANONICAL path (symlinked scan roots such as
     // `/usr/lib64 -> lib` reach one bundle through several verbatim paths);
     // the entry keeps the FIRST-seen verbatim path (scan-root order wins).
@@ -1307,7 +1308,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 // instance still uses (the Vitalium crash). Reuse its identity.
                 if let Some(cached) = cached_entries(&p) {
                     seen.insert(key.clone());
-                    out.extend(cached);
+                    out.push(cached);
                     continue;
                 }
                 // yabridge wrappers dlopen straight into a Wine-host probe;
@@ -1329,7 +1330,8 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 let probeable = name.ends_with(".vst3")
                     || (name.ends_with(".vst") && p.is_dir())
                     || (name.ends_with(".so") && !p.is_dir());
-                if probeable && is_wine_bridged(&p) {
+                let wine = probeable && is_wine_bridged(&p);
+                if wine {
                     // v22: heal a self-referencing companion symlink BEFORE
                     // probing — yabridge itself only answers with an ELOOP
                     // toast and a dead instance (the user's Delay Lama
@@ -1339,7 +1341,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                     }
                     if let Err(why) = bridge_ok(bridge_needs32(&p)) {
                         seen.insert(key.clone());
-                        out.push(bridge_error_entry(&p, why));
+                        out.push(vec![bridge_error_entry(&p, why)]);
                         continue;
                     }
                 }
@@ -1374,11 +1376,17 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                     };
                 if let Some((lib, kind)) = target {
                     seen.insert(key.clone());
-                    out.extend(probe_isolated(&lib, kind));
+                    // yabridge wraps CLAPs too; only the check above skips them.
+                    let wine = wine || (kind == VstKind::Clap && is_wine_bridged(&p));
+                    jobs.push(ProbeJob { slot: out.len(), lib, kind, wine });
+                    out.push(Vec::new());
                 }
             }
         }
     }
+    let limit = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+    run_probes(jobs, limit, probe_isolated, |slot, rows| out[slot] = rows);
+    let mut out: Vec<VstEntry> = out.into_iter().flatten().collect();
     out.sort_by_key(|e| e.name.to_lowercase());
     out
 }
@@ -2377,7 +2385,70 @@ fn probe_inline(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
         .collect()
 }
 
-/// Probe one library file/descriptor set in a forked child. Any abnormal
+/// A file the scan still has to probe, and the result slot it fills.
+struct ProbeJob {
+    slot: usize,
+    lib: PathBuf,
+    kind: VstKind,
+    wine: bool,
+}
+
+/// Waits for one isolated probe and returns its rows. `None` = no child could
+/// run it, so the scan thread probes the file itself.
+type ProbeWait = Box<dyn FnOnce() -> Option<Vec<VstEntry>> + Send>;
+
+/// v3000: probe up to `limit` files at once, one child process each. Wine
+/// bridges run one at a time: they share one wineserver.
+///
+/// `start` (which forks), the scan cache and in-process probes stay on the
+/// calling thread; the helper threads only wait. So no helper can hold the
+/// cache lock when a fork copies it.
+fn run_probes(
+    mut jobs: Vec<ProbeJob>,
+    limit: usize,
+    start: impl Fn(&Path, VstKind) -> ProbeWait,
+    mut done: impl FnMut(usize, Vec<VstEntry>),
+) {
+    jobs.sort_by_key(|j| !j.wine); // the one-at-a-time lane starts first
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let (mut running, mut wine_running) = (0usize, false);
+        loop {
+            while running < limit {
+                let Some(i) = jobs.iter().position(|j| !(j.wine && wine_running)) else { break };
+                let job = jobs.remove(i);
+                let wait = start(&job.lib, job.kind);
+                running += 1;
+                wine_running |= job.wine;
+                let tx = tx.clone();
+                s.spawn(move || {
+                    let rows = wait();
+                    let _ = tx.send((job, rows));
+                });
+            }
+            if running == 0 {
+                break;
+            }
+            let Ok((job, rows)) = rx.recv() else { break };
+            running -= 1;
+            wine_running &= !job.wine;
+            let rows = match rows {
+                Some(rows) => {
+                    // Mirror what an inline probe registers: a SUCCESSFUL probe
+                    // marks the library instantiated (identity cache — never
+                    // re-probe it while it is live and unchanged).
+                    note_probed(&job.lib, &rows);
+                    rows
+                }
+                None => probe_inline(&job.lib, job.kind),
+            };
+            done(job.slot, rows);
+        }
+    });
+}
+
+/// Probe one library file/descriptor set in a forked child: forks now, and
+/// the returned [`ProbeWait`] collects the reply. Any abnormal
 /// child death, timeout, or unparsable reply becomes a single greyed error
 /// row — the scan ALWAYS completes.
 ///
@@ -2386,15 +2457,15 @@ fn probe_inline(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
 /// this function's exit discipline (lock-free probe body, raw-exiting
 /// child, one greyed error row on death/hang/garbage).
 #[cfg(unix)]
-fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
+fn probe_isolated(lib: &Path, kind: VstKind) -> ProbeWait {
     // Escape hatch / unit-test path: historical inline probes.
     if std::env::var("SLOOPER_SCAN_INLINE").is_ok() {
-        return probe_inline(lib, kind);
+        return Box::new(|| None);
     }
     let mut fds = [0i32; 2];
     // SAFETY: plain pipe(2); fds valid afterwards on success.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return probe_inline(lib, kind);
+        return Box::new(|| None);
     }
     // SAFETY: fork(2) of a scan-only child; the child only writes to the
     // pipe and _exit()s (no destructors, no host locks taken — see note).
@@ -2404,7 +2475,7 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
-        return probe_inline(lib, kind);
+        return Box::new(|| None);
     }
     if pid == 0 {
         PROBE_CHILD.store(true, Ordering::Relaxed);
@@ -2433,9 +2504,24 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
         // hold half-initialized vendor runtimes and that dies with it.
         unsafe { libc::_exit(0) }
     }
-    // ---- parent: read the pipe until EOF with a deadline ----
+    // Close the write end before the next fork can inherit it: a copy in a
+    // sibling child would hold back this child's EOF.
     unsafe { libc::close(fds[1]) };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(probe_timeout_secs());
+    let lib = lib.to_path_buf();
+    Box::new(move || Some(collect_probe(pid, fds[0], deadline, &lib, kind)))
+}
+
+/// Parent half of the fork probe: the reply, then the reaped child.
+#[cfg(unix)]
+fn collect_probe(
+    pid: libc::pid_t,
+    fd: i32,
+    deadline: std::time::Instant,
+    lib: &Path,
+    kind: VstKind,
+) -> Vec<VstEntry> {
+    // ---- parent: read the pipe until EOF with a deadline ----
     let mut buf: Vec<u8> = Vec::new();
     let mut eof = false;
     let mut chunk = [0u8; 8192];
@@ -2446,7 +2532,7 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
         }
         let slice = left.min(std::time::Duration::from_millis(200));
         let pfd = libc::pollfd {
-            fd: fds[0],
+            fd,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -2458,7 +2544,7 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
             continue;
         }
         // SAFETY: read(2) into a stack buffer.
-        let n = unsafe { libc::read(fds[0], chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
         if n < 0 {
             break;
         }
@@ -2468,7 +2554,7 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
             buf.extend_from_slice(&chunk[..n as usize]);
         }
     }
-    unsafe { libc::close(fds[0]) };
+    unsafe { libc::close(fd) };
     // Reap the child (kill past the deadline).
     let mut status = 0i32;
     loop {
@@ -2488,15 +2574,10 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
     }
     if let Ok(rows) = serde_json::from_slice::<Vec<ProbeRow>>(&buf) {
         if !rows.is_empty() {
-            let entries: Vec<VstEntry> = rows
+            return rows
                 .into_iter()
                 .map(|r| r.into_entry(lib.to_path_buf()))
                 .collect();
-            // Mirror what the inline probes registered: a SUCCESSFUL probe
-            // marks the library instantiated (identity cache — never
-            // re-probe/re-instantiate it while it is live and unchanged).
-            note_probed(lib, &entries);
-            return entries;
         }
     }
     // Child died, hung, or produced garbage: greyed row, scan continues.
@@ -2543,7 +2624,7 @@ fn poll_retry_eintr(pfd: &libc::pollfd, timeout_ms: i32) -> i32 {
 }
 
 #[cfg(windows)]
-fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
+fn probe_isolated(lib: &Path, kind: VstKind) -> ProbeWait {
     // W7: fork(2) has no Windows twin, so the probe re-executes this
     // executable as `slooper --slooper-probe <kind> <path>` (std Command
     // == CreateProcessW underneath). Same exit discipline as the unix
@@ -2551,33 +2632,27 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
     // scan always completes. `ffiguard` still catches C++ throws INSIDE
     // the child as the softer second layer.
     if std::env::var("SLOOPER_SCAN_INLINE").is_ok() {
-        return probe_inline(lib, kind);
+        return Box::new(|| None);
     }
-    match probe_child::spawn_probe(lib, kind) {
+    let lib = lib.to_path_buf();
+    Box::new(move || match probe_child::spawn_probe(&lib, kind) {
         probe_child::ProbeOutcome::Rows(rows) => {
-            let entries: Vec<VstEntry> = rows
-                .into_iter()
-                .map(|r| r.into_entry(lib.to_path_buf()))
-                .collect();
-            // Mirror the fork twin: a SUCCESSFUL probe marks the library
-            // instantiated (identity cache — never re-probe it while live).
-            note_probed(lib, &entries);
-            entries
+            Some(rows.into_iter().map(|r| r.into_entry(lib.clone())).collect())
         }
-        probe_child::ProbeOutcome::Failed(reason) => vec![VstEntry {
-            path: lib.to_path_buf(),
+        probe_child::ProbeOutcome::Failed(reason) => Some(vec![VstEntry {
+            path: lib.clone(),
             kind,
-            name: base_label(lib),
+            name: base_label(&lib),
             vendor: String::new(),
             instrument: false,
             plugin_id: None,
             error: Some(reason),
-        }],
+        }]),
         // The child could not even start (blocked execution policy,
         // missing exe): degrade to an inline probe rather than losing
         // the row — exactly what the unix twin does when pipe/fork fail.
-        probe_child::ProbeOutcome::Unspawnable => probe_inline(lib, kind),
-    }
+        probe_child::ProbeOutcome::Unspawnable => None,
+    })
 }
 
 // =================== W7: re-exec probe child (Windows isolation) ==========
@@ -7750,14 +7825,19 @@ mod tests {
     fn compile_probe_fixture(dir: &std::path::Path, tag: &str, boom: &str) -> Vec<u8> {
         // A constructor that dies (or never returns) takes dlopen with it —
         // exactly the vendor failure mode the isolation must survive.
-        let src = dir.join(format!("{tag}.c"));
-        std::fs::write(
-            &src,
-            format!(
+        compile_so(
+            dir,
+            tag,
+            &format!(
                 "__attribute__((constructor)) static void boom_ctor(void){{ {boom} }}\nint VSTPluginMain(void* f){{ (void)f; return 0; }}\n"
             ),
         )
-        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn compile_so(dir: &std::path::Path, tag: &str, source: &str) -> Vec<u8> {
+        let src = dir.join(format!("{tag}.c"));
+        std::fs::write(&src, source).unwrap();
         let out = dir.join(format!("{tag}.so"));
         let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
         let ok = std::process::Command::new(cc)
@@ -7774,6 +7854,150 @@ mod tests {
             panic!("fixture compile failed for {tag}");
         }
         std::fs::read(&out).unwrap()
+    }
+
+    /// v3000 (card t_d1adc2a6): the scan probes several files at once. Each
+    /// library waits in its constructor until it sees the other one loading,
+    /// which a one-at-a-time scan never shows the first of them.
+    #[cfg(unix)] // builds its fixtures with cc
+    #[test]
+    fn v3000_scan_probes_files_side_by_side() {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skip: one CPU, the scan stays one at a time");
+            return;
+        }
+        let dir = w6_temp_dir("v3000-pair");
+        let build = w6_temp_dir("v3000-pair-build");
+        for (me, other) in [("a", "b"), ("b", "a")] {
+            let at = |who: &str, what: &str| build.join(format!("{who}.{what}")).display().to_string();
+            let (here, peer, met) = (at(me, "here"), at(other, "here"), at(me, "met"));
+            let wait = format!(
+                "extern int creat(const char*, int), access(const char*, int), usleep(unsigned); \
+                 creat(\"{here}\", 0600); \
+                 for (int i = 0; i < 500; i++) {{ \
+                   if (!access(\"{peer}\", 0)) {{ creat(\"{met}\", 0600); break; }} usleep(10000); }}"
+            );
+            std::fs::write(dir.join(format!("{me}.so")), compile_probe_fixture(&build, me, &wait)).unwrap();
+        }
+        let rows = scan_with(std::slice::from_ref(&dir), true);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for me in ["a", "b"] {
+            assert!(build.join(format!("{me}.met")).is_file(), "{me}.so was probed alone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&build);
+    }
+
+    /// v3000: a VST3 that says what it is and then crashes when started is
+    /// greyed out. Listing it from its description alone would offer a plugin
+    /// whose next start happens inside the app.
+    #[cfg(unix)] // builds its fixture with cc
+    #[test]
+    fn v3000_vst3_crashing_on_start_stays_greyed() {
+        let dir = w6_temp_dir("v3000-crash");
+        let build = w6_temp_dir("v3000-crash-build");
+        let suite = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/porting/v1570_vst3_fixture.c");
+        // The v1570 suite cut down to its first plugin ("Fx|Tools"). 4 =
+        // PR_SET_DUMPABLE: no core dump of the whole test process.
+        let source = format!(
+            "#include \"{}\"\n#include <signal.h>\nextern int prctl(int, ...);\n\
+             static int32_t one(void* s) {{ (void)s; return 2; }}\n\
+             static tresult die(void* s, const char* c, const char* i, void** o) {{ \
+               (void)s; (void)c; (void)i; (void)o; prctl(4, 0L, 0L, 0L, 0L); \
+               signal(SIGSEGV, SIG_DFL); raise(SIGSEGV); return kResultFalse; }}\n\
+             __attribute__((constructor)) static void patch(void) {{ \
+               VT_SUITE[4] = (void*)one; VT_SUITE[6] = (void*)die; }}\n",
+            suite.display()
+        );
+        let bin = dir.join("Dies.vst3").join("Contents").join("x86_64-linux");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("Dies.so"), compile_so(&build, "dies", &source)).unwrap();
+        let classes = vst3_host::discovery::get_audio_classes(&dir.join("Dies.vst3")).expect("describes itself");
+        assert_eq!(classes.len(), 1);
+        assert_eq!(v3_declared_instrument(&classes[0].category), Some(false));
+
+        let rows = scan_with(std::slice::from_ref(&dir), true);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let err = rows[0].error.as_deref().expect("a crashing plugin must not look usable");
+        assert!(err.contains("signal 11"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&build);
+    }
+
+    /// v3000: what the scan learns side by side is remembered per file. A live
+    /// plugin is not started again, an unchanged file is not probed again, and
+    /// a replaced one is.
+    #[test]
+    fn v3000_side_by_side_scan_remembers_and_rechecks_files() {
+        let dir = w6_temp_dir("v3000-cache");
+        let ext = if cfg!(windows) { "dll" } else { "so" };
+        let files = ["a", "b", "c"].map(|n| dir.join(format!("{n}.{ext}")));
+        for f in &files {
+            std::fs::copy(w6_fixture(&format!("w6-vst2.{ext}")), f).unwrap();
+        }
+        let live = open(&files[0], VstKind::V2, 48_000, None).expect("live plugin");
+        let scan_adds = |want: u64, why: &str| {
+            let n0 = instantiation_count();
+            let rows = scan_with(std::slice::from_ref(&dir), true);
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert!(rows.iter().all(|r| r.error.is_none()), "{rows:?}");
+            assert_eq!(instantiation_count() - n0, want, "{why}");
+        };
+        scan_adds(2, "the live plugin is left alone");
+        scan_adds(0, "nothing changed");
+        let mut replaced = std::fs::read(&files[1]).unwrap();
+        replaced.push(0);
+        std::fs::write(&files[1], replaced).unwrap();
+        scan_adds(1, "only the replaced file is probed again");
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v3000: never more than `limit` probes at once, never two Wine bridges
+    /// together, every reply in its own slot, and a file no child could take
+    /// is still probed.
+    #[test]
+    fn v3000_probe_lanes_keep_their_limits() {
+        use std::sync::atomic::AtomicUsize;
+        let job = |slot: usize| ProbeJob {
+            slot,
+            lib: PathBuf::from(format!("{}{slot}", if slot % 2 == 0 { "wine" } else { "native" })),
+            kind: VstKind::V2,
+            wine: slot % 2 == 0,
+        };
+        let (all, wine) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (peak, wine_peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut got: Vec<Option<Vec<VstEntry>>> = vec![None; 10];
+        run_probes(
+            (0..10).map(job).collect(),
+            3,
+            |lib, kind| {
+                let bridged = lib.to_string_lossy().starts_with("wine");
+                peak.fetch_max(all.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if bridged {
+                    wine_peak.fetch_max(wine.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                }
+                let (all, wine, lib) = (all.clone(), wine.clone(), lib.to_path_buf());
+                Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if bridged {
+                        wine.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    all.fetch_sub(1, Ordering::SeqCst);
+                    (!lib.ends_with("native9")).then(|| vec![probe_threw(&lib, kind, "stub")])
+                })
+            },
+            |slot, rows| got[slot] = Some(rows),
+        );
+        assert_eq!(peak.into_inner(), 3, "the limit is used and kept");
+        assert_eq!(wine_peak.into_inner(), 1, "Wine bridges take turns");
+        for (slot, rows) in got.into_iter().enumerate() {
+            let rows = rows.unwrap_or_else(|| panic!("slot {slot} never answered"));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].path, job(slot).lib);
+            let stub = rows[0].error.as_deref().is_some_and(|e| e.ends_with("stub"));
+            assert_eq!(stub, slot != 9, "slot {slot}: {rows:?}");
+        }
     }
 
     // ============ WINDOWS-PORT W6 pins: native Windows scan ==============

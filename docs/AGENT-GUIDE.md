@@ -790,7 +790,10 @@ so concurrent additions survive. Do not add new registrations or pin
   with fork). Helper exe resolves via `SLOOPER_PROBE_EXE` (tests) then
   the build.rs-baked `SLOOPER_EXE_PATH`; `SLOOPER_SCAN_INLINE` still
   forces in-process probes on both OSes. OS-split semantics: `w6_*` /
-  `w7_*` pins.
+  `w7_*` pins. `run_probes` (v3000) keeps up to four of these children
+  going at once, Wine bridges one at a time; forks and the scan cache stay
+  on the scan thread. Keep starting VST3s that declare their type: the
+  start is what greys out a plugin that crashes on load.
 - Loop region math: `loop_wrap`/`region_end` (`src/audio/mod.rs`); handles +
   modes in the grid toolbar (`src/ui.rs`, `LoopMode`)
 - Project format + migration: `src/project.rs`, `midi::migrate_shortcuts`
