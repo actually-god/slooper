@@ -2477,14 +2477,19 @@ fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> Stri
 
 /// Filter used by every list that enumerates automation targets. Plugins
 /// can publish THOUSANDS of parameters (Surge XT: ~2.9 k), so a raw list
-/// is both slow to lay out and impossible to read; a shared search string
-/// (and a 400-row cap) keeps any target reachable in a keystroke or two.
+/// is both slow to lay out and impossible to read; a search (`hit` is its
+/// label test) and a 400-row cap keep any target reachable in a keystroke or two.
+fn target_rows(
+    targets: &[(String, String)],
+    hit: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &(String, String)> {
+    targets.iter().filter(move |(_, label)| hit(label)).take(400)
+}
+
+/// [`target_rows`] for a search box that is not part of the list.
 pub fn filtered_targets(targets: &[(String, String)], q: &str) -> Vec<(String, String)> {
     let ql = q.trim().to_lowercase();
-    targets
-        .iter()
-        .filter(|(_, label)| ql.is_empty() || label.to_lowercase().contains(&ql))
-        .take(400)
+    target_rows(targets, |label| ql.is_empty() || label.to_lowercase().contains(&ql))
         .cloned()
         .collect()
 }
@@ -2499,11 +2504,11 @@ pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
 
 /// v584 (card t_5c35b3de): the search box's row-LESS body - the same
 /// widgets `target_search_box` wraps in its own `ui.horizontal`, so a
-/// caller can share ONE header row (the automation manager's search +
-/// Select value + draw mode row) instead of stacking a row per control.
+/// caller can share ONE header row (the MIDI bindings' search + target +
+/// bind row) instead of stacking a row per control.
 pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
-    // Include the placeholder in the temp-data key so the manager, rack,
-    // and parameter picker can keep independent search text.
+    // Include the placeholder in the temp-data key so each caller keeps its
+    // own search text.
     let id = egui::Id::new(("slooper_target_search", placeholder));
     let q: String = ui
         .ctx()
@@ -81515,8 +81520,8 @@ mod tests {
     /// one Hz-unit param (CLAP-style plain range), one plugin-declared
     /// enum, one program-change param that must NEVER render as a knob.
     pub(in crate::ui) struct V74Host {
-        descs: Vec<crate::vsthost::VstParamDesc>,
-        params: std::sync::Arc<crate::vsthost::VstParams>,
+        pub(in crate::ui) descs: Vec<crate::vsthost::VstParamDesc>,
+        pub(in crate::ui) params: std::sync::Arc<crate::vsthost::VstParams>,
     }
     impl crate::vsthost::StageEntry for V74Host {
         fn name(&self) -> &str {
@@ -97947,10 +97952,11 @@ mod tests {
     }
 
     /// v584: the manager's header ROWS (everything above the curve canvas
-    /// inside the window body) are three, not four: row 1 = search +
-    /// Select value + draw mode, row 2 = target + snap + length, row 3 =
-    /// name + gesture hint. Row count = distinct galley centre-y bands;
-    /// height = search galley top -> canvas top. Every control stays
+    /// inside the window body) are three, not four: row 1 = Select value +
+    /// draw mode, row 2 = target + snap + length, row 3 = name + gesture
+    /// hint. Row count = distinct galley centre-y bands; height = Select
+    /// value galley top -> canvas top. v3230: the target search left row 1
+    /// for the target dropdown. Every control stays
     /// painted at the default size; at the fold/min sizes no header galley
     /// paints into the canvas.
     #[test]
@@ -97969,14 +97975,14 @@ mod tests {
                 (texts, cv) = v584_auto_texts(&mut app, &ctx, sz);
             }
             let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).next_back();
-            let search = find("search").unwrap_or_else(|| panic!("{label}: search paints"));
+            let sel = find("Select value\u{2026}").unwrap_or_else(|| panic!("{label}: Select value paints"));
             // header controls = the manager's own captions (the docked mixer
             // and other windows paint their own galleys beside it).
             let mut bands: Vec<f32> = Vec::new();
-            for cap in ["search", "target", "snap", "length", "name", "Select value\u{2026}", "draw mode:"] {
+            for cap in ["target", "snap", "length", "name", "Select value\u{2026}", "draw mode:"] {
                 if let Some(r) = texts
                     .iter()
-                    .filter(|(t, r)| t == cap && r.min.x >= search.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
+                    .filter(|(t, r)| t == cap && r.min.x >= sel.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
                     .map(|(_, r)| *r)
                     .next_back()
                 {
@@ -97985,17 +97991,15 @@ mod tests {
                     }
                 }
             }
-            let h = cv.min.y - search.min.y;
+            let h = cv.min.y - sel.min.y;
             eprintln!("v584 {label}: header rows {} height {h:.1} bands {bands:?}", bands.len());
             if label == "default" {
                 assert_eq!(bands.len(), 3, "default: exactly 3 stacked header rows, got {bands:?}");
-                let sel = find("Select value\u{2026}").expect("default: Select value paints");
-                assert!((sel.center().y - search.center().y).abs() < 4.0, "Select value rides the search row");
                 for n in ["target", "name", "draw mode:", "continuous", "simple", "snap", "length"] {
                     assert!(find(n).is_some(), "default: {n:?} stays reachable");
                 }
                 assert!(
-                    (find("draw mode:").unwrap().center().y - search.center().y).abs() < 4.0,
+                    (find("draw mode:").unwrap().center().y - sel.center().y).abs() < 4.0,
                     "draw mode rides row 1"
                 );
                 assert!(h <= 100.0, "default header height {h} regrew past 3 rows");
@@ -98004,20 +98008,19 @@ mod tests {
             // rows) ends above the canvas; other panels' galleys are not ours.
             let last_band = bands.iter().cloned().fold(f32::MIN, f32::max);
             for (t, r) in &texts {
-                if r.center().y >= search.min.y - 6.0
+                if r.center().y >= sel.min.y - 6.0
                     && r.center().y <= last_band + 4.0
-                    && r.min.x >= search.min.x - 6.0
+                    && r.min.x >= sel.min.x - 6.0
                     && r.max.x <= cv.max.x + 4.0
                 {
                     assert!(r.max.y <= cv.min.y + 1.0, "{label}: header galley {t:?} {r:?} overlaps canvas {cv:?}");
                 }
             }
         }
-        // source needles (concat-split): the lone Select-value + draw-mode row is gone.
+        // source needles (concat-split): no search row of its own (v3230).
         let prod = v178_prod();
         let inner = v86_fn_region(prod, "fn auto_inner(");
-        assert_eq!(inner.matches(concat!("target_search_", "inline(")).count(), 1, "search rides the shared row");
-        assert!(!inner.contains(concat!("target_search_", "box(")), "no own search row");
+        assert!(!inner.contains(concat!("target_", "search_")), "the search is in the target dropdown");
     }
 
     // ===== v585 (card t_b954d1be, UI sweep automation-overlap) =====
@@ -98285,8 +98288,8 @@ mod tests {
     /// row (<=1 px measured) at the default (seconds + bars), 853-fold and
     /// minimum window sizes. Row groups (default 685x700 window, before ->
     /// after; x = left edge of the row's first control galley, y = baseline):
-    ///  * header (search / Select value / draw mode): "search" baseline 173.0
-    ///    vs 175.0 for every control (2.0 px drift) -> 175.0 on all
+    ///  * header (Select value / draw mode): one baseline (v3230: its search
+    ///    caption is gone)
     ///  * target / name / node / presets / save rows: captions all start at
     ///    x 17.0 but the first control started at x 54.0 / 51.4 / 56.7 / 60.9
     ///    / 48.9 (spread 11.5 px, the caption's own text width) -> the
@@ -98316,8 +98319,7 @@ mod tests {
             };
             // (caption, first control of its row)
             type Pred<'a> = Box<dyn Fn(&str) -> bool + 'a>;
-            let first_ctl: [(&str, Pred); 7] = [
-                ("search", Box::new(|t| t == "filter automation target")),
+            let first_ctl: [(&str, Pred); 6] = [
                 ("target", Box::new(|t| t.starts_with("track volume"))),
                 ("name", Box::new(|t| t == name_txt)),
                 ("node 1", Box::new(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.len() <= 5)),
@@ -98326,7 +98328,7 @@ mod tests {
                 ("draw mode:", Box::new(|t| t == "continuous")),
             ];
             // (a) every leading caption shares ONE left edge...
-            let lead = ["search", "target", "name", "node 1", "presets:", "save:"];
+            let lead = ["target", "name", "node 1", "presets:", "save:"];
             let xs: Vec<f32> = lead.iter().map(|c| find(&|t| t == *c).1).collect();
             let mn = xs.iter().cloned().fold(f32::MAX, f32::min);
             let mx = xs.iter().cloned().fold(f32::MIN, f32::max);
@@ -98342,10 +98344,9 @@ mod tests {
                 );
             }
             // (c) the first control of every caption row starts at ONE x
-            // (search box / target combo / name box / node cell / first preset
+            // (target combo / name box / node cell / first preset
             // / preset-name box).
             let cx: Vec<f32> = [
-                "filter automation target",
                 "ease down",
                 "new preset name",
             ]
@@ -98363,7 +98364,7 @@ mod tests {
             assert!(cmx - cmn <= 2.5, "{label}: first controls start at {cx:?}");
             // (d) consistent row pitch inside each block (<=1 px spread).
             let by = |c: &str| find(&|t| t == c).3;
-            for blk in [["search", "target", "name"], ["node 1", "presets:", "save:"]] {
+            for blk in [["Select value\u{2026}", "target", "name"], ["node 1", "presets:", "save:"]] {
                 let p1 = by(blk[1]) - by(blk[0]);
                 let p2 = by(blk[2]) - by(blk[1]);
                 assert!((p1 - p2).abs() <= 1.0, "{label}: row pitch {p1} vs {p2} in {blk:?}");

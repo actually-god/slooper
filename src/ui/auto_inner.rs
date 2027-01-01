@@ -25,15 +25,10 @@ impl App {
         use crate::automation::{Automation, Node};
         let (rmin, rmax) = crate::automation::target_range(&ed.target);
         let len = ed.len_samples.max(1);
-        // v23: target list can be thousands deep (plugin params)
-        // — search box drives the combo's contents.
-        // v584 (card t_5c35b3de): header rows 4 -> 3 (the lone Select-value +
-        // draw-mode row merged into the search row; wrapped so a narrow
-        // dock folds instead of clipping). Law 3: the draw-mode selector
-        // stays in the TOP config rows.
-        let mut q = String::new();
+        // v584 (card t_5c35b3de): three header rows, this one wrapped so a
+        // narrow dock folds instead of clipping. Law 3: the draw-mode
+        // selector stays in the TOP config rows.
         ui.horizontal_wrapped(|ui| {
-            q = target_search_inline(ui, "filter automation target");
             if ui
                 .button("Select value\u{2026}")
                 .on_hover_text(
@@ -71,7 +66,6 @@ impl App {
                 }
             }
         });
-        let shown = filtered_targets(targets, &q);
         ui.horizontal(|ui| {
                     // v588: field captions ride kit::caption (law 6/7).
                     crate::kit::caption_col(ui, "target");
@@ -104,8 +98,9 @@ impl App {
                     egui::ComboBox::from_id_salt("auto_target")
                         .selected_text(shown_cur)
                         .width(tgt_w)
-                        .show_ui(ui, |ui| {
-                            for (id, label) in shown.iter() {
+                        // v3230: the open list has the shared search box.
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            for (id, label) in target_rows(targets, |l| find.shows(l)) {
                                 // v0.15: switching outputs RESCALES the
                                 // curve — the asset's min/max follow the
                                 // selected output's limits automatically.
@@ -135,7 +130,7 @@ impl App {
                                     );
                                 }
                             }
-                        })
+                        }))
                         .response
                         .on_hover_text(format!(
                             "bound target: {cur} \u{b7} {id} \u{b7} switching outputs rescales the curve",

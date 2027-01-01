@@ -179,6 +179,8 @@
 #[path = "v1570_vst3_suite_tests.rs"] mod v1570_vst3_suite_pins;
 #[path = "v1390_rack_filter_tests.rs"] mod v1390_rack_filter_pins;
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
+// v3230: the target dropdown of the automation manager has a search box.
+#[path = "v3230_auto_target_search_tests.rs"] mod v3230_auto_target_search_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
 #[path = "v1990_playhead_start_tests.rs"] mod v1990_playhead_start_pins;
