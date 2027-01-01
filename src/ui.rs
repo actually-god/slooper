@@ -57403,16 +57403,18 @@ mod tests {
         let kick = app.rack[0].files[0].path.clone();
         let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
         app.arr.insert(0, 0, Clip::new(a, 0));
-        let top0 = app.grid_anchor - app.vscroll;
-        let p0 = egui::pos2(900.0, top0 + app.track_h(0) * 0.5);
+        // The empty track below the clip: a press there starts the marquee.
+        let y = app.grid_anchor - app.vscroll + app.track_h(0) + TRACK_SEP_HIT + app.track_h(1) * 0.5;
+        let p0 = egui::pos2(app.grid_vis.right() - 180.0, y);
         frame(&mut app, &ctx, vec![moved(p0)]);
         frame(
             &mut app,
             &ctx,
             vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)],
         );
-        let p1 = egui::pos2(980.0, top0 + app.track_h(0) * 0.5);
+        let p1 = egui::pos2(app.grid_vis.right() - 100.0, y);
         frame(&mut app, &ctx, vec![moved(p1)]);
+        assert!(app.marquee.is_some(), "the drag started a marquee on the grid");
         // Secondary press + release while the primary is still held.
         frame(
             &mut app,
@@ -95487,7 +95489,7 @@ mod tests {
         // the menu on the test clock — DIAG4 11-26; use the bare gesture,
         // which is also what the v0.15 doctrine describes.)
         let top0 = app.grid_anchor - app.vscroll;
-        let p = egui::pos2(900.0, top0 + app.track_h(0) * 0.5);
+        let p = egui::pos2(app.grid_vis.right() - 100.0, top0 + app.track_h(0) * 0.5);
         rmb(&mut app, &ctx, p);
         let g = painted_text_rect(&ctx, &mut app, "Select all clips")
             .expect("menu lists Select all clips");

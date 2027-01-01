@@ -369,3 +369,17 @@ fn v3020_oversized_content_in_a_tab_scrolls_on_every_edge() {
         oversized_content(edge, true);
     }
 }
+
+/// MASTER OUT registers only after the first frame's docks are drawn. Its edge
+/// still opens at the final size instead of jumping one frame later.
+#[test]
+fn v3020_docks_open_at_their_final_size_on_the_first_frame() {
+    let mut app = headless_app("v3020boot");
+    let ctx = egui::Context::default();
+    app.show_rack = false;
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.show_master && is_docked(&app, 3), "stock layout: mixer and MASTER OUT on the right");
+    let first = app.grid_vis;
+    settle(&mut app, &ctx);
+    assert_eq!(app.grid_vis, first, "the arrangement moved after the first frame");
+}
