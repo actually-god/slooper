@@ -318,3 +318,5 @@
 #[path = "v3290_auto_xfade_tests.rs"] mod v3290_auto_xfade_pins;
 // v3370: the top bar folds its time controls by measured space.
 #[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;
+// v3470: the selected audio clip plays alone from the playhead.
+#[path = "v3470_clip_audition_tests.rs"] mod v3470_clip_audition_pins;

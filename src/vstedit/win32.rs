@@ -1526,6 +1526,12 @@ impl Editor {
                     }
                     if child_live || px {
                         self.shared.painted.store(true, Ordering::SeqCst);
+                        // v3440: fit the frame before Live passes its size
+                        // on. The start size waits there like a drag, and a
+                        // plugin that tells the size of its window kept it.
+                        if let Some((w, h)) = edit_rect_locked(&self.handle) {
+                            set_client_size(self.win, w, h);
+                        }
                         self.decorate();
                         self.phase = Phase::Live {
                             last_size: (0, 0),
@@ -3126,28 +3132,31 @@ mod embed_tests {
         );
     }
 
-    /// A VST2 plugin 480x256 large whose window fills its container, run by
-    /// the real editor. Docked, it keeps its size whatever slot the chrome
-    /// draws, and tells it before it has proven itself. In its own window it
-    /// follows the frame the user drags.
-    #[test]
-    fn v3410_docked_plugin_keeps_its_size() {
+    /// A VST2 plugin with a 480x256 window that cannot resize itself. `rect`
+    /// is the size it tells: 0 = none, 1 = always 480x256, 2 = the size its
+    /// window has now.
+    fn stand_in_plugin(rect: i32) -> vst2::api::AEffect {
         use vst2::api::AEffect;
         extern "C" fn dispatch(fx: *mut AEffect, op: i32, _: i32, _: isize, p: *mut c_void, _: f32) -> isize {
-            static NO_RECT: [i16; 4] = [0; 4];
-            static RECT: [i16; 4] = [0, 0, 256, 480]; // top, left, bottom, right
+            static RECTS: Mutex<[[i16; 4]; 3]> = Mutex::new([[0; 4], [0, 0, 256, 480], [0; 4]]); // top, left, bottom, right
             match op {
                 EFF_EDIT_OPEN => unsafe {
                     let (class, name) = (utf16("STATIC"), utf16("v3410"));
                     let style = WS_CHILD | WS_VISIBLE;
                     let (c, n) = (PCWSTR(class.as_ptr()), PCWSTR(name.as_ptr()));
-                    CreateWindowExW(WINDOW_EX_STYLE(0), c, n, style, 0, 0, 480, 256, Some(HWND(p)), None, None, None)
+                    let win = CreateWindowExW(WINDOW_EX_STYLE(0), c, n, style, 0, 0, 480, 256, Some(HWND(p)), None, None, None)
                         .expect("plugin window");
+                    (*fx).object = win.0;
                     1
                 },
                 13 => unsafe {
-                    let rect = if (*fx).version == 0 { &NO_RECT } else { &RECT };
-                    *(p as *mut *const i16) = rect.as_ptr();
+                    let mut rects = RECTS.lock().unwrap();
+                    if (*fx).version == 2 {
+                        let mut r = RECT::default();
+                        let _ = GetClientRect(HWND((*fx).object), &mut r);
+                        rects[2] = [0, 0, r.bottom as i16, r.right as i16];
+                    }
+                    *(p as *mut *const i16) = rects[(*fx).version as usize].as_ptr();
                     1
                 },
                 _ => 0,
@@ -3159,33 +3168,42 @@ mod embed_tests {
         extern "C" fn get(_: *mut AEffect, _: i32) -> f32 {
             0.0
         }
+        AEffect {
+            magic: 0,
+            dispatcher: dispatch,
+            _process: process,
+            setParameter: set,
+            getParameter: get,
+            numPrograms: 0,
+            numParams: 0,
+            numInputs: 0,
+            numOutputs: 0,
+            flags: 1,
+            reserved1: 0,
+            reserved2: 0,
+            initialDelay: 0,
+            _realQualities: 0,
+            _offQualities: 0,
+            _ioRatio: 0.0,
+            object: ptr::null_mut(),
+            user: ptr::null_mut(),
+            uniqueId: 0,
+            version: rect,
+            processReplacing: process,
+            processReplacingF64: process64,
+            future: [0; 56],
+        }
+    }
+
+    /// A VST2 plugin 480x256 large whose window fills its container, run by
+    /// the real editor. Docked, it keeps its size whatever slot the chrome
+    /// draws, and tells it before it has proven itself. In its own window it
+    /// follows the frame the user drags.
+    #[test]
+    fn v3410_docked_plugin_keeps_its_size() {
         for tells_its_size in [1, 0] {
-            let mut fx = AEffect {
-                magic: 0,
-                dispatcher: dispatch,
-                _process: process,
-                setParameter: set,
-                getParameter: get,
-                numPrograms: 0,
-                numParams: 0,
-                numInputs: 0,
-                numOutputs: 0,
-                flags: 1,
-                reserved1: 0,
-                reserved2: 0,
-                initialDelay: 0,
-                _realQualities: 0,
-                _offQualities: 0,
-                _ioRatio: 0.0,
-                object: ptr::null_mut(),
-                user: ptr::null_mut(),
-                uniqueId: 0,
-                version: tells_its_size,
-                processReplacing: process,
-                processReplacingF64: process64,
-                future: [0; 56],
-            };
-            let handle = Vst2Handle::from_addr(&mut fx as *mut AEffect as usize);
+            let mut fx = stand_in_plugin(tells_its_size);
+            let handle = Vst2Handle::from_addr(&mut fx as *mut vst2::api::AEffect as usize);
             let p = make_parent();
             let _ = unsafe { ShowWindow(p.0, SW_SHOWNA) };
             let shared = Shared::new();
@@ -3234,6 +3252,53 @@ mod embed_tests {
             assert_eq!((plugin(&e), told()), ((size.0 as u32, size.1 as u32), size), "docked again");
             e.teardown(false);
         }
+    }
+
+    /// In its own window a VST2 editor opens at the plugin's size, the first
+    /// time and again. Slooper's start size once reached the plugin as if the
+    /// user had dragged the frame, and a plugin that tells the size of its
+    /// window then kept it. A real drag still reaches the plugin.
+    #[test]
+    fn v3440_vst2_editor_opens_at_its_own_size() {
+        use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        // As in the app: on a scaled screen the frame is thicker.
+        let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        for (rect, tells) in [(2, "the size of its window"), (1, "a fixed size")] {
+            let mut fx = stand_in_plugin(rect);
+            let handle = Vst2Handle::from_addr(&mut fx as *mut vst2::api::AEffect as usize);
+            for open in ["first open", "reopen"] {
+                let shared = Shared::new();
+                let cells = crate::vsthost::VstParams::new(&[]);
+                let mut e = unsafe { make_editor(handle, "V3440", shared.clone(), cells, 0, None) }.expect("editor");
+                eprintln!("v3440: {open}, tells {tells}, {} dpi", unsafe { GetDpiForWindow(e.win) });
+                let sizes = |e: &Editor| {
+                    let (_, w, h, _) = unsafe { first_sized_child(e.win) }.expect("its window");
+                    let mut r = RECT::default();
+                    unsafe { GetClientRect(e.win, &mut r) }.expect("client rect");
+                    ((w as i32, h as i32), (r.right, r.bottom))
+                };
+                let pump = |e: &mut Editor| {
+                    for _ in 0..3 {
+                        e.house = Instant::now().checked_sub(HOUSEKEEPING).expect("uptime");
+                        pump_messages();
+                        e.step();
+                    }
+                };
+                pump(&mut e);
+                assert!(matches!(e.phase, Phase::Live { .. }), "proven");
+                let own = (480, 256);
+                assert_eq!(sizes(&e), (own, own), "{open}, tells {tells}: (plugin, frame)");
+                let told = (shared.width.load(Ordering::SeqCst), shared.height.load(Ordering::SeqCst));
+                assert_eq!(told, own, "{open}, tells {tells}: reported");
+                for drag in [(600, 400), (360, 200), own] {
+                    unsafe { set_client_size(e.win, drag.0, drag.1) };
+                    pump(&mut e);
+                    assert_eq!(sizes(&e), (drag, drag), "{open}, tells {tells}: dragged to {drag:?}");
+                }
+                e.teardown(false);
+            }
+        }
+        unsafe { SetThreadDpiAwarenessContext(before) };
     }
 
     /// Until the chrome lands a slot, no pixel of an embedded container may
