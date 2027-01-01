@@ -1,6 +1,6 @@
 //! v3470 (card t_6aa33f89): the selected audio clip plays alone from the
 //! playhead, and nothing but the preview voice changes.
-use super::tests::{clear_canvas, click_pt, frame_keys, headless_app, label_center};
+use super::tests::{clear_canvas, click_pt, frame_keys, headless_app, hover_until_tip, label_center};
 use super::*;
 use std::sync::mpsc::Receiver;
 
@@ -348,6 +348,49 @@ fn v3470_the_same_key_stops_it_and_the_rack_preview_is_its_own() {
     r.press();
     r.deliver();
     assert_eq!(e.preview_snapshot()[0].2[0], ramp()[8_000]);
+}
+
+/// v3480: the strip targets the selected placement, not the rack file or transport.
+#[test]
+fn v3480_play_from_playhead_toggles_only_this_clip() {
+    let mut r = rig("v3480-tool", trimmed());
+    let e = r.app.backend.engine.clone();
+    e.seek_to(17_321);
+    let play = "Play from playhead";
+    let stop = "Stop audition";
+    let at = |r: &mut Rig, label: &str| {
+        label_center(&mut r.app, &r.ctx, label).unwrap_or_else(|| panic!("missing clip tool: {label}"))
+    };
+    // The optional sample play button uses the rack action, not this tool.
+    r.app.sample_header_tools.insert("audition".into());
+    let p = at(&mut r, "play");
+    click_pt(&mut r.app, &r.ctx, p);
+    r.deliver();
+    assert_eq!(e.preview_snapshot()[0].2[..], ramp()[..]);
+    assert_eq!(r.app.preview_playing.as_deref(), Some("ramp.wav"));
+    let p = at(&mut r, play);
+    let tip = "Play only this clip from the playhead to its end. Playback and recording continue underneath.";
+    assert!(hover_until_tip(&mut r.app, &r.ctx, p, &[tip]).iter().any(|s| s == tip));
+    click_pt(&mut r.app, &r.ctx, p);
+    r.deliver();
+    let voices = e.preview_snapshot();
+    assert_eq!(voices.len(), 1);
+    assert_eq!(voices[0].1, crate::audio::PREVIEW_ALONE);
+    assert_eq!(voices[0].2[..], ramp()[13_321..26_000]);
+    assert!(r.app.status.starts_with("auditioning ramp from the playhead"), "{}", r.app.status);
+    // Switching selection does not give the other clip a spurious Stop button.
+    r.app.select_one((1, 0, 0));
+    at(&mut r, play);
+    r.app.select_one((0, 0, 0));
+    let p = at(&mut r, stop);
+    let tip = "Stop auditioning this clip";
+    assert!(hover_until_tip(&mut r.app, &r.ctx, p, &[tip]).iter().any(|s| s == tip));
+    click_pt(&mut r.app, &r.ctx, p);
+    r.deliver();
+    assert!(!e.preview_active() && r.app.preview_playing.is_none());
+    assert_eq!(r.app.status, ECHO_PREVIEW_STOPPED);
+    assert_eq!((e.pos(), e.transport_on()), (17_321, false));
+    at(&mut r, play);
 }
 
 /// The table of the last release keeps every key, and the new slot is empty.

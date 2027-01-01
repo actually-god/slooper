@@ -2,7 +2,8 @@
 // checklist for every control in it. Only the name and "Edit sample" are fixed.
 
 /// Every checklist row for an audio clip, and the text that control paints.
-const V2740_AUDIO: [(&str, &str); 23] = [
+const V2740_AUDIO: [(&str, &str); 24] = [
+    ("Play clip from playhead", "Play from playhead"),
     ("Gain", "gain"),
     ("Clip fade in", "clip fade in"),
     ("Clip fade out", "clip fade out"),
@@ -176,7 +177,7 @@ fn v2740_left_click_still_works_the_controls() {
 fn v2740_every_control_hides_and_shows_and_the_choice_is_saved() {
     let (mut app, ctx, _, _) = v2740_audio_app("v2740-every");
     app.arr.tracks[0].lanes[0].clips[0].gain = 0.5; // reset has something to do
-    let on_at_start = ["Gain", "Reset clip", "Sample fade in", "Sample fade out"];
+    let on_at_start = ["Play clip from playhead", "Gain", "Reset clip", "Sample fade in", "Sample fade out"];
     for (item, label) in V2740_AUDIO {
         let start = on_at_start.contains(&item);
         assert_eq!(v2740_has(&mut app, &ctx, label), start, "{item} at first");
@@ -194,13 +195,42 @@ fn v2740_every_control_hides_and_shows_and_the_choice_is_saved() {
 #[test]
 fn v2740_the_menu_brings_back_an_all_hidden_row() {
     let (mut app, ctx, _, _) = v2740_audio_app("v2740-empty");
-    for item in ["Gain", "Reset clip", "Sample fade in", "Sample fade out"] {
+    for item in ["Play clip from playhead", "Gain", "Reset clip", "Sample fade in", "Sample fade out"] {
         v2740_tick(&mut app, &ctx, item);
     }
     let left: Vec<String> = v2740_row(&mut app, &ctx, V2740_SIZE).into_iter().map(|(s, _)| s).collect();
     assert_eq!(left.len(), 3, "name, Edit sample and the sample caption: {left:?}");
     v2740_tick(&mut app, &ctx, "Gain");
     assert!(v2740_has(&mut app, &ctx, "gain"));
+}
+
+#[test]
+fn v3480_clip_tool_disabled_without_one_audio_clip() {
+    let (mut app, ctx) = v2740_midi_app("v3480-disabled");
+    ctx.enable_accesskit();
+    let play = "Play from playhead";
+    let buttons = v1139_playback_widgets(&mut app, &ctx, play, egui::accesskit::Role::Button);
+    assert_eq!(buttons.len(), 1, "MIDI strip shows the unavailable action");
+    let (p, disabled, _) = buttons[0];
+    assert!(disabled);
+    let reason = "select one audio clip first";
+    assert!(hover_until_tip(&mut app, &ctx, p, &[reason]).iter().any(|s| s == reason));
+    click_pt(&mut app, &ctx, p);
+    assert!(app.preview_playing.is_none());
+    let id = app.assets.len() as u32;
+    let curve = crate::automation::Automation::flat(crate::automation::TARGET_TRACK_VOL, 0.5, 48_000);
+    app.assets.push(crate::assets::Asset::automation_asset(
+        id, "vol".into(), std::path::PathBuf::new(), std::sync::Arc::new(curve), true,
+    ));
+    app.arr.insert(1, 0, Clip::new(id, 0));
+    app.select_one((1, 0, 0));
+    let buttons = v1139_playback_widgets(&mut app, &ctx, play, egui::accesskit::Role::Button);
+    assert_eq!(buttons.len(), 1, "automation strip");
+    assert!(buttons[0].1, "automation has no audio");
+    for selection in [vec![], vec![(0, 0, 0), (1, 0, 0)]] {
+        app.sel_clips = selection;
+        assert!(label_center(&mut app, &ctx, play).is_none());
+    }
 }
 
 /// MIDI: the clip's own fades start visible, and there are no sample tools.
