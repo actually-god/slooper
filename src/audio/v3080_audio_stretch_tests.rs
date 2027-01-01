@@ -1,23 +1,19 @@
 // v3080 (card t_f16476a4): a stretched audio clip keeps its pitch and its other
 // edge, and playback and export are the same samples.
 
-const V3080_SR: usize = 48_000;
-/// Where the 440 Hz part of the source ends and the 880 Hz part begins.
-const V3080_TURN: usize = 36_000;
-
 /// One second: 440 Hz, then 880 Hz for the last quarter.
 fn v3080_source() -> Arc<[f32]> {
-    (0..V3080_SR)
+    (0..48_000)
         .map(|i| {
-            let hz = if i < V3080_TURN { 440.0 } else { 880.0 };
-            0.5 * (std::f64::consts::TAU * hz * i as f64 / V3080_SR as f64).sin() as f32
+            let hz = if i < 36_000 { 440.0 } else { 880.0 };
+            0.5 * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin() as f32
         })
         .collect()
 }
 
 fn v3080_engine(clips: &[Clip], assets: Vec<Arc<[f32]>>) -> Arc<Engine> {
     let e = Engine::new();
-    e.set_sample_rate(V3080_SR as u32);
+    e.set_sample_rate(48_000);
     let mut arr = Arrangement::new();
     for c in clips {
         arr.insert(0, 0, *c);
@@ -29,7 +25,7 @@ fn v3080_engine(clips: &[Clip], assets: Vec<Arc<[f32]>>) -> Arc<Engine> {
 /// The pitch of `x`, from its rising zero crossings.
 fn v3080_hz(x: &[f32]) -> f64 {
     let up: Vec<usize> = (1..x.len()).filter(|&i| x[i - 1] <= 0.0 && x[i] > 0.0).collect();
-    (up.len() - 1) as f64 * V3080_SR as f64 / (up[up.len() - 1] - up[0]) as f64
+    (up.len() - 1) as f64 * 48_000.0 / (up[up.len() - 1] - up[0]) as f64
 }
 
 fn v3080_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -39,7 +35,7 @@ fn v3080_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn v3080_half_and_double_keep_pitch_and_the_other_edge() {
-    let alen = V3080_SR as u64;
+    let alen = 48_000u64;
     let plain = Clip::new(0, 50_000);
     for (clip, from, to) in [
         (plain.stretch_right_to(50_000 + alen / 2, alen), 50_000, 74_000),
@@ -66,7 +62,7 @@ fn v3080_half_and_double_keep_pitch_and_the_other_edge() {
 
 #[test]
 fn v3080_playback_is_the_export_and_allocates_nothing() {
-    let alen = V3080_SR as u64;
+    let alen = 48_000u64;
     let trimmed = Clip { cut: 7_001, play_len: Some(20_000), fade_in: 900, fade_out: 2_000, gain: 0.7, ..Clip::new(0, 4_000) };
     let clips = [trimmed.stretch_right_to(44_000, alen), Clip::new(0, 60_000).stretch_right_to(84_000, alen)];
     let e = v3080_engine(&clips, vec![v3080_source()]);
@@ -100,7 +96,7 @@ fn v3080_playback_is_the_export_and_allocates_nothing() {
 /// Splitting a stretched clip changes nothing you hear.
 #[test]
 fn v3080_split_pieces_play_as_one() {
-    let alen = V3080_SR as u64;
+    let alen = 48_000u64;
     for play_len in [None, Some(40_003)] {
         for want in [17_001, 31_003, 99_991] {
             let whole = Clip { cut: 11, play_len, ..Clip::new(0, 1_000) }.stretch_right_to(1_000 + want, alen);
@@ -168,7 +164,7 @@ fn v3080_bake_moves_no_clip() {
 /// Moving a clip must not stretch anything again, in large projects either.
 #[test]
 fn v3080_stretches_are_rendered_once() {
-    let alen = V3080_SR as u64;
+    let alen = 48_000u64;
     let clips: Vec<Clip> = (0..40).map(|i| Clip::new(0, i * 3_000).stretch_right_to(i * 3_000 + 2_000 + i, alen)).collect();
     let e = v3080_engine(&clips, vec![v3080_source()]);
     let before = e.assets();
@@ -192,8 +188,8 @@ fn v3080_stretch_then_tempo() {
     let second = map.insert(1).unwrap(); // from 96 000 on, half the tempo
     map.set(second, 60, 4, 4, 1).unwrap();
     let clip = Clip { follow: crate::tempo::Follow::Rhythm, ..Clip::new(0, 48_000) };
-    let e = v3080_engine(&[clip.stretch_right_to(48_000 + 72_000, V3080_SR as u64)], vec![v3080_source()]);
-    e.set_tempo_map(Some(Arc::new(map.compile(V3080_SR as u32))));
+    let e = v3080_engine(&[clip.stretch_right_to(48_000 + 72_000, 48_000)], vec![v3080_source()]);
+    e.set_tempo_map(Some(Arc::new(map.compile(48_000))));
     let out = e.render_project().expect("project renders");
     // 48 000 of its 72 000 samples play before the change, the rest twice as long.
     let end = out.iter().rposition(|x| x.abs() > 1e-4).unwrap() + 1;
