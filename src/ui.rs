@@ -10554,11 +10554,16 @@ impl App {
         } else {
             // Audio: sum the laid-out slices, clip gain + fades baked in
             // (exact same windows/fade law the mix render uses).
+            // v3080: of the audio playback uses, so a stretch is kept.
+            let (table, arr) = self.backend.engine.stretched_project(
+                Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
+                Arc::new(self.arr.clone()),
+            );
             let mut buf = vec![0.0f32; len as usize];
-            for (.., cl) in &resolved {
-                let data = match self.assets.get(cl.asset as usize) {
-                    Some(a) if !a.data.is_empty() => a.data.clone(),
-                    _ => continue,
+            for (t, k, c, _) in &resolved {
+                let cl = &arr.tracks[*t].lanes[*k].clips[*c];
+                let Some(data) = table.get(cl.asset as usize).filter(|d| !d.is_empty()) else {
+                    continue;
                 };
                 let alen = data.len() as u64;
                 let dstart = cl.data_start();
@@ -21837,7 +21842,7 @@ impl App {
                 // W8b p2-c: a top-level manages its own visibility (the
                 // user minimizes it; the hide policy would fight that).
                 // Drop the geometry-diff entry too: after a re-dock the
-                // window is parked at the parent origin and the slot rect
+                // window is parked out of sight and the slot rect
                 // MUST re-land even if it equals the pre-detach value.
                 self.embed_vis.remove(&xid);
                 self.embed_sync.remove(&xid);
