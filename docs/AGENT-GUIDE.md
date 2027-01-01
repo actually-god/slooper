@@ -91,7 +91,9 @@ src/            application source (Rust 2021 edition)
                   marks a clip that only sits on a child lane because
                   `place_auto` found the base lane busy. v3290: playback
                   (`xf_table`), exports and merge (`ClipXfTable::track` in
-                  audio/mod.rs) all take their crossfades from `auto_pairs`
+                  audio/mod.rs) all take their crossfades from `auto_pairs`;
+                  v3600: so do the lines on the clips (ui/xfade_view.rs),
+                  through `Engine::played_pairs`, which adds the tempo warp
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
                   into the primary folder, name resolution
   midipat.rs      SMF format-0 MIDI pattern model (PPQ 480; notes with
@@ -376,6 +378,10 @@ src/            application source (Rust 2021 edition)
                   v3580: "run script file": pick, dry-run, ask, then run a
                   `.slscript` on its own thread, one call per frame
                   (docs/SCRIPTING-DESIGN.md §11)
+  ui/user_scripts.rs
+                  v3600: scripts the user added as actions: the saved list,
+                  their keys, their Settings rows (§11.1). Check a new key
+                  against `App::bound_keys`, which has theirs too
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")

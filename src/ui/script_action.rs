@@ -19,6 +19,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 /// edited in the meantime changes nothing.
 #[derive(Clone)]
 pub(crate) struct ScriptJob {
+    path: PathBuf,
     file: String,
     text: String,
     /// The highest mode the dry run found. The run may not go above it.
@@ -33,6 +34,7 @@ enum Msg {
 /// A script in progress. Dropping it stops the script: a call that was not
 /// answered yet never runs.
 pub(crate) struct ScriptRun {
+    path: PathBuf,
     file: String,
     calls: Receiver<Msg>,
     replies: Sender<Result<Value, TransportError>>,
@@ -57,7 +59,7 @@ impl ScriptRun {
     fn start(job: ScriptJob, tools: Vec<crate::mcp::ToolDef>) -> std::io::Result<ScriptRun> {
         let (calls_tx, calls) = channel();
         let (replies, replies_rx) = channel();
-        let file = job.file.clone();
+        let (path, file) = (job.path, job.file.clone());
         std::thread::Builder::new().name("slscript".into()).spawn(move || {
             let cli = Cli { max_mode: job.mode, log: LogMode::None, ..Cli::new(job.file) };
             let mut ui = ToUi { calls: calls_tx, replies: replies_rx };
@@ -65,7 +67,7 @@ impl ScriptRun {
             let _ = ui.calls.send(Msg::Done(out));
             crate::wake::ping();
         })?;
-        Ok(ScriptRun { file, calls, replies })
+        Ok(ScriptRun { path, file, calls, replies })
     }
 
     /// Answer the call that waits, if any. `Some` = the script is over.
@@ -127,9 +129,9 @@ fn mode_line(mode: Mode) -> &'static str {
 }
 
 #[cfg(not(test))]
-fn pick_script(app: &App) -> Option<PathBuf> {
+pub(super) fn pick_script(app: &App, title: &str) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
-        .set_title("Run script file")
+        .set_title(title)
         .add_filter("slooper script", &["slscript"]);
     if let Some(d) = app.pick_dir("script") {
         dlg = dlg.set_directory(d);
@@ -139,7 +141,7 @@ fn pick_script(app: &App) -> Option<PathBuf> {
 
 /// A pin cannot open the file dialog; it says here what the dialog answers.
 #[cfg(test)]
-fn pick_script(_app: &App) -> Option<PathBuf> {
+pub(super) fn pick_script(_app: &App, _title: &str) -> Option<PathBuf> {
     TEST_PICK.take()
 }
 
@@ -153,6 +155,11 @@ impl App {
         self.script_run.is_some()
     }
 
+    /// Path and file name of the script that runs.
+    pub(super) fn running_script(&self) -> Option<(&Path, &str)> {
+        self.script_run.as_ref().map(|r| (r.path.as_path(), r.file.as_str()))
+    }
+
     /// The "run script file" action: pick a file and ask, or stop the script
     /// that runs.
     pub(super) fn run_script_action(&mut self) {
@@ -163,13 +170,13 @@ impl App {
         if self.pending_confirm.is_some() {
             return;
         }
-        let Some(path) = pick_script(self) else { return };
+        let Some(path) = pick_script(self, "Run script file") else { return };
         self.note_dir("script", &path);
         self.ask_to_run_script(&path);
     }
 
     /// Dry-run `path` and raise the question, or say why it cannot run.
-    fn ask_to_run_script(&mut self, path: &Path) {
+    pub(super) fn ask_to_run_script(&mut self, path: &Path) {
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -206,7 +213,7 @@ impl App {
                 never_warn_label: None,
                 never_warn: false,
             },
-            effect: ConfirmEffect::RunScript(ScriptJob { file, text, mode: plan.mode_required }),
+            effect: ConfirmEffect::RunScript(ScriptJob { path: path.into(), file, text, mode: plan.mode_required }),
         });
     }
 

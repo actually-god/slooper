@@ -531,7 +531,7 @@ impl Default for ClipXfTable {
 impl ClipXfTable {
     /// The curve track `t` crossfades with; `None` = automatic fades are off.
     #[inline]
-    fn curve(&self, t: usize) -> Option<(crate::xfcurve::XfCurve, &Arc<[crate::xfcurve::XfNode]>)> {
+    pub(crate) fn curve(&self, t: usize) -> Option<(crate::xfcurve::XfCurve, &Arc<[crate::xfcurve::XfNode]>)> {
         let c = self.tracks.get(t).filter(|_| self.on)?;
         let own = c.id != crate::xfcurve::XF_GLOBAL_ID;
         Some((if own { crate::xfcurve::XfCurve::from_id(c.id) } else { self.global }, &c.nodes))
@@ -2999,6 +2999,32 @@ impl Engine {
         let (assets, arr, _) =
             derive_rhythm(&self.bake_cache, map.as_deref(), self.sample_rate(), assets, arr, 0);
         (assets, arr)
+    }
+
+    /// v3600: the automatic crossfades of track `t` where the mixer plays
+    /// them: a clip that follows the tempo counts with its warped length.
+    /// Bakes no audio, so the lanes can ask every frame. `alen` as in
+    /// [`Arrangement::auto_pairs`].
+    pub(crate) fn played_pairs(
+        &self, arr: &Arrangement, t: usize, alen: &dyn Fn(u32) -> u64,
+    ) -> Vec<crate::arrange::XfPair> {
+        let map = self.tempo_map();
+        let (Some(map), Some(track)) = (rhythm_map(map.as_deref(), self.sample_rate()), arr.tracks.get(t)) else {
+            return arr.auto_pairs(t, alen, &|_, _| true);
+        };
+        // Each warped clip stands in as a whole sample of its warped length,
+        // numbered down from the highest asset id.
+        let mut lens = Vec::new();
+        let mut track = track.clone();
+        for cl in track.lanes.iter_mut().flat_map(|l| &mut l.clips) {
+            if let Some(segs) = rhythm_warp(map, cl, cl.playable_len(alen(cl.asset))) {
+                let (asset, pos) = (u32::MAX - lens.len() as u32, cl.data_start());
+                *cl = crate::arrange::Clip { spill: cl.spill, ..crate::arrange::Clip::new(asset, pos) };
+                lens.push(segs.iter().map(|s| s.out_len).sum());
+            }
+        }
+        let played = |id: u32| lens.get((u32::MAX - id) as usize).copied().unwrap_or_else(|| alen(id));
+        Arrangement { tracks: vec![track] }.auto_pairs(0, &played, &|_, _| true)
     }
 
     /// v431: derive the PRESERVE RHYTHM warp (and v3080 the clip stretches;
@@ -8375,6 +8401,26 @@ fn derive_stretch(
     }
 }
 
+/// The tempo map if it can warp anything at `sr`.
+fn rhythm_map(map: Option<&crate::tempo::CompiledMap>, sr: u32) -> Option<&crate::tempo::CompiledMap> {
+    map.filter(|m| m.len() > 1 && sr > 0 && m.sample_rate() == sr)
+}
+
+/// How the tempo map warps the `len` samples `cl` plays (its stretch already
+/// counted); `None` = they play as they are.
+fn rhythm_warp(
+    map: &crate::tempo::CompiledMap,
+    cl: &crate::arrange::Clip,
+    len: u64,
+) -> Option<Vec<crate::tempo::WarpSeg>> {
+    if cl.follow.is_time() || len == 0 {
+        return None;
+    }
+    let start = cl.data_start();
+    let segs = map.warp_segments(start, len, map.bpm_at(start));
+    (!segs.iter().all(|s| s.is_identity())).then_some(segs)
+}
+
 /// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md 6.2/7): bake
 /// every `Follow::Rhythm` AUDIO clip that crosses a differently-tempo'd
 /// section into a time-stretched buffer appended to the asset table and
@@ -8392,8 +8438,7 @@ fn derive_rhythm(
     arr: Arc<Arrangement>,
     len: u64,
 ) -> (Arc<AssetTable>, Arc<Arrangement>, u64) {
-    let Some(map) = map.filter(|m| m.len() > 1 && sr > 0 && m.sample_rate() == sr)
-    else {
+    let Some(map) = rhythm_map(map, sr) else {
         return (assets, arr, len);
     };
     let mut new_arr: Option<Arrangement> = None;
@@ -8409,14 +8454,9 @@ fn derive_rhythm(
                 };
                 let alen = data.len() as u64;
                 let src_len = cl.read_end(alen) - cl.data_start();
-                if src_len == 0 {
+                let Some(segs) = rhythm_warp(map, cl, src_len) else {
                     continue;
-                }
-                let start = cl.data_start();
-                let segs = map.warp_segments(start, src_len, map.bpm_at(start));
-                if segs.iter().all(|s| s.is_identity()) {
-                    continue;
-                }
+                };
                 let out_len: u64 = segs.iter().map(|s| s.out_len).sum();
                 let baked = bake_warp(cache, data, cl.cut, src_len, &segs);
                 if table.is_empty() {

@@ -322,6 +322,8 @@
 
 // v3290: overlaps crossfade by the global setting in playback and exports.
 #[path = "v3290_auto_xfade_tests.rs"] mod v3290_auto_xfade_pins;
+// v3600: the automatic crossfades are drawn on the clips.
+#[path = "v3600_show_fades_tests.rs"] mod v3600_show_fades_pins;
 // v3370: the top bar folds its time controls by measured space.
 #[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;
 // v3450: default text sizes.
@@ -330,6 +332,8 @@
 #[path = "v3470_clip_audition_tests.rs"] mod v3470_clip_audition_pins;
 // v3580: "run script file" asks, then runs a script through the frame loop.
 #[path = "v3580_script_action_tests.rs"] mod v3580_script_action_pins;
+// v3600: scripts added as actions, by name and key across a restart.
+#[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;

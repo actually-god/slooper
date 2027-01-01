@@ -82,6 +82,8 @@ mod sample_envelope_controls;
 mod clip_row;
 mod clip_audition;
 mod script_action;
+mod xfade_view;
+mod user_scripts;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -1011,6 +1013,8 @@ struct ProjSnap {
     midi_binds: [Option<MidiBind>; N_ACTIONS],
     knob_cal: Vec<Option<MidiAxisCal>>,
     short_keys: [Option<KeyBind>; N_ACTIONS],
+    /// v3600: with their keys.
+    user_scripts: Vec<user_scripts::UserScript>,
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
     /// v424: the tempo-map sections AFTER section 0. Automation and MIDI move
@@ -4129,6 +4133,9 @@ pub struct App {
     // --- MIDI bindings: one slot per entry of MidiAction::ALL ---
     midi_binds: [Option<MidiBind>; N_ACTIONS],
     short_keys: [Option<KeyBind>; N_ACTIONS],
+    /// v3600: scripts added as actions.
+    user_scripts: Vec<user_scripts::UserScript>,
+    /// The listening key cell. Slots from `N_ACTIONS` on are `user_scripts`.
     learning_slot: Option<usize>,
     midi_learning_slot: Option<usize>,
     knob_learn: Option<KnobLearn>,
@@ -5023,6 +5030,7 @@ impl App {
             edit_released: false,
             midi_binds,
             short_keys,
+            user_scripts: user_scripts::load(&cfg.script_actions),
             learning_slot: None,
             midi_learning_slot: None,
             knob_learn: None,
@@ -5338,10 +5346,7 @@ impl App {
     pub fn arm_key_slot(&mut self, idx: usize) {
         self.learning_slot = Some(idx);
         self.midi_learning_slot = None;
-        self.status = format!(
-            "press a key for: {} (Esc cancels)",
-            MidiAction::ALL[idx].status_label(&self.arr)
-        );
+        self.status = format!("press a key for: {} (Esc cancels)", self.key_slot_label(idx));
     }
 
     /// The currently captured MIDI binding for slot `idx`, if any.
@@ -5398,6 +5403,10 @@ impl App {
                 self.learn_key(ctx, slot);
                 return; // swallow all keys while learning
             }
+        }
+
+        if self.user_script_keys(ctx) {
+            return;
         }
 
         // Save and command-palette shortcuts run before the TextEdit focus
@@ -6011,7 +6020,7 @@ impl App {
         let Some((key, modifiers, _)) = press else { return };
         // Nothing later in the frame (a focused roll) may act on it as well.
         ctx.input_mut(|i| i.events.retain(|e| key_bind::press_event(e, i.modifiers).is_none()));
-        let action = MidiAction::ALL[slot].status_label(&self.arr);
+        let action = self.key_slot_label(slot);
         if key == egui::Key::Escape {
             self.learning_slot = None; // cancel
             self.midi_learning_slot = None;
@@ -6023,7 +6032,7 @@ impl App {
             // Delete is reserved: it can never be bound. Pressing it
             // while a key cell listens unbinds that slot (blank),
             // mirroring the MIDI column's Delete-to-clear.
-            self.short_keys[slot] = None;
+            self.set_key_slot(slot, None);
             self.learning_slot = None;
             self.save_config();
             self.status = format!("cleared binding: {action}");
@@ -6039,10 +6048,10 @@ impl App {
             format!("{name} is reserved for mixer layout — try another key")
         } else if !key_bind::bindable(key) {
             format!("{name} is a fixed shortcut — try another key")
-        } else if self.short_keys.iter().enumerate().any(|(s, b)| s != slot && *b == Some(bind)) {
+        } else if self.bound_keys().iter().enumerate().any(|(s, b)| s != slot && *b == Some(bind)) {
             format!("{name} is already bound — try another key")
         } else {
-            self.short_keys[slot] = Some(bind);
+            self.set_key_slot(slot, Some(bind));
             self.learning_slot = None;
             self.save_config();
             format!("bound key {name} > {action}")
@@ -6699,6 +6708,7 @@ impl App {
                     || b.midi_binds != self.midi_binds
                     || b.knob_cal != self.knob_cal
                     || b.short_keys != self.short_keys
+                    || b.user_scripts != self.user_scripts
                     || b.chain_on != self.chain_on_all()
                     || b.tempo_rest.as_slice() != &self.tempo.sections()[1..]
             }
@@ -6712,6 +6722,7 @@ impl App {
             midi_binds: self.midi_binds,
             knob_cal: self.knob_cal.clone(),
             short_keys: self.short_keys,
+            user_scripts: self.user_scripts.clone(),
             chain_on: self.chain_on_all(),
             tempo_rest: self.tempo.sections()[1..].to_vec(),
         }
@@ -6771,6 +6782,10 @@ impl App {
         self.midi_binds = s.midi_binds;
         self.knob_cal = s.knob_cal;
         self.short_keys = s.short_keys;
+        if self.user_scripts != s.user_scripts {
+            self.user_scripts = s.user_scripts;
+            self.learning_slot = None; // it may name another script now
+        }
         for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
             self.backend.engine.set_chain_enabled(t, *on);
         }
@@ -6857,7 +6872,7 @@ impl App {
             format!("redo \u{b7} {what}{} step(s) to redo", self.hist.redo_len())
         } else {
             let key = tip_key(&self.short_keys, MidiAction::Undo);
-            let redoes = key_bind::redo_echo(&self.short_keys);
+            let redoes = key_bind::redo_echo(&self.bound_keys());
             format!("undo{key} \u{b7} {what}{} step(s) left{redoes}", self.hist.undo_len())
         };
     }
@@ -11652,6 +11667,7 @@ impl App {
                 merged
             },
             win_layouts: self.win_layouts.clone(),
+            script_actions: self.saved_user_scripts(),
             theme: if self.light_theme { "light" } else { "dark" }.into(),
             ui_theme: self.ui_theme.clone(),
             mpe: self.mpe_on,
@@ -11910,6 +11926,9 @@ impl App {
                     if let Some(other) = keys.iter().enumerate().position(|(j, k)| j != i && *k == *b) {
                         let [a, o] = [i, other].map(|s| MidiAction::ALL[s].status_label(&self.arr));
                         return Err(format!("shortcuts: {} is bound to both {a} and {o}", bind.saved()));
+                    }
+                    if let Some(script) = self.user_scripts.iter().find(|s| s.key == *b) {
+                        return Err(format!("shortcuts: {} already runs the script {}", bind.saved(), script.name));
                     }
                 }
                 self.short_keys = keys;
@@ -32053,6 +32072,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         UiTheme(String),
         ReloadThemes,
         RunScript,
+        UserScript(usize),
     }
     let Some((query, sel)) = app.palette.clone() else {
         app.palette_armed = false;
@@ -32136,6 +32156,10 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     cmds.push(("reload themes".into(), "look", Act::ReloadThemes));
     let script = if app.script_running() { "stop script" } else { "run script file\u{2026}" };
     cmds.push((script.into(), "automation", Act::RunScript));
+    for (i, s) in app.user_scripts.iter().enumerate() {
+        let verb = if app.user_script_runs(i) { "stop" } else { "run" };
+        cmds.push((format!("{verb} script \u{201c}{}\u{201d}", s.name), "automation", Act::UserScript(i)));
+    }
     let ql = query.to_lowercase();
     let toks: Vec<&str> = ql.split_whitespace().collect();
     let rows: Vec<(String, &str, Act)> = cmds
@@ -32307,6 +32331,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 app.status = crate::theme::echo(&entries);
             }
             Act::RunScript => app.run_script_action(),
+            Act::UserScript(i) => app.run_user_script(*i),
         }
         app.palette = None;
         app.palette_armed = false;
@@ -41496,6 +41521,7 @@ fn lane_row(
     };
     // v18: one shared hover point for all hover reactions below.
     let hover_pt = resp.hover_pos();
+    let auto_fades = xfade_view::of_lane(app, t, k);
 
     // ---- paint (clipped to this strip) ----
     let old_clip = ui.clip_rect();
@@ -41547,6 +41573,9 @@ fn lane_row(
         let cx0 = x_of(x0, c.pos, sr, px);
         let cx1 = x_of(x0, c.end(alen), sr, px);
         if cx1 < rect.min.x || cx0 > rect.max.x {
+            if let Some(auto) = auto_fades.as_ref().filter(|_| !locked) {
+                auto.paint(ui.painter(), ci, lane_clip_rect(rect, cx0, cx1), &|s| x_of(x0, s, sr, px));
+            }
             continue;
         }
         let sel = app.sel_clips_set.contains(&(t, k, ci));
@@ -41695,6 +41724,10 @@ fn lane_row(
                     egui::Stroke::NONE,
                 ));
             }
+        }
+        // v3600: the automatic fades on top of them, as playback has them.
+        if let Some(auto) = &auto_fades {
+            auto.paint(ui.painter(), ci, cres, &|s| x_of(x0, s, sr, px));
         }
         if cx1 - cx0 > 36.0 && !name.is_empty() {
             // v492: the name is ELIDED to the clip body (minus the
@@ -44186,34 +44219,35 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
 
         // Keyboard binding for the same action.
         ui.add_space(4.0);
-        let learning = app.learning_slot == Some(idx);
-        let txt = if learning {
-            "press a key…".to_string()
-        } else {
-            match app.short_keys[idx] {
-                Some(k) => k.label(),
-                None => "—".to_string(),
-            }
-        };
-        let mut btn =
-            egui::Button::new(RichText::new(txt).monospace()).min_size(egui::vec2(44.0, 0.0));
-        if learning {
-            btn = btn.fill(COL_LEARN_FILL);
-        }
-        // v179 (TS-024 AC2, coverage gap row): the 44px monospace cell
-        // was the one un-explained bind affordance — it now says what a
-        // click arms and how it commits/cancels.
-        if ui
-            .add(btn)
-            .on_hover_text(
-                "keyboard binding for this action: click, then press a key, \
-                 alone or with Ctrl and/or Shift. Esc cancels; Delete clears the key binding.",
-            )
-            .clicked()
-        {
-            app.arm_key_slot(idx);
-        }
+        key_cell(ui, app, idx, app.short_keys[idx]);
     });
+}
+
+/// The key cell of `slot` (see [`App::learning_slot`]), which now holds `key`.
+fn key_cell(ui: &mut egui::Ui, app: &mut App, slot: usize, key: Option<KeyBind>) {
+    let learning = app.learning_slot == Some(slot);
+    let txt = if learning {
+        "press a key…".to_string()
+    } else {
+        key.map_or_else(|| "—".to_string(), KeyBind::label)
+    };
+    let mut btn = egui::Button::new(RichText::new(txt).monospace()).min_size(egui::vec2(44.0, 0.0));
+    if learning {
+        btn = btn.fill(COL_LEARN_FILL);
+    }
+    // v179 (TS-024 AC2, coverage gap row): the 44px monospace cell
+    // was the one un-explained bind affordance — it now says what a
+    // click arms and how it commits/cancels.
+    if ui
+        .add(btn)
+        .on_hover_text(
+            "keyboard binding for this action: click, then press a key, \
+             alone or with Ctrl and/or Shift. Esc cancels; Delete clears the key binding.",
+        )
+        .clicked()
+    {
+        app.arm_key_slot(slot);
+    }
 }
 
 /// Export the selection, the selected track, the full mix, or one file
@@ -46139,6 +46173,16 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                         effect: ConfirmEffect::ResetBindings,
                     });
                 }
+                if ui
+                    .button("Add Script\u{2026}")
+                    .on_hover_text(
+                        "choose a .slscript file to keep as an action: it gets a row \
+                         below for its key, and a row in the command palette",
+                    )
+                    .clicked()
+                {
+                    app.add_user_script();
+                }
             });
             ui.label(
                 crate::kit::dialog_note(
@@ -46215,6 +46259,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             for a in SETTINGS_EDITING_ROWS.iter().copied() {
                 bind_row(ui, app, a, bind_lab_w);
             }
+            user_scripts::rows(ui, app, bind_lab_w);
             // Track-value knobs bind per project. Retired app-global track
             // knob actions are discarded on config load, not remapped
             // (v255_legacy_knob_binding_drops_not_hijacks).
@@ -47355,6 +47400,9 @@ impl App {
     fn reset_bindings_now(&mut self) {
         for (k, d) in self.short_keys.iter_mut().zip(SHORTCUT_DEFAULTS.iter()) {
             *k = *d;
+        }
+        for u in &mut self.user_scripts {
+            u.key = None;
         }
         for m in self.midi_binds.iter_mut() {
             *m = None;

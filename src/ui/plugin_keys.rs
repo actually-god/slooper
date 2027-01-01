@@ -31,12 +31,13 @@ impl App {
     pub(super) fn plugin_key_table(&self) -> Table {
         let mut table = [None; 10];
         let [copy, cut, paste, ..] = ROLL_EDIT_SLOTS;
+        let keys = self.bound_keys();
         let actions = HISTORY_SLOTS.into_iter().chain([copy, cut, paste]);
         for (slots, index) in table.chunks_mut(2).zip(actions) {
             let Some(bind) = self.short_keys[index] else { continue };
             for (slot, press) in slots.iter_mut().zip([bind, KeyBind { shift: true, ..bind }]) {
                 let KeyBind { key, ctrl, shift } = press;
-                *slot = key_bind::edit_action(&self.short_keys, press).map(|a| (Combo { key, ctrl, shift }, a));
+                *slot = key_bind::edit_action(&keys, press).map(|a| (Combo { key, ctrl, shift }, a));
             }
         }
         table
