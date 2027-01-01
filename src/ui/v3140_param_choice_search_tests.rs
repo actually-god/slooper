@@ -9,29 +9,31 @@ const WAVES: [&str; 4] = ["sine", "triangle", "saw", "square"];
 const SHAPES: [&str; 5] = ["sine", "tri", "square", "saw", "hold"];
 const MODES: [&str; 3] = ["V74lo", "V74mid", "V74hi"];
 
-struct Rig {
-    app: App,
-    ctx: egui::Context,
+pub(super) struct Rig {
+    pub(super) app: App,
+    pub(super) ctx: egui::Context,
     /// Texts of the last frame, without empty and clipped-away ones.
-    texts: Vec<(String, egui::Rect)>,
+    pub(super) texts: Vec<(String, egui::Rect)>,
     /// Those of them in an open list, from top to bottom.
-    list: Vec<(String, egui::Rect)>,
+    pub(super) list: Vec<(String, egui::Rect)>,
+    /// Filled boxes of the last frame.
+    pub(super) boxes: Vec<egui::Rect>,
 }
 
 impl Rig {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let mut app = headless_app(tag);
         app.show_rack = false;
         app.show_mixer = false;
         app.show_master = false;
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
-        let mut rig = Self { app, ctx, texts: vec![], list: vec![] };
+        let mut rig = Self { app, ctx, texts: vec![], list: vec![], boxes: vec![] };
         rig.step(vec![]);
         rig
     }
 
-    fn step(&mut self, events: Vec<egui::Event>) {
+    pub(super) fn step(&mut self, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
             time: Some(test_time()),
@@ -56,15 +58,20 @@ impl Rig {
         });
         out.textures_delta.clear();
         self.texts = out.shapes.iter().filter_map(text).collect();
+        let boxes = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) => Some(r.rect),
+            _ => None,
+        });
+        self.boxes = boxes.collect();
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..5 {
             self.step(vec![]);
         }
     }
 
-    fn click(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+    pub(super) fn click(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
         self.step(vec![moved(pos)]);
         for pressed in [true, false] {
             self.step(vec![egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]);
@@ -72,7 +79,7 @@ impl Rig {
         self.settle();
     }
 
-    fn key(&mut self, key: egui::Key, text: Option<&str>) {
+    pub(super) fn key(&mut self, key: egui::Key, text: Option<&str>) {
         for pressed in [true, false] {
             let mut events = vec![egui::Event::Key {
                 key,
@@ -87,18 +94,18 @@ impl Rig {
         self.settle();
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             let c = c.to_string();
             self.key(egui::Key::from_name(&c).expect("a letter key"), Some(&c));
         }
     }
 
-    fn listed(&self) -> Vec<&str> {
+    pub(super) fn listed(&self) -> Vec<&str> {
         self.list.iter().map(|(t, _)| t.as_str()).collect()
     }
 
-    fn caption(&self, label: &str) -> egui::Rect {
+    pub(super) fn caption(&self, label: &str) -> egui::Rect {
         let hit = self.texts.iter().rev().find(|(t, _)| t == label);
         hit.unwrap_or_else(|| panic!("{label:?} is not visible in {:?}", self.texts)).1
     }

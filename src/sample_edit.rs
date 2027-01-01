@@ -408,13 +408,22 @@ fn resample_to(x: &[f32], out_len: usize) -> Vec<f32> {
 /// WSOLA: raised-cosine overlap-add with best-continuity segment search
 /// (no FFT). `factor` = output length / input length.
 pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
+    if (factor - 1.0).abs() < 1e-3 {
+        return x.to_vec();
+    }
+    wsola_to(x, (x.len() as f64 * factor).max(1.0) as usize).unwrap_or_else(|| x.to_vec())
+}
+
+/// v3080: [`wsola`] to EXACTLY `want` samples. The first window is a verbatim
+/// copy, so an attack at the start stays sharp and in place. `None` when `x`
+/// is too short to hold one window.
+fn wsola_to(x: &[f32], want: usize) -> Option<Vec<f32>> {
     let n = x.len();
-    let want = (n as f64 * factor).max(1.0) as usize;
     // v63: short one-shots need smaller windows. Use the shorter of
     // the two spans so compression also has room for multiple frames.
     let w = (n.min(want) / 6).clamp(64, 2048) & !1;
-    if (factor - 1.0).abs() < 1e-3 || n <= w {
-        return x.to_vec();
+    if n <= w {
+        return None;
     }
     let h = w / 2;
     let search = h / 2;
@@ -457,7 +466,16 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
         }
         out.extend_from_slice(&frame[overlap..]);
     }
-    out
+    Some(out)
+}
+
+/// v3080: all of `src` over exactly `want` samples at the same pitch. A
+/// source of a few samples has no pitch to keep and is resampled.
+pub(crate) fn stretch_to(src: &[f32], want: usize) -> Vec<f32> {
+    if src.len() == want {
+        return src.to_vec();
+    }
+    wsola_to(src, want).unwrap_or_else(|| resample_to(src, want))
 }
 
 /// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md § 7): piecewise
