@@ -8030,6 +8030,68 @@ mod tests {
         assert!(!e.instrument, "numInputs=1, flags=0 => effect");
     }
 
+    // Exercise the isolated scan reply and the GUI-thread open path. A missing
+    // file (e.g. removed after discovery) cannot be found by a directory walk.
+    fn v2870_errors(path: &Path) -> String {
+        let rows = {
+            let _loader = vst_loader_lock();
+            probe_isolated(path, VstKind::V2)
+        };
+        assert_eq!(rows.len(), 1);
+        let reason = rows[0].error.as_deref().expect("failed VST2 probe");
+        let direct = open(path, VstKind::V2, 48_000, None).err().expect("failed VST2 open");
+        assert_eq!(direct, format!("load: {reason}"));
+        reason.to_owned()
+    }
+
+    #[test]
+    fn v2870_vst2_unsupported_file_names_native_format() {
+        let dir = w6_temp_dir("unsupported");
+        let file = dir.join("junk").with_extension(std::env::consts::DLL_EXTENSION);
+        std::fs::write(&file, b"not a library").unwrap();
+        let why = v2870_errors(&file);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(why.contains("Unsupported") && why.contains("VST2")
+            && why.contains(std::env::consts::DLL_SUFFIX), "{why}");
+    }
+
+    #[test]
+    fn v2870_vst2_loader_keeps_os_reason() {
+        let dir = w6_temp_dir("missing");
+        let file = dir.join("gone").with_extension(std::env::consts::DLL_EXTENSION);
+        let why = v2870_errors(&file);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(why.contains("VST2") && why.contains("dependencies"), "{why}");
+        // dlerror names the missing library. libloading puts the Win32
+        // error code in Error::source(), NOT its Display string.
+        #[cfg(unix)]
+        assert!(why.contains(&format!("{}:", file.display())), "{why}");
+        #[cfg(windows)]
+        assert!(why.contains("os error 126"), "{why}");
+    }
+
+    #[test]
+    fn v2870_vst2_missing_entry_names_both_exports() {
+        // A loadable native module, but it exports only the VST3 factory.
+        let dir = w6_temp_dir("no-entry");
+        let file = dir.join(v66_lib());
+        std::fs::copy(v66_fixture(v66_lib()), &file).unwrap();
+        let why = v2870_errors(&file);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(why.contains("VST2 entry point") && why.contains("VSTPluginMain")
+            && why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn v2870_vst2_valid_fixture_probes_and_opens() {
+        let (file, path) = w6_vst2_copy("valid");
+        let rows = scan_with(&[path.parent().unwrap().to_owned()], false);
+        w6_assert_clean_effect(&rows, file);
+        let load = open(&path, VstKind::V2, 48_000, None).unwrap();
+        assert_eq!(load.entry.current_program(), Some(0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// THE live proof of the whole W6 dispatch chain on Linux: the committed
     /// fixture `.so` is scanned, fork-probed, and reads back its name.
     #[cfg(unix)] // loads the Linux .so fixture through the fork probe
