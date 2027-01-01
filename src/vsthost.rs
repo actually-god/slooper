@@ -3815,7 +3815,7 @@ impl Vst2Handle {
     }
     /// v60: rebuild a handle from [`Self::as_usize`] so a program select
     /// can carry the address into an `on_gui_thread` job.
-    fn from_addr(addr: usize) -> Self {
+    pub(crate) fn from_addr(addr: usize) -> Self {
         Self(addr as *mut vst2::api::AEffect)
     }
     /// Raw `AEffect::dispatcher` call with a VST2 opcode number.

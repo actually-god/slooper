@@ -21764,17 +21764,21 @@ impl App {
             .collapsible(false)
             .constrain(false)
             .fade_in(false);
-        if self.dyn_rect(idx).is_none() {
-            // No remembered float rect yet: open just big enough to hold
-            // the plugin's own area (chrome borders included). W12c: the
-            // plugin's area is physical px, the chrome speaks points —
-            // convert through the live scale (borders stay points).
-            let (sw, sh) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
-            w = w.default_size(egui::vec2(sw + 16.0, sh + 30.0));
-        }
         // v348: remembered rect + carry follow through the shared scaffold
         // half; NO forced-rect adoption (the plugin owns this size, v305).
-        let (w, _) = self.dyn_float_prep(idx, w, false);
+        (w, _) = self.dyn_float_prep(idx, w, false);
+        if size.0 > 0 && size.1 > 0 {
+            // v3410: on every frame, because a default size only counts on
+            // the first one, before a VST2 plugin has told its size, and
+            // the plugin may change it later. W12c: physical px -> points at
+            // the live scale, borders stay points. The height is the room
+            // the body may use; the frame wraps what the body draws.
+            let (sw, _) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
+            let room = ctx.content_rect().size();
+            let borders = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
+            let width = (sw + borders).max(win_min_size(self, idx)[0]).min(room.x);
+            w = w.fixed_size(egui::vec2(width, room.y));
+        }
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
@@ -21830,8 +21834,14 @@ impl App {
             );
             return;
         }
-        if !painted {
+        let sized = size.0 > 0 && size.1 > 0;
+        if !painted || !sized {
             ui.label("waiting for the plugin to draw\u{2026}");
+        }
+        if !sized {
+            // v3410: a VST2 plugin tells its size only once it is open. No
+            // slot until then: the container waits out of sight.
+            return;
         }
         let offered = ui.available_rect_before_wrap().intersect(ui.max_rect());
         // W12c: the plugin's size is PHYSICAL px (its effEditRect) and
@@ -21940,9 +21950,16 @@ impl App {
                 // MUST re-land even if it equals the pre-detach value.
                 self.embed_vis.remove(&xid);
                 self.embed_sync.remove(&xid);
+                self.embed_scroll.remove(&xid); // detaching scrolled it back
                 continue;
             }
-            let want = !busy && self.embed_slot.contains_key(&xid);
+            let slotted = self.embed_slot.contains_key(&xid);
+            if !slotted && !self.embed_vis.contains_key(&xid) {
+                // v3410: still parked, so nothing shows. Hiding it would
+                // fail the live-child check, which needs it visible.
+                continue;
+            }
+            let want = !busy && slotted;
             if self.embed_vis.get(&xid) != Some(&want) {
                 self.embed_vis.insert(xid, want);
                 crate::vsthost::post(move || {
