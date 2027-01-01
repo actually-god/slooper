@@ -3916,8 +3916,7 @@ impl OfflineRender {
                     let alen = data.len() as u64;
                     let dstart = cl.data_start() as usize;
                     let dend = cl
-                        .data_end(alen)
-                        .min(cl.end(alen))
+                        .read_end(alen)
                         .min(len as u64)
                         .max(cl.data_start());
                     // v34 R10: past the playable source is SILENCE — the
@@ -4350,7 +4349,7 @@ impl OfflineRender {
                 };
                 let alen_u = data.len() as u64;
                 let dstart = cl.data_start() as usize;
-                let dend = cl.data_end(alen_u).min(cl.end(alen_u)) as usize;
+                let dend = cl.read_end(alen_u) as usize;
                 for k in dstart..dend {
                     let o = k - from as usize;
                     if o >= len {
@@ -8229,7 +8228,7 @@ impl Proc {
                     // trimmed start (`cut`) shifts the read offset, and a
                     // `play_len` past the data adds nothing (silence).
                     let dstart = cl.data_start();
-                    let dend = cl.data_end(alen).min(c1);
+                    let dend = cl.read_end(alen);
                     let wd0 = w0.max(dstart);
                     let wd1 = w1.min(dend);
                     if wd0 < wd1 {

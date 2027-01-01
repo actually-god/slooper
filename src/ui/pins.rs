@@ -262,3 +262,6 @@
 
 // v2100: named synth settings are a dropdown in the instrument window.
 #[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
+
+// v2960: a clip's time stretch is saved, copied and per placement.
+#[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;

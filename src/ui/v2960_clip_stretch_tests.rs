@@ -1,0 +1,89 @@
+//! v2960 (card t_52ce4b11): a clip's time stretch belongs to that one
+//! placement and survives save/load, undo snapshots, copy/paste and split.
+use super::*;
+use crate::arrange::Stretch;
+
+/// Two placements of one 4800-sample sample; the first is stretched to 7001.
+fn rig(tag: &str) -> (App, u32) {
+    let dir = std::env::temp_dir().join(format!("sp-uity-{tag}-wav"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = dir.join("tone.wav");
+    let data: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
+    crate::audio_io::export(&wav, 48_000, &data, crate::audio_io::ExportFormat::Wav).unwrap();
+    let mut app = headless_app(tag);
+    app.sample_rate = 48_000;
+    app.backend.engine.set_sample_rate(48_000);
+    let a = app.ensure_asset(&wav).unwrap() as u32;
+    let alen = app.asset_len(a);
+    assert_eq!(alen, 4_800);
+    app.arr.insert(0, 0, Clip::new(a, 1_000).stretch_right_to(8_001, alen));
+    app.arr.insert(0, 0, Clip::new(a, 20_000));
+    (app, a)
+}
+
+#[test]
+fn v2960_stretch_reloads_exactly_and_leaves_the_sibling_and_source_alone() {
+    let (app, a) = rig("v2960load");
+    let source = app.assets[a as usize].data.to_vec();
+    let pr = app.build_project("v2960".into());
+    assert_eq!(pr.file_version(), project::VERSION, "0.26 would drop the stretch: it has to refuse");
+    let dir = std::env::temp_dir().join(format!("sl-v2960-{}", std::process::id()));
+    let path = project::project_path(&dir, "v2960");
+    project::save(&path, &pr).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"version\": 5"));
+    assert_eq!(text.matches("\"stretch\": [").count(), 1, "the sibling writes no stretch");
+
+    let back = project::load(&path).unwrap();
+    let mut other = headless_app("v2960load2");
+    other.sample_rate = 48_000;
+    other.apply_load(&dir, &back, &LoadSel::all());
+    let clips = &other.arr.tracks[0].lanes[0].clips;
+    assert_eq!(clips[..], app.arr.tracks[0].lanes[0].clips[..], "every field reloads exactly");
+    assert_eq!((clips[0].pos, clips[0].end(4_800)), (1_000, 8_001));
+    assert_eq!(clips[0].stretch, Stretch::from((7_001, 4_800)));
+    assert_eq!(clips[1], Clip::new(a, 20_000));
+    assert_eq!(app.assets[a as usize].data.to_vec(), source);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A project without a stretched clip keeps its format and its bytes.
+#[test]
+fn v2960_old_projects_load_unstretched_and_save_as_before() {
+    let old: ProjClip = serde_json::from_str(r#"{"asset":1,"pos":5,"cut":7,"play_len":9}"#).unwrap();
+    assert!(old.stretch.is_identity());
+    assert!(!serde_json::to_string(&old).unwrap().contains("stretch"));
+    let broken: ProjClip = serde_json::from_str(r#"{"asset":1,"pos":5,"stretch":[0,3]}"#).unwrap();
+    assert!(broken.stretch.is_identity(), "a zero ratio repairs to unstretched");
+    let (mut app, _) = rig("v2960old");
+    app.arr.tracks[0].lanes[0].clips.remove(0);
+    let pr = app.build_project("v2960".into());
+    assert_eq!(pr.file_version(), project::BASE_VERSION);
+}
+
+#[test]
+fn v2960_copies_keep_the_stretch() {
+    let (mut app, a) = rig("v2960copy");
+    let want = app.arr.tracks[0].lanes[0].clips[0];
+    app.sel_clips = vec![(0, 0, 0)];
+    app.clipboard_copy();
+    app.clipboard_paste();
+    let clips = app.arr.tracks[0].lanes.iter().flat_map(|l| &l.clips);
+    let pasted: Vec<_> = clips.filter(|c| c.asset == a && c.pos == 0).collect();
+    assert_eq!(pasted, [&Clip { pos: 0, ..want }]);
+}
+
+/// Playback and export do not stretch audio yet (card t_f16476a4). Until they
+/// do, a stretched clip plays 1:1 inside its source instead of reading past it.
+#[test]
+fn v2960_mixers_stay_inside_the_source_of_a_stretched_clip() {
+    let (app, _) = rig("v2960mix");
+    let engine = &app.backend.engine;
+    let assets = app.assets.iter().map(|a| a.data.clone()).collect::<Vec<_>>();
+    engine.set_project(Arc::new(assets), Arc::new(app.arr.clone()), 30_000);
+    let (_, out) = engine.render_selection(&[(0, 0, 0)]).expect("selection renders");
+    assert!(out.iter().any(|x| x.abs() > 0.1));
+    let mix = engine.render_project().expect("project renders");
+    assert!(mix[1_000..5_800].iter().any(|x| x.abs() > 0.1));
+    assert!(mix[5_800..20_000].iter().all(|x| *x == 0.0), "nothing past the source");
+}
