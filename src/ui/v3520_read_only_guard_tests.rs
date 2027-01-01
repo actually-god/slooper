@@ -106,6 +106,11 @@ fn v3520_commands_leave_a_read_only_track_alone() {
     };
     v3520_twice(&mut app, &ctx, "delete", |app, _| slot(app, &[0], MidiAction::DeleteSelection));
     v3520_twice(&mut app, &ctx, "cut", |app, _| slot(app, &[0], MidiAction::CutClips));
+    v3520_twice(&mut app, &ctx, "cut leaves the clipboard", |app, _| {
+        app.clipboard = None;
+        slot(app, &[0], MidiAction::CutClips);
+        assert_eq!(app.clipboard.is_none(), app.arr.tracks[0].read_only);
+    });
     v3520_twice(&mut app, &ctx, "merge", |app, _| slot(app, &[0, 2], MidiAction::MergeSelection));
     v3520_twice(&mut app, &ctx, "duplicate", |app, _| slot(app, &[0], MidiAction::DuplicateSelection));
     v3520_twice(&mut app, &ctx, "nudge", |app, _| slot(app, &[2], MidiAction::NudgeRight));
@@ -179,15 +184,23 @@ fn v3520_clip_menu_and_clip_row_leave_a_read_only_track_alone() {
         let reset = galley_centers(app, ctx, "reset", true)[0];
         click_pt(app, ctx, reset);
     });
-    v3520_twice(&mut app, &ctx, "clip row: gain", |app, ctx| {
+    // A MIDI clip shows its own fades.
+    let mut pat = crate::midipat::Pattern::new(120);
+    pat.notes.push(crate::midipat::Note { ch: 0, note: 60, vel: 100, press: 0, start: 0, len: 480, bend: None });
+    let k = app.assets.len() as u32;
+    app.assets.push(crate::assets::Asset::midi(k, "notes".into(), std::path::PathBuf::new(), Arc::new(pat), false));
+    app.arr.tracks[0].lanes[0].clips[2] = Clip::new(k, 3 * 48_000);
+    for slider in ["gain", "fade in", "fade out"] {
+    v3520_twice(&mut app, &ctx, &format!("clip row: {slider}"), |app, ctx| {
         app.select_one((0, 0, 2));
         frame(app, ctx, vec![]);
-        let label = galley_centers(app, ctx, "gain", true)[0];
+        let label = galley_centers(app, ctx, slider, true)[0];
         let from = label - egui::vec2(140.0, 0.0);
         frame_keys(app, ctx, vec![moved(from), btn(from, egui::PointerButton::Primary, true)]);
         frame_keys(app, ctx, vec![moved(from + egui::vec2(20.0, 0.0))]);
         frame_keys(app, ctx, vec![btn(from + egui::vec2(20.0, 0.0), egui::PointerButton::Primary, false)]);
     });
+    }
 }
 
 /// The menu sits on lane 1 and removes lane 2 before it was drawn: this
