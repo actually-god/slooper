@@ -1316,10 +1316,12 @@ fn snap_popup_h() -> f32 {
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
 /// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
 /// runs `App::delete_snap_custom` (every selector falls back together).
+/// v3210: `find` hides the rows a search does not match, never the entry row.
 /// Returns true when anything persistable changed (caller saves config).
 #[allow(clippy::too_many_arguments)]
 fn snap_selector_body(
     ui: &mut egui::Ui,
+    find: &crate::kit::MenuFilter,
     sub: &mut usize,
     custom: &mut Option<u32>,
     presets: &mut Vec<u32>,
@@ -1330,7 +1332,12 @@ fn snap_selector_body(
     deleted: &mut Option<u32>,
 ) -> bool {
     let mut changed = false;
+    let mut built_in = false;
     for (n, s) in SUBDIVISIONS.iter().enumerate() {
+        if !find.shows(s.1) {
+            continue;
+        }
+        built_in = true;
         let on = custom.is_none() && *sub == n;
         if ui.selectable_label(on, s.1).clicked() {
             ui.close();
@@ -1344,7 +1351,9 @@ fn snap_selector_body(
             }
         }
     }
-    if !presets.is_empty() {
+    let mut saved = presets.clone();
+    saved.retain(|n| find.shows(&format!("1/{n}")));
+    if built_in && !saved.is_empty() {
         ui.separator();
     }
     // The saved list scrolls inside its own capped band so the entry row
@@ -1353,7 +1362,7 @@ fn snap_selector_body(
         .id_salt("snap_saved_fractions")
         .max_height(SNAP_SAVED_BAND_H)
         .auto_shrink([true, true]), |ui| {
-            for n in presets.clone() {
+            for n in saved {
                 let on = *custom == Some(n);
                 ui.horizontal(|ui| {
                     if ui.selectable_label(on, format!("1/{n}")).clicked() {
@@ -39109,6 +39118,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .show_ui(ui, |ui| {
                     s_changed = snap_selector_body(
                         ui,
+                        &Default::default(),
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39219,6 +39229,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             .show_ui(ui, |ui| {
                 q_changed = snap_selector_body(
                     ui,
+                    &Default::default(),
                     &mut app.q_sub,
                     &mut app.q_custom,
                     &mut app.snap_custom_presets,
