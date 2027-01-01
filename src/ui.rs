@@ -5450,7 +5450,7 @@ impl App {
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
         {
-            self.open_search();
+            self.open_search(ctx);
             return;
         }
 
@@ -39347,10 +39347,10 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize, find: &win_find::
         ui.weak("no matches");
     }
     if find.retyped {
-        app.status = match hits {
-            _ if find.query.is_empty() => "synth search \u{b7} showing everything".into(),
-            0 => format!("synth search \u{b7} no match for \u{201c}{}\u{201d}", find.query),
-            _ => format!("synth search \u{b7} {hits} match(es)"),
+        app.status = if find.query.is_empty() {
+            "synth search \u{b7} showing everything".into()
+        } else {
+            find.found("synth", hits)
         };
     }
     if n_rows <= 2 && !alone {
@@ -44335,6 +44335,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     let id = egui::Id::new(("dynwin-chain", loop_i));
     if raise {
         app.reveal_window(ui.ctx(), idx, id);
+        app.win_find_use(DynKind::Chain(loop_i));
     }
     let known = app.dyn_rect(idx).is_some();
     if fresh && known {
@@ -44450,16 +44451,23 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
 /// uses the kit's floating scrollbar in both the floating and docked layouts.
 /// v1249: the slot rows, add controls and footer all share this viewport;
 /// the kit reserves the gutter on overflow, including at the 240×120 floor.
+/// v3690: the search row stays in view above it, as in the synth picker.
 fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
+    let find = app.win_find_row(ui, DynKind::Chain(loop_i));
     if !ui.available_size().is_finite() {
+        chain_windows::effect_find_rows(ui, app, loop_i, &find);
         return chain_win_body(ui, app, loop_i);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
     let out = crate::kit::floating_scroll(
         ui,
-        |a| a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]),
+        |a| {
+            let a = a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]);
+            if find.retyped { a.vertical_scroll_offset(0.0) } else { a }
+        },
         |ui| {
             ui.set_max_width(w);
+            chain_windows::effect_find_rows(ui, app, loop_i, &find);
             chain_win_body(ui, app, loop_i)
         },
     );
@@ -44708,28 +44716,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
             .show_ui(ui, |ui| {
-                for s in &stems {
-                    let name = app
-                        .fx_registry
-                        .desc(s)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| s.clone());
-                    // v87 (TS-013): a popup row clipped by the popup width
-                    // hovers its full text + the script file; a fully-visible
-                    // row keeps the plain action copy (kit::row_clipped).
-                    let resp = ui.selectable_label(false, format!("{name}  ({s})"));
-                    let tip = if crate::kit::row_clipped(&resp, ui) {
-                        format!(
-                            "{name}  ({s})\n{}\nadd this effect to the chain",
-                            app.fx_registry.dir().join(format!("{s}.rs")).display()
-                        )
-                    } else {
-                        "add this effect to the chain".to_string()
-                    };
-                    if resp.on_hover_text(tip).clicked() {
-                        app.add_fx_script(loop_i, s);
-                    }
-                }
+                chain_windows::script_effect_rows(ui, app, loop_i, &stems, "");
             })
             // v86 (TS-008): the CLOSED combo explains itself too — the
             // popup items carrying hovers is not enough (the line scans
@@ -44746,56 +44733,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             .height(240.0)
             .popup_style(egui::style::StyleModifier::new(|s| s.spacing.scroll = crate::kit::scroll_style()))
             .show_ui(ui, |ui| {
-                // v76 R1a: a rescan is never silent — the row shows even
-                // while a cached list is painted below it.
-                if app.vst_scan_rx.is_some() {
-                    ui.label(
-                        crate::kit::dialog_note("scanning plugin folders\u{2026} (list = previous scan)",),
-                    );
-                } else if app.vst_scan.is_empty() {
-                    ui.label(
-                        crate::kit::dialog_note("no plugins found \u{2014} add the folder your plugins live \
-                                     in (drag-and-drop installs included) and press \
-                                     Rescan Plugins below",),
-                    );
-                }
-                for e in app.vst_scan.clone() {
-                    if let Some(err) = e.error.as_ref() {
-                        // v76 R1b: broken files are LISTED, dimmed
-                        // and explain themselves — the documented
-                        // VstEntry.error contract (previously a
-                        // silent skip).
-                        let lbl = format!("\u{d7} {} \u{b7} failed to open", e.name);
-                        // A plain weak label: dimmed, inert.
-                        let rr = ui.label(crate::kit::dialog_note(lbl));
-                        rr.on_hover_text(format!("{} \u{b7} {err}", e.path.display()));
-                        continue;
-                    }
-                    // v0.19: an instrument is NOT an effect.
-                    // Synths never belong in the mixer
-                    // chain — they are bound through the
-                    // track header's synth (♪) picker.
-                    if e.instrument {
-                        continue;
-                    }
-                    let label =
-                        format!("[{}] {} \u{2014} {}", e.kind.tag(), e.name, e.vendor);
-                    // v87 (TS-013): clipped row -> full row text + the
-                    // plugin file it names (kit::row_clipped); the
-                    // visible row keeps only the action copy.
-                    let resp = ui.selectable_label(false, &label);
-                    let tip = if crate::kit::row_clipped(&resp, ui) {
-                        format!(
-                            "{label}\n{}\nEffect plugin for this track's chain",
-                            e.path.display()
-                        )
-                    } else {
-                        "Effect plugin for this track's chain".to_string()
-                    };
-                    if resp.on_hover_text(tip).clicked() {
-                        app.add_fx_plugin(loop_i, &e);
-                    }
-                }
+                chain_windows::plugin_effect_rows(ui, app, loop_i, "");
             })
             // v86 (TS-008): closed-combo hover — see the addfx combo note.
             .response
@@ -83933,8 +83871,11 @@ mod tests {
     fn v86_plugin_hover_region_scan() {
         let srcs = crate::ui::ui_src();
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 9] = [
+        // v3690: the rows of both add dropdowns live in chain_windows.rs.
+        let prod = &[prod, include_str!("ui/chain_windows.rs"), "fn end() {}"].join("\n");
+        const REGIONS: [&str; 10] = [
             "fn chain_win_body(",
+            "fn effect_row(",
             "fn plugin_folders_block(",
             "fn arrow_button(",
             "fn synth_pick_body(",
@@ -83994,10 +83935,11 @@ mod tests {
             offenders.join("\n")
         );
         assert!(
-            checked >= 28,
+            checked >= 27,
             // Floor retargets: v980 removed the picker's duplicate "Rescan
-            // Plugins", v1700 the strip's mono/poly button; the floor
-            // stays a broken-scan detector, not a contract count.
+            // Plugins", v1700 the strip's mono/poly button, v3690 made the
+            // rows of the two add dropdowns one; the floor stays a
+            // broken-scan detector, not a contract count.
             "scan found only {checked} plugin affordances \u{b7} broken scan"
         );
     }
@@ -84509,9 +84451,13 @@ mod tests {
         };
         assert_eq!(
             prod.matches("kit::row_clipped(").count(),
-            4,
-            "chain row + both add-combo popups + the drum grid pad-name label detect right-overflow via kit"
+            2,
+            "the chain row + the drum grid pad-name label detect right-overflow via kit"
         );
+        // v3690: one row renderer for both add dropdowns and the search results.
+        let chain = include_str!("ui/chain_windows.rs");
+        assert_eq!(chain.matches("kit::row_clipped(").count(), 1, "the rows that add an effect");
+        assert_eq!(chain.matches("clip_rect().max.x").count(), 0);
         assert_eq!(
             prod.matches("kit::label_clipped(").count(),
             3,

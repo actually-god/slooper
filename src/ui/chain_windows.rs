@@ -76,3 +76,97 @@ impl App {
         }
     }
 }
+
+/// v3690: one row that adds an effect, in the add dropdowns and in the search
+/// results. Cut off at the edge, it hovers its whole text and its file.
+fn effect_row(ui: &mut egui::Ui, label: &str, file: &std::path::Path, tip: &str) -> bool {
+    let resp = ui.selectable_label(false, label);
+    let tip = if crate::kit::row_clipped(&resp, ui) {
+        format!("{label}\n{}\n{tip}", file.display())
+    } else {
+        tip.to_string()
+    };
+    resp.on_hover_text(tip).clicked()
+}
+
+/// The scripts among `stems` whose row matches `query`. A click adds one to
+/// the chain of `t`. Returns how many there are.
+pub(super) fn script_effect_rows(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    t: usize,
+    stems: &[String],
+    query: &str,
+) -> usize {
+    let mut hits = 0;
+    for s in stems {
+        let name = app.fx_registry.desc(s).map_or_else(|| s.clone(), |d| d.name.clone());
+        let label = format!("{name}  ({s})");
+        if !search_words_hit(query, &label) {
+            continue;
+        }
+        hits += 1;
+        let file = app.fx_registry.dir().join(format!("{s}.rs"));
+        if effect_row(ui, &label, &file, "add this effect to the chain") {
+            app.add_fx_script(t, s);
+        }
+    }
+    hits
+}
+
+/// The same for the scanned effect plugins. Files that failed to open are
+/// listed too, dimmed, with the reason on hover.
+pub(super) fn plugin_effect_rows(ui: &mut egui::Ui, app: &mut App, t: usize, query: &str) -> usize {
+    // v76 R1a: a rescan is never silent, even while the last list is shown.
+    if app.vst_scan_rx.is_some() {
+        ui.label(crate::kit::dialog_note("scanning plugin folders\u{2026} (list = previous scan)"));
+    } else if app.vst_scan.is_empty() && query.is_empty() {
+        ui.label(crate::kit::dialog_note(
+            "no plugins found \u{2014} add the folder your plugins live in (drag-and-drop installs \
+             included) and press Rescan Plugins below",
+        ));
+    }
+    let mut hits = 0;
+    for e in app.vst_scan.clone() {
+        let label = match &e.error {
+            Some(_) => format!("\u{d7} {} \u{b7} failed to open", e.name),
+            // v0.19: instruments are bound in the synth picker instead.
+            None if e.instrument => continue,
+            None => format!("[{}] {} \u{2014} {}", e.kind.tag(), e.name, e.vendor),
+        };
+        if !search_words_hit(query, &label) {
+            continue;
+        }
+        hits += 1;
+        if let Some(err) = &e.error {
+            let why = format!("{} \u{b7} {err}", e.path.display());
+            ui.label(crate::kit::dialog_note(label)).on_hover_text(why);
+        } else if effect_row(ui, &label, &e.path, "Effect plugin for this track's chain") {
+            app.add_fx_plugin(t, &e);
+        }
+    }
+    hits
+}
+
+/// v3690: what the search of the chain window of `t` found, above the chain.
+/// The chain itself is never filtered.
+pub(super) fn effect_find_rows(ui: &mut egui::Ui, app: &mut App, t: usize, find: &win_find::FindRow) {
+    if find.query.is_empty() {
+        if find.retyped {
+            app.status = "effect search \u{b7} type to filter, Esc closes".into();
+        }
+        return;
+    }
+    let stems = app.fx_registry.pickable_stems();
+    let mut hits = script_effect_rows(ui, app, t, &stems, &find.query);
+    if t != FX_MASTER {
+        hits += plugin_effect_rows(ui, app, t, &find.query); // MASTER hosts scripts only
+    }
+    if hits == 0 {
+        ui.weak("no matches");
+    }
+    if find.retyped {
+        app.status = find.found("effect", hits);
+    }
+    ui.separator();
+}

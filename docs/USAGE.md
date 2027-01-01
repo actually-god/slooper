@@ -1662,6 +1662,7 @@ redo, a zoom key or an arrow key repeats it; plain keys such as `Space` act once
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `Ctrl+F` | search the asset rack (also the rack's magnifier button): shows the rack and filters its rows by name or sub-folder as you type, opening collapsed groups that match. `Esc` clears and closes |
 | `Ctrl+F` in the **synth picker** | search its list instead: type part of a name, or a type such as `vst3`. It applies while the picker is the window you opened or clicked last, docked or floating. `Esc` clears and closes. This is the rack search's key, so it changes with that row |
+| `Ctrl+F` in an **FX chain** window | find an effect to add: type part of a name, or a type such as `vst3`, and click a result to add it to this chain. Lists effect scripts and, on tracks, plugins. The chain below is not filtered. Same key and rules as in the synth picker |
 | `Ctrl+=` / `Ctrl+-` | make the whole interface 10 % larger / smaller, from 70 % to 160 % (`Ctrl++` also zooms in). Same value as the scale slider in Settings ▸ GUI |
 | `Ctrl+0` | interface back to 100 % |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
@@ -1791,7 +1792,7 @@ once ([what closes one](#synth-effect-and-chain-windows)). In each window:
   *× not loaded* until the next rescan. Clicking a loaded slot opens its
   editor.
 - **+ effect** adds a scripted effect; **+ VST plugin** adds a scanned
-  binary plugin. **Effects folder** / **Rescan effects** manage script
+  binary plugin. `Ctrl+F` searches both lists at once. **Effects folder** / **Rescan effects** manage script
   location (default: `share/slooper/effects` next to the installed program,
   else `~/.local/share/slooper/effects` — Windows
   `%LOCALAPPDATA%\slooper\effects` — when that can't be created; seeded with
