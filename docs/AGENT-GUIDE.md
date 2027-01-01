@@ -673,6 +673,10 @@ so concurrent additions survive. Do not add new registrations or pin
      (`dock_last`/`float_out`); float-window dock buttons are painted
      on a Foreground layer and hit-tested in `free_drag_pass` (egui
      0.36 Windows take no title-bar widgets).
+     A carried window docks only on a `drop_target` (v3510): the edge's
+     `dock_strip` or a docked header. The preview and the release both
+     read it; `snap_zone` only picks which strip shows. Escape =
+     `cancel_carry`.
      (d) a dock edge owns its thickness (v3020, `App.dock_thick`): the first
      window on an empty edge brings its saved or default size, later ones
      take the edge's, and only the edge's divider changes it
