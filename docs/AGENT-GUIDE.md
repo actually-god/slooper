@@ -638,15 +638,17 @@ so concurrent additions survive. Do not add new registrations or pin
      (`dock_last`/`float_out`); float-window dock buttons are painted
      on a Foreground layer and hit-tested in `free_drag_pass` (egui
      0.36 Windows take no title-bar widgets).
-     (d) `docked_head` latches
-     BOTH panel dims: cross only on real divider moves (the runaway
-     rule) but the ALONG share records freely — fair-share defaults
-     read it after every id-salt reflow.
+     (d) a dock edge owns its thickness (v3020, `App.dock_thick`): the first
+     window on an empty edge brings its saved or default size, later ones
+     take the edge's, and only the edge's divider changes it
+     (`draw_docked_edge`). Contents never resize a slot (`docked_window`).
+     The ALONG share is each window's own (`remember_dock_size`).
      (e) dock-geometry history (v337): EVERY transition entry snapshots
      the context it leaves (`dock_hist_leave` at dock_at/dock_tab_into/
      dock_last/undock_to/dock_all_windows) and every landing restores
      that context's record through the SAME lookup the ghost uses
-     (`dock_hist_lookup` — ghost == landed, single source); the store is
+     (`dock_hist_lookup` — ghost == landed, single source; on an occupied
+     edge the edge's thickness wins over the recorded one); the store is
      `Config.dock_hist` (lenient loader that can never quarantine a
      config, bounded count-only LRU, NO time expiry). Layout templates
      stay authoritative — a template apply never reads or writes the

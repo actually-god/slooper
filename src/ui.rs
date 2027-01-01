@@ -31939,10 +31939,17 @@ fn saved_dock_thickness(app: &App, edge: i16, ids: &[usize]) -> f32 {
 /// Returns the new thickness while its own divider is dragged, else `thick`:
 /// neither the contents nor a small viewport can change it (v3020). egui
 /// caches the painted size by panel id, so that cache is overwritten first.
+/// `collapsed`: the panel shrinks to its header and has no divider; the edge
+/// still keeps `thick` for when it opens again.
+#[allow(clippy::too_many_arguments)]
 fn show_dock_panel(
     ui: &mut egui::Ui, panel: egui::Panel, id: egui::Id, edge: i16,
-    thick: f32, max_cross: f32, body: impl FnOnce(&mut egui::Ui),
+    thick: f32, max_cross: f32, collapsed: bool, body: impl FnOnce(&mut egui::Ui),
 ) -> f32 {
+    if collapsed {
+        panel.resizable(false).default_size(thick).min_size(20.0).max_size(max_cross).show(ui, body);
+        return thick;
+    }
     let axis = usize::from(edge >= 2);
     let mut size = egui::Vec2::ZERO;
     size[axis] = thick;
@@ -31951,7 +31958,7 @@ fn show_dock_panel(
     let resize_id = id.with("__resize"); // egui Panel's divider response
     let resizing = ui.ctx().dragged_id() == Some(resize_id)
         || ui.ctx().drag_stopped_id() == Some(resize_id);
-    let panel = panel.default_size(thick).min_size(20.0).max_size(max_cross);
+    let panel = panel.resizable(true).default_size(thick).min_size(20.0).max_size(max_cross);
     let out = panel.show(ui, body);
     if resizing {
         out.response.rect.size()[axis]
@@ -31971,9 +31978,8 @@ fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize, thick: f32, max_cro
         3 => egui::Panel::top(id),
         _ => egui::Panel::bottom(id),
     };
-    // A collapsed top/bottom dock is its header only: no thickness to drag.
-    let panel = panel.resizable(edge < 2 || !app.dock_collapsed[idx]);
-    show_dock_panel(ui, panel, id, edge, thick, max_cross, |ui| docked_window(ui, app, idx))
+    let collapsed = edge >= 2 && app.dock_collapsed[idx];
+    show_dock_panel(ui, panel, id, edge, thick, max_cross, collapsed, |ui| docked_window(ui, app, idx))
 }
 
 /// v182 (TS-026): ONE declaration (ts-028 audit: this was declared twice,
@@ -32028,8 +32034,7 @@ fn draw_docked_members(
             };
             // Like a lone dock, the wrapper divider resizes thickness;
             // the nested dividers below still resize along the edge.
-            let wrap = wrap.resizable(true);
-            show_dock_panel(ui, wrap, wrap_id, edge, thick, max_cross, |ui| {
+            show_dock_panel(ui, wrap, wrap_id, edge, thick, max_cross, false, |ui| {
                     // v35 R6 fair-share + v49 R4 live max_size (dragging one
                     // divider can NEVER starve a neighbour out of existence)
                     // stay; v98 RE-SCOPES the cap: the old rule capped each
@@ -32102,8 +32107,7 @@ fn draw_docked_members(
             };
             // v32 R8: resizable thickness (see bottom-edge note above).
             // v35 R6: thinner floors — docked stacks squeeze to a border.
-            let panel = panel.resizable(true);
-            show_dock_panel(ui, panel, wrap_id, edge, thick, max_cross, |ui| {
+            show_dock_panel(ui, panel, wrap_id, edge, thick, max_cross, false, |ui| {
                 // v35 R6 fair-share + v49 R4 live max_size + the v98
                 // proportional along-scale — see the bottom-edge branch above.
                 let strip = ui.max_rect().height();
