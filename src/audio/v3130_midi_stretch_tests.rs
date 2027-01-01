@@ -183,6 +183,16 @@ fn v3130_a_note_outlasting_its_clip_is_released() {
         assert_eq!(live.last(), Some(&(stretch.to_timeline(96_000), 0, 0, 60, 0)));
         assert_eq!(live, export);
     }
+    // Its drawn curve stops with the clip, in playback as in the export.
+    p.notes = vec![v1860_note(0, 960, Some(0))];
+    p.note_bends = vec![NoteBend::new([(0.0, 0.0), (1.0, 1200.0)])];
+    for stretch in [Stretch::default(), Stretch::from((2, 1))] {
+        let cut_short = Clip { play_len: Some(10_000), stretch, ..Clip::new(0, 0) };
+        let [export, live] = v3130_played(&p, &[cut_short], TickCtx::legacy(), 500);
+        assert!(live.iter().any(|e| e.1 == KIND_CURVE));
+        assert!(live.iter().all(|e| e.1 != KIND_CURVE || e.0 < 10_000), "no curve after the clip");
+        assert!(live == export);
+    }
     // A note that starts inside a block and ends exactly where the block does.
     p.notes = vec![v1860_note(2, 8, None)];
     let [export, live] = v3130_played(&p, &[Clip::new(0, 0)], TickCtx::legacy(), 500);
