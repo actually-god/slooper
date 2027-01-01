@@ -296,13 +296,13 @@ impl App {
                 if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), drag_pos) {
                     match drag.kind {
                         SeDragKind::FadeIn => {
-                            let s = t_of(pos.x.max(rect.min.x)).max(0.0);
-                            ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                            let s = t_of(pos.x.max(rect.min.x)).clamp(0.0, out_len as f64);
+                            ed.fade_in_ms = (s * 1000.0 / sr) as f32;
                         }
                         SeDragKind::FadeOut => {
                             // Same time scale as paint; measure back from the edited end.
-                            let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
-                            ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                            let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).clamp(0.0, out_len as f64);
+                            ed.fade_out_ms = (s * 1000.0 / sr) as f32;
                         }
                         SeDragKind::FadeInShape => {
                             let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);

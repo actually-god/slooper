@@ -65,7 +65,7 @@ fn v1160_sample_zero_fade_rings_remain_draggable() {
         drag(&mut app, &ctx, from, egui::pos2(zero_x - direction, from.y));
         if is_in { expected.fade_in_ms = 0.0; } else { expected.fade_out_ms = 0.0; }
         assert_eq!(app.sample_edits[&key], expected, "only {name} goes to zero");
-        assert!(app.status.contains(&format!("{name} 0 ms")), "{}", app.status);
+        assert!(app.status.contains(&format!("{name} 0 % (0 ms)")), "{}", app.status);
 
         let shapes = paint(&mut app, &ctx);
         let canvas = app.se_geom.expect("waveform still paints").rect;
@@ -86,6 +86,7 @@ fn v1160_sample_zero_fade_rings_remain_draggable() {
         assert!((14.0..18.0).contains(&ms), "{name} must extend from its painted zero ring: {ms} ms");
         if is_in { expected.fade_in_ms = ms; } else { expected.fade_out_ms = ms; }
         assert_eq!(*actual, expected, "dragging the zero ring changes only {name}");
-        assert!(app.status.contains(&format!("{name} {ms:.0} ms")), "{}", app.status);
+        let shown = format!(" % ({} ms)", (ms * 10.0).round() / 10.0);
+        assert!(app.status.contains(&format!("{name} ")) && app.status.contains(&shown), "{}", app.status);
     }
 }

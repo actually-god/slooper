@@ -15,17 +15,17 @@ fn v2290_row(app: &mut App, ctx: &egui::Context, label: &str, strip: bool) -> Ve
     row
 }
 
-/// (length, curve) as painted right after `label`.
+/// (percent of the sample, curve) as painted right after `label`.
 fn v2290_shown(app: &mut App, ctx: &egui::Context, label: &str, strip: bool) -> (f32, String) {
     let row = v2290_row(app, ctx, label, strip);
-    let ms = row.iter().find_map(|(s, _)| s.trim_end_matches(" ms").parse().ok()).expect("a length");
+    let percent = row.iter().find_map(|(s, _)| s.trim_end_matches(" %").parse().ok()).expect("a length");
     let curve = row.iter().find_map(|(s, _)| s.strip_prefix("curve: ")).expect("a curve picker").to_owned();
-    (ms, curve)
+    (percent, curve)
 }
 
 fn v2290_type(app: &mut App, ctx: &egui::Context, label: &str, strip: bool, typed: &str) {
     let row = v2290_row(app, ctx, label, strip);
-    let at = row.iter().find(|(s, _)| s.trim_end_matches(" ms").parse::<f32>().is_ok()).expect("a length").1.center();
+    let at = row.iter().find(|(s, _)| s.trim_end_matches(" %").parse::<f32>().is_ok()).expect("a length").1.center();
     click_pt(app, ctx, at);
     frame(app, ctx, vec![]);
     frame(app, ctx, vec![egui::Event::Text(typed.to_owned())]);
@@ -50,7 +50,9 @@ fn v2290_heard(app: &mut App) -> Vec<f32> {
 
 #[test]
 fn v2290_strip_and_editor_fades_are_the_same_values() {
-    let (mut app, ctx, _, key) = v1105_selected_sample("v2290-sync");
+    let (mut app, ctx, asset, key) = v1105_selected_sample("v2290-sync");
+    // One second, so 1 % is 10 ms.
+    app.assets[asset as usize].data = vec![0.5; 48_000].into();
     app.sample_rate = 48_000;
     app.sample_edit_win = Some(key.clone());
     for _ in 0..4 {
@@ -62,18 +64,18 @@ fn v2290_strip_and_editor_fades_are_the_same_values() {
         (true, [("fade in", "18", "log"), ("fade out", "26", "flat")]),
         (false, [("fade in", "22", "linear"), ("fade out", "31", "exp")]),
     ] {
-        for (label, ms, curve) in fades {
-            v2290_type(&mut app, &ctx, label, strip, ms);
+        for (label, percent, curve) in fades {
+            v2290_type(&mut app, &ctx, label, strip, percent);
             v2290_pick(&mut app, &ctx, label, strip, curve);
-            let want = (ms.parse::<f32>().unwrap(), curve.to_owned());
+            let want = (percent.parse::<f32>().unwrap(), curve.to_owned());
             for side in [true, false] {
                 assert_eq!(v2290_shown(&mut app, &ctx, label, side), want, "{label}: set in strip={strip}, read in strip={side}");
             }
-            assert!(app.status.contains(&format!("{label} {ms} ms \u{b7} {curve}")), "{}", app.status);
+            assert!(app.status.contains(&format!("{label} {percent} % ({percent}0 ms) \u{b7} {curve}")), "{}", app.status);
         }
     }
     let ed = &app.sample_edits[&key];
-    assert_eq!((ed.fade_in_ms, ed.fade_out_ms, ed.fade_in, ed.fade_out), (22.0, 31.0, SeCurve::Linear, SeCurve::Exp));
+    assert_eq!((ed.fade_in_ms, ed.fade_out_ms, ed.fade_in, ed.fade_out), (220.0, 310.0, SeCurve::Linear, SeCurve::Exp));
     let clip = app.arr.tracks[0].lanes[0].clips[0];
     assert_eq!((clip.fade_in, clip.fade_out), (0, 0), "the clip gets no second fade");
 }
@@ -149,7 +151,8 @@ fn v2290_saved_clip_fades_sound_the_same_until_reset() {
     assert!(same(&v2290_heard(&mut app), &clip_only), "showing the strip does not change the sound");
     assert_eq!(v2290_shown(&mut app, &ctx, "fade in", true).0, 0.0, "the strip shows the sample's fade");
 
-    v2290_type(&mut app, &ctx, "fade in", true, "50");
+    // 50 ms of the sample's 200.
+    v2290_type(&mut app, &ctx, "fade in", true, "25");
     let clip = app.arr.tracks[0].lanes[0].clips[0];
     assert_eq!((clip.fade_in, clip.fade_out), (1_001, 2_003), "a sample fade leaves the clip's own alone");
     let both: Vec<f32> = app.assets[asset as usize].data.iter().zip(0..).map(|(s, i)| s * clip.fade_at(i, 9_600)).collect();
@@ -222,7 +225,8 @@ fn v2290_each_unsaved_merge_has_its_own_fades() {
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
-    v2290_type(&mut app, &ctx, "fade in", true, "50");
+    // 50 ms of the merge's 400.
+    v2290_type(&mut app, &ctx, "fade in", true, "12.5");
     assert_ne!(&app.assets[second].data[..], &pristine[..], "the second merge got the fade");
     assert_eq!(&app.assets[first].data[..], &pristine[..], "the first did not");
 
@@ -232,9 +236,9 @@ fn v2290_each_unsaved_merge_has_its_own_fades() {
         frame(&mut app, &ctx, vec![]);
     }
     park_window(&mut app, &ctx, "Edit sample \u{2014}", egui::vec2(0.0, 140.0));
-    assert_eq!(v2290_shown(&mut app, &ctx, "fade in", false).0, 50.0, "the editor opened the second");
-    v2290_type(&mut app, &ctx, "fade out", false, "20");
-    assert_eq!(v2290_shown(&mut app, &ctx, "fade out", true).0, 20.0);
+    assert_eq!(v2290_shown(&mut app, &ctx, "fade in", false).0, 12.5, "the editor opened the second");
+    v2290_type(&mut app, &ctx, "fade out", false, "5");
+    assert_eq!(v2290_shown(&mut app, &ctx, "fade out", true).0, 5.0);
     app.sample_edit_win = None;
 
     app.select_one((0, 0, 0));
