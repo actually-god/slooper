@@ -196,7 +196,7 @@ Every anchor in § 13 is a verified `file @@ needle` pair; ids group as:
 Non-obvious hidden consumers (found by grep, NOT by the manifest's list):
 `App::total_len` + `Arrangement::total_len` (bar round-up, B11/B18),
 `DrumKit::step_samples` (B12), `overlay_metro_clicks` (B13, hard-wired 4/4:
-`% 4`), the bounce-to-one-pattern `tick_s` (C9, hand-rolled spb), SMF export
+`% 4`), the bounce-to-one-pattern merge (C9, flat spb), SMF export
 (C5, one tempo meta), `mcp_automation len_bars` (B17) and the roll's time
 axis / playhead (C12–C14).
 
@@ -536,7 +536,7 @@ src/midipat.rs @@ let us = (60_000_000u32 / self.bpm.max(1) as u32) @@ C5 SMF ex
 src/assets.rs @@ (Some(pat), _) => pat.len_samples(sample_rate.max(1)), @@ C6 Asset::timeline_len (≈L66)
 src/audio/mod.rs @@ Some(Some(pat)) => tc.alen(pat, c, sr), @@ C7 clip length of a MIDI clip (v420: via TickCtx; selection render) (≈L3379)
 src/audio/mod.rs @@ let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue }; @@ C8 (v420 DONE: TickCtx walk; v3130: via `TickCtx::place_note` / `place`, stretch included) RT/offline note scheduling (x20 ticks_to_samples sites, 4 render fns) (≈L5364)
-src/ui.rs @@ tick as f64 * 60.0 / bpm.max(1) as f64 / PPQ as f64 * sr as f64 @@ C9 bounce-to-one-pattern tick_s (hand-rolled spb) (≈L9295)
+src/ui.rs @@ let Some((on, held)) = ctx.place_note(&pat, cl, n, span, sr) else { @@ C9 (v3720: via `TickCtx::legacy`, trim and stretch included; the map itself stays deferred) bounce-to-one-pattern (≈L10694)
 src/ui.rs @@ pat.samples_to_ticks(at.saturating_sub(start), self.sample_rate.max(1)) @@ C10 roll record/paste position (≈L16099)
 src/ui.rs @@ let base = pat.ticks_to_samples(from_tick, sr); @@ C11 MIDI audition/preview render (≈L16255)
 src/ui.rs @@ let sec_per_beat = 60.0 / roll.pat.bpm.max(20) as f64; @@ C12 piano-roll time axis (≈L16811)
