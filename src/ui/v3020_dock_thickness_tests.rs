@@ -268,3 +268,18 @@ fn v3020_master_out_scrolls_in_a_narrow_dock() {
     assert!(now.left() < fader.left() - 20.0, "the body scrolls sideways: {fader:?} -> {now:?}");
     same(&app, 0, before, "MASTER OUT scrolled");
 }
+
+#[test]
+fn v3020_collapse_and_expand_return_to_the_same_thickness() {
+    for edge in [2, 3] {
+        let (mut app, ctx) = rig("v3020collapse", edge, 220.0);
+        let before = seam(&app, edge);
+        app.dock_collapsed[0] = true;
+        settle(&mut app, &ctx);
+        let shut = (seam(&app, edge) - before).abs();
+        assert!(shut > 150.0, "edge {edge}: a collapsed dock is only its header, freed {shut}");
+        app.dock_collapsed[0] = false;
+        settle(&mut app, &ctx);
+        same(&app, edge, before, "expanded again");
+    }
+}

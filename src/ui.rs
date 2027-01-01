@@ -31251,12 +31251,10 @@ fn fit_font(ctx: &egui::Context, full: &str, avail: f32, font: egui::FontId) -> 
 
 /// v3020: MASTER OUT's smallest full layout (v49: the essential controls).
 const MASTER_MIN: egui::Vec2 = egui::vec2(240.0, 130.0);
-/// v3020: room a tab strip keeps beside the header buttons (about one tab).
-const DOCK_TABS_MIN_W: f32 = 64.0;
 
 /// The tabs of `idx`'s group. `fresh`: another tab was shown last frame, so
 /// bring this one into view.
-fn dock_tabs(ui: &mut egui::Ui, app: &mut App, idx: usize, fresh: bool) {
+fn tab_strip(ui: &mut egui::Ui, app: &mut App, idx: usize, fresh: bool) {
     for m in tab_group_drawn(app, idx) {
         let act = m == idx;
         let full = win_title(app, m);
@@ -31315,7 +31313,7 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
             - ui.spacing().item_spacing.x;
         // v3020: in a narrow tab group the tabs come before the mixer's two
         // chips; Settings has both switches.
-        let chips = idx == 3 && !(tabbed && room < DOCK_TABS_MIN_W);
+        let chips = idx == 3 && !(tabbed && room < MIN_SHARE);
         if idx == 3 && !chips {
             room = r.width() - titlebar_band_w(ui, 0, false) - ui.spacing().item_spacing.x;
         }
@@ -31334,8 +31332,8 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 ui.ctx().data_mut(|d| d.insert_temp(seen, idx));
                 let out = crate::kit::floating_scroll(
                     ui,
-                    |a| a.id_salt(("dock_tabs", idx)).vscroll(false).max_width(room.max(DOCK_TABS_MIN_W)),
-                    |ui| ui.horizontal(|ui| dock_tabs(ui, app, idx, fresh)),
+                    |a| a.id_salt(("dock_tabs", idx)).vscroll(false).max_width(room.max(MIN_SHARE)),
+                    |ui| ui.horizontal(|ui| tab_strip(ui, app, idx, fresh)),
                 );
                 if out.content_size.x > out.inner_rect.width() + 0.5 {
                     let mut bar = out.inner_rect;
@@ -31917,9 +31915,19 @@ fn live_dock_thickness(app: &App, edge: i16) -> Option<f32> {
 /// built-in footprint. v98: a recorded size wins outright; the old
 /// `.max(def_*)` floor yanked a deliberately thinned dock back to the default
 /// width on every boot.
+///
+/// At startup, and after a layout is applied, an open dynamic window registers
+/// only after this frame's docks are drawn. Its saved size counts already.
 fn saved_dock_thickness(app: &App, edge: i16, ids: &[usize]) -> f32 {
     let ci = if edge >= 2 { 3 } else { 2 };
-    let saved = ids.iter().map(|i| win_rect(app, *i)[ci]).fold(0.0f32, f32::max);
+    let opening = app.dyn_seed.iter().filter(|(k, dock, ..)| {
+        dock[0] == 1 && dock[1] == edge && dyn_open(app, *k) && !app.dyn_wins.iter().any(|w| w.kind == *k)
+    });
+    let saved = ids
+        .iter()
+        .map(|i| win_rect(app, *i)[ci])
+        .chain(opening.map(|(_, _, rect, _)| rect[ci]))
+        .fold(0.0f32, f32::max);
     if saved > 8.0 {
         saved
     } else {
