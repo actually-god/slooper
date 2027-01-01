@@ -331,3 +331,6 @@
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
+
+// v3560: only a deliberate title-bar drag moves or docks a window.
+#[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;

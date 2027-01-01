@@ -682,6 +682,11 @@ so concurrent additions survive. Do not add new registrations or pin
      `dock_strip` or a docked header. The preview and the release both
      read it; `snap_zone` only picks which strip shows. Escape =
      `cancel_carry`.
+     Only this carry moves a floating window (v3560): `free_drag_pass`
+     stops egui's own Area/title drag, and `place_at` positions it. A hold
+     arms the carry, the window follows only past `DOCK_CARRY_ARM_PX`. A
+     press another widget drags (resize edge) or a popup covers
+     (`gesture_layer_owns`) starts nothing.
      (d) a dock edge owns its thickness (v3020, `App.dock_thick`): the first
      window on an empty edge brings its saved or default size, later ones
      take the edge's, and only the edge's divider changes it
