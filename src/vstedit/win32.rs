@@ -3204,6 +3204,8 @@ mod embed_tests {
         set_embed_parent(0);
         let _c = Ctx(win);
         assert!(!container_is_detached(win.0 as u64), "born embedded");
+        // In its slot, as the user sees it (v3160 covers detach before one).
+        assert!(set_container_rect(win.0 as u64, 40, 30, 320, 200));
 
         // Detach: leaves the parent, gets the W8a frame back, and keeps
         // its screen position (window rects are screen space for children).
