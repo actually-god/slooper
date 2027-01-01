@@ -651,6 +651,29 @@ unsafe fn create_container_at(
     }
 }
 
+/// Put an editor that has proven itself in front of slooper's main window.
+/// `SetWindowPos` alone does not: the main window belongs to another thread
+/// and has the foreground, and Windows kept the editor below it. With the main
+/// window maximized the editor then opened out of sight (v3390). While the
+/// user works in another program Windows refuses the foreground and flashes
+/// the taskbar button instead.
+///
+/// The main window is not made the editor's owner, which would also keep it
+/// on top: that ties the input of both threads together, so a plugin that
+/// hangs would freeze slooper's window too.
+unsafe fn bring_to_front(win: HWND) {
+    // A probe's window stays unseen and leaves the focus where it is.
+    if probe_mode() {
+        return;
+    }
+    // `None` = HWND_TOP; the plugin's own rect stays as it is.
+    let _ = SetWindowPos(win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    // A docked editor is part of the main window.
+    if container_is_detached(win.0 as u64) {
+        let _ = SetForegroundWindow(win);
+    }
+}
+
 /// The container window procedure. It records control-plane work into the
 /// tables and defers every plugin interaction to the pump — the same
 /// discipline the crate's own editor windows use.
@@ -1659,17 +1682,8 @@ impl Editor {
         let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         // v85: front-on-open parity with the X twin's XRaiseWindow (see
-        // its decorate note). HWND(0) insert-after = HWND_TOP; NOMOVE +
-        // NOSIZE keep the plugin's own rect exactly.
-        let _ = SetWindowPos(
-            self.win,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
+        // its decorate note).
+        bring_to_front(self.win);
     }
 
     /// `effEditClose`, destroy the container, mark retired. `refused`
@@ -2172,7 +2186,7 @@ impl Editor3 {
         let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         // v85: front-on-open parity (see the VST2 `decorate` note).
-        let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        bring_to_front(self.win);
     }
 
     /// Harvest on close and on save (v1590) even if the live snapshot
@@ -2500,7 +2514,7 @@ impl EditorClap {
                     }
                     if self.slot.gui.req_show.swap(false, Ordering::SeqCst) {
                         self.gui.show();
-                        let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                        bring_to_front(self.win);
                     }
                     if let Some(packed) =
                         { Some(self.slot.gui.req_resize.swap(0, Ordering::SeqCst)) }.filter(|p| *p != 0)
@@ -2614,7 +2628,7 @@ impl EditorClap {
     unsafe fn decorate(&mut self) {
         let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
-        let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        bring_to_front(self.win);
     }
 
     fn teardown(&mut self, refused: bool) {
@@ -3279,6 +3293,136 @@ mod embed_tests {
         lock_wm_size(win, Some((420, 260)));
         assert_eq!(client(), (420, 260), "the fixed size applies");
         assert_eq!((placed(win).0, placed(win).1), (x, y), "the pin does not move it");
+    }
+
+    /// An editor opened from the main window is the window the user sees and
+    /// clicks, also when the main window fills the screen. Hidden probe
+    /// windows and docked editors leave the main window in front.
+    #[test]
+    fn v3390_editor_opens_in_front_of_the_main_window() {
+        use std::sync::mpsc::channel;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_MENU,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetForegroundWindow, GetSystemMetrics, SetCursorPos, WindowFromPoint, GA_ROOT, SM_CXSCREEN,
+            SM_CYSCREEN,
+        };
+        /// What is on screen in the middle of `win`.
+        fn seen(win: HWND) -> HWND {
+            let (x, y, w, h) = placed(win);
+            unsafe { GetAncestor(WindowFromPoint(POINT { x: x + w / 2, y: y + h / 2 }), GA_ROOT) }
+        }
+        fn settle(done: impl Fn() -> bool) -> bool {
+            for _ in 0..200 {
+                pump_messages();
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+        // The stand-in main window lives on its own thread, as in the app.
+        let (tx, rx) = channel();
+        let (stop, stopped) = channel::<()>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy2 = busy.clone();
+        let ui = std::thread::spawn(move || unsafe {
+            let (class, name) = (ensure_class().expect("class"), utf16("SlooperV3390Main"));
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let style = frame_style() | WS_VISIBLE;
+            let title = PCWSTR(name.as_ptr());
+            let ex = WINDOW_EX_STYLE(0);
+            let win = CreateWindowExW(ex, class_name(), title, style, 0, 0, w, h, None, None, Some(class), None)
+                .expect("main window");
+            // A key press makes this process the one in use, which is what
+            // lets it take the foreground.
+            for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                let ki = KEYBDINPUT { wVk: VK_MENU, dwFlags: flags, ..Default::default() };
+                let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+                SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            }
+            let _ = SetForegroundWindow(win);
+            tx.send(win.0 as usize).unwrap();
+            while stopped.try_recv().is_err() {
+                if !busy2.load(Ordering::SeqCst) {
+                    pump_messages();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = DestroyWindow(win);
+            forget_window(win);
+        });
+        let main = HWND(rx.recv().expect("main window") as *mut c_void);
+        let front = || unsafe { GetForegroundWindow() };
+        if !settle(|| front() == main) {
+            let _ = stop.send(());
+            let _ = ui.join();
+            eprintln!("skip: the foreground was refused");
+            return;
+        }
+        let open = |parent| Ctx(unsafe { create_container_at("V3390", (320, 200), parent) }.expect("container"));
+        let was = set_probe_mode(true);
+        let probe = open(None);
+        eprintln!("v3390: probe window {:?}, active before its raise {:?}", probe.0, front());
+        unsafe { bring_to_front(probe.0) };
+        settle(|| front() != main);
+        let (probe_front, probe_shown) = (front(), unsafe { IsWindowVisible(probe.0) }.as_bool());
+        set_probe_mode(was);
+        drop(probe);
+
+        // Windows sometimes lets a window of this thread come up by itself,
+        // and a lost foreground call would then go unseen. It did not once one
+        // window had been in front and the user had clicked the main window
+        // again, which is also how an editor gets opened.
+        let first = open(None);
+        let _ = unsafe { SetWindowPos(first.0, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+        settle(|| front() == first.0);
+        drop(first);
+        settle(|| front() == main);
+
+        let docked = open(Some(main));
+        unsafe { bring_to_front(docked.0) };
+        settle(|| front() != main);
+        let docked_front = front();
+        drop(docked);
+
+        // The click on Edit.
+        unsafe {
+            let (x, y, w, h) = placed(main);
+            let _ = SetCursorPos(x + w - 60, y + h / 2);
+            for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+                let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
+                let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+                SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert!(settle(|| front() == main), "the click leaves the main window active");
+        let editor = open(None);
+        settle(|| seen(editor.0) == editor.0);
+        eprintln!("v3390: seen before the raise: {}", seen(editor.0) == editor.0);
+        // The main window answers no messages meanwhile, as when its thread
+        // waits for the plugin thread: the raise must not wait for it.
+        busy.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        let t = Instant::now();
+        unsafe { bring_to_front(editor.0) };
+        let took = t.elapsed();
+        let shown = settle(|| seen(editor.0) == editor.0 && front() == editor.0);
+        let (at, active) = (seen(editor.0), front());
+        busy.store(false, Ordering::SeqCst);
+        let _ = stop.send(());
+        let _ = ui.join();
+        eprintln!("v3390: main {main:?}, active after the probe {probe_front:?}, after the docked editor {docked_front:?}");
+        assert!(!probe_shown, "a probe window stays unseen");
+        assert_eq!(probe_front, main, "a probe window leaves the main window active");
+        assert_eq!(docked_front, main, "a docked editor leaves the main window active");
+        assert!(shown, "editor {:?} is covered by {at:?}, active {active:?}, main {main:?}", editor.0);
+        assert!(took < Duration::from_secs(2), "the raise waited for the main window: {took:?}");
+        eprintln!("v3390: editor in front checked, raise took {took:?}");
     }
 
     #[test]
