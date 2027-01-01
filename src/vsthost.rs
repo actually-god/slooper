@@ -1301,11 +1301,42 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 } else {
                     name
                 };
+                // v37: every probe dispatches through `probe_isolated` —
+                // one crash-prone file (see `scan_with`) must cost one
+                // greyed row, never the whole registry.
+                let target: Option<(PathBuf, VstKind)> =
+                    if crate::claphost::is_clap_file(match_name) && !p.is_dir() {
+                        // One entry PER plugin descriptor (a .clap can host
+                        // several). Probe never instantiates, so unlike VST2
+                        // this is safe on any file, but keep the same
+                        // error-as-greyed-row contract.
+                        Some((p.clone(), VstKind::Clap))
+                    } else if match_name.ends_with(".vst3") {
+                        // W6: on Windows this resolves the real bundle module
+                        // (`vst3_probe_target`); Linux passes through.
+                        Some((vst3_probe_target(&p), VstKind::V3))
+                    } else if match_name.ends_with(".vst") && p.is_dir() {
+                        // VST2 bundle layout (`Foo.vst/Contents/<arch>.so`) —
+                        // what yabridge writes for Windows plugins and what
+                        // many Linux packs ship. Probe the real library inside.
+                        bundle_so(&p).map(|so| (so, VstKind::V2))
+                    } else if match_name.ends_with(".so") && !p.is_dir() {
+                        Some((p.clone(), VstKind::V2))
+                    } else if cfg!(windows) && match_name.ends_with(".dll") && !p.is_dir() {
+                        // W6: native Windows VST2 — the `.so` of this OS.
+                        // (On Linux raw `.dll`s stay never-probed: they are
+                        // yabridge companions, not loadables — v10/w6 pins.)
+                        Some((p.clone(), VstKind::V2))
+                    } else {
+                        None
+                    };
                 // v17: an already-instantiated, unchanged file is NOT probed
                 // again — creating (and worse, dropping) a second instance of
                 // a live library tears down the toolkit singletons the live
                 // instance still uses (the Vitalium crash). Reuse its identity.
-                if let Some(cached) = cached_entries(&p) {
+                // v2990: looked up by `target`, the file the probe and `open`
+                // save under. For a plugin folder that is not `p`.
+                if let Some(cached) = target.as_ref().and_then(|(lib, _)| cached_entries(lib)) {
                     seen.insert(key.clone());
                     out.extend(cached);
                     continue;
@@ -1343,35 +1374,6 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                         continue;
                     }
                 }
-                // v37: every probe dispatches through `probe_isolated` —
-                // one crash-prone file (see `scan_with`) must cost one
-                // greyed row, never the whole registry.
-                let target: Option<(PathBuf, VstKind)> =
-                    if crate::claphost::is_clap_file(match_name) && !p.is_dir() {
-                        // One entry PER plugin descriptor (a .clap can host
-                        // several). Probe never instantiates, so unlike VST2
-                        // this is safe on any file, but keep the same
-                        // error-as-greyed-row contract.
-                        Some((p.clone(), VstKind::Clap))
-                    } else if match_name.ends_with(".vst3") {
-                        // W6: on Windows this resolves the real bundle module
-                        // (`vst3_probe_target`); Linux passes through.
-                        Some((vst3_probe_target(&p), VstKind::V3))
-                    } else if match_name.ends_with(".vst") && p.is_dir() {
-                        // VST2 bundle layout (`Foo.vst/Contents/<arch>.so`) —
-                        // what yabridge writes for Windows plugins and what
-                        // many Linux packs ship. Probe the real library inside.
-                        bundle_so(&p).map(|so| (so, VstKind::V2))
-                    } else if match_name.ends_with(".so") && !p.is_dir() {
-                        Some((p.clone(), VstKind::V2))
-                    } else if cfg!(windows) && match_name.ends_with(".dll") && !p.is_dir() {
-                        // W6: native Windows VST2 — the `.so` of this OS.
-                        // (On Linux raw `.dll`s stay never-probed: they are
-                        // yabridge companions, not loadables — v10/w6 pins.)
-                        Some((p.clone(), VstKind::V2))
-                    } else {
-                        None
-                    };
                 if let Some((lib, kind)) = target {
                     seen.insert(key.clone());
                     out.extend(probe_isolated(&lib, kind));
@@ -2161,6 +2163,22 @@ fn vst2_is_instrument(flags: i32, inputs: i32) -> bool {
     (flags & (1 << 8)) != 0 || inputs == 0
 }
 
+/// Picker name and instrument flag of a VST2, for the scan probe and for a
+/// load: both save the row a rescan reuses. `flags` is the raw AEffect field
+/// (the loader's `plugin::Info` drops it).
+fn vst2_identity(path: &Path, flags: i32, info: &vst2::plugin::Info) -> (String, bool) {
+    // Some bridges (yabridge + Arturia) hand back a blank AEffect name until
+    // their Wine side finishes loading — a blank row in the synth picker is
+    // never acceptable: fall back to the file stem, which yabridge names
+    // after the real product.
+    let name = if info.name.trim().is_empty() {
+        base_label(path)
+    } else {
+        info.name.clone()
+    };
+    (name, vst2_is_instrument(flags, info.inputs))
+}
+
 fn probe_vst2(path: &Path) -> VstEntry {
     match crate::ffiguard::guarded(|| probe_vst2_inner(path)) {
         Ok(entry) => entry,
@@ -2191,23 +2209,12 @@ fn probe_vst2_inner(path: &Path) -> VstEntry {
             // down editor machinery every LATER instance still uses: the next
             // effEditOpen dereferences freed C++ statics and dies (SIGSEGV
             // mid-editor-open). Read the metadata, then leak the instance.
-            let instrument = vst2_is_instrument(inst.raw_flags(), info.inputs);
-            // Some bridges (yabridge + Arturia) hand back a blank AEffect
-            // name until their Wine side finishes loading — a blank row in
-            // the synth picker is never acceptable: fall back to the file
-            // stem, which yabridge names after the real product.
-            let name = if info.name.trim().is_empty() {
-                base_label(path)
-            } else {
-                info.name.clone()
-            };
+            let (name, instrument) = vst2_identity(path, inst.raw_flags(), &info);
             note_instantiated(
                 path,
                 VstKind::V2,
                 name.clone(),
                 info.vendor.clone(),
-                // `flags` (bit 0 = effFlagsSynth) lives on the AEffect;
-                // the loader's plugin::Info drops it.
                 instrument,
             );
             std::mem::forget(inst);
@@ -2387,6 +2394,8 @@ fn probe_inline(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
 /// child, one greyed error row on death/hang/garbage).
 #[cfg(unix)]
 fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
+    #[cfg(test)]
+    v2990_tests::PROBES.set(v2990_tests::PROBES.get() + 1);
     // Escape hatch / unit-test path: historical inline probes.
     if std::env::var("SLOOPER_SCAN_INLINE").is_ok() {
         return probe_inline(lib, kind);
@@ -2544,6 +2553,8 @@ fn poll_retry_eintr(pfd: &libc::pollfd, timeout_ms: i32) -> i32 {
 
 #[cfg(windows)]
 fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
+    #[cfg(test)]
+    v2990_tests::PROBES.set(v2990_tests::PROBES.get() + 1);
     // W7: fork(2) has no Windows twin, so the probe re-executes this
     // executable as `slooper --slooper-probe <kind> <path>` (std Command
     // == CreateProcessW underneath). Same exit discipline as the unix
@@ -4899,8 +4910,14 @@ fn open_v3(
         let instrument = v3_declared_instrument(&info.category).unwrap_or_else(|| {
             plugin.audio_bus_layout().map(|l| l.inputs.is_empty()).unwrap_or(false)
         });
-        let vendor = info.vendor.clone();
-        note_instantiated(path, VstKind::V3, plugin_name(path), vendor, instrument);
+        // The saved row names what the scan names (the factory class, else the
+        // file); the loaded slot keeps the file name.
+        let (row_name, vendor) = match plugin.audio_classes().first() {
+            Some(c) => (c.name.clone(), c.vendor.clone()),
+            None => (info.name.clone(), info.vendor.clone()),
+        };
+        let row_name = if row_name.trim().is_empty() { base_label(path) } else { row_name };
+        note_instantiated(path, VstKind::V3, row_name, vendor, instrument);
         (plugin_name(path), None)
     };
     lap.lap("scan-cache identity");
@@ -5119,13 +5136,8 @@ fn open_v2(
     inst.resume();
     lap("config+resume", &mut last);
     // v17: record this instantiation for the scan cache (see `cached_entries`).
-    note_instantiated(
-        path,
-        VstKind::V2,
-        info.name.to_string(),
-        info.vendor.to_string(),
-        info.inputs == 0,
-    );
+    let (row_name, instrument) = vst2_identity(path, inst.raw_flags(), &info);
+    note_instantiated(path, VstKind::V2, row_name, info.vendor.to_string(), instrument);
     // v62: editor handle + factory-program snapshot moved BEFORE the
     // descriptor scan (was after it): a restored program must land in the
     // plugin before its parameter values are seeded into the mirror, or
@@ -11804,4 +11816,10 @@ mod v401_tests {
 mod v1580_tests {
     use super::*;
     include!("vsthost/v1580_teardown_tests.rs");
+}
+
+#[cfg(test)]
+mod v2990_tests {
+    use super::*;
+    include!("vsthost/v2990_scan_folder_cache_tests.rs");
 }
