@@ -5366,6 +5366,7 @@ impl App {
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
             && !ctx.any_popup_open()
+            && self.cable_choose.is_none()
             && ctx.input(|i| i.events.iter().any(escape_press))
             && self.escape_close_topmost()
         {
@@ -5478,6 +5479,7 @@ impl App {
                 && self.palette.is_none()
                 && self.value_menu.is_none()
                 && self.win_menu.is_none()
+                && self.cable_choose.is_none()
             {
                 // v1320: an armed roll tool is what Escape lets go of first
                 // (the arranger Paint rule), one per press.
@@ -9877,7 +9879,9 @@ impl App {
     fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
         // Something else owns this Escape: an open popup/menu/dialog
         // dismisses itself later in the frame; a held button = a gesture.
+        // v3320: egui does not list the cable chooser among the open popups.
         if ctx.any_popup_open()
+            || self.cable_choose.is_some()
             || self.value_menu.is_some()
             || self.win_menu.is_some()
             || self.palette.is_some()

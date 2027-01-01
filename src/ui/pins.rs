@@ -172,6 +172,8 @@
 #[path = "v1321_midi_take_selection_tests.rs"] mod v1321_midi_take_selection_pins;
 #[path = "v1306_monitor_selection_tests.rs"] mod v1306_monitor_selection_pins;
 #[path = "v1276_sc_scope_tests.rs"] mod v1276_sc_scope_pins;
+// v3320: the chooser a patch cable opens has a search box.
+#[path = "v3320_cable_choice_search_tests.rs"] mod v3320_cable_choice_search_pins;
 #[path = "v1280_drum_hits_tests.rs"] mod v1280_drum_hits_pins;
 #[path = "v1315_rack_write_echo_tests.rs"] mod v1315_rack_write_echo_pins;
 #[path = "v1305_multi_record_tests.rs"] mod v1305_multi_record_pins;
