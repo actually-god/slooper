@@ -190,6 +190,29 @@ fn v3130_a_note_outlasting_its_clip_is_released() {
     assert_eq!(live, export);
 }
 
+/// Stopping a roll preview leaves the same note alone while a stretched clip
+/// holds it, even after that clip's end.
+#[test]
+fn v3130_preview_release_spares_a_stretched_clip_note() {
+    let mut r = v1313_rig();
+    let mut p = Pattern::new(120);
+    p.notes = vec![v1860_note(0, 10, None)]; // 500 samples, stretched to 50,000
+    let cl = Clip { play_len: Some(100), stretch: Stretch::from((100, 1)), ..Clip::new(0, 0) };
+    let mut arr = Arrangement::new();
+    arr.insert(0, 0, cl);
+    r.e.set_midi_assets(Arc::new(vec![Some(Arc::new(p))]));
+    r.e.set_project(Arc::new(Default::default()), Arc::new(arr), 96_000);
+    r.e.set_transport(true);
+    (0..3).for_each(|_| r.run(&[]));
+    assert_eq!(r.take()[0], vec![V1313_ON]);
+    r.e.play_audition(0, v1520_hold(60), None);
+    r.run(&[]);
+    r.e.stop_audition();
+    (0..2).for_each(|_| r.run(&[]));
+    let got = r.take()[0].clone();
+    assert!(!got.iter().any(|m| m[0] == 0x80), "{got:?}");
+}
+
 /// Through the audio callback, into a plugin: the note starts and ends at the
 /// stretched time, and nothing allocates.
 #[test]
