@@ -777,7 +777,7 @@ nothing is modified.
 
 Click exactly **one clip** and a property row appears under the grid
 toolbar: **gain** (dB; scales the clip — audio samples and MIDI note
-velocities alike), **fade in** / **fade out** (ms), plus clip length.
+velocities alike), **fade in** / **fade out**, plus clip length.
 **reset** returns the clip to unity gain and no clip fades.
 The row appears, changes or goes when you let go of the mouse button, so the
 grid stays put while you click or drag in it.
@@ -811,8 +811,13 @@ The audition button is next to the sample information at the top. In a
 short window, scroll the body to reach the loop and save-as controls.
 
 Every number has a slider and a box. Drag the slider for a quick change, or
-click the box and type. The fade, skip and cut sliders end at the length of
-the sample; the box accepts up to 60000 ms.
+click the box and type. The skip and cut sliders end at the length of the
+sample; their boxes accept up to 60000 ms.
+
+**Fade in** and **fade out** are percentages of the sample as it plays after
+pitch and stretch: 0 % is no fade, 100 % fades over all of it, however long it
+is. Projects store the length in time, so changing the pitch or stretch later
+keeps the fade's duration and changes its percentage.
 
 A fade's **curve** menu has seven presets. For any shape in between, drag the
 dot on the curve in the waveform up or down: the curve follows the pointer, you
