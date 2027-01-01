@@ -16825,15 +16825,23 @@ impl App {
                         .position(|a| a.id == id && a.automation.is_some())
                 });
             }
-            let saved_name = target.and_then(|k| self.write_auto_asset_over(k, &auto, &json));
-            if let (Some(k), Some(nm)) = (target, saved_name) {
+            if let Some(k) = target {
+                // v3460: a failed write used to leave a second asset and clip.
+                let Some(nm) = self.write_auto_asset_over(k, &auto, &json) else {
+                    let path = self.assets[k].path.display();
+                    self.status = format!("automation: {path} could not be written \u{b7} nothing saved");
+                    return;
+                };
                 ed.changed = false;
                 self.auto_hist_saved(ed, k as u32);
                 self.push_project();
-                self.status = format!("automation \u{201c}{nm}\u{201d} saved");
+                self.status = if self.assets[k].dirty {
+                    format!("automation \u{201c}{nm}\u{201d} saved in this project \u{b7} save the project to keep it")
+                } else {
+                    format!("automation \u{201c}{nm}\u{201d} saved")
+                };
                 return;
             }
-            // File vanished (renamed rack?): save out a fresh one.
         }
         // v2490: a curve that could not be written stays unsaved.
         if let Some(id) = self.create_auto_asset_named(&auto, &json, &ed.name, track) {
@@ -16844,8 +16852,10 @@ impl App {
 
     /// v293: overwrite automation asset `k` in place (curve + its `.slauto`
     /// file) — the body of the manager's "Save (overwrite asset)" and of
-    /// MCP `automation.write` with an `asset`. Returns the asset name when
-    /// the file write succeeded, else nothing changed.
+    /// MCP `automation.write` with an `asset`. Returns the asset name, or
+    /// `None` if the file could not be written and nothing changed.
+    /// v3460: only the project's own file is written here. A library curve
+    /// becomes the project's own and waits for the project save.
     pub(crate) fn write_auto_asset_over(
         &mut self,
         k: usize,
@@ -16853,15 +16863,14 @@ impl App {
         json: &str,
     ) -> Option<String> {
         let a = self.assets.get_mut(k)?;
-        if std::fs::write(&a.path, json).is_ok() {
-            a.automation = Some(std::sync::Arc::new(auto.clone()));
-            a.dirty = false;
-            let name = a.name.clone();
-            self.last_auto_asset = Some(a.id);
-            Some(name)
-        } else {
-            None
+        let own_file = a.project && !a.path.as_os_str().is_empty();
+        if own_file && std::fs::write(&a.path, json).is_err() {
+            return None;
         }
+        a.set_curve(std::sync::Arc::new(auto.clone()));
+        a.dirty = !own_file;
+        self.last_auto_asset = Some(a.id);
+        Some(a.name.clone())
     }
 
     fn create_auto_asset_named(
@@ -23214,6 +23223,32 @@ impl App {
         self.do_save_now(&name);
     }
 
+    /// v3460: the file in `dir` that asset `ai` is saved to. Removing an asset
+    /// moves later ones down a number while their files keep the old one, so a
+    /// name another asset's file has is skipped.
+    fn asset_save_path(&self, ai: usize, dir: &Path) -> PathBuf {
+        let a = &self.assets[ai];
+        let (unnamed, ext) = match (a.is_auto(), a.is_midi()) {
+            (true, _) => ("automation", "slauto"),
+            (_, true) => ("pattern", "mid"),
+            _ => ("asset", "wav"),
+        };
+        let keep = |c: &char| c.is_alphanumeric() || *c == '-' || *c == '_';
+        let mut stem: String = a.name.chars().filter(keep).collect();
+        if stem.is_empty() {
+            stem = unnamed.into();
+        }
+        let mut path = dir.join(format!("{:03}-{stem}.{ext}", a.id));
+        let mut n = 1;
+        // Windows takes names that differ only in case for one file.
+        let same = |b: &Path, p: &Path| b.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy());
+        while self.assets.iter().enumerate().any(|(i, b)| i != ai && same(&b.path, &path)) {
+            n += 1;
+            path = dir.join(format!("{:03}-{stem}-{n}.{ext}", a.id));
+        }
+        path
+    }
+
     /// v181: the write body of a save, past every name/overwrite gate.
     /// Success echoes the file it wrote (AC2: result names the path).
     fn do_save_now(&mut self, name: &str) {
@@ -23227,7 +23262,7 @@ impl App {
         // `sample_edits`/`se_source`/`rekey_path_state` while holding the
         // asset mutable.
         for ai in 0..self.assets.len() {
-            let a = &mut self.assets[ai];
+            let a = &self.assets[ai];
             if !a.dirty && !a.path.as_os_str().is_empty() {
                 continue;
             }
@@ -23240,42 +23275,22 @@ impl App {
                 self.status = format!("save: cannot write {}", audio_dir.display());
                 return;
             }
-            let stem: String = a
-                .name
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
+            let p = self.asset_save_path(ai, &audio_dir);
+            let a = &mut self.assets[ai];
             if let Some(auto) = a.automation.clone() {
                 // v0.11 R5: automation assets round-trip as .slauto JSON.
-                let p = audio_dir.join(format!(
-                    "{:03}-{}.slauto",
-                    a.id,
-                    if stem.is_empty() {
-                        "automation".to_string()
-                    } else {
-                        stem
-                    }
-                ));
-                match std::fs::write(&p, auto.to_json().unwrap_or_default()) {
-                    Ok(()) => {
-                        a.path = p;
-                        a.dirty = false;
-                    }
-                    Err(e) => self.status = format!("save: {e}"),
+                // v3460: the edit exists nowhere else, so a failure stops here.
+                let written = auto.to_json().and_then(|json| std::fs::write(&p, json).map_err(|e| e.to_string()));
+                if let Err(e) = written {
+                    self.status = format!("save: {e}");
+                    return;
                 }
+                a.path = p;
+                a.dirty = false;
                 continue;
             }
             if let Some(pat) = a.pattern.clone() {
                 // Pattern assets round-trip as Standard MIDI Files.
-                let p = audio_dir.join(format!(
-                    "{:03}-{}.mid",
-                    a.id,
-                    if stem.is_empty() {
-                        "pattern".to_string()
-                    } else {
-                        stem
-                    }
-                ));
                 if let Err(e) = pat.save_mid(&p) {
                     self.status = format!("save: {e}");
                     return;
@@ -23284,15 +23299,6 @@ impl App {
                 a.dirty = false;
                 continue;
             }
-            let p = audio_dir.join(format!(
-                "{:03}-{}.wav",
-                a.id,
-                if stem.is_empty() {
-                    "asset".to_string()
-                } else {
-                    stem
-                }
-            ));
             // v202 (card t_150017ac): an EDITED asset must survive save
             // +reopen non-destructively. Old behavior wrote the RENDERED
             // buffer to the sidecar and left `sample_edits` keyed to the
@@ -23795,12 +23801,9 @@ impl App {
     fn retarget_curve(&mut self, id: usize, target: String) -> Option<bool> {
         let asset = self.assets.get_mut(id)?;
         let curve = asset.automation.clone().filter(|c| c.target != target)?;
-        let nu = std::sync::Arc::new(crate::automation::Automation { target, ..(*curve).clone() });
-        asset.automation = Some(nu.clone());
-        // Persistence: `.slauto` IS the durable medium (project saves
-        // re-read the file) — an in-memory-only rewrite would resurrect
-        // the stale target on restart.
-        Some(matches!(nu.to_json().map(|s| std::fs::write(&asset.path, s)), Ok(Ok(()))))
+        asset.set_curve(std::sync::Arc::new(crate::automation::Automation { target, ..(*curve).clone() }));
+        // `.slauto` is what a restart reads: an unsaved new target would be lost.
+        Some(asset.keep_curve().is_ok())
     }
 
     fn publish_auto_assets(&mut self) {
@@ -26035,23 +26038,15 @@ impl App {
                     });
                     if dy != 0.0 {
                         let old = self.assets.get(asset).and_then(|a| a.automation.clone());
-                        let bent = self
-                            .assets
-                            .get_mut(asset)
-                            .and_then(|a| a.automation.as_mut())
-                            .map(|arc| {
-                                if let Some(nd) = std::sync::Arc::make_mut(arc).nodes.get_mut(idx) {
-                                    nd.c = (nd.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if bent {
+                        let bent = self.edit_asset_curve(asset, |curve| {
+                            let nd = curve.nodes.get_mut(idx)?;
+                            nd.c = (nd.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
+                            Some(())
+                        });
+                        if bent.is_some() {
                             self.record_asset_curve(asset, old);
                             self.hold_edit(ui.ctx());
-                            self.push_project();
+                            self.keep_asset_curve(asset);
                             self.status = "automation: curvature bent (wheel)".into();
                         }
                     }
@@ -41576,27 +41571,7 @@ fn lane_row(
             })
         });
         if released {
-            if let Some(c0) = app
-                .arr
-                .tracks
-                .get(tt)
-                .and_then(|tr| tr.lanes.get(kk))
-                .and_then(|l| l.clips.get(cc))
-                .copied()
-            {
-                if let Some(arc) = app
-                    .assets
-                    .get_mut(c0.asset as usize)
-                    .and_then(|a| a.automation.as_mut())
-                {
-                    std::sync::Arc::make_mut(arc).nodes.sort_by_key(|n| n.t);
-                }
-            }
-            app.auto_node = None;
-            app.push_project();
-            app.status =
-                "automation: node edited \u{b7} drag dots, click to add, RMB deletes, wheel bends"
-                    .into();
+            app.end_node_drag(tt, kk, cc);
         }
     }
     let no_gesture = app.drag_clip.is_none()
@@ -41840,28 +41815,7 @@ fn lane_row(
                 // v34 R13: a grabbed node rides the pointer; release
                 // sorts and syncs.
                 if !ui.input(|i| i.pointer.any_down()) {
-                    if let Some(c0) = app
-                        .arr
-                        .tracks
-                        .get(tt)
-                        .and_then(|tr| tr.lanes.get(kk))
-                        .and_then(|l| l.clips.get(cc))
-                        .copied()
-                    {
-                        if let Some(arc) = app
-                            .assets
-                            .get_mut(c0.asset as usize)
-                            .and_then(|a| a.automation.as_mut())
-                        {
-                            std::sync::Arc::make_mut(arc).nodes.sort_by_key(|n| n.t);
-                        }
-                    }
-                    app.auto_node = None;
-                    app.push_project();
-                    app.status = (
-                        "automation: node edited \u{b7} drag dots, click to add, RMB deletes, wheel bends"
-                    )
-                    .into();
+                    app.end_node_drag(tt, kk, cc);
                 } else if tt == t && kk == k && cc < clips.len() {
                     if let Some(pp) = resp.interact_pointer_pos() {
                         let c0 = clips[cc].0;
@@ -41875,16 +41829,12 @@ fn lane_row(
                             .saturating_sub(c0.pos)
                             .saturating_add(c0.cut) as i64;
                         let v = auto_val_at_y(app, &c0, pp.y, cres0);
-                        if let Some(arc) = app
-                            .assets
-                            .get_mut(c0.asset as usize)
-                            .and_then(|a| a.automation.as_mut())
-                        {
-                            if let Some(nd) = std::sync::Arc::make_mut(arc).nodes.get_mut(idx) {
-                                nd.t = nt.max(0);
-                                nd.v = v;
-                            }
-                        }
+                        app.edit_asset_curve(c0.asset as usize, |curve| {
+                            let nd = curve.nodes.get_mut(idx)?;
+                            let to = (nt.max(0), v);
+                            // Holding still is not an edit.
+                            ((nd.t, nd.v) != to).then(|| (nd.t, nd.v) = to)
+                        });
                     }
                 }
             } else if let Some(d) = app.drag_clip.clone() {
@@ -42011,19 +41961,14 @@ fn lane_row(
                 let hit = auto_node_hit(app, c, hp, 8.0, (x0, sr, px), cres);
                 if let Some(idx) = hit {
                     if resp.secondary_clicked() {
-                        let left = app
-                            .assets
-                            .get_mut(c.asset as usize)
-                            .and_then(|a| a.automation.as_mut())
-                            .map(|arc| {
-                                let arc = std::sync::Arc::make_mut(arc);
-                                if idx < arc.nodes.len() {
-                                    arc.nodes.remove(idx);
-                                }
-                                arc.nodes.len()
-                            });
+                        let left = app.edit_asset_curve(c.asset as usize, |curve| {
+                            if idx < curve.nodes.len() {
+                                curve.nodes.remove(idx);
+                            }
+                            Some(curve.nodes.len())
+                        });
                         if left.is_some() {
-                            app.push_project();
+                            app.keep_asset_curve(c.asset as usize);
                             app.status = format!(
                                 "automation: node removed ({} left) \u{b7} click clip to add",
                                 left.unwrap_or(0)
@@ -42038,22 +41983,17 @@ fn lane_row(
                         .saturating_sub(c.pos)
                         .saturating_add(c.cut)) as i64;
                     let v = auto_val_at_y(app, c, bp.y, cres);
-                    let n_nodes = app
-                        .assets
-                        .get_mut(c.asset as usize)
-                        .and_then(|a| a.automation.as_mut())
-                        .map(|arc| {
-                            let arc = std::sync::Arc::make_mut(arc);
-                            arc.nodes.push(crate::automation::Node {
-                                t: tnew.max(0),
-                                v,
-                                c: 0.0,
-                            });
-                            arc.nodes.sort_by_key(|n| n.t);
-                            arc.nodes.len()
+                    let n_nodes = app.edit_asset_curve(c.asset as usize, |curve| {
+                        curve.nodes.push(crate::automation::Node {
+                            t: tnew.max(0),
+                            v,
+                            c: 0.0,
                         });
+                        curve.nodes.sort_by_key(|n| n.t);
+                        Some(curve.nodes.len())
+                    });
                     if n_nodes.is_some() {
-                        app.push_project();
+                        app.keep_asset_curve(c.asset as usize);
                         app.status = format!(
                             "automation: node added ({} nodes) \u{b7} wheel bends, RMB deletes",
                             n_nodes.unwrap_or(0)
@@ -88482,7 +88422,7 @@ mod tests {
             path,
             Arc::new(a),
             false,
-        ));
+        ).mark_project());
         app.arr.insert(track, lane, Clip::new(id, 0));
         id
     }

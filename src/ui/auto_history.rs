@@ -127,6 +127,39 @@ impl App {
         ed.hist.sessions.push(self.auto_log.new_session());
     }
 
+    /// v3460: change asset `k`'s curve from the arranger. `None` = not changed.
+    /// The caller ends the edit with [`App::keep_asset_curve`].
+    pub(super) fn edit_asset_curve<R>(&mut self, k: usize, edit: impl FnOnce(&mut Automation) -> Option<R>) -> Option<R> {
+        let asset = self.assets.get_mut(k)?;
+        let mut curve = asset.automation.clone()?;
+        let done = edit(Arc::make_mut(&mut curve))?;
+        asset.set_curve(curve);
+        Some(done)
+    }
+
+    /// The arranger edit is complete: publish it, and write the project's own
+    /// file. What could not be written there goes out with the project save.
+    pub(super) fn keep_asset_curve(&mut self, k: usize) {
+        if let Some(a) = self.assets.get_mut(k) {
+            let _ = a.keep_curve();
+        }
+        self.push_project();
+    }
+
+    /// The dragged grid node was let go.
+    pub(super) fn end_node_drag(&mut self, t: usize, lane: usize, c: usize) {
+        let clip = self.arr.tracks.get(t).and_then(|tr| tr.lanes.get(lane)).and_then(|l| l.clips.get(c));
+        if let Some(k) = clip.map(|c| c.asset as usize) {
+            // A press that moved nothing leaves the curve as it is.
+            self.edit_asset_curve(k, |curve| {
+                (!curve.nodes.is_sorted_by_key(|n| n.t)).then(|| curve.nodes.sort_by_key(|n| n.t))
+            });
+            self.keep_asset_curve(k);
+        }
+        self.auto_node = None;
+        self.status = "automation: node edited \u{b7} drag dots, click to add, RMB deletes, wheel bends".into();
+    }
+
     /// An edit made straight on asset `k`, past any open editor: the wheel on
     /// an arranger curve, or MCP. `old` is the curve before it.
     pub(super) fn record_asset_curve(&mut self, k: usize, old: Option<Arc<Automation>>) {
