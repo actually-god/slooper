@@ -132,13 +132,18 @@ exact `f(0)=0, f(1)=1` and monotonic):
 | 2  | `cosine`   | (1 − cos π t) / 2  (smoothstep law)| 1 − w_hi           |
 | 3  | `exp in`   | (e^{4t} − 1) / (e⁴ − 1)            | 1 − w_hi           |
 | 4  | `exp out`  | 1 − f_exp_in(1 − t)                | 1 − w_hi           |
+| 5  | `log`      | ln(1 + t(e⁴ − 1)) / 4              | 1 − w_hi           |
+| 6  | `root`     | √t  (equal-power pair)             | √(1 − t)           |
 | 255| `custom`   | § 5 node eval                      | 1 − w_hi           |
 
+Ids 5 and 6 are host-side only: clip overlaps use them. The sampler script has
+no arm for either and blends linearly, so the key map picker leaves them out.
+
 * id 0 `linear` is the **default everywhere** and MUST reproduce
-  today's math **bit-exactly** (§ 6). `sine` is the ONLY equal-power
-  arm (its complement is cos, not 1−sin — the others are constant-sum
-  by law); this is what gives SAMP-LP-3 its equal-power seam default
-  (§ 7).
+  today's math **bit-exactly** (§ 6). `sine` and `root` are the
+  equal-power arms (complements cos and √(1 − t)); the others are
+  constant-sum by law. `sine` is what gives SAMP-LP-3 its equal-power
+  seam default (§ 7).
 * UI: a ComboBox in the sampler map window, directly under the
   hard-cutoff/crossfade pair, labels exactly the names above (ASCII,
   glyph-safe); selecting it writes the field, repaints, and echoes
