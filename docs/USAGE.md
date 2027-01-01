@@ -116,6 +116,15 @@ rename. A renamed track shows its name in the mixer, routing and sidechain
 views, window titles and track pickers, menus, dialogs, status messages and
 new take names; long names are cut short. Settings keeps the numbers.
 
+**Read-only tracks.** Tick **Read only** in the track menu to turn a track you
+use as an effects bus into a picture of its sound: instead of clips, its lanes
+show the live waveform of what leaves the track, after its effects, pan and
+mute. Clips already on it stay there and still play, but you cannot record on
+the track or add, change or remove clips until you untick it. The mixer strip
+works as usual. A track's own volume and gain set the level of its own clips;
+audio routed in from another track keeps the level it was sent with. The
+setting is off on new tracks and is saved with the project, and Undo reverts it.
+
 **solo** (mixer strip or MIX column button; the track-head menu ▸
 **Unsolo all** clears every solo) is additive: solo one track or several and the mix plays
 their union. Mute still wins over solo, a soloed-away track keeps keying its

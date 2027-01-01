@@ -42,9 +42,9 @@ fn rig(tag: &str, solo: bool) -> (App, egui::Context) {
 #[test]
 fn v1740_track_head_menu_has_no_record_group_entries() {
     for solo in [false, true] {
-        let mut want = vec!["Rename\u{2026}", "Track color", "Clip crossfade", "Track templates\u{2026}"];
+        let mut want = vec!["Rename\u{2026}", "Track color", "Read only", "Clip crossfade", "Track templates\u{2026}"];
         if solo {
-            want.insert(2, "Unsolo all");
+            want.insert(3, "Unsolo all");
         }
         // The docked mixer strip.
         let (mut app, ctx) = rig(&format!("v1740strip{solo}"), solo);
