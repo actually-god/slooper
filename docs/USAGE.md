@@ -1656,6 +1656,7 @@ redo, a zoom key or an arrow key repeats it; plain keys such as `Space` act once
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `Ctrl+F` | search the asset rack (also the rack's magnifier button): shows the rack and filters its rows by name or sub-folder as you type, opening collapsed groups that match. `Esc` clears and closes |
+| `Ctrl+F` in the **synth picker** | search its list instead: type part of a name, or a type such as `vst3`. It applies while the picker is the window you opened or clicked last, docked or floating. `Esc` clears and closes. This is the rack search's key, so it changes with that row |
 | `Ctrl+=` / `Ctrl+-` | make the whole interface 10 % larger / smaller, from 70 % to 160 % (`Ctrl++` also zooms in). Same value as the scale slider in Settings ▸ GUI |
 | `Ctrl+0` | interface back to 100 % |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
