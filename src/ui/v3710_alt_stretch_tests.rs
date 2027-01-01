@@ -304,7 +304,9 @@ fn v3710_trimming_a_stretched_clip_counts_its_source_in_stretched_time() {
         g.drag(id, AT, END, Modifiers::NONE);
         let c = g.clip(id);
         assert_eq!((g.span(id), c.cut, c.stretch), ((END, AT + 2 * LEN), LEN / 2, whole.stretch), "{id:?} left");
-        g.drag(id, END, AT, Modifiers::NONE);
+        g.drag(id, END, AT + LEN / 2, Modifiers::NONE);
+        assert_eq!((g.span(id), g.clip(id).cut), ((AT + LEN / 2, AT + 2 * LEN), LEN / 4), "{id:?} half revealed");
+        g.drag(id, AT + LEN / 2, AT, Modifiers::NONE);
         assert_eq!(g.clip(id), whole, "{id:?} revealed again");
         g.drag(id, AT + 2 * LEN, END, Modifiers::NONE);
         assert_eq!(g.clip(id), Clip { play_len: Some(LEN), ..whole }, "{id:?} right");
