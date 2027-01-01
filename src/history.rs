@@ -57,6 +57,8 @@ pub enum Place {
     Clips,
     /// Sample-editor settings of an asset (by table index).
     Sample(usize),
+    /// v3750: the drum machine's steps and their velocities.
+    DrumGrid,
 }
 
 /// One undoable control: the object plus an item number its owner picks

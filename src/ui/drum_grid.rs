@@ -100,8 +100,7 @@ impl App {
                 .on_hover_text("Clear this pad's row")
                 .clicked()
             {
-                self.drum.grid[p].fill(0);
-                dirty = true;
+                dirty |= self.drum_edit(|g| g[p].fill(0));
                 // v178 (TS-023): a whole row emptying at once is a
                 // big invisible change — name the pad.
                 self.status = format!("drums: cleared pad \u{201c}{}\u{201d}'s row", pad.name);
@@ -109,8 +108,8 @@ impl App {
             for s in 0..steps {
                 let rect = cell_rect(p, s);
                 let v = self.drum.grid[p][s];
-                let label = format!("pad {} step {} \u{2014} vel {v} (click toggles, wheel paints)", p + 1, s + 1);
-                let resp = cells.interact(rect, cells.id().with((p, s)), egui::Sense::click());
+                let label = format!("pad {} step {} \u{2014} vel {v} (click toggles, drag paints or erases, right-drag erases, wheel sets velocity)", p + 1, s + 1);
+                let resp = cells.interact(rect, cells.id().with((p, s)), egui::Sense::click_and_drag());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, v > 0, &label));
                 let painter = cells.painter();
                 let fill = if v > 0 {
@@ -131,7 +130,13 @@ impl App {
                     painter.rect_filled(egui::Rect::from_min_max(egui::pos2(bed.left(), top), bed.max), 1.0, COL_VEL_BAR);
                     painter.hline(bed.x_range(), top + 0.5, egui::Stroke::new(1.0, COL_VEL_EDGE));
                 }
-                if resp.hovered() || resp.has_focus() {
+                // While a button is held egui hovers only the step it went down on.
+                let hot = if self.drum_stroke.is_some() {
+                    cells.rect_contains_pointer(rect)
+                } else {
+                    resp.hovered() || resp.has_focus()
+                };
+                if hot {
                     painter.rect_stroke(rect, 2.0, ui.visuals().widgets.hovered.fg_stroke, egui::StrokeKind::Inside);
                 }
                 let resp = resp.on_hover_text(label);
@@ -139,18 +144,7 @@ impl App {
                 if resp.hovered() {
                     self.del_hover = Some(DelHover::DrumStep(p, s));
                 }
-                if resp.clicked() {
-                    if v == 0 {
-                        let hit = pad.vel.max(1);
-                        self.drum.grid[p][s] = hit;
-                        if let Some(k) = pad.asset {
-                            self.audition_impulse(k, hit);
-                        }
-                    } else {
-                        self.drum_step_off(p, s);
-                    }
-                    dirty = true;
-                }
+                dirty |= self.drum_step_input(&resp, p, s, pad);
                 if resp.hovered()
                     && wheel_over(ui.ctx(), ui.layer_id(), resp.interact_rect, ui.ctx().pointer_hover_pos())
                 {
@@ -186,12 +180,13 @@ impl App {
                         next
                     });
                     if nv != self.drum.grid[p][s] {
-                        self.drum.grid[p][s] = nv;
-                        dirty = true;
+                        self.hold_edit(ui.ctx());
+                        dirty |= self.drum_edit(|g| g[p][s] = nv);
                     }
                 }
             }
         }
+        dirty |= self.drum_stroke_pass(ui.ctx(), pads, steps_clip);
         if cur < steps && !pads.is_empty() {
             cells.painter().rect_stroke(
                 cell_rect(0, cur).union(cell_rect(pads.len() - 1, cur)),

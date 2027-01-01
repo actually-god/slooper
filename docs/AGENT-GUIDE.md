@@ -335,6 +335,10 @@ src/            application source (Rust 2021 edition)
                   pad names, beat groups, velocity bars, step cursor and step
                   edits; config row, step clock and commit stay in ui.rs
                   (`drum_win_body`, `drum_commit`)
+  ui/drum_paint.rs
+                  v3750: paint and erase strokes on that grid, and
+                  `App::drum_edit`, the one way to change its steps (records
+                  the undo step; docs/UNDO-DESIGN.md "Drum grid")
   ui/roll_body.rs
                   v2750: the piano roll's body (`App::roll_body`): toolbar,
                   keys, note grid, lanes and their gestures; the window, focus

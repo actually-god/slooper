@@ -88,6 +88,11 @@ auditions show there too. In the grid, each pad has a row and each step a column
 A hit's bar is as tall as its velocity. Steps are grouped and numbered by beat,
 and while the pattern plays an outline marks the current step on every row. In a
 narrow window the pad names stay in place while you scroll the steps sideways.
+Click a step to turn it on or off. Drag from an empty step to **paint** every step
+you cross, or from a lit one to **erase**; dragging with the right button always
+erases. Steps that are already on keep their velocity, and crossing a step twice
+changes nothing. The mouse wheel over a step sets its velocity. `Ctrl+Z` takes
+back one click, drag, wheel turn or clear at a time.
 If the grid toolbar is too wide, drag its own horizontal scrollbar, just
 below the controls and above the ruler. This scrolls the controls, not the
 arrangement.
@@ -148,7 +153,10 @@ rows shows the top ones that fit; with no room for any, click it to select
 the track. **Right-click a lane** for its
 menu: a clip has the clip commands, and empty space has **Paste here** and
 **Track color**. Both have **Select all clips** and **Clear this track's
-clips**.
+clips**. To color a track, open **Track color** there or in its mixer
+strip's right-click menu, type part of a color's name and click the color.
+**Reset** goes back to the built-in colors; `Esc` closes the list and changes
+nothing.
 
 ### Scrolling & panning the timeline
 
@@ -523,7 +531,9 @@ on the clip). Three buttons then act on the selected asset:
   yet" line beneath it; hover the header for what belongs here. Folder scans
   never remove an entry. The toolbar **Remove** drops an asset from the project (its clips go
   with it) and leaves the file on disk; deleting the file is a separate action
-  that asks first. Both lists drag. (`src/assets.rs:50` `Asset.project`, set
+  that asks first. To move a file into a library folder, right-click it, open
+  **move to**, type part of the folder's name and click the folder; `Esc` closes
+  the list and moves nothing. Both lists drag. (`src/assets.rs:50` `Asset.project`, set
   by `mark_project`; filter at `src/ui.rs:34492`; PR #182 (v200) pinned the
   section, PR #337 (v339) made membership a permanent flag.)
 
@@ -1565,7 +1575,9 @@ so the file is as long as without the curve.
 
 The **Export** dialog groups the destination field and browse button
 on one row. The destination dialog suggests the project name; changing
-the format changes the file extension at save automatically. Scroll the
+the format changes the file extension at save automatically. The **Format**
+dropdown opens with a search box: type part of a name, then click the format.
+`Esc` closes the list and changes nothing. Scroll the
 Export window if its controls don't fit. To leave without rendering,
 click the title-bar **X**.
 
@@ -1595,6 +1607,7 @@ last 100 steps.
 - **Samples**: every sample-editor setting, sample reset, **apply to all**, and
   **Trim** and **Quantize** on a rack asset.
 - **Tempo and time signature**, in every time section.
+- **Drum machine steps** and their velocities, **x** and **clear all** included.
 - **Shortcuts and MIDI bindings**, including **Reset to Defaults**, and adding or
   removing a script action.
 
@@ -1602,7 +1615,8 @@ last 100 steps.
 
 - Controls moved by a MIDI controller or by automation.
 - The sample a sampler or granular track plays, the sampler key map, the drum
-  kit and drum grid, a track's clip crossfade curve and its pitch-bend range.
+  kit, the drum machine's track and subdivision, a track's clip crossfade curve
+  and its pitch-bend range.
 - Loop, snap, the metronome, the number of tracks, window layout and other
   settings.
 - Renaming, moving or deleting files in the asset rack.
@@ -1656,7 +1670,7 @@ redo, a zoom key or an arrow key repeats it; plain keys such as `Space` act once
 | `Ctrl+S` | save project (name prompt on first save). Save, save as, the rack search and the three zoom keys are rebindable rows under Settings ▸ global |
 | `Ctrl+Shift+S` | save under a new name |
 | `Delete` or `Backspace` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Neither key acts while a text field has focus. *Delete* is a rebindable row under Settings ▸ editing; Backspace always deletes |
-| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, automation curves, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, color, sidechain, routing, master volume; not moves from a MIDI controller), the tempo and time signature (not moves from a MIDI controller or a tempo curve), choosing, swapping or removing a track's instrument, loading a track template, sample-editor settings (fades, pitch, stretch, loop, trims, envelope, sample reset), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
+| `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, automation curves, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, color, sidechain, routing, master volume; not moves from a MIDI controller), the tempo and time signature (not moves from a MIDI controller or a tempo curve), choosing, swapping or removing a track's instrument, loading a track template, drum machine steps, sample-editor settings (fades, pitch, stretch, loop, trims, envelope, sample reset), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). With nothing to let go of, it closes the floating **SETTINGS** window. An open menu, dialog, palette or text field takes the `Esc` first |
