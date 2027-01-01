@@ -186,6 +186,7 @@ pub(super) const TOOLS: &[Tool] = &[
 
 /// v2740 (card t_4b242b68): the clip's own controls, which `clip_props_strip`
 /// draws itself, as (id, label, help). Saved in the same list as `TOOLS`.
+pub(super) const CLIP_AUDITION: &str = "clip-audition";
 pub(super) const GAIN: &str = "gain";
 pub(super) const CLIP_RESET: &str = "clip-reset";
 const CLIP_TOOLS: &[(&str, &str, &str)] = &[
@@ -195,6 +196,7 @@ const CLIP_TOOLS: &[(&str, &str, &str)] = &[
     ("plain-fade-in", "Clip fade in", "Fade up at the start of this clip"),
     ("plain-fade-out", "Clip fade out", "Fade down at the end of this clip"),
     (CLIP_RESET, "Reset clip", "Appears once the clip has a gain or fade of its own"),
+    (CLIP_AUDITION, "Play clip from playhead", "Hear only the selected audio clip from the playhead"),
 ];
 
 /// A clip without a sample has no other fades, so its own start visible. The
@@ -532,7 +534,7 @@ fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
 /// The controls that show until the user hides them. Of `TOOLS` that is the
 /// two fades (v2290), which the strip draws beside gain, in `draw_fades`.
 fn default_on(id: &str) -> bool {
-    matches!(id, "fade-in" | "fade-out" | GAIN | CLIP_RESET) || clip_fade_ids(false).contains(&id)
+    matches!(id, "fade-in" | "fade-out" | CLIP_AUDITION | GAIN | CLIP_RESET) || clip_fade_ids(false).contains(&id)
 }
 
 /// Saved in place of an id to record that a default tool is hidden, so an

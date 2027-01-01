@@ -550,11 +550,13 @@ on the clip). Three buttons then act on the selected asset:
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Ctrl + A** selects every clip. A group drags sideways as one unit. **Delete**
   removes all selected placements; the assets stay in the rack.
-- **Audition from the playhead**: give *audition clip from playhead* a key or a
-  MIDI button under Settings ▸ editing. With one audio clip selected it plays
+- **Audition from the playhead**: select one audio clip, put the playhead on
+  its sound and click **Play from playhead** in the row above the timeline. You hear
   only that clip, from the playhead to the clip's end, with its trim, stretch,
-  gain and fades but without effects. Press again to stop. If the project is
-  playing or recording it goes on, but you hear only the clip until it ends.
+  gain and fades but without effects. Click **Stop audition** to stop early.
+  You can also assign *audition clip from playhead* a key or MIDI button
+  under Settings ▸ editing. Playback and recording continue, but you hear
+  only the clip until the audition ends.
 - **Child lanes**: **+** adds a lane to a track; **−** removes the last one
   (its clips go with it — base lane only ever survives). Recording or
   dropping onto an occupied base lane **opens a child lane

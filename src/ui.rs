@@ -40040,6 +40040,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             );
             app.push_project();
         }
+        if sample_header_tools::is_enabled(app, sample_header_tools::CLIP_AUDITION) {
+            app.clip_audition_button(ui);
+        }
         // v1105 (card t_f5effa73): the configurable sample-tool group, audio
         // clips only. Wraps with the strip.
         if let Some(key) = &edit_key {
