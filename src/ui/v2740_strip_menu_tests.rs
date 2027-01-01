@@ -285,6 +285,9 @@ fn v2740_every_control_follows_edit_sample_and_wraps_in_full() {
     for i in 0..win_count(&app) {
         set_visible(&mut app, i, i == 3); // the docked mixer narrows the row
     }
+    // v3020: at its own default width, not the one it shared with MASTER OUT.
+    app.dock_thick = Default::default();
+    app.side_wins.mixer[2] = def_w(3);
     for (item, label) in V2740_AUDIO {
         if !v2740_has(&mut app, &ctx, label) {
             v2740_tick(&mut app, &ctx, item);

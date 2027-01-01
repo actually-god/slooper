@@ -31256,8 +31256,8 @@ fn fit_font(ctx: &egui::Context, full: &str, avail: f32, font: egui::FontId) -> 
     String::new()
 }
 
-/// v3020: MASTER OUT's smallest full layout (v49: the essential controls).
-const MASTER_MIN: egui::Vec2 = egui::vec2(240.0, 130.0);
+/// v3020: the body MASTER OUT has in its smallest window, 240 x 130 (v49).
+const MASTER_MIN: egui::Vec2 = egui::vec2(210.0, 70.0);
 
 /// The tabs of `idx`'s group. `fresh`: another tab was shown last frame, so
 /// bring this one into view.
@@ -32179,7 +32179,12 @@ fn docked_window(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     if app.dock_collapsed[idx] {
         slot.max.y = child.min_rect().max.y.min(slot.max.y);
     } else {
-        window_body(&mut child, app, idx);
+        // The body starts below the header, in the slot itself: header buttons
+        // wider than the slot stretch `child` over the edge's divider.
+        let mut rect = slot;
+        rect.min.y = child.cursor().min.y.min(slot.max.y);
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+        window_body(&mut body, app, idx);
     }
     ui.advance_cursor_after_rect(slot);
 }
@@ -72100,6 +72105,9 @@ mod tests {
             );
         }
         app.show_master = false; // v171: v94_strip_head band setup (see above)
+        // v3020: the edge keeps the width MASTER OUT gave it; the band needs the default.
+        app.dock_thick = Default::default();
+        app.side_wins.mixer[2] = def_w(3);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
