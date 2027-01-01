@@ -5373,13 +5373,8 @@ fn stage_midi_events(
 ) {
     let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
-    let base = cl.pos.saturating_sub(cl.cut);
     for note in pat.notes.iter() {
-        let s0 = tc.at(pat, cl, note.start, sr);
-        if s0 < cl.cut || s0 - cl.cut >= span {
-            continue;
-        }
-        let on = base + s0;
+        let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
         let vel = (note.vel as f32 * cl.gain * cl.fade_at(on, avail))
             .clamp(0.0, 127.0)
             .round() as u8;
@@ -5387,22 +5382,15 @@ fn stage_midi_events(
             continue;
         }
         ev.push((on, 3, note.ch, note.note, vel));
-        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         ev.push((on + len_s, 0, note.ch, note.note, 0));
     }
     for m in pat.ccs.iter() {
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
-        ev.push((base + s, 1, m.ch, m.num, m.val));
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
+        ev.push((at, 1, m.ch, m.num, m.val));
     }
     for m in pat.press.iter() {
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
-        ev.push((base + s, 2, m.ch, 0, m.val));
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
+        ev.push((at, 2, m.ch, 0, m.val));
     }
     // v42/MPE lanes: bends (kind 5, 14-bit split) and per-note AT (kind 4).
     // v167 (pbc-1): events inside an owned note curve's tick window are
@@ -5414,12 +5402,9 @@ fn stage_midi_events(
         if crate::midipat::Pattern::in_curve_region(&regs, m.at) {
             continue;
         }
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
         ev.push((
-            base + s,
+            at,
             5,
             m.ch,
             (m.val & 0x7F) as u8,
@@ -5432,11 +5417,8 @@ fn stage_midi_events(
         });
     }
     for m in pat.polys.iter() {
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
-        ev.push((base + s, 4, m.ch, m.note, m.val));
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
+        ev.push((at, 4, m.ch, m.note, m.val));
     }
 }
 
@@ -5529,8 +5511,8 @@ pub(crate) fn curve_wire_st(msg: [u8; 3]) -> f32 {
 /// v167: materialize every active curve of `pat` that overlaps the ABSOLUTE
 /// sample window [w0, w1) into kind-7 events via [`note_curve_events`] —
 /// the single per-note generator shared by both staging passes, the roll
-/// preview and the pins. The note trim law mirrors note staging
-/// (`s0 < cut || s0 - cut >= span` skips). RT-safe given a non-allocating
+/// preview and the pins. Notes are placed and trimmed like in note staging
+/// (`TickCtx::place_note`). RT-safe given a non-allocating
 /// `push` (scratch Vec / ev buffer behind it).
 fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
     pat: &crate::midipat::Pattern,
@@ -5543,7 +5525,6 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
 ) {
     let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
-    let base = cl.pos.saturating_sub(cl.cut);
     // v214: notes this pass actually renders (same trim law as below), so
     // the per-note reset is suppressed only by OWNERS that exist here.
     let mut owned: Vec<(u8, u64, u64)> = Vec::new();
@@ -5553,12 +5534,8 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = tc.at(pat, cl, note.start, sr);
-        if s0 < cl.cut || s0 - cl.cut >= span {
-            continue;
-        }
-        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
-        owned.push((note.ch, base + s0, base + s0 + len_s));
+        let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
+        owned.push((note.ch, on, on + len_s));
     }
     for note in pat.notes.iter() {
         let Some(i) = note.bend else { continue };
@@ -5566,12 +5543,7 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = tc.at(pat, cl, note.start, sr);
-        if s0 < cl.cut || s0 - cl.cut >= span {
-            continue; // same trim law as the note staging above
-        }
-        let on = base + s0;
-        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
+        let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
         let allow = !curve_owner_at(&owned, note.ch, on + len_s);
         note_curve_events(nb, note.ch, on, len_s, w0, w1, allow, &mut push);
     }
@@ -6318,17 +6290,12 @@ fn stage_track_events(
             let avail = tc.alen(pat, cl, sr);
             let span = cl.span(avail);
             // Clip timeline window vs this block.
-            if cl.end(avail) <= p0 || cl.pos >= span_end {
+            if cl.ring_end(avail) <= p0 || cl.pos >= span_end {
                 continue;
             }
-            let base = cl.pos.saturating_sub(cl.cut);
             for note in pat.notes.iter() {
-                let s0 = tc.at(pat, cl, note.start, sr);
-                if s0 < cl.cut || s0 - cl.cut >= span {
-                    continue; // head trimmed away or past clip end
-                }
-                let on = base + s0;
-                let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
+                // Skipped: head trimmed away or past clip end.
+                let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
                 if on >= p0 && on < span_end {
                     let vel = (note.vel as f32 * cl.gain * cl.fade_at(on, avail))
                         .clamp(0.0, 127.0)
@@ -6337,7 +6304,8 @@ fn stage_track_events(
                         ev.push(((on - p0) as usize, 3, note.ch, note.note, vel));
                     }
                     let off_tl = on + len_s;
-                    if off_tl >= p0 && off_tl < span_end {
+                    // v3130: `<=`, as below: the next block no longer looks for it.
+                    if off_tl >= p0 && off_tl <= span_end {
                         ev.push(((off_tl - p0) as usize, 0, note.ch, note.note, 0));
                     }
                     *ring = (*ring).max(off_tl);
@@ -6347,22 +6315,18 @@ fn stage_track_events(
                     *ring = (*ring).max(on + len_s);
                 }
             }
+            // v3130: past its end a clip only still owes note-offs.
+            if cl.end(avail) <= p0 {
+                continue;
+            }
             for m in pat.ccs.iter() {
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push(((at - p0) as usize, 1, m.ch, m.num, m.val));
                 }
             }
             for m in pat.press.iter() {
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push(((at - p0) as usize, 2, m.ch, 0, m.val));
                 }
@@ -6379,11 +6343,7 @@ fn stage_track_events(
                 if crate::midipat::Pattern::in_curve_region(regs, m.at) {
                     continue;
                 }
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push((
                         (at - p0) as usize,
@@ -6400,11 +6360,7 @@ fn stage_track_events(
                 });
             }
             for m in pat.polys.iter() {
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push(((at - p0) as usize, 4, m.ch, m.note, m.val));
                 }
@@ -6458,21 +6414,15 @@ impl Proc {
                         return false;
                     };
                     let avail = tc.alen(pat, cl, sr);
-                    if cl.pos >= p0 || cl.end(avail) <= p0 {
+                    if cl.pos >= p0 || cl.ring_end(avail) <= p0 {
                         return false;
                     }
                     let span = cl.span(avail);
-                    let base = cl.pos.saturating_sub(cl.cut);
                     pat.notes.iter().any(|n| {
                         if n.note != note || n.ch != ch {
                             return false;
                         }
-                        let s0 = tc.at(pat, cl, n.start, sr);
-                        if s0 < cl.cut || s0 - cl.cut >= span {
-                            return false;
-                        }
-                        let on = base + s0;
-                        on < p0 && on + tc.len_of(pat, cl, n.start, n.len, sr).max(1) > p0
+                        tc.place_note(pat, cl, n, span, sr).is_some_and(|(on, len)| on < p0 && on + len > p0)
                     })
                 })
         })
@@ -16284,6 +16234,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
     include!("v2380_bent_export_tests.rs");
+    include!("v3130_midi_stretch_tests.rs");
 }
 
 #[cfg(test)]
