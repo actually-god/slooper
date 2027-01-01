@@ -301,6 +301,8 @@
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 // v3460: an edited automation curve is saved in the project.
 #[path = "v3460_auto_project_save_tests.rs"] mod v3460_auto_project_save_pins;
+// v3500: dragging an automation clip's right edge makes its curve longer.
+#[path = "v3500_auto_edge_tests.rs"] mod v3500_auto_edge_pins;
 // v2950: a curve extended by a bar is edited and heard there.
 #[path = "v2950_auto_extend_tests.rs"] mod v2950_auto_extend_pins;
 // v3210: the snap dropdown of the automation dock has a search box.

@@ -717,7 +717,7 @@ Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's
 | `track` | integer | no | 0-based track index (clips.list) |
 
 #### `clips.trim`
-*write.* Trim one clip's edges through the edge-resize drag's own math: `start` (new left edge) and/or `end` (new right edge), absolute timeline samples, at least one. The asset itself is never touched. The index does not change. Edges the grid would clamp (e.g. a MIDI clip's left edge past its source origin) are clamped identically and the ack says `clamped`. Echoes the observed row.
+*write.* Trim one clip's edges through the edge-resize drag's own math: `start` (new left edge) and/or `end` (new right edge), absolute timeline samples, at least one. An audio or MIDI asset is never touched. `end` past the end of an automation clip's curve makes the curve longer, unless the clip already repeats it. The index does not change. Edges the grid would clamp (e.g. a MIDI clip's left edge past its source origin) are clamped identically and the ack says `clamped`. Echoes the observed row.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |

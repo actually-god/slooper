@@ -5349,7 +5349,8 @@ impl App {
         let down = self.edit_gesture(ctx);
         // v1252: a paint stroke is one undo step, so it commits only once ended
         // (v1275: so is a sweep delete).
-        let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some();
+        // v3500: so is an edge drag, which may still make a curve longer.
+        let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some() || self.clip_resize.is_some();
         self.history_observe(down || stroke, false);
         if self.hosted_edits_waiting() {
             ctx.request_repaint_after(crate::vstedit::knobs::NOTCH_REST);
@@ -6767,6 +6768,8 @@ impl App {
         if self.tempo_unfiled() {
             self.commit_tempo_box();
         }
+        // v3500: an edge still held is let go, so its step is complete.
+        self.end_clip_edge();
         self.history_observe(false, true);
         let what = match self.hist.step(redo) {
             None => {
@@ -10192,14 +10195,15 @@ impl App {
             // `play_len` counts AUDIO; the left pad rides in
             // front of it untouched (v34 R14).
             let a0 = r.pos0 + r.pre_pad0;
-            let orig_data_end = a0 + alen.saturating_sub(r.cut0);
+            // v3500: on the timeline, so right for a stretched clip too.
+            let avail = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].data_len(alen);
+            let orig_data_end = a0 + avail;
             if (cand as i64 - orig_data_end as i64).abs() <= (unit / 2).max(1) as i64 {
                 cand = orig_data_end;
             }
             // Never smaller than one subdivision of audio.
             cand = cand.max(a0 + unit);
             let new_len = cand - a0;
-            let avail = alen.saturating_sub(r.cut0);
             let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
             cl.play_len = if new_len == avail {
                 None
@@ -25851,7 +25855,7 @@ impl App {
                         // A release within 4 px still records the click point.
                         if rp == pp {
                             self.drag_clip = None;
-                            self.clip_resize = None;
+                            self.end_clip_edge();
                         }
                     }
                 }
@@ -26123,14 +26127,12 @@ impl App {
                         d
                     });
                     if dy != 0.0 {
-                        let old = self.assets.get(asset).and_then(|a| a.automation.clone());
                         let bent = self.edit_asset_curve(asset, |curve| {
                             let nd = curve.nodes.get_mut(idx)?;
                             nd.c = (nd.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
                             Some(())
                         });
                         if bent.is_some() {
-                            self.record_asset_curve(asset, old);
                             self.hold_edit(ui.ctx());
                             self.keep_asset_curve(asset);
                             self.status = "automation: curvature bent (wheel)".into();
@@ -26380,7 +26382,7 @@ impl App {
             }
             self.auto_click_pt = None; // v34 R13: consumed (or missed)
             self.drag_clip = None;
-            self.clip_resize = None;
+            self.end_clip_edge();
             self.marquee = None;
             self.marquee_pending = None;
             self.marquee_now = None; // v161: no live pointer outlives the drag
@@ -40184,10 +40186,20 @@ fn auto_node_center(
     if rect.height() < LANE_DETAIL_MIN_H {
         return None;
     }
-    let x = x_of(x0, c.pos.saturating_add(n.t.max(0) as u64), sr, px);
+    // v3500: a node in a trimmed-off part of the curve is not shown.
+    let off = c.stretch.to_timeline((n.t.max(0) as u64).checked_sub(c.cut)?);
+    if off > c.span(app.asset_len(c.asset)) {
+        return None;
+    }
+    let x = x_of(x0, c.pos.saturating_add(off), sr, px);
     let f = ((n.v - mn) / (mx - mn).max(1e-9)).clamp(0.0, 1.0);
     let y = rect.max.y - 3.0 - f * (rect.height() - 6.0).max(1.0);
     Some(egui::pos2(x, y))
+}
+
+/// v3500: the time in an automation clip's curve at timeline sample `at`.
+fn auto_time_at(c: &Clip, at: u64) -> i64 {
+    c.stretch.to_source(at.saturating_sub(c.pos)).saturating_add(c.cut) as i64
 }
 
 /// Value -> screen y on the clip rect (matches the paint + hit mapping).
@@ -41300,7 +41312,7 @@ fn lane_row(
                 let mut prev: Option<egui::Pos2> = None;
                 for i in 0..=steps {
                     let off = span.saturating_mul(i) / steps;
-                    let t = (off + c.cut) as i64;
+                    let t = auto_time_at(c, c.pos.saturating_add(off));
                     let p = egui::pos2(
                         x_of(x0, c.pos.saturating_add(off), sr, px),
                         auto_map_y(app, c, auto.eval(t.max(0)), cres),
@@ -42000,13 +42012,12 @@ fn lane_row(
                             x_of(x0, c0.pos, sr, px),
                             x_of(x0, c0.end(alen0), sr, px),
                         );
-                        let nt = s_at(x0, pp.x, sr, px)
-                            .saturating_sub(c0.pos)
-                            .saturating_add(c0.cut) as i64;
+                        let nt = auto_time_at(&c0, s_at(x0, pp.x, sr, px));
                         let v = auto_val_at_y(app, &c0, pp.y, cres0);
                         app.edit_asset_curve(c0.asset as usize, |curve| {
+                            let len = curve.len_samples;
                             let nd = curve.nodes.get_mut(idx)?;
-                            let to = (nt.max(0), v);
+                            let to = (nt.clamp(0, len), v);
                             // Holding still is not an edit.
                             ((nd.t, nd.v) != to).then(|| (nd.t, nd.v) = to)
                         });
@@ -42098,8 +42109,11 @@ fn lane_row(
             }
         }
     }
-    if resp.drag_stopped() && (app.drag_clip.take().is_some() || app.clip_resize.take().is_some()) {
-        app.push_project();
+    if resp.drag_stopped() {
+        if app.drag_clip.take().is_some() {
+            app.push_project();
+        }
+        app.end_clip_edge();
     }
 
     // (auto_click_pt is cleared once per frame at the end of
@@ -42154,11 +42168,13 @@ fn lane_row(
                     if !cres.contains(bp) || hit.is_some() {
                         continue;
                     }
-                    let tnew = (s_at(x0, bp.x, sr, px)
-                        .saturating_sub(c.pos)
-                        .saturating_add(c.cut)) as i64;
+                    let tnew = auto_time_at(c, s_at(x0, bp.x, sr, px));
                     let v = auto_val_at_y(app, c, bp.y, cres);
                     let n_nodes = app.edit_asset_curve(c.asset as usize, |curve| {
+                        // v3500: a repeat has no nodes of its own.
+                        if tnew > curve.len_samples {
+                            return None;
+                        }
                         curve.nodes.push(crate::automation::Node {
                             t: tnew.max(0),
                             v,
@@ -42173,6 +42189,8 @@ fn lane_row(
                             "automation: node added ({} nodes) \u{b7} wheel bends, RMB deletes",
                             n_nodes.unwrap_or(0)
                         );
+                    } else {
+                        app.status = "automation: this part repeats the curve \u{b7} add nodes before the repeat".into();
                     }
                 }
             }
