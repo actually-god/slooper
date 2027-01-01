@@ -1001,6 +1001,10 @@ distro's image and memcheck, not with ASan on a different host.
     slot y 57, container at client y 34). `embed_container_px` is now the
     whole mapping. `set_client_size` also no longer moves any container and
     leaves embedded ones alone; the chrome owns their rect.
+    v3160: an embedded container is created (and re-docked) just outside the
+    parent's client area and waits there for its first slot. At (0,0) it
+    flashed over the main window's corner on every open. It is not hidden,
+    because the live-child check needs a visible plugin window.
     (4) HIDE POLICY (p1 limitation closed): a WS_CHILD paints OVER egui's
     GL surface, so containers hide (`set_container_visible` = SW_HIDE /
     SW_SHOWNA — no activation, no geometry) while ANY menu/popup is open
@@ -1040,8 +1044,8 @@ distro's image and memcheck, not with ASan on a different host.
     parent is remembered at creation (`Tables.parent`, cleaned by
     `forget_window`) and revalidated live — a closed main window makes
     re-dock an honest `false`. Detach keeps the on-screen position
-    (window rects are screen space for children too); re-dock parks at
-    the parent origin and drops the geometry-diff entry
+    (window rects are screen space for children too); re-dock parks
+    out of sight (v3160) and drops the geometry-diff entry
     (`embed_sync.remove`) so the slot rect always re-lands.
     (2) UI WIRING: the shared `window_slot_menu` grows a
     "detach to native window" row gated by `native_member_container`

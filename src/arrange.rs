@@ -83,6 +83,17 @@ impl Stretch {
     pub fn to_source(&self, t: u64) -> u64 {
         scale(t, self.den, self.num)
     }
+
+    /// v3130: the first source sample that plays at timeline sample `t` or
+    /// later. Cutting here puts every event on exactly one side of `t`.
+    pub fn first_source_at(&self, t: u64) -> u64 {
+        if self.is_identity() {
+            return t;
+        }
+        let (num, den) = (self.num as u128, self.den as u128);
+        let x = (t as u128 * den).saturating_sub(den / 2).div_ceil(num);
+        x.min(u64::MAX as u128) as u64
+    }
 }
 
 /// `x * num / den`, rounded to nearest, saturating. `den` is never 0.
@@ -105,6 +116,11 @@ fn scale(x: u64, num: u64, den: u64) -> u64 {
 pub struct Clip {
     pub asset: u32,
     pub pos: u64,
+    /// v3060: this clip belongs to the base lane's line, but the base lane
+    /// was busy and [`Arrangement::place_auto`] moved it to a child lane. It
+    /// still crossfades with that line ([`Arrangement::auto_fades`]). False
+    /// for a clip somebody put on a child lane: that is a layer.
+    pub spill: bool,
     /// Source samples skipped at the start (left trim).
     pub cut: u64,
     /// v34 R14: silent samples PREPENDED at the clip start — dragging the
@@ -146,6 +162,7 @@ impl Clip {
         Clip {
             asset,
             pos,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -183,6 +200,11 @@ impl Clip {
     /// Timeline sample where the SOURCE data ends (silence beyond this).
     pub fn data_end(&self, alen: u64) -> u64 {
         self.data_start().saturating_add(self.data_len(alen))
+    }
+    /// v3130: how long a note of this clip can still sound. A clip that ends
+    /// early does not cut its notes: their note-offs come after its end.
+    pub fn ring_end(&self, alen: u64) -> u64 {
+        self.end(alen).max(self.data_end(alen))
     }
     /// v2960: where a mixer that reads one source sample per timeline sample
     /// has to stop. On an unstretched clip this is where its data ends; on a
@@ -277,7 +299,7 @@ impl Clip {
         let mut right = Clip {
             pos: at,
             pre_pad: 0,
-            cut: self.cut + self.stretch.to_source(d),
+            cut: self.cut + self.stretch.first_source_at(d),
             // `None` source tail stays open; a bounded tail shrinks.
             play_len: self.play_len.map(|l| l - d),
             fade_in: 0,
@@ -495,6 +517,18 @@ pub fn clips_xf_pairs(
     out
 }
 
+/// v3060: the automatic fades of one clip, as absolute timeline ranges
+/// `[start, end)`; outside them the automatic gain is 1. They are derived,
+/// never stored. A value the user set (`Clip::fade_in` / `fade_out`) stays as
+/// it is and replaces the automatic fades on that side of that clip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoFades {
+    pub fade_in: Option<(u64, u64)>,
+    /// In start order. More than one when shorter clips lie inside this one:
+    /// it makes room for each and is back at full level where that one ends.
+    pub fade_out: Vec<(u64, u64)>,
+}
+
 /// v229 (OPT-R2): one row of the live pair table as the RT holds it:
 /// `(track, serial_a, serial_b, s, e)` — `[s, e)` is the shared span,
 /// the earlier serial fades out (`w_lo`), the later fades in (`w_hi`).
@@ -555,6 +589,52 @@ impl Arrangement {
                 lane_pairs.sort_unstable();
                 out.extend(lane_pairs.drain(..).map(|(a, b, s, e)| (t as u8, a, b, s, e)));
             }
+        }
+        out
+    }
+
+    /// v3060: the automatic crossfades of track `t`, as `fades[lane][clip]`.
+    /// Where a clip takes over from the one before it, the earlier fades out
+    /// and the later fades in over exactly the samples they share.
+    ///
+    /// Clips form one line when they sit in the same lane; a `spill` clip
+    /// counts as lane 0. Lines are layers and never fade each other. Each clip
+    /// pairs with the clip before it that sounds longest. `alen` must give 0
+    /// for anything but audio (`Asset::samples`, not `timeline_len`).
+    pub fn auto_fades(&self, t: usize, alen: &dyn Fn(u32) -> u64) -> Vec<Vec<AutoFades>> {
+        let Some(tr) = self.tracks.get(t) else { return Vec::new() };
+        let mut out: Vec<Vec<AutoFades>> =
+            tr.lanes.iter().map(|l| vec![AutoFades::default(); l.clips.len()]).collect();
+        // (line, start, longest first, lane, clip, end)
+        let mut spans = Vec::new();
+        for (k, lane) in tr.lanes.iter().enumerate() {
+            for (c, cl) in lane.clips.iter().enumerate() {
+                if let Some((s, e)) = data_span(cl, alen(cl.asset)) {
+                    let line = if cl.spill { 0 } else { k };
+                    spans.push((line, s, std::cmp::Reverse(e), k, c));
+                }
+            }
+        }
+        spans.sort_unstable();
+        // The clip that currently carries the line: (line, end, lane, clip).
+        let mut cur: Option<(usize, u64, usize, usize)> = None;
+        for (line, s, std::cmp::Reverse(e), k, c) in spans {
+            if let Some((_, end, ck, cc)) = cur.filter(|x| x.0 == line) {
+                let shared = (s, e.min(end));
+                if s < end {
+                    // A manual fade overrides its own side only.
+                    if tr.lanes[ck].clips[cc].fade_out == 0 {
+                        out[ck][cc].fade_out.push(shared);
+                    }
+                    if tr.lanes[k].clips[c].fade_in == 0 {
+                        out[k][c].fade_in = Some(shared);
+                    }
+                }
+                if e <= end {
+                    continue; // wholly inside: the longer clip carries on
+                }
+            }
+            cur = Some((line, e, k, c));
         }
         out
     }
@@ -698,7 +778,8 @@ impl Arrangement {
 
     /// Insert `clip` into `(t, lane)` unconditionally (manual drops may
     /// overlap freely — everything stacks additively).
-    pub fn insert(&mut self, t: usize, lane: usize, clip: Clip) {
+    pub fn insert(&mut self, t: usize, lane: usize, mut clip: Clip) {
+        clip.spill &= lane != 0;
         if let Some(tr) = self.tracks.get_mut(t) {
             while tr.lanes.len() <= lane {
                 tr.add_lane();
@@ -714,10 +795,12 @@ impl Arrangement {
     /// length, or trim-adjusted); `alen` resolves the EXISTING clips'
     /// spans (asset id → asset samples) so both sides overlap-test
     /// against their true extents. Returns the lane the clip ended up in.
+    /// v3060: pass `cl.spill = true` when the clip is meant for the base
+    /// lane's line; the mark stays only if it had to go to a child lane.
     pub fn place_auto(
         &mut self,
         t: usize,
-        cl: Clip,
+        mut cl: Clip,
         len: u64,
         alen: &dyn Fn(u32) -> u64,
     ) -> usize {
@@ -737,6 +820,7 @@ impl Arrangement {
                 None => tr.add_lane(),
             }
         };
+        cl.spill &= pick != 0;
         tr.lanes[pick].clips.push(cl);
         pick
     }
@@ -762,11 +846,12 @@ impl Arrangement {
 
     /// Move clip `(t, from, c)` to the end of lane `to` of the same track
     /// (vertical drag between a track's lanes). Returns its new index.
+    /// Picking a lane makes the clip part of that lane (v3060 `spill` ends).
     pub fn move_clip_lane(&mut self, t: usize, from: usize, to: usize, c: usize) -> Option<usize> {
         if from == to {
             return Some(c);
         }
-        let cl = self.remove_clip(t, from, c)?;
+        let cl = Clip { spill: false, ..self.remove_clip(t, from, c)? };
         let tr = self.tracks.get_mut(t)?;
         while tr.lanes.len() <= to {
             tr.add_lane();
@@ -794,7 +879,8 @@ impl Arrangement {
             let to = to_lane.unwrap_or(lane);
             return self.move_clip_lane(t, lane, to, c).map(|ci| (to, ci));
         }
-        let cl = self.remove_clip(t, lane, c)?;
+        let mut cl = self.remove_clip(t, lane, c)?;
+        cl.spill &= to_lane.is_none(); // a picked lane is meant (v3060)
         let tr = self.tracks.get_mut(to_t)?;
         let to = to_lane.unwrap_or(lane);
         while tr.lanes.len() <= to {
@@ -960,7 +1046,9 @@ mod tests {
                     let (l, r) = c.split_at(at, alen).unwrap();
                     assert_eq!((l.pos, l.end(alen), r.pos, r.end(alen)), (c.pos, at, at, c.end(alen)));
                     assert_eq!((l.stretch, r.stretch), (c.stretch, c.stretch));
-                    assert_eq!(r.cut, c.stretch.to_source(at - c.pos));
+                    let d = at - c.pos;
+                    assert_eq!(r.cut, c.stretch.first_source_at(d));
+                    assert!(c.stretch.to_timeline(r.cut) >= d && c.stretch.to_timeline(r.cut - 1) < d);
                 }
             }
         }
@@ -1003,6 +1091,144 @@ mod tests {
             .iter()
             .all(|t| t.lanes.len() == 1 && t.lanes[0].clips.is_empty()));
         assert!(a.is_empty());
+    }
+
+    fn io(fade_in: Option<(u64, u64)>, fade_out: &[(u64, u64)]) -> AutoFades {
+        AutoFades { fade_in, fade_out: fade_out.to_vec() }
+    }
+
+    /// v3060: three clips in a row. Each shared stretch fades out on the
+    /// earlier and in on the later clip, over exactly those samples, and
+    /// every move, trim or removal is seen by the next call.
+    #[test]
+    fn v3060_consecutive_overlaps_pair_and_follow_edits() {
+        let mut a = Arrangement::new();
+        // Lane order is not time order.
+        for pos in [900, 0, 1_600] {
+            a.insert(0, 0, Clip::new(0, pos));
+        }
+        let want = [
+            io(Some((900, 1_000)), &[(1_600, 1_900)]),
+            io(None, &[(900, 1_000)]),
+            io(Some((1_600, 1_900)), &[]),
+        ];
+        assert_eq!(a.auto_fades(0, &alen)[0], want);
+
+        a.move_clip(0, 0, 0, 750);
+        assert_eq!(a.auto_fades(0, &alen)[0][1], io(None, &[(750, 1_000)]), "moved");
+        a.tracks[0].lanes[0].clips[1].play_len = Some(800);
+        let want = io(Some((750, 800)), &[(1_600, 1_750)]);
+        assert_eq!(a.auto_fades(0, &alen)[0][0], want, "tail trimmed");
+        let c = &mut a.tracks[0].lanes[0].clips[0];
+        (c.pos, c.cut) = (780, 30);
+        assert_eq!(a.auto_fades(0, &alen)[0][0].fade_in, Some((780, 800)), "head trimmed");
+        a.move_clip(0, 0, 0, 800);
+        assert_eq!(a.auto_fades(0, &alen)[0][1], io(None, &[]), "touching is not overlapping");
+        a.move_clip(0, 0, 0, 700);
+        assert_eq!(a.auto_fades(0, &alen)[0][1], io(None, &[(700, 800)]));
+        a.remove_clip(0, 0, 0);
+        assert_eq!(a.auto_fades(0, &alen)[0], [io(None, &[]), io(None, &[])], "neighbour removed");
+    }
+
+    /// v3060: a manual fade is kept and replaces the automatic one on its own
+    /// side; the other clip of the pair, and the same clip's other edge,
+    /// still fade automatically. Clearing it brings the automatic one back.
+    #[test]
+    fn v3060_manual_fade_overrides_one_side() {
+        let mut a = Arrangement::new();
+        for pos in [0, 900, 1_600] {
+            a.insert(0, 0, Clip::new(0, pos));
+        }
+        let auto = a.auto_fades(0, &alen);
+        a.tracks[0].lanes[0].clips[0].fade_out = 9;
+        let before = a.clone();
+        let f = a.auto_fades(0, &alen);
+        assert_eq!(a, before, "the stored value is unchanged");
+        assert_eq!(f[0][0], io(None, &[]), "manual fade-out wins");
+        assert_eq!(f[0][1..], auto[0][1..], "the later clip still fades in");
+
+        let c = &mut a.tracks[0].lanes[0].clips;
+        (c[0].fade_out, c[1].fade_in) = (0, 7);
+        let f = a.auto_fades(0, &alen);
+        assert_eq!(f[0][0], io(None, &[(900, 1_000)]), "the earlier clip still fades out");
+        assert_eq!(f[0][1], io(None, &[(1_600, 1_900)]), "only the fade-in is manual");
+        assert_eq!(a.tracks[0].lanes[0].clips[1].fade_in, 7);
+
+        a.tracks[0].lanes[0].clips[1].fade_in = 0;
+        assert_eq!(a.auto_fades(0, &alen), auto);
+    }
+
+    /// v3060: silence pads are not part of an overlap, and only audio fades.
+    #[test]
+    fn v3060_only_audible_audio_overlaps() {
+        let mut a = Arrangement::new();
+        a.insert(0, 0, Clip { play_len: Some(5_000), ..Clip::new(0, 0) }); // silent from 1000 on
+        a.insert(0, 0, Clip { pre_pad: 400, ..Clip::new(0, 500) }); // sounds from 900 on
+        assert_eq!(a.auto_fades(0, &alen)[0][1].fade_in, Some((900, 1_000)));
+        a.insert(1, 0, Clip::new(0, 0));
+        a.insert(1, 0, Clip::new(7, 500)); // MIDI or automation: no samples
+        let audio_only = |id: u32| if id == 7 { 0 } else { 1_000 };
+        assert_eq!(a.auto_fades(1, &audio_only)[0], [io(None, &[]), io(None, &[])]);
+        assert!(a.auto_fades(usize::MAX, &alen).is_empty());
+    }
+
+    /// v3060: a clip moved aside by `place_auto` still pairs with the base
+    /// lane. A child lane somebody chose and other tracks do not.
+    #[test]
+    fn v3060_spilled_clips_pair_and_layers_do_not() {
+        let none = io(None, &[]);
+        let spill = |pos| Clip { spill: true, ..Clip::new(0, pos) };
+        let mut a = Arrangement::new();
+        assert_eq!(a.place_auto(0, spill(0), 1_000, &alen), 0);
+        assert!(!a.tracks[0].lanes[0].clips[0].spill, "the base lane needs no mark");
+        assert_eq!(a.place_auto(0, spill(700), 1_000, &alen), 1);
+        assert_eq!(a.place_auto(0, spill(1_500), 1_000, &alen), 0);
+        a.insert(0, 2, Clip::new(0, 600)); // a layer under all three
+        a.insert(1, 0, Clip::new(0, 500)); // another track
+        let f = a.auto_fades(0, &alen);
+        assert_eq!(f[0], [io(None, &[(700, 1_000)]), io(Some((1_500, 1_700)), &[])]);
+        assert_eq!(f[1], [io(Some((700, 1_000)), &[(1_500, 1_700)])]);
+        assert_eq!((&f[2][0], &a.auto_fades(1, &alen)[0][0]), (&none, &none));
+
+        // Picking a lane, even the same slot on another track, makes a layer.
+        let mut b = a.clone();
+        assert_eq!(b.move_clip_lane(0, 1, 2, 0), Some(1));
+        assert!(!b.tracks[0].lanes[2].clips[1].spill);
+        assert_eq!(b.auto_fades(0, &alen)[0][0], none);
+        let mut b = a.clone();
+        b.move_clip_to(0, 1, 0, 1, Some(1));
+        assert!(!b.tracks[1].lanes[1].clips[0].spill);
+        // Without a choice the clip stays in the line, on the new track.
+        a.move_clip_to(0, 1, 0, 1, None);
+        assert_eq!(a.auto_fades(1, &alen)[1][0].fade_in, Some((700, 1_500)));
+    }
+
+    /// v3060: clips inside a longer one pair with it over their whole length,
+    /// and the longer one still pairs with the clip after it. The same clip on
+    /// a lane somebody chose stays a layer.
+    #[test]
+    fn v3060_contained_clips_pair_unless_they_are_layers() {
+        let short = |pos, spill| Clip { spill, play_len: Some(100), ..Clip::new(0, pos) };
+        let mut a = Arrangement::new();
+        a.insert(0, 0, Clip::new(0, 0));
+        assert_eq!(a.place_auto(0, short(300, true), 100, &alen), 1);
+        assert_eq!(a.place_auto(0, short(600, true), 100, &alen), 1);
+        a.insert(0, 0, Clip::new(0, 950));
+        let f = a.auto_fades(0, &alen);
+        assert_eq!(f[0][0], io(None, &[(300, 400), (600, 700), (950, 1_000)]));
+        assert_eq!(f[1], [io(Some((300, 400)), &[]), io(Some((600, 700)), &[])]);
+        assert_eq!(f[0][1], io(Some((950, 1_000)), &[]));
+
+        a.tracks[0].lanes[1].clips = vec![short(300, false)];
+        let f = a.auto_fades(0, &alen);
+        assert_eq!((&f[0][0], &f[1][0]), (&io(None, &[(950, 1_000)]), &io(None, &[])), "a layer");
+
+        // The same span twice: the base lane's clip is the earlier one.
+        let mut b = Arrangement::new();
+        b.insert(0, 0, Clip::new(0, 0));
+        b.place_auto(0, Clip { spill: true, ..Clip::new(0, 0) }, 1_000, &alen);
+        let f = b.auto_fades(0, &alen);
+        assert_eq!((&f[0][0], &f[1][0]), (&io(None, &[(0, 1_000)]), &io(Some((0, 1_000)), &[])));
     }
 
     #[test]
@@ -1148,6 +1374,7 @@ mod tests {
         let cl = Clip {
             asset: 3,
             pos: 1000,
+            spill: false,
             cut: 100,
             pre_pad: 0,
             play_len: Some(1000),
@@ -1163,6 +1390,7 @@ mod tests {
         let cl2 = Clip {
             asset: 0,
             pos: 0,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -1186,6 +1414,7 @@ mod tests {
         let cl = Clip {
             asset: 0,
             pos: 1000,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: Some(1000),

@@ -33,7 +33,7 @@ impl App {
 }
 
 /// Shown for plugins with a note output, and while a route is set (so it can
-/// be turned off after the plugin is gone).
+/// be turned off after the plugin is gone). v3310: the list has a search box.
 pub(super) fn menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let now = app.backend.engine.note_dest(t);
     let emits = matches!(app.track_synth_inst.get(t).and_then(|h| h.as_deref()),
@@ -42,19 +42,23 @@ pub(super) fn menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         return;
     }
     let to = now.map_or("off".into(), |d| app.arr.track_label(d, LabelForm::Compact));
-    ui.menu_button(format!("Plugin notes: {to}"), crate::kit::scrolled(|ui: &mut egui::Ui| {
-        if ui
-            .selectable_label(now.is_none(), "Off")
-            .on_hover_text("the plugin's notes play nowhere")
-            .clicked()
+    ui.menu_button(format!("Plugin notes: {to}"), crate::kit::scrolled(crate::kit::searchable(|ui, find| {
+        if find.shows("Off")
+            && ui
+                .selectable_label(now.is_none(), "Off")
+                .on_hover_text("the plugin's notes play nowhere")
+                .clicked()
         {
             app.set_note_route(t, None);
             ui.close();
         }
         for d in (0..app.n_tracks.min(MAX_LOOPS)).filter(|d| *d != t) {
+            let name = app.arr.track_label(d, LabelForm::Full).into_owned();
+            if !find.shows(&name) {
+                continue;
+            }
             let engine = &app.backend.engine;
             let loops = crate::audio::note_route::closes_loop(|x| engine.note_dest(x), t, d);
-            let name = app.arr.track_label(d, LabelForm::Full).into_owned();
             let row = ui
                 .add_enabled(!loops, egui::Button::selectable(now == Some(d), name.as_str()))
                 .on_hover_text(format!("{name}'s instrument plays the notes"))
@@ -64,7 +68,7 @@ pub(super) fn menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 ui.close();
             }
         }
-    }))
+    })))
     .response
     .on_hover_text(
         "play the notes this track's plugin generates (sequencer, arpeggiator) on another \

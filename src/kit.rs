@@ -198,6 +198,8 @@ pub(crate) const MENU_SEARCH_W: f32 = 96.0;
 
 /// v2970: what the user typed into an open dropdown's search box. The rows
 /// closure of [`searchable`] skips each row whose label this does not show.
+/// The default shows every row, for a list without a search box.
+#[derive(Default)]
 pub(crate) struct MenuFilter {
     needle: String,
     shown: std::cell::Cell<bool>,
