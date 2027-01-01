@@ -327,6 +327,58 @@ fn v3710_trimming_a_stretched_clip_counts_its_source_in_stretched_time() {
     }
 }
 
+#[test]
+fn v3710_dragging_back_to_the_start_changes_nothing_and_the_grid_is_exact() {
+    let mut g = grid("v3710-back");
+    for id in [AUDIO, MIDI, AUTO] {
+        // Trimmed and faded, so a rounded way back would show.
+        let was = Clip { cut: 1_001, play_len: Some(LEN - 2_003), fade_in: 701, fade_out: 333, ..g.clip(id) };
+        g.set(id, was);
+        g.0.app.snap_on = false;
+        let (start, end) = g.span(id);
+        let p = g.pull(id, end, end + 7_001, Modifiers::ALT);
+        assert_ne!(g.clip(id), was, "{id:?} moved");
+        let r = g.0.app.clip_resize.expect("held");
+        g.0.app.apply_clip_edge(r, start + 777, 1);
+        g.0.app.apply_clip_edge(r, end, 1);
+        g.button(egui::pos2(p.x, 2_000.0), false, Modifiers::ALT);
+        g.idle();
+        assert_eq!((g.clip(id), g.0.app.hist.undo_len()), (was, 0), "{id:?}");
+        g.0.app.snap_on = true;
+    }
+    // 130 bpm: a sixteenth is 5538.46 samples, so whole-sample steps drift.
+    g.set(AUDIO, Clip::new(0, AT));
+    g.0.app.metro_bpm = "130".into();
+    g.idle();
+    let unit = g.0.app.snap_unit();
+    assert!(unit.fract() > 0.1, "{unit}");
+    // The line a moved clip lands on, 13 samples past the drifted one.
+    let line = g.0.app.snap_to((30.0 * unit).round() as u64);
+    assert!(line > 30 * unit as u64 + 10, "{line}");
+    g.drag(AUDIO, END, line, Modifiers::ALT);
+    assert_eq!(g.span(AUDIO), (AT, line));
+}
+
+#[test]
+fn v3710_the_original_marker_sits_where_the_stretched_source_starts() {
+    let mut g = grid("v3710-marker");
+    // Twice as long, its first half trimmed off: the source starts at `AT`.
+    let whole = g.clip(AUDIO).stretch_right_to(AT + 2 * LEN, LEN);
+    for (clip, want) in [(Clip { pos: END, cut: LEN / 2, ..whole }, Some(AT)), (Clip { play_len: Some(2 * LEN), ..whole }, None)] {
+        g.set(AUDIO, clip);
+        g.0.app.select_one(AUDIO);
+        g.idle();
+        let shapes = g.pass(vec![]).0;
+        let mut xs: Vec<f32> = shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke } if stroke.color == COL_ORIG_LEN => Some(points[0].x),
+            _ => None,
+        }).collect();
+        xs.sort_by(f32::total_cmp);
+        let x = want.map(|at| g.area(AUDIO, at, at).min.x);
+        assert_eq!(xs.first().map(|a| a.round()), x.map(|a| a.round()), "{clip:?}: {xs:?}");
+    }
+}
+
 /// A curve that plays twice still plays twice, over the new length: the curve
 /// itself gets no longer.
 #[test]
