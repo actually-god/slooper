@@ -3913,21 +3913,10 @@ impl OfflineRender {
                         Some(d) if !d.is_empty() => d,
                         _ => continue, // empty (MIDI) or dangling asset
                     };
-                    let alen = data.len() as u64;
-                    let dstart = cl.data_start() as usize;
-                    let dend = cl
-                        .data_end(alen)
-                        .min(cl.end(alen))
-                        .min(len as u64)
-                        .max(cl.data_start());
-                    // v34 R10: past the playable source is SILENCE — the
-                    // live path indexes with `rem_euclid(alen)`, and an
-                    // export must never read `data[alen]` (the "export
-                    // starts at a random point" report).
-                    let dend = dend.max(dstart as u64) as usize;
-                    for k in dstart..dend {
-                        let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
-                        let mut v = s * scale * cl.gain * cl.fade_at(k as u64, alen);
+                    let fades = cl.fades(data.len() as u64);
+                    for k in fades.start as usize..fades.end.min(len as u64) as usize {
+                        let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
+                        let mut v = s * scale * cl.gain * fades.at(k as u64);
                         let ks = k as u64;
                         if !pairs.is_empty() {
                             v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
@@ -4348,16 +4337,14 @@ impl OfflineRender {
                     Some(d) if !d.is_empty() => d,
                     _ => continue,
                 };
-                let alen_u = data.len() as u64;
-                let dstart = cl.data_start() as usize;
-                let dend = cl.data_end(alen_u).min(cl.end(alen_u)) as usize;
-                for k in dstart..dend {
+                let fades = cl.fades(data.len() as u64);
+                for k in fades.start as usize..fades.end as usize {
                     let o = k - from as usize;
                     if o >= len {
                         break;
                     }
-                    let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
-                    let mut v = s * tamp * cl.gain * cl.fade_at(k as u64, alen_u);
+                    let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
+                    let mut v = s * tamp * cl.gain * fades.at(k as u64);
                     let ks = k as u64;
                     if !pairs.is_empty() {
                         v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
@@ -4873,16 +4860,9 @@ struct ClipEntry {
     ptr: *const f32,
     i0: usize,
     i1: usize,
-    /// Per-clip gain (linear) and a piecewise fade envelope evaluated at
-    /// ABSOLUTE timeline samples. No fade: `fi_end = 0` and
-    /// `fo_start = u64::MAX` so both window tests miss for every sample.
+    /// Per-clip gain and ramps in absolute source timeline samples.
     gain: f32,
-    pos: u64,
-    fi_end: u64,
-    fi_step: f32,
-    fo_start: u64,
-    fo_end: u64,
-    fo_step: f32,
+    fades: crate::arrange::ClipFades,
     /// v219 (CLIP-XF): inline overlap ramps (resolved from the pair table
     /// at collect time via the clip's walk-order serial) — for sample `s`
     /// in `[xf_s[r], xf_e[r])` multiply by w_lo (this clip is the EARLIER
@@ -8218,20 +8198,14 @@ impl Proc {
                         _ => continue,
                     };
                     let alen = data.len() as u64;
+                    // Intersect the source-backed window before computing
+                    // ramp steps, so inactive clips cost no divisions.
+                    let dstart = cl.data_start();
+                    let dend = dstart.saturating_add(cl.playable_len(alen));
                     for &(seg_t0, out_off, seg_n) in &segs[..nseg] {
                     let span_end = seg_t0.saturating_add(seg_n as u64);
-                    // Clip window on the timeline vs. this segment.
-                    let c0 = cl.pos;
-                    let c1 = cl.end(alen);
-                    let w0 = c0.max(seg_t0);
-                    let w1 = c1.min(span_end);
-                    // Only the part backed by SOURCE data contributes; a
-                    // trimmed start (`cut`) shifts the read offset, and a
-                    // `play_len` past the data adds nothing (silence).
-                    let dstart = cl.data_start();
-                    let dend = cl.data_end(alen).min(c1);
-                    let wd0 = w0.max(dstart);
-                    let wd1 = w1.min(dend);
+                    let wd0 = seg_t0.max(dstart);
+                    let wd1 = span_end.min(dend);
                     if wd0 < wd1 {
                         // The entry's pointer already includes the offset from
                         // the clip start to the window start, so the sample
@@ -8239,9 +8213,6 @@ impl Proc {
                         let off = (cl.cut + (wd0 - dstart)) as usize;
                         let off = off.min(data.len().saturating_sub(1));
                         let base = unsafe { data.as_ptr().add(off) };
-                        let span = cl.span(alen);
-                        let fi = cl.fade_in.min(span / 2);
-                        let fo = cl.fade_out.min(span / 2);
                         // v219: attach this clip's overlap ramps (empty pair
                         // table — the common case — short-circuits at zero cost).
                         let mut xf_s = [0u64; MAX_XF_R];
@@ -8267,12 +8238,7 @@ impl Proc {
                             i0: out_off + (wd0 - seg_t0) as usize,
                             i1: out_off + (wd1 - seg_t0) as usize,
                             gain: cl.gain,
-                            pos: cl.pos,
-                            fi_end: if fi > 0 { cl.data_start() + fi } else { 0 },
-                            fi_step: if fi > 0 { 1.0 / fi as f32 } else { 0.0 },
-                            fo_start: if fo > 0 { cl.end(alen) - fo } else { u64::MAX },
-                            fo_end: cl.end(alen),
-                            fo_step: if fo > 0 { 1.0 / fo as f32 } else { 0.0 },
+                            fades: cl.fades(alen),
                             xf_s,
                             xf_e,
                             xf_span,
@@ -8355,8 +8321,7 @@ fn derive_rhythm(
                     continue;
                 };
                 let alen = data.len() as u64;
-                let avail = cl.avail(alen);
-                let src_len = avail.min(cl.play_len.unwrap_or(avail));
+                let src_len = cl.playable_len(alen);
                 if src_len == 0 {
                     continue;
                 }
@@ -10234,11 +10199,7 @@ impl Proc {
                         if i >= e.i0 && i < e.i1 {
                             let mut v = unsafe { *e.ptr.add(i - e.i0) } * e.gain;
                             let s = (p0 as i64 + i as i64 + e.shift) as u64;
-                            if s < e.fi_end {
-                                v *= (s - e.pos) as f32 * e.fi_step;
-                            } else if s >= e.fo_start {
-                                v *= (e.fo_end - s) as f32 * e.fo_step;
-                            }
+                            v *= e.fades.at(s);
                             // v219 (CLIP-XF): same-lane overlap crossfade.
                             // Weights are evaluated ONLY inside an overlap
                             // window (outside, the sample keeps the exact
@@ -11950,8 +11911,65 @@ mod tests {
         assert_eq!(e.rec_len_of(0), LOOP_CAP);
     }
 
+    // Probe real playback blocks at several points rather than running the
+    // transport for 20 seconds. The clip starts after the mixer settles.
+    fn v2880_check_fade(cl: Clip, source_len: usize, points: &[(u64, f32)]) {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(48_000);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, cl);
+        let end = cl.end(source_len as u64);
+        e.set_project(Arc::new(vec![Arc::from(vec![0.5; source_len])]), Arc::new(arr), end);
+        let mix = e.render_project().unwrap();
+        let (from, selection) = e.render_selection(&[(0, 0, 0)]).unwrap();
+        e.set_transport(true);
+        let mut p = v117_proc(&e);
+        for &(offset, gain) in points {
+            let at = cl.data_start() + offset;
+            e.seek_to(at - 512);
+            let live = v117_run_blocks(&mut p, 1024, 512);
+            let got = [live[512], mix[at as usize], selection[(at - from) as usize]];
+            assert!(got.iter().all(|v| (v - 0.5 * gain).abs() < 1e-6),
+                "live/mix/selection at {offset}: {got:?}, expected {} for {cl:?}", 0.5 * gain);
+        }
+    }
+
+    #[test]
+    fn v2880_clip_fades_run_for_all_twenty_seconds() {
+        const N: u64 = 20 * 48_000;
+        let cl = Clip { cut: 48_000, play_len: Some(N), ..Clip::new(0, 1024) };
+        let len = 22 * 48_000;
+        v2880_check_fade(Clip { fade_in: N, ..cl }, len, &[
+            (0, 0.0), (N / 4, 0.25), (N / 2, 0.5), (3 * N / 4, 0.75), (19 * 48_000, 0.95),
+        ]);
+        v2880_check_fade(Clip { fade_out: N, ..cl }, len, &[
+            (0, 1.0), (N / 4, 0.75), (N / 2, 0.5), (3 * N / 4, 0.25), (19 * 48_000, 0.05),
+        ]);
+    }
+
+    #[test]
+    fn v2880_overlapping_fades_exclude_silence_on_both_sides() {
+        // 4000 playable samples. Both oversized ramps reach the opposite
+        // audio edge, not the edge of the padding. They multiply in between.
+        let cl = Clip { pre_pad: 800, cut: 1000, play_len: Some(6000),
+            fade_in: 9000, fade_out: 9000, ..Clip::new(0, 1024) };
+        v2880_check_fade(cl, 5000, &[(0, 0.0), (1000, 0.1875), (2000, 0.25),
+            (3000, 0.1875), (3999, 0.99975 * 0.00025), (4000, 0.0)]);
+    }
+
+    #[test]
+    fn v2880_saved_fade_lengths_stay_in_samples() {
+        let saved: crate::project::ProjClip = serde_json::from_str(
+            r#"{"asset":0,"pos":1024,"fade_in":1001,"fade_out":2003}"#).unwrap();
+        let cl = Clip { fade_in: saved.fade_in, fade_out: saved.fade_out,
+            ..Clip::new(saved.asset, saved.pos) };
+        v2880_check_fade(cl, 9600, &[(500, 500.0 / 1001.0), (1001, 1.0), (8600, 1000.0 / 2003.0)]);
+        v2880_check_fade(Clip::new(0, 1024), 9600, &[(0, 1.0), (9599, 1.0)]);
+        v2880_check_fade(Clip { play_len: Some(0), ..cl }, 9600, &[(0, 0.0)]);
+    }
+
     /// v0.9: per-clip gain + fades must be sample-accurate in the mixdown
-    /// (this exercises the export path; the live path shares `fade_at`).
+    /// (this exercises the export path; the live path shares `ClipFades`).
     #[test]
     fn v09_clip_gain_and_fade_shape_render() {
         let a: Arc<[f32]> = Arc::from(vec![1.0f32; 4000]);
@@ -18814,12 +18832,7 @@ mod w12g_tests {
             i0: 0,
             i1: 0,
             gain: 1.0,
-            pos: 0,
-            fi_end: 0,
-            fi_step: 0.0,
-            fo_start: u64::MAX,
-            fo_end: 0,
-            fo_step: 0.0,
+            fades: crate::arrange::Clip::new(0, 0).fades(0),
             xf_s: [100, 400, 0, 0],
             xf_e: [200, 500, 0, 0],
             xf_span: [100.0, 100.0, 0.0, 0.0],
@@ -19039,12 +19052,7 @@ mod w12g_tests {
             i0: 0,
             i1: 0,
             gain: 1.0,
-            pos: 0,
-            fi_end: 0,
-            fi_step: 0.0,
-            fo_start: u64::MAX,
-            fo_end: 0,
-            fo_step: 0.0,
+            fades: crate::arrange::Clip::new(0, 0).fades(0),
             xf_s: [100, 0, 0, 0],
             xf_e: [200, 0, 0, 0],
             xf_span: [100.0, 0.0, 0.0, 0.0],
