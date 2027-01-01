@@ -1318,7 +1318,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 // Windows, where `.dll` names are the plugins themselves).
                 if cfg!(unix)
                     && skip_bridged
-                    && (name.contains(".dll.") || dir.to_string_lossy().contains("/yabridge/"))
+                    && (name.contains(".dll.") || is_yabridge_output(&dir))
                 {
                     continue;
                 }
@@ -8254,6 +8254,104 @@ mod tests {
         assert!(!e.instrument, "numInputs=1, flags=0 => effect");
     }
 
+    // Exercise the isolated scan reply and the GUI-thread open path. A missing
+    // file (e.g. removed after discovery) cannot be found by a directory walk.
+    fn v2870_errors(path: &Path) -> String {
+        let rows = {
+            let _loader = vst_loader_lock();
+            // Same as the scan: if no child could start, probe in this process.
+            probe_isolated(path, VstKind::V2)().unwrap_or_else(|| probe_inline(path, VstKind::V2))
+        };
+        assert_eq!(rows.len(), 1);
+        let reason = rows[0].error.as_deref().expect("failed VST2 probe");
+        let direct = open(path, VstKind::V2, 48_000, None).err().expect("failed VST2 open");
+        assert_eq!(direct, format!("load: {reason}"));
+        reason.to_owned()
+    }
+
+    #[test]
+    fn v2870_vst2_unsupported_file_names_native_format() {
+        let dir = w6_temp_dir("unsupported");
+        let file = dir.join("junk").with_extension(std::env::consts::DLL_EXTENSION);
+        std::fs::write(&file, b"not a library").unwrap();
+        let why = v2870_errors(&file);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(why.contains("Unsupported") && why.contains("VST2")
+            && why.contains(std::env::consts::DLL_SUFFIX), "{why}");
+    }
+
+    #[test]
+    fn v2870_vst2_loader_keeps_os_reason() {
+        let dir = w6_temp_dir("missing");
+        let file = dir.join("gone").with_extension(std::env::consts::DLL_EXTENSION);
+        let why = v2870_errors(&file);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(why.contains("VST2") && why.contains("dependencies"), "{why}");
+        // dlerror names the missing library. libloading puts the Win32
+        // error code in Error::source(), NOT its Display string.
+        #[cfg(unix)]
+        assert!(why.contains(&format!("{}:", file.display())), "{why}");
+        #[cfg(windows)]
+        assert!(why.contains("os error 126"), "{why}");
+    }
+
+    #[test]
+    fn v2870_vst2_missing_entry_names_both_exports() {
+        // A loadable native module, but it exports only the VST3 factory.
+        let dir = w6_temp_dir("no-entry");
+        let file = dir.join(v66_lib());
+        std::fs::copy(v66_fixture(v66_lib()), &file).unwrap();
+        let why = v2870_errors(&file);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(why.contains("VST2 entry point") && why.contains("VSTPluginMain")
+            && why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn v2870_vst2_valid_fixture_probes_and_opens() {
+        let (file, path) = w6_vst2_copy("valid");
+        let rows = scan_with(&[path.parent().unwrap().to_owned()], false);
+        w6_assert_clean_effect(&rows, file);
+        let load = open(&path, VstKind::V2, 48_000, None).unwrap();
+        assert_eq!(load.entry.current_program(), Some(0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// v3030 (card t_8f1f280b): a VST2 DLL may import a private DLL shipped in
+    /// its own folder. Windows does not search there by default (error 126).
+    /// The lookup must cover this one load only, not the whole process.
+    #[cfg(windows)]
+    #[test]
+    fn v3030_vst2_loads_private_dll_beside_plugin() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v3030");
+        let dir = w6_temp_dir("sibling");
+        let file = "v3030-sibling-vst2.dll";
+        for (from, to) in [
+            (file, file),
+            ("v3030-dep.dll", "v3030-dep.dll"),
+            ("v3030-dep.dll", "v3030-unused.dll"),
+        ] {
+            std::fs::copy(fixtures.join(from), dir.join(to)).unwrap();
+        }
+        // SAFETY: the fixture DLL has no initialisation of its own.
+        let found_by_name = || unsafe { libloading::Library::new("v3030-unused.dll") }.is_ok();
+        assert!(!found_by_name(), "the plugin folder must start outside the search path");
+
+        // Isolated child process, then the live open in this process.
+        let rows = scan_with(std::slice::from_ref(&dir), false);
+        w6_assert_clean_effect(&rows, file);
+        let load = open(&dir.join(file), VstKind::V2, 48_000, None).expect("live open");
+        let mut out = [0.0f32; 512];
+        for _ in 0..4 {
+            load.entry.process(&[0.25; 512], &mut out);
+        }
+        assert!(out.iter().all(|s| (s - 0.25).abs() < 1e-4), "no audio: {:?}", &out[..4]);
+
+        assert!(!found_by_name(), "the plugin folder leaked into the process search path");
+        drop(load);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// THE live proof of the whole W6 dispatch chain on Linux: the committed
     /// fixture `.so` is scanned, fork-probed, and reads back its name.
     #[cfg(unix)] // loads the Linux .so fixture through the fork probe
@@ -8263,6 +8361,26 @@ mod tests {
         std::fs::copy(w6_fixture("w6-vst2.so"), dir.join("w6-live.so")).unwrap();
         let entries = scan_with(std::slice::from_ref(&dir), false);
         w6_assert_clean_effect(&entries, "w6-live.so");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v2980: `SLOOPER_SKIP_BRIDGED=1` also covers wrappers sitting
+    /// directly in `<scan dir>/yabridge`, yabridge's default output folder.
+    #[cfg(unix)] // loads the Linux .so fixture through the fork probe
+    #[test]
+    fn v2980_skip_bridged_covers_the_default_yabridge_folder() {
+        let dir = w6_temp_dir("v2980");
+        std::fs::create_dir_all(dir.join("yabridge")).unwrap();
+        std::fs::copy(w6_fixture("w6-vst2.so"), dir.join("yabridge/v2980.so")).unwrap();
+        std::env::set_var("SLOOPER_BRIDGE_PROBE", "0");
+        let skipped = scan_with(std::slice::from_ref(&dir), true);
+        let scanned = scan_with(std::slice::from_ref(&dir), false);
+        std::env::remove_var("SLOOPER_BRIDGE_PROBE");
+        assert!(
+            skipped.is_empty(),
+            "skip on must not probe the wrapper: {skipped:?}"
+        );
+        w6_assert_clean_effect(&scanned, "v2980.so");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

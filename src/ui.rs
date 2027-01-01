@@ -3158,6 +3158,9 @@ pub struct App {
     /// v444 (card t_d5e05f6c): the bars the top-bar COUNT-IN toggle restores when
     /// it is switched back on (session-only; the persisted value is `count_in_bars`).
     count_in_last: u32,
+    /// v3020: the automatic-crossfade preferences (`Config::auto_xf*`).
+    auto_xf: bool,
+    auto_xf_curve: crate::xfcurve::XfCurve,
     /// v107/MCP: mirrors of the `Config::mcp_*` trio (Settings ▸
     /// AUTOMATION). The server itself starts/stops hot from the frame
     /// loop (`mcp_frame`) — a restart is never needed for any of them.
@@ -4579,6 +4582,8 @@ impl App {
                 0 => 2,
                 n => n,
             },
+            auto_xf: cfg.auto_xf,
+            auto_xf_curve: cfg.auto_xf_curve,
             mcp_enabled: cfg.mcp_enabled,
             mcp_port: cfg.mcp_port,
             mcp_port_edit: cfg.mcp_port.to_string(),
@@ -11444,6 +11449,8 @@ impl App {
             ui_theme: self.ui_theme.clone(),
             mpe: self.mpe_on,
             count_in_bars: crate::config::sanitize_count_in(self.count_in_bars),
+            auto_xf: self.auto_xf,
+            auto_xf_curve: self.auto_xf_curve,
             win_editor_embed: self.win_embed,
             win_midi_inputs: self.win_midi.clone(),
             win_audio_backend: self.win_backend.clone(),
@@ -11953,6 +11960,8 @@ impl App {
             "count_in_bars" => {
                 self.count_in_bars = crate::config::sanitize_count_in(cfg.count_in_bars)
             }
+            "auto_xf" => self.auto_xf = cfg.auto_xf,
+            "auto_xf_curve" => self.auto_xf_curve = cfg.auto_xf_curve,
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
             "mcp_port" => {
@@ -12164,8 +12173,9 @@ impl App {
         let ck = format!("{from_root}\u{1}");
         self.rack_collapsed.retain(|k| {
             !(k.starts_with(&ck) && {
-                let d = k[ck.len()..].trim_start_matches('#');
-                inside(d)
+                let tail = &k[ck.len()..];
+                let dir = tail.split_once('\0').map_or(tail, |(dir, _)| dir);
+                inside(dir.trim_start_matches('#'))
             })
         });
         // v288: the moved subtree's rows leave the listing NOW (they would
@@ -12818,7 +12828,11 @@ impl App {
                 // bump alongside the rescan (tree-cache invalidation law:
                 // EVERY rack_dir_order change moves the order gen).
                 self.rack_dirorder_gen = self.rack_dirorder_gen.wrapping_add(1);
-                self.rack_collapsed.remove(&format!("{root}\u{1}{dir}"));
+                let key = format!("{root}\u{1}{dir}");
+                self.rack_collapsed.remove(&key);
+                for slot in 0..=3 {
+                    self.rack_collapsed.remove(&format!("{key}\0{slot}"));
+                }
                 self.status = format!("deleted folder {}", p.display());
                 self.save_config();
             }
@@ -21785,10 +21799,6 @@ impl App {
             return;
         }
         let ppp = ctx.pixels_per_point();
-        let hwnd = self.embed_hwnd.unwrap_or(0);
-        // egui's logical screen points -> PHYSICAL, minus the parent's
-        // client origin (SetWindowPos on a child is parent-CLIENT space).
-        let (ox, oy) = crate::vstedit::embed_parent_origin(hwnd);
         let rects: Vec<(u64, (i32, i32, i32, i32))> = self
             .embed_slot
             .iter()
@@ -21796,17 +21806,7 @@ impl App {
             // its slot must not receive parent-client coordinate syncs —
             // it is a top-level now and owns its geometry.
             .filter(|&(xid, _)| !crate::vstedit::container_is_detached(*xid))
-            .map(|(xid, r)| {
-                (
-                    *xid,
-                    (
-                        (r[0] * ppp).round() as i32 - ox,
-                        (r[1] * ppp).round() as i32 - oy,
-                        (r[2] * ppp).round().max(8.0) as i32,
-                        (r[3] * ppp).round().max(8.0) as i32,
-                    ),
-                )
-            })
+            .map(|(xid, r)| (*xid, crate::vstedit::embed_container_px(*r, ppp)))
             .collect();
         for (xid, geo) in rects {
             if self.embed_sync.get(&xid) != Some(&geo) {
@@ -22876,6 +22876,7 @@ impl App {
                 h: self.trk_height.get(t).copied().unwrap_or(0.0).max(0.0),
                 color: self.trk_color.get(t).copied().flatten(),
                 name: self.arr.tracks[t].name.clone(), // v1282
+                read_only: self.arr.tracks[t].read_only, // v2940
                 gain: self.trk_gain[t],
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
@@ -23276,6 +23277,7 @@ impl App {
             }
             // v1282: the name is arrangement content, not a mixer setting.
             arr.set_track_name(t, pt.name.as_deref().unwrap_or_default());
+            arr.tracks[t].read_only = pt.read_only; // v2940: content too
             while arr.tracks[t].lanes.len() < pt.lanes.len() {
                 arr.tracks[t].add_lane();
             }
@@ -34087,7 +34089,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         // sub-folder group, and flip the grouping mode (by asset type,
         // the historical default, vs by sub-folder). All persisted.
                 if ui
-                    .small_button("collapse all")
+                    .add_enabled(!searching, egui::Button::new("collapse all").small())
                     .on_hover_text("Collapse every sub-folder group")
                     .clicked()
                 {
@@ -34114,7 +34116,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     app.save_config();
                 }
                 if ui
-                    .small_button("expand all")
+                    .add_enabled(!searching, egui::Button::new("expand all").small())
                     .on_hover_text("Expand every sub-folder group")
                     .clicked()
                 {
@@ -34556,10 +34558,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                               child: bool,
                                               fold_dir: String|
                              -> bool {
-                                let key = format!("{path}\u{1}{key_tail}");
-                                // v1370: a search opens every group with a
-                                // hit, without touching the saved setup.
-                                let open = searching || !app.rack_collapsed.contains(&key);
+                                // v2910: persist the view slot, never a row position.
+                                // NUL can't occur in a path. Old configs and collapse-all
+                                // use one unsuffixed key for all four views.
+                                let shared = format!("{path}\u{1}{key_tail}");
+                                let key = format!("{shared}\0{slot}");
+                                let open = searching || !(app.rack_collapsed.contains(&key)
+                                    || app.rack_collapsed.contains(&shared));
                                 // v76 R4a: child headers START indented
                                 // (+12 = the parent's file-row column), not
                                 // merely narrower — depth reads as x,
@@ -34570,11 +34575,11 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 let ind = if child { 12.0 } else { 0.0 };
                                 let avail_w = ui.available_width().max(48.0);
                                 let hw = (avail_w - ind).max(24.0);
-                                let slot = ui.allocate_space(egui::vec2(avail_w, 18.0)).1;
+                                let row = ui.allocate_space(egui::vec2(avail_w, 18.0)).1;
                                 let mut hchild = ui.new_child(
                                     egui::UiBuilder::new()
                                         .max_rect(egui::Rect::from_min_size(
-                                            slot.min + egui::vec2(ind, 0.0),
+                                            row.min + egui::vec2(ind, 0.0),
                                             egui::vec2(hw, 18.0),
                                         ))
                                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
@@ -34618,7 +34623,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 let hg = ui.interact(
                                     hr.rect,
                                     ui.id()
-                                        .with(("rackdirg", &key, hr.rect.min.y as i32)),
+                                        .with(("rackdirg", &shared, hr.rect.min.y as i32)),
                                     Sense::click_and_drag(),
                                 );
                                 if hg.clicked() && searching {
@@ -34628,6 +34633,15 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         app.rack_collapsed.insert(key.clone());
                                     } else {
                                         app.rack_collapsed.remove(&key);
+                                        // Split a shared fold on first expansion, including
+                                        // siblings hidden by the current type filter.
+                                        if app.rack_collapsed.remove(&shared) {
+                                            for other in 0..=3 {
+                                                if other != slot {
+                                                    app.rack_collapsed.insert(format!("{shared}\0{other}"));
+                                                }
+                                            }
+                                        }
                                     }
                                     app.save_config();
                                 }
@@ -66881,16 +66895,9 @@ mod tests {
             g[0]
         };
         click_pt(&mut app, &ctx, p3);
-        // Collapse state is shared across the sections and both grouping
-        // modes — one key, so every copy of the header flips together.
-        assert_eq!(
-            galley_centers(&mut app, &ctx, "+ kringel (5)", false).len(),
-            2
-        );
-        assert_eq!(
-            galley_centers(&mut app, &ctx, "- kringel (5)", false).len(),
-            0
-        );
+        // v2910: collapsing the audio tree leaves the MIDI copy open.
+        assert_eq!(galley_centers(&mut app, &ctx, "+ kringel (", false).len(), 1);
+        assert_eq!(galley_centers(&mut app, &ctx, "- kringel (", false).len(), 1);
     }
 
     /// v30 R3: automation presets are FILES (effect-preset system, same
