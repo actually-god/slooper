@@ -130,15 +130,40 @@ fn v3560_a_deliberate_title_drag_still_moves_the_window() {
     }
 }
 
+/// Dock membership: a click, jitter, the header's buttons and the body keep
+/// it. A header drag past the slop, dropped on a target, changes it.
 #[test]
-fn v3560_a_deliberate_header_drag_still_moves_a_docked_window() {
+fn v3560_only_a_deliberate_header_drag_changes_dock_membership() {
     let (mut app, ctx) = rig("v3560docked", None);
     let r = app.dock_rects[0];
     let from = pos2(r[0] + 60.0, r[1] + 12.0);
+    let right_edge = pos2(1428.0, 500.0);
     let was = app.side_wins.dock;
-    drag(&mut app, &ctx, from, from + vec2(4.0, 3.0), 70);
-    assert_eq!(app.side_wins.dock, was, "jitter kept the rack's slot");
-    drag(&mut app, &ctx, from, pos2(1428.0, 500.0), 0);
+    for (hold, by) in [(0, vec2(0.0, 0.0)), (0, vec2(4.0, 3.0)), (70, vec2(4.0, -3.0))] {
+        drag(&mut app, &ctx, from, from + by, hold);
+        assert_eq!(app.side_wins.dock, was, "hold {hold}, jitter {by:?}");
+    }
+    let (_, buttons) = *app.head_btn_rects.iter().find(|(m, _)| *m == 0).expect("header buttons");
+    let mut x = buttons.min.x + 3.0;
+    while x < buttons.max.x {
+        drag(&mut app, &ctx, pos2(x, buttons.center().y), right_edge, 0);
+        assert_eq!(app.side_wins.dock, was, "a drag from the header button at {x}");
+        assert!(app.show_rack, "the button at {x} closed the window");
+        x += 8.0;
+    }
+    drag(&mut app, &ctx, pos2(r[0] + r[2] * 0.5, r[1] + r[3] - 40.0), right_edge, 0);
+    assert_eq!(app.side_wins.dock, was, "a drag in the body");
+
+    // The slop is the shared one: inside it nothing is carried.
+    step(&mut app, &ctx, vec![moved(from)]);
+    step(&mut app, &ctx, vec![press(from, true)]);
+    step(&mut app, &ctx, vec![moved(from + vec2(DOCK_CARRY_ARM_PX - 1.0, 0.0))]);
+    assert!(app.free_drag.is_none(), "carried inside the slop");
+    step(&mut app, &ctx, vec![moved(from + vec2(DOCK_CARRY_ARM_PX + 2.0, 0.0))]);
+    assert!(app.free_drag.is_some(), "not carried past the slop");
+    step(&mut app, &ctx, vec![moved(right_edge)]);
+    step(&mut app, &ctx, vec![press(right_edge, false)]);
+    settle(&mut app, &ctx);
     assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 1, "the rack moved to the right edge");
 }
 
