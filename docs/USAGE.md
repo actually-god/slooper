@@ -1782,8 +1782,9 @@ Routes are saved with the project
 
 **Plugin notes** heads the same popup on tracks whose VST3 instrument
 generates notes (a sequencer such as Stochas, or an arpeggiator). Pick the
-track whose instrument should play them. The entry stays visible while a
-choice is set, so you can turn it **Off** after removing the plugin.
+track whose instrument should play them, typing part of its name to shorten
+the list. The entry stays visible while a choice is set, so you can turn it
+**Off** after removing the plugin.
 
 - Notes and their velocities are sent, not pitch bend or controllers.
 - Nothing is sent while the source track is muted.
