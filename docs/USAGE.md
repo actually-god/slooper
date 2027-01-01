@@ -1818,9 +1818,10 @@ open popup steps aside), and grow with track height (PR #395). To patch by
 hand, press a jack (OUT or IN), drag to another track — its jack, strip or
 column body — and release: a chooser opens at the drop point with
 **Route (audio)**, **Sidechain** (whole track) and one
-row per effect with its sidechain on in the receiving track. The OUT side is
-always the sender, whichever way you drag; `Esc`, dropping on the same
-track or on empty space changes nothing. The chooser uses the same rows and
+row per effect with its sidechain on in the receiving track. Type to show only
+the matching choices. The OUT side is always the sender, whichever way you
+drag; `Esc`, dropping on the same track or on empty space changes nothing. The
+chooser uses the same rows and
 status line as the Route and SC popups. The normal track-to-master route
 has no cable — use the Route popup (PR #397;
 `src/ui/cable_drag.rs`). Not available with the built-in look. Cable and

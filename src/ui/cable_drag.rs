@@ -264,31 +264,58 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
 /// The chooser rows — the Route / SC popup rows themselves (law 6), shown
 /// for sender `snd` (OUT) and receiver `rcv` (IN). Returns true when a row
 /// was clicked (an existing edge shows checked and removes on click).
+/// v3320: the title names the cable and always stays; the search box below it
+/// narrows the rows, and "sidechain" finds every row under that heading.
 fn chooser_items(ui: &mut egui::Ui, app: &mut App, snd: usize, rcv: usize) -> bool {
-    let mut picked = false;
     // v1291: short spellings, so a long name never widens the chooser.
     let (out, into) = (
         app.arr.track_label(snd, LabelForm::Compact),
         app.arr.track_label(rcv, LabelForm::Compact),
     );
     ui.label(RichText::new(format!("patch {out} OUT > {into} IN")).weak().small());
+    let rows = |ui: &mut egui::Ui, find: &crate::kit::MenuFilter| chooser_rows(ui, app, snd, rcv, find);
+    crate::kit::searchable(rows)(ui)
+}
 
-    picked |= route_track_row(ui, app, snd, rcv, "Route (audio)");
-    ui.separator();
-    ui.label(RichText::new("Sidechain").weak().small());
-    picked |= sc_track_row(ui, app, rcv, snd, "whole track", 150.0);
-    let slots: Vec<(usize, String)> = app
+fn chooser_rows(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    snd: usize,
+    rcv: usize,
+    find: &crate::kit::MenuFilter,
+) -> bool {
+    let mut picked = false;
+    let (route, whole) = ("Route (audio)", "whole track");
+    let sc_shows = |label: &str| find.shows(&format!("Sidechain {label}"));
+    let mut slots: Vec<(usize, String)> = app
         .fx_rows
         .get(rcv)
         .map(|rows| {
             rows.iter()
                 .enumerate()
                 .filter(|&(k, r)| fx_row_sc_capable(app, rcv, k, r))
-                .map(|(k, _)| (k, app.fx_slot_name(rcv, k)))
+                .map(|(k, _)| (k, format!("effect {} \u{b7} {}", k + 1, app.fx_slot_name(rcv, k))))
                 .collect()
         })
         .unwrap_or_default();
-    if slots.is_empty() {
+    // Only an empty search shows "": the note below is not a choice.
+    let no_effects = slots.is_empty() && find.shows("");
+    slots.retain(|(_, label)| sc_shows(label));
+    let (route_on, whole_on) = (find.shows(route), sc_shows(whole));
+
+    if route_on {
+        picked |= route_track_row(ui, app, snd, rcv, route);
+    }
+    if whole_on || !slots.is_empty() {
+        if route_on {
+            ui.separator();
+        }
+        ui.label(RichText::new("Sidechain").weak().small());
+    }
+    if whole_on {
+        picked |= sc_track_row(ui, app, rcv, snd, whole, 150.0);
+    }
+    if no_effects {
         let full = app.arr.track_label(rcv, crate::arrange::LabelForm::Full);
         let name = super::fit_title(ui.ctx(), &full, 150.0, egui::TextStyle::Small);
         ui.label(
@@ -297,8 +324,8 @@ fn chooser_items(ui: &mut egui::Ui, app: &mut App, snd: usize, rcv: usize) -> bo
                 .small(),
         );
     }
-    for (k, name) in slots {
-        picked |= sc_slot_row(ui, app, rcv, k, snd, &format!("effect {} \u{b7} {name}", k + 1));
+    for (k, label) in slots {
+        picked |= sc_slot_row(ui, app, rcv, k, snd, &label);
     }
     picked
 }
