@@ -251,6 +251,8 @@
 #[path = "v2270_real_editor_tests.rs"] mod v2270_real_editor_pins;
 // v2480: an export does not depend on the playhead.
 #[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
+// v3090: a stretched curve is heard over its new length.
+#[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
 #[path = "v2510_export_mixer_curves_tests.rs"] mod v2510_export_mixer_curves_pins;
 // v2540: instrument and effect parameter curves in an export.
@@ -269,5 +271,7 @@
 // v2100: named synth settings are a dropdown in the instrument window.
 #[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
 
+// v2960: a clip's time stretch is saved, copied and per placement.
+#[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
