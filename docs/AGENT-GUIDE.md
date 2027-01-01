@@ -185,7 +185,9 @@ src/            application source (Rust 2021 edition)
                   a surface the theme's set): never hand-write an accent
                   RGB again, import it from here. Data palettes (clip/note/
                   grid colors) deliberately live with their owning painter —
-                  they encode meaning, not theme.
+                  they encode meaning, not theme. Also the shared menu
+                  bodies: `scrolled` (every menu) and `searchable` (v2970:
+                  the search box of a dropdown that lists choices).
   theme/          v302 (THEME-2) the custom-theme ENGINE: `jsonc.rs` (position-
                   carrying JSONC parser), `expr.rs` (pure expression language),
                   `schema.rs` (TOKENS/SURFACES tables = single source of the
