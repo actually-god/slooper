@@ -328,6 +328,10 @@
 #[path = "v3450_default_text_size_tests.rs"] mod v3450_default_text_size_pins;
 // v3470: the selected audio clip plays alone from the playhead.
 #[path = "v3470_clip_audition_tests.rs"] mod v3470_clip_audition_pins;
+// v3580: "run script file" asks, then runs a script through the frame loop.
+#[path = "v3580_script_action_tests.rs"] mod v3580_script_action_pins;
+// v3600: scripts added as actions, by name and key across a restart.
+#[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;

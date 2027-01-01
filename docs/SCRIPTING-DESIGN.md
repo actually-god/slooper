@@ -29,7 +29,7 @@ explicitly.
 | S1 | Mechanism | **`slooper --run-script <file>`**: a GUI-less client mode of the existing binary (sibling of `--mcp-bridge`) that executes a *data* file of MCP calls against the live instance over the loopback endpoint, and exits with a meaningful code | (b) docs + curl/Python recipes only; (c) an embedded interpreter |
 | S2 | Script format | **`.slscript` = JSON Lines**: one JSON object per line, blank lines and full-line `#` comments allowed, a mandatory header line, plain `serde_json` | TOML/YAML (new deps); one big JSON document (no line numbers for "failing line"); a custom text DSL (a second parser to keep deterministic) |
 | S3 | Language power | **Data, not code**: `call` / `poll` / `set` / `assert` / bounded `for…end` / `$ref` substitution. Not Turing-complete: no `while`, no recursion, no eval | rhai / mlua / boa / wasm / Python embedding (new dependency AND arbitrary code execution — **operator decision**, see §9) |
-| S4 | Seam | The interpreter is generic over a `Transport`; two implementations: **in-process** (`rpc::dispatch(&req, &mut App)` — what pins use) and **HTTP** (`bridge::forward` — the CLI). The script layer never touches `App` directly | any path that pokes state around the MCP dispatcher |
+| S4 | Seam | The interpreter is generic over a `Transport`; two implementations: **in-process** (`rpc::dispatch(&req, &mut App)` — what the app's own action (§11) and the pins use) and **HTTP** (`bridge::forward` — the CLI). The script layer never touches `App` directly | any path that pokes state around the MCP dispatcher |
 | S5 | New dependencies | **None** (std + serde_json, as MCP-DESIGN D1) | — |
 | S6 | Headless engine | **Out of scope.** All project state lives in `App` on the UI thread; a script needs a running instance with MCP ticked on (§2 G14) | a GUI-less "slooper-engine" mode (a second DAW — the NO_START/one-instance doctrine forbids it) |
 
@@ -384,3 +384,43 @@ If `script-runner` still overruns a run, the doer moves the dry-run planner to
 `script-cli` and says so in the card comment — nothing else moves.
 Version claims: this design card claims **v400** (`v400_scripting_design_*`
 pins); later cards take the next free vNN from git at dispatch.
+
+## 11. Running a script inside the app (v3580)
+
+The action *run script file* (a key or MIDI button, and a row in the command
+palette) runs a `.slscript` file on the open project. It is a second front end
+for the same runner, not a second runner.
+
+1. Pick a file. The app makes the `--dry-run --live` checks. A script that
+   fails them is refused with the message `--run-script` prints.
+2. The app asks, naming the script, its calls and the highest mode they need.
+   Nothing runs before **Run**, and there is no "never ask again".
+3. `script_cli::execute` runs on its own thread. `App::script_frame` answers one
+   call per frame on the UI thread, through `rpc::dispatch`. The audio thread is
+   not involved, and a waiting `poll` holds no frame.
+4. The status line says how it ended. The same action stops a running script:
+   no further call runs, and the changes already made stay.
+
+Of the layers in §7, the declared mode, the protected settings and the read-only
+latch hold unchanged. The caller cap is the answer to the question: the run may
+not go above the mode it named. MCP stays as it is, usually off, because no
+socket is used. The text that was checked is the text that runs, even if the
+file changes in between.
+
+Opening a project never looks for scripts. Vars keep their defaults, as there is
+no `--var` here.
+
+### 11.1 Script actions (v3600)
+
+`Config.script_actions` lists the scripts the user added: name, path and key.
+Each is a palette row and a Settings row, and runs through steps 1 to 4 above,
+so it is read, checked and asked about every time. Code: `src/ui/user_scripts.rs`.
+
+* The list is not part of `MidiAction::ALL`. That table is fixed and positional;
+  a script in it would need a migration for every file added or removed. For the
+  key cells only, slot `N_ACTIONS + i` is script `i`.
+* One key runs one thing. A cell refuses a key that is taken in either list. If
+  an edited config still has it twice, the built-in action wins.
+* The list is in `ProjSnap`, so adding, removing and binding can be undone.
+* It is a restart-tier setting over MCP. Writing it lists a script; it does not
+  run one.
