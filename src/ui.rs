@@ -44302,11 +44302,13 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 crate::kit::dialog_label(ui, "Format:", cap_w);
                 egui::ComboBox::from_id_salt("export_fmt")
                     .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         for (k, f) in crate::audio_io::ExportFormat::ALL.iter().enumerate() {
-                            ui.selectable_value(&mut app.export_fmt, k, f.label());
+                            if find.shows(f.label()) {
+                                ui.selectable_value(&mut app.export_fmt, k, f.label());
+                            }
                         }
-                    });
+                    }));
             });
             if crate::audio_io::ExportFormat::ALL[app.export_fmt].needs_ffmpeg() {
                 ui.label(crate::kit::dialog_note("MP3 / OGG encoding needs ffmpeg on PATH."));

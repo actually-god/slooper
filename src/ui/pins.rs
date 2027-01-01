@@ -82,6 +82,8 @@
 
 // v1033: file-dialogs overlap sweep pins (card t_fefd1954).
 #[path = "v1033_file_dialogs_overlap_tests.rs"] mod v1033_overlap_pins;
+// v3760: the format dropdown of the export window has a search box.
+#[path = "v3760_export_format_search_tests.rs"] mod v3760_export_format_search_pins;
 
 // v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
 #[path = "v1054_sweep_hover_tests.rs"] mod v1054_sweep_hover_pins;
