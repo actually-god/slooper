@@ -22876,6 +22876,7 @@ impl App {
                 h: self.trk_height.get(t).copied().unwrap_or(0.0).max(0.0),
                 color: self.trk_color.get(t).copied().flatten(),
                 name: self.arr.tracks[t].name.clone(), // v1282
+                read_only: self.arr.tracks[t].read_only, // v2940
                 gain: self.trk_gain[t],
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
@@ -23276,6 +23277,7 @@ impl App {
             }
             // v1282: the name is arrangement content, not a mixer setting.
             arr.set_track_name(t, pt.name.as_deref().unwrap_or_default());
+            arr.tracks[t].read_only = pt.read_only; // v2940: content too
             while arr.tracks[t].lanes.len() < pt.lanes.len() {
                 arr.tracks[t].add_lane();
             }
