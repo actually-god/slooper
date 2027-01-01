@@ -189,10 +189,11 @@ impl App {
                             .selected_text(self.snap_label())
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .height(snap_popup_h())
-                            .show_ui(ui, |ui| {
+                            // v3250: the open list has a search box.
+                            .show_ui(ui, crate::kit::searchable(|ui, find| {
                                 r_changed = snap_selector_body(
                                     ui,
-                                    &Default::default(),
+                                    find,
                                     &mut self.snap_sub,
                                     &mut self.snap_custom,
                                     &mut self.snap_custom_presets,
@@ -202,7 +203,7 @@ impl App {
                                     &|l| format!("note snap \u{b7} {l}"),
                                     &mut r_del,
                                 );
-                            });
+                            }));
                         if r_changed {
                             self.save_config();
                         }

@@ -121,6 +121,8 @@
 #[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
 #[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
+// v3250: the snap dropdown of the roll has a search box.
+#[path = "v3250_roll_snap_search_tests.rs"] mod v3250_roll_snap_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;

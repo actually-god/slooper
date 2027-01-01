@@ -5486,9 +5486,11 @@ impl App {
             // HERE (not in the roll window body) so the confirm-dialog /
             // learn-mode swallows above decide who owns the key BEFORE the
             // dialog consumes its own Escape later in the frame. A popup /
-            // palette / mid-flight gesture keeps its Escape.
+            // palette / mid-flight gesture keeps its Escape. v3250: ask egui's
+            // memory for the popup; `any_popup_open` only knows those already
+            // drawn in this pass, and this runs before all of them.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                && !ctx.any_popup_open()
+                && !egui::Popup::is_any_open(ctx)
                 && !ctx.input(|i| i.pointer.any_down())
                 && self.learning_slot.is_none()
                 && self.midi_learning_slot.is_none()
@@ -123088,6 +123090,9 @@ mod tests {
             galley_centers(&mut app, &ctx, "1/7", true).len() >= 2,
             "header AND roll closed combos both read 1/7"
         );
+        // v3250: the list is still open and its search box has the keyboard;
+        // Escape closes it and leaves the note selected.
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE), key_up(egui::Key::Escape, egui::Modifiers::NONE)]);
         // step/nudge use the main GUI's unit for that fraction
         app.piano_roll.as_mut().unwrap().focused = true;
         frame(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
