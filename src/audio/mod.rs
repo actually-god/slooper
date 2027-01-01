@@ -8363,11 +8363,8 @@ fn derive_stretch(
     arr: Arc<Arrangement>,
 ) -> (Arc<AssetTable>, Arc<Arrangement>) {
     let alen = |cl: &crate::arrange::Clip| assets.get(cl.asset as usize).map_or(0, |d| d.len() as u64);
-    // Timeline samples of audio in a clip: silence after the source is not baked.
-    let sounding = |cl: &crate::arrange::Clip| {
-        let data = cl.data_len(alen(cl));
-        data.min(cl.play_len.unwrap_or(data))
-    };
+    // Silence after the source is not baked.
+    let sounding = |cl: &crate::arrange::Clip| cl.playable_len(alen(cl));
     let mut new_arr: Option<Arrangement> = None;
     let mut table: Vec<Arc<[f32]>> = Vec::new();
     for (t, track) in arr.tracks.iter().enumerate() {
