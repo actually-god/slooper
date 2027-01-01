@@ -258,6 +258,8 @@
 #[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
 // v2500: windows of hosted plugins stay open side by side.
 #[path = "v2500_hosted_editors_tests.rs"] mod v2500_hosted_editors_pins;
+// v3410: a docked plugin editor gets a frame of the plugin's size.
+#[path = "v3410_embed_live_size_tests.rs"] mod v3410_embed_live_size_pins;
 // v2120: a project with missing asset files still saves.
 #[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
 // v3190: the load dropdown of every preset bar has a search box.
