@@ -456,6 +456,34 @@ pub(crate) fn text_box(text: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).margin(egui::Margin { left: 4, right: 4, top: 1, bottom: 2 })
 }
 
+/// v3630: a list's search row, pinned above its scroll: caption, text box and
+/// close button (the rack's, v1370). Returns (the text changed, close clicked).
+pub(crate) fn search_row(
+    ui: &mut Ui,
+    id: egui::Id,
+    query: &mut String,
+    focus: bool,
+    hint: &str,
+    tip: &str,
+) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        caption_col(ui, "search");
+        let box_w = (ui.available_width() - 40.0).max(40.0);
+        let edit = ui
+            .add(text_box(query).id(id).desired_width(box_w).hint_text(hint))
+            .on_hover_text(tip);
+        if focus {
+            edit.request_focus();
+        }
+        let close = ui
+            .small_button("\u{d7}")
+            .on_hover_text("Clear and close the search (Esc)")
+            .clicked();
+        (edit.changed(), close)
+    })
+    .inner
+}
+
 /// The ONE top-bar toggle label: small (`TextStyle::Small`) bold caps.
 pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).strong().small()

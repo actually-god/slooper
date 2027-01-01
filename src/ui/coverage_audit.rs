@@ -941,7 +941,6 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 3, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = true;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(a.edit_key(k));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     // v340 (t_7915a9b0): the grid's horizontal scrollbar drag — the same
     // continuous-scroll class as the mixer bar above: the ruler+lane pan
     // moving IS the feedback, and the wheel paths to the same offset
@@ -972,7 +971,6 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsmap_body\tif lresp.clicked() {", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\twindows_menu_body\tapp.palette = Some((String::new(), 0));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tview_buttons\tapp.show_export = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\ttrack_head_menu\tapp.tpl_track = t;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
@@ -1203,11 +1201,11 @@ fn v173_echo_program_scan() {
         "echo scan classified only {} command fns — broken scan (current main carries ~87)",
         ea.fn_checked
     );
-    // Only blocks WITHOUT an echo are counted: 34 today. Fixing one, or moving
-    // it into a method, lowers this number together with its exemption row.
+    // Only blocks WITHOUT an echo are counted. v3630: both mixer synth chips
+    // now call open_synth_pick, retiring two inline assignments and exemptions.
     assert!(
-        ea.blk_checked >= 34,
-        "echo scan classified only {} clicked-block seams — broken scan (34 expected)",
+        ea.blk_checked >= 32,
+        "echo scan classified only {} clicked-block seams — broken scan (32 expected)",
         ea.blk_checked
     );
     let mut offenders = Vec::new();

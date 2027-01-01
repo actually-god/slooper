@@ -132,6 +132,7 @@ mod additive_view;
 mod grain_view;
 mod tri_view;
 mod topbar_fit;
+mod win_find;
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -3612,6 +3613,8 @@ pub struct App {
     /// v1370: the open rack search box; `None` = closed. Session
     /// view state, never persisted.
     rack_search: Option<RackSearch>,
+    /// v3630: the search of each open picker window.
+    win_finds: std::collections::HashMap<DynKind, win_find::WinFind>,
     /// v1390: the rack's type ticks, indexed by kind (audio, MIDI,
     /// automation, project). Session-only: a saved filter would make assets
     /// look lost after a restart.
@@ -4819,6 +4822,7 @@ impl App {
             lane_rects: Vec::new(),
             rack,
             rack_search: None,
+            win_finds: Default::default(),
             rack_show: [true; 4],
             rack_collapsed: cfg.rack_collapsed.iter().cloned().collect(),
             rack_dir_order: cfg.rack_dir_order.clone(),
@@ -5427,6 +5431,7 @@ impl App {
 
         // v1370: the rack search. Like the palette it runs before the
         // text-focus guard; dialogs and learn modes keep their keys.
+        // v3630: a picker window in use searches its own list instead.
         if self.command_key(ctx, MidiAction::SearchRack)
             && !self.key_modal_open()
             && self.learning_slot.is_none()
@@ -5434,7 +5439,7 @@ impl App {
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
         {
-            self.open_rack_search();
+            self.open_search();
             return;
         }
 
@@ -6157,6 +6162,10 @@ impl App {
             return true;
         }
         // v1370: only a search box that is on screen takes the Escape.
+        // v3630: the one in the window in use goes first.
+        if self.escape_win_find() {
+            return true;
+        }
         if self.rack_search.as_ref().is_some_and(|s| s.live) {
             self.close_rack_search();
             return true;
@@ -6167,6 +6176,7 @@ impl App {
     /// v1370: the ONE opener of the rack search (its key and the rack's own
     /// button): show the rack, bring it forward, focus the box.
     fn open_rack_search(&mut self) {
+        self.win_finds_rest();
         let was_hidden = !self.show_rack;
         set_visible(self, 0, true);
         if is_docked(self, 0) {
@@ -17493,6 +17503,7 @@ impl App {
         self.synth_pick = Some(t);
         let idx = self.dyn_reg(DynKind::Synths(t), synths_title(&self.arr, t));
         self.reveal_window(ctx, idx, synth_pick_id(t));
+        self.win_find_use(DynKind::Synths(t));
     }
 
     /// A fresh instance of script `stem`, else of the bundled piano, else of
@@ -26180,6 +26191,7 @@ impl App {
         if let Some(s) = self.rack_search.as_mut() {
             s.live = false;
         }
+        self.win_finds_begin(ui.ctx());
         // Both mixer layouts publish the same hit-test rect.
         let over_mix = ui
             .ctx()
@@ -33883,7 +33895,15 @@ fn rack_search_hit(q: &str, name: &str, dir: &str) -> bool {
     if q.is_empty() {
         return true;
     }
-    let hay = format!("{dir}/{name}").to_lowercase();
+    search_words_hit(q, &format!("{dir}/{name}"))
+}
+
+/// A rack path or a picker label must contain every word of the lowercased query.
+fn search_words_hit(q: &str, label: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let hay = label.to_lowercase();
     q.split_whitespace().all(|w| hay.contains(w))
 }
 
@@ -34539,28 +34559,15 @@ fn rack_search_row(ui: &mut egui::Ui, app: &mut App) -> bool {
         return false;
     };
     search.live = true;
-    let mut close = false;
-    ui.horizontal(|ui| {
-        crate::kit::caption_col(ui, "search");
-        let box_w = (ui.available_width() - 40.0).max(40.0);
-        let re = ui
-            .add(
-                crate::kit::text_box(&mut search.query)
-                    .id(egui::Id::new("rack_search_box"))
-                    .desired_width(box_w)
-                    .hint_text("name or folder"),
-            )
-            .on_hover_text("Show only rows whose name or sub-folder contains these words");
-        if std::mem::take(&mut search.focus) {
-            re.request_focus();
-        }
-        search.retyped = re.changed();
-        close = ui
-            .small_button("\u{d7}")
-            .on_hover_text("Clear and close the search (Esc)")
-            .clicked();
-    });
-    let retyped = search.retyped;
+    let (retyped, close) = crate::kit::search_row(
+        ui,
+        egui::Id::new("rack_search_box"),
+        &mut search.query,
+        std::mem::take(&mut search.focus),
+        "name or folder",
+        "Show only rows whose name or sub-folder contains these words",
+    );
+    search.retyped = retyped;
     if close {
         app.close_rack_search();
     }
@@ -37550,7 +37557,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             .on_hover_text("This track's synthesizer \u{b7} opens the synth picker")
             .clicked()
         {
-            app.synth_pick = Some(t);
+            app.open_synth_pick(ui.ctx(), t);
         }
     });
     // v197 (MIX-RT-2): routing row — dock-strip parity (§ 10: routing is
@@ -39249,7 +39256,7 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
         "This track's synthesizer \u{2014} opens the synth picker".to_string()
     };
     if sr.on_hover_text(hover).clicked() {
-        app.synth_pick = Some(t);
+        app.open_synth_pick(ui.ctx(), t);
     }
     if app.track_synth_inst[t].is_some() {
         // v0.11 R3: hosted plugins are plug-and-play -- this button
@@ -39326,20 +39333,26 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// both the float and the dock. The kit keeps the vertical grab band clear
 /// of text and still allows horizontal scrolling for long folder paths.
 fn synth_pick_scrolled(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    // v3630: like the rack's, the search box stays in view above the list,
+    // and a new query starts at the top.
+    let find = app.win_find_row(ui, DynKind::Synths(t));
     if !ui.available_size().is_finite() {
-        return synth_pick_body(ui, app, t);
+        return synth_pick_body(ui, app, t, &find);
     }
     let out = crate::kit::floating_scroll(
         ui,
-        |a| a.id_salt(("synthpick_body_scroll", t)).auto_shrink([false, false]),
-        |ui| synth_pick_body(ui, app, t),
+        |a| {
+            let a = a.id_salt(("synthpick_body_scroll", t)).auto_shrink([false, false]);
+            if find.retyped { a.vertical_scroll_offset(0.0) } else { a }
+        },
+        |ui| synth_pick_body(ui, app, t, &find),
     );
     publish_scroll_extent(ui.ctx(), SYNTPICK_SCROLL_EXTENT, &out);
 }
 
 /// v35: SYNTHS picker body — ONE body shared by the floating window and
 /// the docked panel.
-fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
+fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize, find: &win_find::FindRow) {
     // v3570: previews without a track have no place to keep a hosted plugin
     // or a sample, so their picker lists neither.
     let alone = t == PREVIEW_SYNTH;
@@ -39412,9 +39425,14 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         "switch this track to this instrument"
     };
     let mut pick: Option<String> = None;
+    let mut hits = 0;
     for (tag, label, stem, path) in rows {
         let active = stem == cur;
         let txt = format!("[{tag}]  {label}");
+        if !search_words_hit(&find.query, &txt) {
+            continue;
+        }
+        hits += 1;
         // v87 (TS-013): these rows are FIXED-height buttons, so a
         // long name silently loses its wrapped tail — the only clip
         // class a post-paint rect test cannot see. Pre-measure the
@@ -39467,6 +39485,16 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 egui::StrokeKind::Middle,
             );
         }
+    }
+    if hits == 0 {
+        ui.weak("no matches");
+    }
+    if find.retyped {
+        app.status = match hits {
+            _ if find.query.is_empty() => "synth search \u{b7} showing everything".into(),
+            0 => format!("synth search \u{b7} no match for \u{201c}{}\u{201d}", find.query),
+            _ => format!("synth search \u{b7} {hits} match(es)"),
+        };
     }
     if n_rows <= 2 && !alone {
         ui.label(crate::kit::dialog_note(if scanning {
