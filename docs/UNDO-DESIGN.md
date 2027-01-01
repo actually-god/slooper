@@ -313,7 +313,7 @@ No idle frame requests a chunk.
 Project snapshot (`ProjSnap`): the **arrangement** (every clip: position,
 trim, fades, gain, color, lanes/child tracks) and the user-owned **binding
 tables** — MIDI value binds (per-project), action MIDI binds + calibrations,
-keyboard slot table. It also covers whole-chain enable flags and later tempo-map
+keyboard slot table, script actions (v3600). It also covers whole-chain enable flags and later tempo-map
 sections. So: clip delete / cut /
 paste / split / merge / move,
 `C` clear-track, lane add/remove, binding clears and rebinds.

@@ -409,3 +409,18 @@ file changes in between.
 
 Opening a project never looks for scripts. Vars keep their defaults, as there is
 no `--var` here.
+
+### 11.1 Script actions (v3600)
+
+`Config.script_actions` lists the scripts the user added: name, path and key.
+Each is a palette row and a Settings row, and runs through steps 1 to 4 above,
+so it is read, checked and asked about every time. Code: `src/ui/user_scripts.rs`.
+
+* The list is not part of `MidiAction::ALL`. That table is fixed and positional;
+  a script in it would need a migration for every file added or removed. For the
+  key cells only, slot `N_ACTIONS + i` is script `i`.
+* One key runs one thing. A cell refuses a key that is taken in either list. If
+  an edited config still has it twice, the built-in action wins.
+* The list is in `ProjSnap`, so adding, removing and binding can be undone.
+* It is a restart-tier setting over MCP. Writing it lists a script; it does not
+  run one.

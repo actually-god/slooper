@@ -622,6 +622,17 @@ impl WinLayout {
     }
 }
 
+/// v3600: one `.slscript` file the user added as an action. slooper keeps the
+/// path, never the contents: each run reads, checks and asks again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptAction {
+    pub name: String,
+    pub path: String,
+    /// A key as in [`Config::shortcuts`]; null = none.
+    pub key: Option<String>,
+}
+
 /// v337 (card t_5c1e5f9c): per-dock-area geometry history — the
 /// "remembers the last size it was THERE" cache. Every subwindow (the
 /// four primaries and every dynamic window) keeps a bounded LRU of
@@ -1435,6 +1446,9 @@ pub struct Config {
     /// apply, delete. Each holds the complete dock/float/tab geometry.
     #[serde(default)]
     pub win_layouts: Vec<WinLayout>,
+    /// v3600: the scripts the user added as actions, in the order added.
+    #[serde(default)]
+    pub script_actions: Vec<ScriptAction>,
     /// v337 (card t_5c1e5f9c): per-dock-area geometry history — each
     /// subwindow remembers the size it last had in every place it was
     /// docked (and its float rect), so re-docking to a spot restores it
@@ -1647,6 +1661,7 @@ impl Default for Config {
             side_wins: SideWins::default(),
             dyn_docks: Vec::new(),
             win_layouts: Vec::new(),
+            script_actions: Vec::new(),
             dock_hist: DockHist::default(),
             theme: default_theme(),
             ui_theme: String::new(),
