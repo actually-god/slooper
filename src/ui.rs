@@ -81,6 +81,7 @@ mod sample_edit_window;
 mod sample_envelope_controls;
 mod clip_row;
 mod clip_audition;
+mod script_action;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -3236,6 +3237,8 @@ pub struct App {
     /// Snapshot of the global tool table (MCP-02..05 register through
     /// `mcp::tools::install_all`; dispatch only ever sees THIS copy).
     pub(crate) mcp_tools: Vec<crate::mcp::ToolDef>,
+    /// v3580: the script started by "run script file", until it ends.
+    script_run: Option<script_action::ScriptRun>,
     /// v108/MCP-02: pending settings.set writes for RESTART-tier fields
     /// (persisted now, applied by `Config::load` on next start). `save_config`
     /// re-applies them (dropping any the user has since edited in the GUI),
@@ -4657,6 +4660,7 @@ impl App {
             mcp_token_shown: false,
             mcp: Some(crate::mcp::McpServer::new()),
             mcp_tools: crate::mcp::tools::table(),
+            script_run: None,
             vp_rect: [0.0, 0.0, 1440.0, 853.0],
             win_embed: cfg.win_editor_embed,
             // W9: restore the WinMM selection from the config; the picker
@@ -24622,6 +24626,7 @@ impl App {
             MidiAction::ZoomOut => self.set_gui_zoom(self.gui_scale - 0.1),
             MidiAction::ZoomReset => self.set_gui_zoom(1.0),
             MidiAction::AuditionClip => self.toggle_clip_audition(),
+            MidiAction::RunScript => self.run_script_action(),
             MidiAction::Reserved => {}
         }
     }
@@ -25249,6 +25254,7 @@ impl eframe::App for App {
         // push already pings (`mcp::http`), and the safety-net heartbeat
         // above bounds the worst case for any source that forgot one.
         self.mcp_frame(ctx);
+        self.script_frame();
 
         // Mirror the recorder arms into the RT flag. Whole-project LOOP
         // suspends wrapping while that flag is set; ordinary play runs past
@@ -31965,6 +31971,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         // Theme commands are local to this palette; their enum is not persisted.
         UiTheme(String),
         ReloadThemes,
+        RunScript,
     }
     let Some((query, sel)) = app.palette.clone() else {
         app.palette_armed = false;
@@ -32046,6 +32053,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ));
     }
     cmds.push(("reload themes".into(), "look", Act::ReloadThemes));
+    let script = if app.script_running() { "stop script" } else { "run script file\u{2026}" };
+    cmds.push((script.into(), "automation", Act::RunScript));
     let ql = query.to_lowercase();
     let toks: Vec<&str> = ql.split_whitespace().collect();
     let rows: Vec<(String, &str, Act)> = cmds
@@ -32216,6 +32225,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 let entries = crate::theme::rescan(&crate::theme::default_dir());
                 app.status = crate::theme::echo(&entries);
             }
+            Act::RunScript => app.run_script_action(),
         }
         app.palette = None;
         app.palette_armed = false;
@@ -45959,7 +45969,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "MIDI + KEYBOARD BINDINGS",
-                "midi keyboard keys shortcut binding bindings reset defaults global track transport save search rack zoom mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
+                "midi keyboard keys shortcut binding bindings reset defaults global track transport save search rack zoom mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end run script file",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -46672,7 +46682,7 @@ const SETTINGS_CHIPS: [(&str, &str); 9] = [
 /// per-track and editing families below. Track values bind in the project
 /// window; master volume remains app-global. See
 /// `v210_every_action_has_one_binding_home`.
-const SETTINGS_GLOBAL_ROWS: [MidiAction; 18] = [
+const SETTINGS_GLOBAL_ROWS: [MidiAction; 19] = [
     MidiAction::RecSelected,
     MidiAction::ClearSelected,
     MidiAction::PlaySelected,
@@ -46681,6 +46691,7 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 18] = [
     MidiAction::SaveProject,
     MidiAction::SaveProjectAs,
     MidiAction::Export,
+    MidiAction::RunScript,
     MidiAction::Metronome,
     MidiAction::SelectNext,
     MidiAction::SelectPrev,
@@ -46990,6 +47001,8 @@ pub(crate) enum ConfirmEffect {
     /// `Yes` copies `env` (the values the popup named) onto every OTHER
     /// audio recording. No never-warn latch.
     EnvApplyAll { src: PathBuf, env: EnvCopy },
+    /// v3580: run the script the question described.
+    RunScript(script_action::ScriptJob),
 }
 
 /// v1079: the five per-recording envelope fields as a value, captured when
@@ -47304,6 +47317,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                     app.se_commit_now(&key, SampleEdit::default(), true);
                 }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
+                ConfirmEffect::RunScript(job) => app.start_script(job),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() && !app.refuse_read_only_asset(asset) {
                         let name = app.assets[asset].name.clone();
@@ -47350,6 +47364,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 ConfirmEffect::EnvApplyAll { .. } => {
                     "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
                 }
+                ConfirmEffect::RunScript(_) => "script not run \u{2014} nothing changed".into(),
                 ConfirmEffect::RemoveAssetFromProject { asset } => format!(
                     "kept asset \u{201c}{}\u{201d} \u{2014} its clips are intact",
                     app.assets
@@ -47395,7 +47410,7 @@ mod tests {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
         // Persisted bindings index MidiAction::ALL. Check the current width
         // here; Config's migration translates the older table widths.
-        assert_eq!(N_ACTIONS, 117);
+        assert_eq!(N_ACTIONS, 118);
         // Space is the default global transport toggle.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -120592,7 +120607,7 @@ mod tests {
 
     #[test]
     fn v377_undo_slots_appended_with_combo_defaults() {
-        assert_eq!(N_ACTIONS, 117);
+        assert_eq!(N_ACTIONS, 118);
         // the v363 nudge quartet keeps 104..=107; the history pair APPENDS after it
         assert_eq!(MidiAction::ALL[107], MidiAction::NudgeDown, "nothing moved");
         assert_eq!(MidiAction::ALL[108], MidiAction::Undo);

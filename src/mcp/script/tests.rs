@@ -11,19 +11,9 @@ use serde_json::{json, Value};
 
 use crate::mcp::rpc;
 use crate::mcp::script::*;
+use crate::mcp::script_cli::InProcess;
 use crate::arrange::Clip;
 use crate::ui::{headless_app, App};
-
-/// The in-process transport: the REAL dispatcher on a live `App`. Lives with
-/// the pins (v860): production scripts reach the app over
-/// `script_cli::HttpTransport`; nothing outside tests constructs this.
-pub(crate) struct InProcess<'a>(pub &'a mut App);
-
-impl Transport for InProcess<'_> {
-    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
-        rpc::dispatch(req, self.0).ok_or_else(|| TransportError::Failed("the dispatcher returned no reply".into()))
-    }
-}
 
 fn no_vars() -> BTreeMap<String, Value> {
     BTreeMap::new()
@@ -372,12 +362,12 @@ fn v405_script_parse_accepts_crlf_bom_and_ignores_comments_and_notes() {
 #[test]
 fn v405_script_runner_source_never_pokes_state_around_the_dispatcher() {
     // The seam law (S4): the script layer reaches the app ONLY through
-    // `Transport`; the one in-process impl (`InProcess`, this file) calls `rpc::dispatch`.
+    // `Transport`; the one in-process impl (`InProcess`, script_cli.rs) calls `rpc::dispatch`.
     let src = include_str!("../script.rs");
-    let code = src; // script.rs holds no test code (v860: InProcess moved here)
+    let code = src; // script.rs holds no test code (v860)
     let live: Vec<&str> = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
     let joined = live.join("\n");
-    assert_eq!(joined.matches("rpc::dispatch(").count(), 0, "the runner never calls the dispatcher itself; the test transport above is the one in-process site");
+    assert_eq!(joined.matches("rpc::dispatch(").count(), 0, "the runner never calls the dispatcher itself; script_cli's InProcess is the one in-process site");
     assert_eq!(joined.matches("sleeper.sleep_ms(").count(), 1, "exactly one pacing site, through the injected sleeper");
     for banned in ["app.arr", "app.assets", ".execute(", "SystemTime", "Instant::now", "std::env::var", "thread::sleep", "std::fs"] {
         assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
