@@ -81,9 +81,7 @@ src/            application source (Rust 2021 edition)
                   v2960 `stretch` — an exact timeline:source ratio per
                   clip. `cut` counts source samples, every other length
                   timeline samples; convert with `Stretch::to_source` /
-                  `to_timeline`. Mixers never see a stretch: v3080
-                  `derive_stretch` in audio/mod.rs bakes those clips into
-                  plain buffers on project publish and export prepare);
+                  `to_timeline`, and bound a 1:1 read with `read_end`);
                   insert/move/remove, snap, edge-trim math, auto child-lane
                   on overlap, lane removal rules
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
@@ -126,6 +124,10 @@ src/            application source (Rust 2021 edition)
                   (a clip longer than its curve repeats it instead)
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
+                  v3080 `stretch_to` bakes one stretched CLIP. The audio
+                  mixers never see a clip stretch: `derive_stretch` in
+                  audio/mod.rs swaps those clips for plain buffers on
+                  project publish and export prepare, off the RT thread
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
                   (feeds the MASTER OUT window)
   wake.rs         v251: the ONE seam background threads use to wake the egui

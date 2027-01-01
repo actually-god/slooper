@@ -16299,6 +16299,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
+    include!("v3080_audio_stretch_tests.rs");
     include!("v2480_export_values_tests.rs");
     include!("v2510_export_curves_tests.rs");
     include!("v2540_export_plugin_curves_tests.rs");
@@ -16308,7 +16309,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
     include!("v2380_bent_export_tests.rs");
-    include!("v3080_audio_stretch_tests.rs");
 }
 
 #[cfg(test)]
