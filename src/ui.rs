@@ -1679,6 +1679,8 @@ struct ClipboardItem {
     /// Rhythm clip stays Rhythm). `None` = a rack-asset copy: no source
     /// clip, so the paste inherits the project default like any new clip.
     follow: Option<crate::tempo::Follow>,
+    /// v2960: time stretch travels with copy/paste/duplicate.
+    stretch: crate::arrange::Stretch,
 }
 
 /// The clipboard: one copied group (pasted at the playhead on the target
@@ -10560,7 +10562,7 @@ impl App {
                 };
                 let alen = data.len() as u64;
                 let dstart = cl.data_start();
-                let dend = cl.data_end(alen).min(cl.end(alen)).max(dstart);
+                let dend = cl.read_end(alen).max(dstart);
                 for j in dstart..dend {
                     let k = j.saturating_sub(base);
                     if k >= len {
@@ -10653,6 +10655,7 @@ impl App {
                             fade_out: 0,
                             color: None,
                             follow: None,
+                            stretch: Default::default(),
                         }],
                     });
                     let nm = a.name.clone();
@@ -10690,6 +10693,7 @@ impl App {
                     fade_out: cl.fade_out,
                     color: cl.color,
                     follow: Some(cl.follow),
+                    stretch: cl.stretch,
                 })
             })
             .collect();
@@ -10723,7 +10727,6 @@ impl App {
                 .get(it.asset as usize)
                 .map(|a| a.samples())
                 .unwrap_or(0);
-            let span = it.pre_pad + it.play_len.unwrap_or(alen.saturating_sub(it.cut)).max(1);
             let clip = Clip {
                 asset: it.asset,
                 pos: pos + it.pos_off,
@@ -10735,8 +10738,9 @@ impl App {
                 fade_out: it.fade_out,
                 color: it.color,
                 follow: it.follow.unwrap_or(self.follow_default),
+                stretch: it.stretch,
             };
-            sel.push(self.insert_on_free_lane(t, clip, span));
+            sel.push(self.insert_on_free_lane(t, clip, clip.span(alen)));
         }
         if sel.is_empty() {
             self.status = "paste: nothing to paste (assets were deleted)".into();
@@ -22914,6 +22918,7 @@ impl App {
                                 fade_out: c.fade_out,
                                 color: c.color,
                                 follow: c.follow,
+                                stretch: c.stretch,
                             })
                             .collect()
                     })
@@ -23300,6 +23305,7 @@ impl App {
                             fade_out: c.fade_out,
                             color: c.color,
                             follow: c.follow,
+                            stretch: c.stretch,
                         },
                     );
                 }
@@ -48452,6 +48458,7 @@ mod tests {
             fade_out: 0,
             color: None,
             follow: crate::tempo::Follow::Time,
+            stretch: Default::default(),
         };
         app.arr.insert(0, 0, mk(0, 192_000));
         app.arr.insert(1, 0, mk(0, 48_000));
@@ -48970,6 +48977,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         app.sel_clips = vec![(0, 0, 0), (2, 0, 0)];
@@ -50252,6 +50260,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
             app.assets[k1].samples(),
             &arr_alen(&app.assets, app.sample_rate),
@@ -53052,6 +53061,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         app.arr.insert(
@@ -53068,6 +53078,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         app.arr.insert(
@@ -53084,6 +53095,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         frame(&mut app, &ctx, vec![]);
@@ -64772,7 +64784,7 @@ mod tests {
         app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 9600));
         let pr = app.build_project("v422".into());
         assert_eq!(pr.follow_default(), Follow::Rhythm);
-        assert_eq!(pr.file_version(), project::VERSION);
+        assert_eq!(pr.file_version(), project::TEMPO_VERSION);
         let json = serde_json::to_string(&pr).unwrap();
         let pr2: Project = serde_json::from_str(&json).unwrap();
         let mut app2 = headless_app("v422follow2");
@@ -71289,6 +71301,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -71367,6 +71380,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -71431,6 +71445,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -76686,6 +76701,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -108697,6 +108713,7 @@ mod tests {
             fade_out: 0,
             color: None,
             follow: crate::tempo::Follow::Time,
+            stretch: Default::default(),
         };
         app.arr.insert(0, 0, mk(0));
         app.arr.insert(0, 0, mk(alen));
@@ -124480,7 +124497,7 @@ mod tests {
     fn v422_tempo_map_round_trips_and_boxes_edit_section_zero() {
         let (mut app, _ctx) = v422_two_section_app("v422persist");
         let pr = app.build_project("t".into());
-        assert_eq!(pr.version, project::VERSION, "multi-section stamps v4");
+        assert_eq!(pr.version, project::TEMPO_VERSION, "multi-section stamps v4");
         assert_eq!(pr.tempo_map().len(), 2);
         let back: Project = serde_json::from_str(&serde_json::to_string(&pr).unwrap()).unwrap();
         let dir = std::env::temp_dir().join("sp-uity-v422persist");

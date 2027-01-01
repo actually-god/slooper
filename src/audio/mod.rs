@@ -3935,8 +3935,9 @@ impl OfflineRender {
                         Some(d) if !d.is_empty() => d,
                         _ => continue, // empty (MIDI) or dangling asset
                     };
-                    let fades = cl.fades(data.len() as u64);
-                    for k in fades.start as usize..fades.end.min(len as u64) as usize {
+                    let alen = data.len() as u64;
+                    let fades = cl.fades(alen);
+                    for k in fades.start as usize..cl.read_end(alen).min(len as u64) as usize {
                         let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
                         let mut v = s * scale * cl.gain * fades.at(k as u64);
                         let ks = k as u64;
@@ -4359,8 +4360,9 @@ impl OfflineRender {
                     Some(d) if !d.is_empty() => d,
                     _ => continue,
                 };
-                let fades = cl.fades(data.len() as u64);
-                for k in fades.start as usize..fades.end as usize {
+                let alen = data.len() as u64;
+                let fades = cl.fades(alen);
+                for k in fades.start as usize..cl.read_end(alen) as usize {
                     let o = k - from as usize;
                     if o >= len {
                         break;
@@ -8226,7 +8228,7 @@ impl Proc {
                     // Intersect the source-backed window before computing
                     // ramp steps, so inactive clips cost no divisions.
                     let dstart = cl.data_start();
-                    let dend = dstart.saturating_add(cl.playable_len(alen));
+                    let dend = cl.read_end(alen);
                     for &(seg_t0, out_off, seg_n) in &segs[..nseg] {
                     let span_end = seg_t0.saturating_add(seg_n as u64);
                     let wd0 = seg_t0.max(dstart);
@@ -8346,7 +8348,7 @@ fn derive_rhythm(
                     continue;
                 };
                 let alen = data.len() as u64;
-                let src_len = cl.playable_len(alen);
+                let src_len = cl.read_end(alen) - cl.data_start();
                 if src_len == 0 {
                     continue;
                 }
@@ -12004,6 +12006,35 @@ mod tests {
         v2880_check_fade(cl, 9600, &[(500, 500.0 / 1001.0), (1001, 1.0), (8600, 1000.0 / 2003.0)]);
         v2880_check_fade(Clip::new(0, 1024), 9600, &[(0, 1.0), (9599, 1.0)]);
         v2880_check_fade(Clip { play_len: Some(0), ..cl }, 9600, &[(0, 0.0)]);
+    }
+
+    /// v2960: the ramps of a lengthened clip reach past its source. Every
+    /// mixer stays inside the source and agrees on what it plays.
+    #[test]
+    fn v2960_faded_stretched_clip_sounds_the_same_in_every_mixer() {
+        const N: u64 = 4_000;
+        let src = Clip { cut: 1_000, fade_in: 9_000, fade_out: 9_000, ..Clip::new(0, 1_024) };
+        for span in [N / 2, N * 2] {
+            let cl = src.stretch_right_to(src.pos + span, N + 1_000);
+            let e = Arc::new(Engine::new());
+            e.set_sample_rate(48_000);
+            let mut arr = Arrangement::new();
+            arr.insert(0, 0, cl);
+            let source: Arc<[f32]> = Arc::from(vec![0.5; N as usize + 1_000]);
+            e.set_project(Arc::new(vec![source]), Arc::new(arr), cl.pos + N * 2 + 2_048);
+            let mix = e.render_project().unwrap();
+            let (from, selection) = e.render_selection(&[(0, 0, 0)]).unwrap();
+            e.set_transport(true);
+            let mut p = v117_proc(&e);
+            assert!(mix[(cl.pos + span / 4) as usize] > 0.05, "{cl:?} is heard");
+            for offset in [0, span / 4, span / 2, span * 3 / 4, span - 1] {
+                let at = cl.pos + offset;
+                e.seek_to(at - 512);
+                let live = v117_run_blocks(&mut p, 1024, 512)[512];
+                let got = [live, mix[at as usize], selection[(at - from) as usize]];
+                assert!(got.iter().all(|v| (v - got[1]).abs() < 1e-6), "live/mix/selection at {offset}: {got:?} for {cl:?}");
+            }
+        }
     }
 
     /// v0.9: per-clip gain + fades must be sample-accurate in the mixdown
