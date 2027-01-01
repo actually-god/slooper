@@ -209,10 +209,12 @@ impl App {
                     crate::kit::caption(ui, "length", false);
                     egui::ComboBox::from_id_salt("auto_len_unit")
                         .selected_text(if ed.len_bars { "bars" } else { "sec" })
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
                             let was = ed.len_bars;
-                            ui.selectable_value(&mut ed.len_bars, false, "sec");
-                            if ui
+                            if find.shows("sec") {
+                                ui.selectable_value(&mut ed.len_bars, false, "sec");
+                            }
+                            if find.shows("bars") && ui
                                 .selectable_value(&mut ed.len_bars, true, "bars")
                                 .changed()
                                 && !was
@@ -223,7 +225,7 @@ impl App {
                                     .round() as i64;
                                 ed.changed = true;
                             }
-                        })
+                        }))
                         .response
                         .on_hover_text(
                             "length unit: seconds, or metronome bars (lengths quantize to beats)",

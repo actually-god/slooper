@@ -281,6 +281,8 @@
 #[path = "v2950_auto_extend_tests.rs"] mod v2950_auto_extend_pins;
 // v3210: the snap dropdown of the automation dock has a search box.
 #[path = "v3210_auto_snap_search_tests.rs"] mod v3210_auto_snap_search_pins;
+// v3200: the editor's length unit dropdown has a search box.
+#[path = "v3200_auto_len_search_tests.rs"] mod v3200_auto_len_search_pins;
 
 // v3020: the global auto-crossfade preferences persist.
 #[path = "v3020_auto_xf_tests.rs"] mod v3020_auto_xf_pins;
