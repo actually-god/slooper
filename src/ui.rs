@@ -1316,10 +1316,12 @@ fn snap_popup_h() -> f32 {
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
 /// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
 /// runs `App::delete_snap_custom` (every selector falls back together).
+/// v3210: `find` hides the rows a search does not match, never the entry row.
 /// Returns true when anything persistable changed (caller saves config).
 #[allow(clippy::too_many_arguments)]
 fn snap_selector_body(
     ui: &mut egui::Ui,
+    find: &crate::kit::MenuFilter,
     sub: &mut usize,
     custom: &mut Option<u32>,
     presets: &mut Vec<u32>,
@@ -1330,7 +1332,12 @@ fn snap_selector_body(
     deleted: &mut Option<u32>,
 ) -> bool {
     let mut changed = false;
+    let mut built_in = false;
     for (n, s) in SUBDIVISIONS.iter().enumerate() {
+        if !find.shows(s.1) {
+            continue;
+        }
+        built_in = true;
         let on = custom.is_none() && *sub == n;
         if ui.selectable_label(on, s.1).clicked() {
             ui.close();
@@ -1344,7 +1351,9 @@ fn snap_selector_body(
             }
         }
     }
-    if !presets.is_empty() {
+    let mut saved = presets.clone();
+    saved.retain(|n| find.shows(&format!("1/{n}")));
+    if built_in && !saved.is_empty() {
         ui.separator();
     }
     // The saved list scrolls inside its own capped band so the entry row
@@ -1353,7 +1362,7 @@ fn snap_selector_body(
         .id_salt("snap_saved_fractions")
         .max_height(SNAP_SAVED_BAND_H)
         .auto_shrink([true, true]), |ui| {
-            for n in presets.clone() {
+            for n in saved {
                 let on = *custom == Some(n);
                 ui.horizontal(|ui| {
                     if ui.selectable_label(on, format!("1/{n}")).clicked() {
@@ -8248,6 +8257,7 @@ impl App {
                         display: p.chars().take(40).collect::<String>(),
                         hover: p.clone(),
                         clip_dir: None,
+                        full: Some(p.clone()),
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -8294,6 +8304,7 @@ impl App {
                             },
                             hover: format!("wheel goes {n} semitones up AND down"),
                             clip_dir: None,
+                            full: None,
                         })
                         .collect();
                     ui.horizontal(|ui| {
@@ -8360,9 +8371,12 @@ impl App {
                     .iter()
                     .map(|l| {
                         let mut disp = l.name.chars().take(40).collect::<String>();
+                        let mut full = l.name.clone();
                         if let Some(k) = l.location.as_deref() {
                             if let Some(b) = std::path::Path::new(k).file_name() {
-                                disp.push_str(&format!(" \u{b7} {}", b.to_string_lossy()));
+                                let file = format!(" \u{b7} {}", b.to_string_lossy());
+                                disp.push_str(&file);
+                                full.push_str(&file);
                             }
                         }
                         let hover = if l.factory {
@@ -8371,7 +8385,7 @@ impl App {
                             "preset file the plugin discovered \u{b7} loading changes the sound immediately"
                         }
                         .to_string();
-                        crate::presetbar::PickerItem { display: disp, hover, clip_dir: None }
+                        crate::presetbar::PickerItem { display: disp, hover, clip_dir: None, full: Some(full) }
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -21903,7 +21917,7 @@ impl App {
                 // W8b p2-c: a top-level manages its own visibility (the
                 // user minimizes it; the hide policy would fight that).
                 // Drop the geometry-diff entry too: after a re-dock the
-                // window is parked at the parent origin and the slot rect
+                // window is parked out of sight and the slot rect
                 // MUST re-land even if it equals the pre-detach value.
                 self.embed_vis.remove(&xid);
                 self.embed_sync.remove(&xid);
@@ -39178,6 +39192,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .show_ui(ui, |ui| {
                     s_changed = snap_selector_body(
                         ui,
+                        &Default::default(),
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39288,6 +39303,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             .show_ui(ui, |ui| {
                 q_changed = snap_selector_body(
                     ui,
+                    &Default::default(),
                     &mut app.q_sub,
                     &mut app.q_custom,
                     &mut app.snap_custom_presets,
@@ -84304,12 +84320,12 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         assert_eq!(
-            bar_nospace.matches("picker_rows(ui,items,current)").count(),
+            bar_nospace.matches("picker_rows(ui,items,current,Some(find))").count(),
             1,
             "picker_row paints through the shared row painter"
         );
         assert_eq!(
-            bar_nospace.matches("picker_rows(ui,&items,None)").count(),
+            bar_nospace.matches("picker_rows(ui,&items,None,None)").count(),
             1,
             "the Load picker paints through the shared row painter"
         );

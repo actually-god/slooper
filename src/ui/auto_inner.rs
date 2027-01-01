@@ -165,7 +165,7 @@ impl App {
                     }
                     // v394 (custom snap fractions 4/4): the ONE shared
                     // selector body (law 6) — built-ins, the shared saved
-                    // fractions, the `1 / N` entry row.
+                    // fractions, the `1 / N` entry row. v3210: with a search.
                     let fit = (self.sample_rate, self.bpm());
                     let mut a_changed = false;
                     let mut a_del: Option<u32> = None;
@@ -173,9 +173,10 @@ impl App {
                         .selected_text(ed.snap_label())
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .height(snap_popup_h())
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
                             a_changed = snap_selector_body(
                                 ui,
+                                find,
                                 &mut ed.snap_sub,
                                 &mut ed.snap_custom,
                                 &mut self.snap_custom_presets,
@@ -185,7 +186,7 @@ impl App {
                                 &|l| format!("automation snap \u{b7} {l}"),
                                 &mut a_del,
                             );
-                        })
+                        }))
                         .response
                         .on_hover_text(
                             "node snap subdivision (beats per grid step) \u{b7} type a 1/N \
