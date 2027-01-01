@@ -98,6 +98,7 @@ mod main_toolbar;
 mod auto_history;
 mod auto_inner;
 mod drum_grid;
+mod drum_paint;
 mod param_history;
 mod plugin_keys;
 mod pitch_stroke;
@@ -3934,6 +3935,8 @@ pub struct App {
     /// as (pad, step, rect); tests drive real clicks without color
     /// archaeology (same pattern as `SmapEdit::probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
+    /// v3750: the held paint or erase stroke on the drum grid.
+    drum_stroke: Option<drum_paint::Stroke>,
     /// A drum step or effect canvas claimed the last wheel; drain egui's smoothed tail.
     drum_wheel_claimed: bool,
     /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
@@ -4969,6 +4972,7 @@ impl App {
 
             smap_holds: Vec::new(),
             drum_probe: Vec::new(),
+            drum_stroke: None,
             drum_wheel_claimed: false,
             del_hover: None,
             drum_commit_note: None,
@@ -12116,7 +12120,11 @@ impl App {
             "value_binds" => self.value_binds = cfg.value_binds.clone(),
             "drum" => {
                 if let Some(d) = &cfg.drum {
-                    self.drum = DrumMachine::from_save(d);
+                    // An MCP call is one undo step, like a stroke.
+                    let mut next = DrumMachine::from_save(d);
+                    let grid = std::mem::replace(&mut next.grid, std::mem::take(&mut self.drum.grid));
+                    self.drum = next;
+                    self.own_step(|app| app.drum_edit(|g| *g = grid));
                 }
             }
             "show_drums" => self.show_drums = cfg.show_drums,
@@ -14932,8 +14940,8 @@ impl App {
             self.status = "drums: nothing to commit".into();
             self.drum_commit_note = Some(if painted == 0 {
                 "Nothing to commit — the pattern is empty.\n\
-                 Click grid cells to build a beat (click toggles a hit, hover \
-                 + mouse wheel paints its velocity), then press commit again."
+                 Click grid cells or drag across them to build a beat (hover \
+                 + mouse wheel sets a hit's velocity), then press commit again."
                     .to_string()
             } else {
                 format!(
@@ -15648,7 +15656,7 @@ impl App {
     /// carry a different patch. This window owns: the target track, the
     /// subdivision selector (16th notes by default), one row per kit pad
     /// (name, audition, row clear) and the velocity grid — click toggles
-    /// a hit, the mouse wheel paints velocity, "play" runs the pattern
+    /// a hit, a drag paints or erases, the mouse wheel sets velocity, "play" runs the pattern
     /// off the transport (auditioning hits), and "commit" bounces it to
     /// the arrangement.
     fn drum_window(&mut self, ui: &mut egui::Ui) {
@@ -16546,10 +16554,7 @@ impl App {
                 .on_hover_text("erase every step on every pad")
                 .clicked()
             {
-                for row in self.drum.grid.iter_mut() {
-                    row.iter_mut().for_each(|v| *v = 0);
-                }
-                dirty = true;
+                dirty |= self.drum_edit(|g| g.iter_mut().for_each(|row| row.fill(0)));
                 self.status = format!(
                     "drums: cleared the whole pattern \u{b7} {} pads",
                     self.drum.grid.len()
@@ -16640,13 +16645,11 @@ impl App {
     /// step and Delete/Backspace over it both land here. Silent (no
     /// status) — the caller owns the echo (the click path never had one).
     fn drum_step_off(&mut self, p: usize, s: usize) -> bool {
-        match self.drum.grid.get_mut(p).and_then(|r| r.get_mut(s)) {
-            Some(v) if *v != 0 => {
+        self.drum_edit(|g| {
+            if let Some(v) = g.get_mut(p).and_then(|r| r.get_mut(s)) {
                 *v = 0;
-                true
             }
-            _ => false,
-        }
+        })
     }
 
     /// v365 (card t_7cc00c74): Delete/Backspace over a selection-less
