@@ -362,3 +362,6 @@
 
 // v3640: the drum step grid.
 #[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;
+
+// v3750: drum steps are painted and erased with a drag, one undo each.
+#[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
