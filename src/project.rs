@@ -65,6 +65,10 @@ pub struct ProjClip {
     pub asset: u32,
     /// Timeline start in samples at the engine rate.
     pub pos: u64,
+    /// v3060: belongs to the base lane's line, see `Clip::spill` (absent =
+    /// false, and false is never written).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spill: bool,
     /// Source samples skipped at the start (left trim; v3, default 0).
     #[serde(default)]
     pub cut: u64,
@@ -596,6 +600,7 @@ mod tests {
                     vec![ProjClip {
                         asset: 0,
                         pos: 0,
+                        spill: false,
                         cut: 0,
                         pre_pad: 0,
                         play_len: None,
@@ -856,6 +861,7 @@ mod tests {
         let clip = ProjClip {
             asset: 0,
             pos: 0,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -1338,6 +1344,7 @@ mod tests {
         pr.tracks[0].lanes = vec![vec![ProjClip {
             asset: 0,
             pos: 10,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -1374,6 +1381,7 @@ mod tests {
         let clip = |f| ProjClip {
             asset: 0,
             pos: 10,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,

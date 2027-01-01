@@ -257,6 +257,8 @@
 #[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+// v3060: which overlaps crossfade, through paste, drag, trim, undo and reload.
+#[path = "v3060_paired_fades_tests.rs"] mod v3060_paired_fades_pins;
 // v2610: a dragged clip stays under the grab point.
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 // v2950: a curve extended by a bar is edited and heard there.

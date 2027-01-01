@@ -1657,6 +1657,8 @@ struct ClipDrag {
     /// whole group up/down the flattened (track, lane) grid of lane rows
     /// in whole-row steps, preserving each member's relative row.
     lane0: Option<usize>,
+    /// v3060: each item's `Clip::spill` at drag start.
+    spill0: Vec<bool>,
 }
 
 /// One clip in the copy buffer: its offset from the copied group's
@@ -1665,6 +1667,9 @@ struct ClipDrag {
 #[derive(Clone, Copy)]
 struct ClipboardItem {
     t_off: usize,
+    /// v3060: copied off a child lane somebody chose, so the copy is a layer
+    /// too and never joins the base lane's crossfades (`Clip::spill`).
+    layer: bool,
     asset: u32,
     cut: u64,
     pre_pad: u64,
@@ -9634,6 +9639,20 @@ impl App {
         (t, self.arr.tracks[t].lanes.len().saturating_sub(1))
     }
 
+    /// v3060: a dragged clip keeps its `spill` mark only on the row it
+    /// started from; any other row was picked by the user. Runs on every
+    /// drag frame, so passing over other rows and coming back loses nothing.
+    fn drag_keeps_spill(&mut self) {
+        let Some(d) = self.drag_clip.as_ref() else { return };
+        for (&(t, k, c, _, row0), &was) in d.items.iter().zip(&d.spill0) {
+            let same_row = self.clip_row(t, k) == row0;
+            let lane = self.arr.tracks.get_mut(t).and_then(|tr| tr.lanes.get_mut(k));
+            if let Some(cl) = lane.and_then(|l| l.clips.get_mut(c)) {
+                cl.spill = was && same_row;
+            }
+        }
+    }
+
     /// v83: vertical GROUP drag. Shifts every member of the armed group
     /// by `dr` rows of the flattened lane grid: each member's target row
     /// is its DRAG-START row + dr, clamped to the grid. Recomputing from
@@ -10586,13 +10605,15 @@ impl App {
         // v440: the merged clip is DERIVED from the selection, so it keeps
         // the earliest clip's tempo-follow (a merge of Rhythm clips stays
         // Rhythm); a brand-new clip would fall back to the project default.
-        let head_follow = resolved
+        // v3060: and its place in the track's crossfade line.
+        let (head_follow, spill) = resolved
             .iter()
             .min_by_key(|x| (x.3.pos, x.0, x.1))
-            .map(|x| x.3.follow)
-            .unwrap_or(self.follow_default);
+            .map(|x| (x.3.follow, x.3.spill))
+            .unwrap_or((self.follow_default, false));
         let merged = crate::arrange::Clip {
             follow: head_follow,
+            spill,
             ..self.new_clip(new_id, base)
         };
         // Replace the selection with the one merged clip.
@@ -10643,6 +10664,7 @@ impl App {
                     self.clipboard = Some(Clipboard {
                         items: vec![ClipboardItem {
                             t_off: 0,
+                            layer: false,
                             asset: k as u32,
                             cut: 0,
                             pre_pad: 0,
@@ -10680,6 +10702,7 @@ impl App {
                 let cl = self.arr.tracks[*t].lanes[*k].clips.get(*c)?;
                 Some(ClipboardItem {
                     t_off: *t - t0,
+                    layer: *k != 0 && !cl.spill,
                     asset: cl.asset,
                     cut: cl.cut,
                     pre_pad: cl.pre_pad,
@@ -10727,6 +10750,7 @@ impl App {
             let clip = Clip {
                 asset: it.asset,
                 pos: pos + it.pos_off,
+                spill: !it.layer,
                 cut: it.cut,
                 pre_pad: it.pre_pad,
                 play_len: it.play_len,
@@ -10784,7 +10808,8 @@ impl App {
         let name = asset.name.clone();
         let t = self.playhead_target_track();
         let pos = self.backend.engine.pos();
-        let placed = self.insert_on_free_lane(t, self.new_clip(id, pos), span);
+        let clip = Clip { spill: true, ..self.new_clip(id, pos) };
+        let placed = self.insert_on_free_lane(t, clip, span);
         self.select_one(placed);
         self.push_project();
         self.scroll_view_to(pos);
@@ -22906,6 +22931,7 @@ impl App {
                             .map(|c| ProjClip {
                                 asset: c.asset,
                                 pos: c.pos,
+                                spill: c.spill,
                                 cut: c.cut,
                                 pre_pad: c.pre_pad,
                                 play_len: c.play_len,
@@ -23292,6 +23318,7 @@ impl App {
                         Clip {
                             asset: c.asset,
                             pos: c.pos,
+                            spill: c.spill,
                             cut: c.cut,
                             pre_pad: c.pre_pad,
                             play_len: c.play_len,
@@ -41275,7 +41302,7 @@ fn lane_row(
                         continue;
                     };
                     let id = ai as u32;
-                    let nc = app.new_clip(id, pos);
+                    let nc = Clip { spill: true, ..app.new_clip(id, pos) };
                     let lane = app.arr.place_auto(
                         t,
                         nc,
@@ -41532,8 +41559,13 @@ fn lane_row(
                                     } else {
                                         None
                                     };
+                                    let spill0 = items
+                                        .iter()
+                                        .map(|x| app.arr.tracks[x.0].lanes[x.1].clips[x.2].spill)
+                                        .collect();
                                     app.drag_clip = Some(ClipDrag {
                                         items,
+                                        spill0,
                                         base0,
                                         grab: base0 as i64 - s_at_signed(x0, pt.x, sr, px),
                                         grab_y: pt.y,
@@ -41740,6 +41772,7 @@ fn lane_row(
                     let dr = ((pt.y - d.grab_y) / unit).round() as i64;
                     app.group_shift_rows(dr);
                 }
+                app.drag_keeps_spill();
             }
         }
     }
@@ -48444,6 +48477,7 @@ mod tests {
         let mk = |pos: u64, len: u64| Clip {
             asset: a,
             pos,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: Some(len),
@@ -48962,6 +48996,7 @@ mod tests {
             Clip {
                 asset: 0,
                 pos: 9_600,
+                spill: false,
                 cut: 480,
                 pre_pad: 0,
                 play_len: Some(2_400),
@@ -50244,6 +50279,7 @@ mod tests {
             crate::arrange::Clip {
                 asset: k1 as u32,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: None,
@@ -53044,6 +53080,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 60_000,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(40_000),
@@ -53060,6 +53097,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 130_000,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(40_000),
@@ -53076,6 +53114,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 200_000,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(40_000),
@@ -71281,6 +71320,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(alen * 2),
@@ -71359,6 +71399,7 @@ mod tests {
             Clip {
                 asset: id,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(alen * 2),
@@ -71423,6 +71464,7 @@ mod tests {
             Clip {
                 asset: id,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(96_000), // double extension
@@ -76678,6 +76720,7 @@ mod tests {
             Clip {
                 asset: id,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(96_000),
@@ -108689,6 +108732,7 @@ mod tests {
         let mk = |pos: u64| Clip {
             asset: a,
             pos,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: Some(alen),
