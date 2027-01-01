@@ -95,6 +95,7 @@ mod auto_history;
 mod auto_inner;
 mod param_history;
 mod plugin_keys;
+mod pitch_stroke;
 mod roll_body;
 mod roll_commands;
 mod roll_history;
@@ -618,7 +619,7 @@ fn roll_resize_delta(notes: &[(usize, crate::midipat::Note)], tail: bool, d: i64
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
 /// the pitch the curve has there. A note without a curve gets a flat one.
 /// `same` = how close in `t` counts as the time of an existing point; never
-/// less than the 1/1000 step the file stores. Returns the new point's index,
+/// less than 1/1000 of the note. Returns the new point's index,
 /// or why nothing was added.
 fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, same: f32) -> Result<usize, String> {
     let bend = pat.notes.get(idx).ok_or("the note is gone")?.bend.map(|c| c as usize);
@@ -42103,7 +42104,7 @@ fn fit_pitch_stroke(pts: &[(f32, f32)], eps: f32) -> (Vec<crate::midipat::NBPt>,
             0.0,
         );
     }
-    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_MAX_PTS);
+    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_FIT_PTS);
     let nb = crate::midipat::NoteBend { pts: nodes.clone() };
     let err = pts
         .iter()
@@ -72477,13 +72478,13 @@ mod tests {
             let ci = n0.bend.expect("source note carries the curve handle");
             let nb = &r.pat.note_bends[ci as usize];
             assert!(nb.active(), "curve is audible");
-            assert_eq!(nb.pts.len(), 2, "2-pt straight slide: {:?}", nb.pts);
-            assert_eq!((nb.pts[0].t, nb.pts[0].cents), (0.0, 0.0), "starts in tune");
-            assert!(
-                (nb.pts[1].cents - 300.0).abs() < 1.0,
-                "ends at target pitch +300 cents, got {}",
-                nb.pts[1].cents
-            );
+            // v3010: pressed halfway, so the first half stays in tune and
+            // the straight slide starts there.
+            assert_eq!(nb.pts.len(), 3, "in tune, then a straight slide: {:?}", nb.pts);
+            assert_eq!((nb.pts[0].t, nb.cents_at(0.49)), (0.0, 0.0), "starts in tune");
+            assert!((nb.pts[1].t - 0.5).abs() < 0.01, "slides from the press: {:?}", nb.pts);
+            assert_eq!((nb.pts[2].t, nb.pts[2].cents), (1.0, 300.0), "ends at the target pitch");
+            assert!((nb.cents_at(0.75) - 150.0).abs() < 2.0, "straight: {:?}", nb.pts);
             assert!(r.nb_live.is_empty(), "stroke buffer cleared on commit");
             // v167 (pbc-1): the curve is NOT baked to the audible lane —
             // it plays as sample-accurate kind-7 events, and owns its
@@ -72612,7 +72613,7 @@ mod tests {
         frame(
             &mut app,
             &ctx,
-            vec![z(true), moved(egui::pos2(grid_x0 + 50.0, row60)), btn(egui::pos2(grid_x0 + 50.0, row60), egui::PointerButton::Primary, true)],
+            vec![z(true), moved(egui::pos2(grid_x0 + 1.0, row60)), btn(egui::pos2(grid_x0 + 1.0, row60), egui::PointerButton::Primary, true)],
         );
         // 3 drag steps ON the line c = 300*t (dy = −c·row_h/100 px: one
         // row = 100 ¢ — v267 law): exact collinearity in t — RDP must
@@ -73066,9 +73067,8 @@ mod tests {
 
     #[test]
     fn v268_fit_node_cap_on_noise() {
-        // Pathological dense zigzag: the fit must respect the engine's
-        // NB_MAX_PTS cap so sanitize NEVER decimates a fitted curve
-        // (decimation would drop the curvature nodes it just chose).
+        // Pathological dense zigzag: one stroke gets at most NB_FIT_PTS
+        // points, so the curve stays editable by hand.
         let pts: Vec<(f32, f32)> = (0..=200)
             .map(|k| {
                 let t = k as f32 / 200.0;
@@ -73078,10 +73078,10 @@ mod tests {
             .collect();
         let (nodes, _) = fit_pitch_stroke(&pts, NB_FIT_EPS);
         assert!(
-            nodes.len() <= crate::midipat::NB_MAX_PTS,
+            nodes.len() <= crate::midipat::NB_FIT_PTS,
             "node cap: {} > {}",
             nodes.len(),
-            crate::midipat::NB_MAX_PTS
+            crate::midipat::NB_FIT_PTS
         );
     }
 
@@ -73170,7 +73170,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let press = egui::pos2(grid_x0 + 50.0, row60);
+        let press = egui::pos2(grid_x0 + 1.0, row60); // the note head: a stroke over the whole note
         frame(
             &mut app,
             &ctx,
@@ -73253,7 +73253,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let press = egui::pos2(grid_x0 + 50.0, row60);
+        let press = egui::pos2(grid_x0 + 1.0, row60); // the note head: a stroke over the whole note
         frame(
             &mut app,
             &ctx,
@@ -73631,6 +73631,7 @@ mod tests {
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
+    include!("ui/v3010_draw_anchor_tests.rs");
     include!("ui/v1690_roll_add_node_tests.rs");
     include!("ui/v1710_roll_remove_node_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");

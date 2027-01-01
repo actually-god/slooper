@@ -5581,9 +5581,10 @@ pub(crate) fn note_curve_events<F: FnMut(u64, u8, u8, u8)>(
     let b = r.min(w1);
     if a < b {
         let mut prev = f32::NAN;
+        let shaped = nb.shaped();
         for s in a..b {
             let t = ((s - on) as f32 / len_s as f32).clamp(0.0, 1.0);
-            let st = nb.cents_at(t) * 0.01;
+            let st = nb.cents_with(t, shaped) * 0.01;
             if !prev.is_nan() && (st - prev).abs() < 1e-4 {
                 continue;
             }
