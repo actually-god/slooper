@@ -21837,7 +21837,7 @@ impl App {
                 // W8b p2-c: a top-level manages its own visibility (the
                 // user minimizes it; the hide policy would fight that).
                 // Drop the geometry-diff entry too: after a re-dock the
-                // window is parked at the parent origin and the slot rect
+                // window is parked out of sight and the slot rect
                 // MUST re-land even if it equals the pre-detach value.
                 self.embed_vis.remove(&xid);
                 self.embed_sync.remove(&xid);
