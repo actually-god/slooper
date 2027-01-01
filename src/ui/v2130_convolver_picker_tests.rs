@@ -106,7 +106,7 @@ impl Rig {
         (name.0.clone(), title.to_string())
     }
 
-    /// Open the dropdown; its entries from top to bottom.
+    /// Open the dropdown; its entries from top to bottom, without the search box.
     fn open_list(&mut self) -> Vec<(String, egui::Rect)> {
         let slot = self.slot();
         let before = self.texts();
@@ -115,7 +115,10 @@ impl Rig {
         let after = self.texts();
         assert!(after.len() > before.len(), "the list opens");
         // Popups paint last.
-        after[before.len()..].iter().map(|(s, r, _)| (s.clone(), *r)).collect()
+        let list = after[before.len()..].iter().map(|(s, r, _)| (s.clone(), *r));
+        let mut list = list.filter(|(s, _)| !s.is_empty());
+        assert_eq!(list.next().expect("search box").0, "search");
+        list.collect()
     }
 
     fn params(&self) -> Vec<f32> {
