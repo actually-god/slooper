@@ -808,9 +808,30 @@ mod tests {
         assert!(active("grep -q \"evidence: painted\""), "verdict must come from the output evidence line");
         assert!(active("echo \"CLAP-EVIDENCE-GREEN\""), "sentinel line must stay");
         assert!(active("exit 1"), "failure paths must exit nonzero");
+        // The lookup waits out Surge's upload gap in the script the fixture below
+        // runs. A failed or empty lookup still ends the step.
+        assert!(active("URL=$(bash scripts/ci-surge-asset.sh) || exit 1"), "lookup must use the tested script");
+        assert!(active("test -n \"$URL\" || {"), "an empty URL must fail the step");
         // Sibling steps stay as they were: the full lib suite is blocking too.
         let full = wf.find("- name: Full lib suite (BLOCKING").expect("full-suite anchor");
         assert!(start < full, "evidence step precedes the full suite");
+    }
+
+    /// t_ef6ec0b7: Surge deletes its nightly assets before it uploads the new
+    /// ones, so the evidence step looks for the win64 zip more than once. Runs
+    /// the real lookup offline: an asset that appears late is found, another
+    /// architecture is never taken, and a missing one fails after a fixed wait.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v870_surge_asset_lookup_waits_then_fails() {
+        let output = std::process::Command::new("bash")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("scripts/tests/v870_surge_asset_lookup.sh")
+            .output()
+            .expect("run the Surge asset lookup fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        print!("{stdout}");
     }
 
     /// v376 (t_2895d794): the v84 doctrine — "every lib-suite run is wrapped
