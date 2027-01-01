@@ -55825,6 +55825,8 @@ mod tests {
         assert!(app.auto_edit.is_none(), "dock close discards the buffer");
 
         // ---- SYNTHS picker (slot 7) ----
+        // No scan: its caption is shorter while one runs (v1039 pins that).
+        app.vst_scanned = true;
         app.synth_pick = Some(0);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(win_count(&app), 8, "picker slot registered");
@@ -99175,6 +99177,9 @@ mod tests {
         });
         frame(&mut app, &ctx, vec![]);
         app.show_settings = true;
+        // The panel takes its final width on its second frame. The narrower
+        // first one wraps more text, which can push the button out of view.
+        frame(&mut app, &ctx, vec![]);
         let p = label_center(&mut app, &ctx, "Reset to Defaults").expect("reset button");
         click_pt(&mut app, &ctx, p);
         assert!(
