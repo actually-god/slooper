@@ -1565,7 +1565,9 @@ so the file is as long as without the curve.
 
 The **Export** dialog groups the destination field and browse button
 on one row. The destination dialog suggests the project name; changing
-the format changes the file extension at save automatically. Scroll the
+the format changes the file extension at save automatically. The **Format**
+dropdown opens with a search box: type part of a name, then click the format.
+`Esc` closes the list and changes nothing. Scroll the
 Export window if its controls don't fit. To leave without rendering,
 click the title-bar **X**.
 

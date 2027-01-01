@@ -26,7 +26,7 @@ pub(super) struct Rig {
     /// Width of the plain dropdown drawn to compare with.
     pub(super) plain: f32,
     /// Visible texts of the last frame.
-    texts: Vec<(String, egui::Rect)>,
+    pub(super) texts: Vec<(String, egui::Rect)>,
     /// Those of them in an open list, from top to bottom.
     pub(super) list: Vec<(String, egui::Rect)>,
     /// Filled boxes of the last frame.
@@ -34,7 +34,7 @@ pub(super) struct Rig {
 }
 
 impl Rig {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let mut app = headless_app(tag);
         app.show_rack = false;
         app.show_mixer = false;
