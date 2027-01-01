@@ -91,7 +91,7 @@ fn v3450_toolbar_rack_and_mixer_fit_the_larger_text() {
     }
     assert!((app.dock_rects[0][2] - 323.0).abs() < 1.0, "rack width: {:?}", app.dock_rects[0]);
     let strip = app.mix_strip_rects[0].1;
-    assert!((strip.height() - 96.0).abs() < 0.5, "mixer strip height: {strip:?}");
+    assert!((strip.height() - TRACK_MIN_H).abs() < 0.5, "mixer strip height: {strip:?}");
 
     let seen = texts(&mut app, &ctx);
     let find = |area: egui::Rect, name: &str| {

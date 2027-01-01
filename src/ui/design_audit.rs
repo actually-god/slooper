@@ -471,6 +471,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_STRIP_ROUTE_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_ROW_MAX_H: f32 = 26.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_ROW_MIN_H: f32 = 15.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots). v327 card t_ef7c20a4: reused as the FIXED row height of the fixed-interactables law (the height every control already paints at on the 96pt floor)
+    ("ui.rs", "const MIX_STRIP_ROWS: f32 = 6.0;", 1), // v3540 (card t_9cadd673): row count of the strip stack; TRACK_MIN_H is computed from it, the row height and the gap
     ("ui.rs", "const MIX_STRIP_SC_W: f32 = 24.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_SRC_W: f32 = 12.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_SYNTH_W: f32 = 56.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
@@ -621,7 +622,6 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     // v296 (t_4b38360f): height of the roll's ruler band (the bar-number strip) — the seek/start-marker grab area; ~ one 9 px bar numeral + padding, same family as the v271 grab bands.
     ("ui.rs", "const ROLL_RULER_H: f32 = 16.0;", 1),
     ("ui.rs", "const TRACK_FLOOR_H: f32 = 1.0;", 1), // v3430 (card t_f7f5abda): shortest height a track can be dragged to (owner: "essentially 1 pixel")
-    ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed) — v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     // v330 (card t_61687f01): the track-tint alpha home — the built-in

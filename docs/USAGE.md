@@ -1303,7 +1303,9 @@ click its volume fader in the picker.
   frame.) The zoom slider is **logarithmic**: at the far-left floor
   (3 px/s) a maximised window shows ~100 measures, the default sits near
   the slider centre, and the right end edits at the sample level.
-- **Resize a track**: drag the **separation bar** under it. Only that track
+- **Resize a track**: drag the **separation bar** under it. Until you do, a
+  track is just tall enough for its mixer controls to sit at their normal
+  spacing, or taller if it has three or more lanes. Only that track
   changes; its lanes (parent + children) always share the height equally, and
   adding or removing a lane does not change a height you set. A track can go
   down to 1 pixel; the bar under it stays, so drag it down to get the track
