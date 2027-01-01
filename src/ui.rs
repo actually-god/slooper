@@ -20270,7 +20270,7 @@ impl App {
             crate::kit::dialog_label(ui, crate::kit::dialog_note("xf curve \u{b7}"), col_w);
             let mut picked: Option<crate::xfcurve::XfCurve> = None;
             egui::ComboBox::from_id_salt(("smap_xfcurve", t)).selected_text(sel_text)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     for a in [
                         crate::xfcurve::XfCurve::Linear,
                         crate::xfcurve::XfCurve::Sine,
@@ -20279,7 +20279,7 @@ impl App {
                         crate::xfcurve::XfCurve::ExpOut,
                         crate::xfcurve::XfCurve::Custom,
                     ] {
-                        if ui
+                        if find.shows(a.label()) && ui
                             .selectable_label(cur_curve == a.id(), a.label())
                             .on_hover_text("how the LOW side fades out while the HIGH side fades in")
                             .clicked()
@@ -20287,7 +20287,7 @@ impl App {
                             picked = Some(a);
                         }
                     }
-                })
+                }))
                 // v86 doctrine: the CLOSED combo explains itself too —
                 // the hover rides the combo's own Response, never only
                 // the popup rows (the v86 false-green class).
