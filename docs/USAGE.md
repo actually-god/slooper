@@ -244,7 +244,7 @@ either **docked** into a screen edge or a **free-floating** window:
   it ON ANOTHER docked window's HEADER: the ghost shows that window's
   whole slot, and releasing tabs the carried window into it. The shared
   header grows a tab strip — tap a tab to swap which window's body the
-  slot shows. Drag a tab OFF to carry just that window back out (drag a
+  slot shows. Tabs that don't fit scroll sideways. Drag a tab OFF to carry just that window back out (drag a
   non-active tab and it, not the visible one, comes with you); the slot
   menu adds **tab with…** and **detach into own slot**. New windows
   dropping along the same edge re-rank whole groups — members are never
@@ -254,15 +254,16 @@ either **docked** into a screen edge or a **free-floating** window:
   A docked **MIDI bindings** window grows to any size you drag it to, even
   with few or no bindings: the empty space below the list is part of the
   window (v342). The size you leave is remembered for that dock spot.
-- **Every spot remembers the size it last had there.** Give a docked
-  window the size you want in a place, move it somewhere else, and come
-  back later — even days later — and that size comes back: every window
-  keeps a deep per-area history (a bounded most-recently-used cache with
-  no time expiry), so re-docking to the same edge and position restores
-  the geometry you last used THERE, and the blue ghost slot already
-  shows the size you will get. A spot you have never used simply opens
-  with the default size. Floating windows remember their last float
-  rect the same way.
+- **Docking never resizes an edge.** A window dropped on an edge that already
+  has windows, beside them or as a tab, takes that edge's thickness; what does
+  not fit scrolls. Only dragging the edge's divider changes it, for every
+  window there.
+- **Every spot remembers the size it last had there.** Dock a window on an
+  empty edge and it opens at the thickness you last gave it there, even days
+  later; a spot you have never used opens at the window's own or default size.
+  Its share along the edge comes back the same way, and the blue ghost slot
+  shows the size you will get. Floating windows remember their last float rect
+  too.
 - **In a narrow or short window**, controls may wrap and the body may
   scroll. Windows use the same thin scrollbar as the timeline: it shows only
   when content overflows and widens under the pointer. Synth, sampler, Drum

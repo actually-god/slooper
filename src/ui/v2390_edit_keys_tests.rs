@@ -476,7 +476,7 @@ fn v2390_the_select_all_hover_names_the_bound_key() {
     frame(&mut app, &ctx, vec![]);
     app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)] = Some(KeyBind::ctrl(egui::Key::P));
     let top = app.grid_anchor - app.vscroll;
-    let at = egui::pos2(900.0, top + app.track_h(0) * 0.5);
+    let at = egui::pos2(app.grid_vis.right() - 100.0, top + app.track_h(0) * 0.5);
     rmb(&mut app, &ctx, at);
     let item = painted_text_rect(&ctx, &mut app, "Select all clips").expect("grid menu");
     let tips = hover_until_tip(&mut app, &ctx, item.center(), &["EVERY clip"]);

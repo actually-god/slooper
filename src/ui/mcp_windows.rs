@@ -833,6 +833,7 @@ fn wdock(app: &mut App, args: &Value) -> ToolResult {
 
 /// The `dock_at` terminal writes with a direct insertion rank.
 fn dock_pack(app: &mut App, idx: usize, edge: i16, want: usize) {
+    dock_hist_leave(app, idx); // v3020: docking overwrites the float size
     let was_free = !is_docked(app, idx);
     let n = win_count(app);
     let mut mem: Vec<usize> = (0..n)

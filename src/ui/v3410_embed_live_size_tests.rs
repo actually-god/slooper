@@ -57,11 +57,12 @@ impl Rig {
                 events: std::mem::take(&mut events),
                 ..Default::default()
             };
-            let out = self.ctx.run_ui(raw, |ui| {
+            let mut out = self.ctx.run_ui(raw, |ui| {
                 use eframe::App as _;
                 self.app.logic(ui.ctx(), &mut eframe::Frame::_new_kittest());
                 self.app.ui_root(ui);
             });
+            out.textures_delta.clear(); // epaint panics on a dropped one in debug
             self.texts.clear();
             for s in &out.shapes {
                 if let egui::Shape::Text(t) = &s.shape {
