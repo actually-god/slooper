@@ -76,31 +76,38 @@ impl App {
                         // collapsed label ellipsizes.
                         .width(122.0)
                         .selected_text(cur_label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(route.is_empty(), "default (piano)")
-                                .on_hover_text("Bundled piano script, no track chain")
-                                .clicked()
+                        // v3240: the open list has a search box. A row stays
+                        // its own track, and is found by its whole name.
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            let mut divide = find.shows("default (piano)");
+                            if divide
+                                && ui
+                                    .selectable_label(route.is_empty(), "default (piano)")
+                                    .on_hover_text("Bundled piano script, no track chain")
+                                    .clicked()
                             {
                                 to_default = true;
                             }
-                            ui.separator();
                             // v38 R3: every row reads the ENGINE TABLE —
                             // the instrument actually loaded on that
                             // track right now, never a stale mirror.
                             for t in 0..self.n_tracks {
+                                let name = self.roll_track_label(t);
+                                if !find.shows(&name) {
+                                    continue;
+                                }
+                                if std::mem::take(&mut divide) {
+                                    ui.separator();
+                                }
                                 if ui
-                                    .selectable_label(
-                                        route.contains(&t),
-                                        fit_row(ui, &self.roll_track_label(t)),
-                                    )
+                                    .selectable_label(route.contains(&t), fit_row(ui, &name))
                                     .on_hover_text("Toggle this track in/out of the preview route — its CURRENT instrument AND its effects chain")
                                     .clicked()
                                 {
                                     toggle = Some(t);
                                 }
                             }
-                        });
+                        }));
                     if to_default || toggle.is_some() {
                         // v1307: edit what the popup shows as ticked.
                         self.preview_tracks = route;
