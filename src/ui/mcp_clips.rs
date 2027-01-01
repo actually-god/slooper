@@ -183,10 +183,12 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "clips.trim",
         description: "Trim one clip's edges through the edge-resize drag's own math: `start` \
                       (new left edge) and/or `end` (new right edge), absolute timeline \
-                      samples, at least one. The asset itself is never touched. The index \
-                      does not change. Edges the grid would clamp (e.g. a MIDI clip's left \
-                      edge past its source origin) are clamped identically and the ack says \
-                      `clamped`. Echoes the observed row.",
+                      samples, at least one. An audio or MIDI asset is never touched. `end` \
+                      past the end of an automation clip's curve makes the curve longer, \
+                      unless the clip already repeats it. The index does not change. Edges \
+                      the grid would clamp (e.g. a MIDI clip's left edge past its source \
+                      origin) are clamped identically and the ack says `clamped`. Echoes the \
+                      observed row.",
         schema: json!({
             "type": "object",
             "properties": tr,
@@ -637,7 +639,7 @@ fn clips_trim(app: &mut App, args: &Value) -> ToolResult {
     }
 
     // ── apply: right edge first (it never moves `pos`), then the left ──
-    let mk = |c: &Clip| ClipResize {
+    let mk = |c: &Clip, alen: u64| ClipResize {
         t: a.t,
         lane: a.k,
         c: a.i,
@@ -648,24 +650,31 @@ fn clips_trim(app: &mut App, args: &Value) -> ToolResult {
         pre_pad0: c.pre_pad,
     };
     let mut did: Vec<String> = Vec::new();
-    if let Some(e) = end {
-        let cur = app.arr.tracks[a.t].lanes[a.k].clips[a.i];
-        let mut r = mk(&cur);
-        r.edge = 1;
-        app.apply_clip_edge(r, e, 1);
-        did.push(format!("end {e}"));
-    }
-    if let Some(s) = start {
-        let cur = app.arr.tracks[a.t].lanes[a.k].clips[a.i];
-        let mut r = mk(&cur);
-        r.edge = 0;
-        app.apply_clip_edge(r, s, 1);
-        did.push(format!("start {s}"));
-    }
     app.cancel_grid_gestures();
+    app.own_step(|app| app.clips_and_curves_step("trim clip", |app| {
+        if let Some(e) = end {
+            let cur = app.arr.tracks[a.t].lanes[a.k].clips[a.i];
+            let mut r = mk(&cur, alen);
+            r.edge = 1;
+            app.apply_clip_edge(r, e, 1);
+            did.push(format!("end {e}"));
+            // v3500: past the end of a curve the curve grows, as in the grid.
+            if let Some((curve, clip)) = app.longer_curve(r) {
+                app.extend_curve(r, curve, clip);
+                did.push("curve extended".into());
+            }
+        }
+        if let Some(s) = start {
+            let cur = app.arr.tracks[a.t].lanes[a.k].clips[a.i];
+            let mut r = mk(&cur, app.asset_len(cur.asset));
+            r.edge = 0;
+            app.apply_clip_edge(r, s, 1);
+            did.push(format!("start {s}"));
+        }
+    }));
     app.push_project();
     let obs = app.arr.tracks[a.t].lanes[a.k].clips[a.i];
-    let obs_end = obs.end(alen);
+    let obs_end = obs.end(app.asset_len(obs.asset));
     app.status = format!("MCP: clip trimmed \u{2014} {}", did.join(" \u{b7} "));
     Ok(json!({
         "applied": did,

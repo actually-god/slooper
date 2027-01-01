@@ -42,7 +42,8 @@ impl AutoEdit {
 }
 
 /// Puts a whole curve back: into the asset if the session was saved, and into
-/// the open editor if it shows that curve.
+/// the open editor if it shows that curve. An edit made on the asset itself
+/// (item 1) is put back exactly as it was recorded.
 fn apply_curve(app: &mut App, scope: Scope, curve: &Arc<Automation>) -> Applied {
     let Place::Automation(session) = scope.place else {
         return Applied::Gone("not an automation edit".into());
@@ -58,11 +59,13 @@ fn apply_curve(app: &mut App, scope: Scope, curve: &Arc<Automation>) -> Applied 
             .auto_edit
             .as_ref()
             .is_some_and(|e| (show || e.asset == Some(k)) && as_saved(&e.curve()) == *now);
-        let auto = as_saved(curve);
+        let auto = if scope.item == 1 { (**curve).clone() } else { as_saved(curve) };
         let written = auto.to_json().ok().and_then(|json| app.write_auto_asset_over(k, &auto, &json));
         if written.is_none() {
             return Applied::Busy("the automation file could not be written".into());
         }
+        // A grid node still held would write over what was just put back.
+        app.auto_node = None;
         app.push_project();
     } else if !show {
         return Applied::Gone("the automation editor was closed without saving".into());
@@ -77,6 +80,17 @@ fn apply_curve(app: &mut App, scope: Scope, curve: &Arc<Automation>) -> Applied 
         // A saved curve moved together with its asset.
         ed.changed = saved.is_none();
     }
+    Applied::Done
+}
+
+/// Puts the clips back in a step that also changed something else.
+fn apply_clips(app: &mut App, _: Scope, arr: &Arrangement) -> Applied {
+    app.cancel_grid_gestures();
+    app.arr = arr.clone();
+    app.settle_clips();
+    app.sel_clips.clear();
+    app.sel_anchor = None;
+    app.push_project();
     Applied::Done
 }
 
@@ -96,7 +110,7 @@ impl App {
         };
         let new = Arc::new(ed.curve());
         ed.hist.base = Some(new.clone());
-        self.record_curve(session, ed.asset, old, new);
+        self.record_curve(Scope { place: Place::Automation(session), item: 0 }, ed.asset, old, new);
         true
     }
 
@@ -129,12 +143,103 @@ impl App {
 
     /// v3460: change asset `k`'s curve from the arranger. `None` = not changed.
     /// The caller ends the edit with [`App::keep_asset_curve`].
+    /// v3500: recorded for undo; the steps of one gesture fold together.
     pub(super) fn edit_asset_curve<R>(&mut self, k: usize, edit: impl FnOnce(&mut Automation) -> Option<R>) -> Option<R> {
         let asset = self.assets.get_mut(k)?;
-        let mut curve = asset.automation.clone()?;
+        let old = asset.automation.clone()?;
+        let mut curve = old.clone();
         let done = edit(Arc::make_mut(&mut curve))?;
         asset.set_curve(curve);
+        self.record_asset_curve(k, Some(old));
         Some(done)
+    }
+
+    /// v3500: run an edit that changes clips and curves as ONE undo step. The
+    /// clips it is undone to are those of the last finished step.
+    pub(super) fn clips_and_curves_step(&mut self, name: &str, edit: impl FnOnce(&mut App)) {
+        self.hist.seal();
+        let old = self.hist.base().map(|b| b.arr.clone());
+        edit(self);
+        if let Some(old) = old {
+            self.hist.record(Scope { place: Place::Clips, item: 0 }, name, old, self.arr.clone(), apply_clips);
+            self.settle_clips();
+            self.hist.seal_as(name.into());
+        }
+    }
+
+    /// The clips belong to a step of their own, not to a project snapshot.
+    fn settle_clips(&mut self) {
+        let arr = self.arr.clone();
+        if let Some(b) = self.hist.base_mut() {
+            b.arr = arr;
+        }
+    }
+
+    /// v3500: the dragged clip edge was let go. An automation clip whose right
+    /// edge went past the end of its curve gets a longer curve.
+    pub(super) fn end_clip_edge(&mut self) {
+        let Some(r) = self.clip_resize.take() else { return };
+        if let Some((curve, clip)) = self.longer_curve(r) {
+            self.clips_and_curves_step("extend automation", |app| app.extend_curve(r, curve, clip));
+        }
+        self.push_project();
+    }
+
+    /// v3500: the curve and clip that fill the edge drag `r`. `None` = it did
+    /// not pass the curve's end, or the clip already repeated its curve before
+    /// the drag: that one goes on repeating.
+    pub(super) fn longer_curve(&self, r: ClipResize) -> Option<(Automation, Clip)> {
+        let clip = self.arr.tracks.get(r.t)?.lanes.get(r.lane)?.clips.get(r.c)?;
+        let curve = self.assets.get(clip.asset as usize)?.automation.as_ref()?;
+        if r.edge != 1 || r.end0 > clip.data_end(self.asset_len(clip.asset)) {
+            return None;
+        }
+        curve.extended(&Clip { play_len: None, ..*clip }, clip.stretch.to_source(clip.play_len?))
+    }
+
+    /// v3500: give the dragged clip its longer curve. Its other clips keep
+    /// what they play; if one of them repeats the curve, whose period is the
+    /// curve's length, the dragged clip gets a copy of its own.
+    pub(super) fn extend_curve(&mut self, r: ClipResize, longer: Automation, clip: Clip) {
+        let k = clip.asset as usize;
+        let alen = self.asset_len(clip.asset);
+        let len = longer.len_samples;
+        self.arr.tracks[r.t].lanes[r.lane].clips[r.c] = clip;
+        let here = (r.t, r.lane, r.c);
+        let mut others: Vec<&mut Clip> = Vec::new();
+        for (t, tr) in self.arr.tracks.iter_mut().enumerate() {
+            for (l, lane) in tr.lanes.iter_mut().enumerate() {
+                let same = lane.clips.iter_mut().enumerate().filter(|(c, cl)| (t, l, *c) != here && cl.asset == clip.asset);
+                others.extend(same.map(|(_, cl)| cl));
+            }
+        }
+        let name = self.assets[k].name.clone();
+        if others.iter().any(|c| c.play_len.is_some_and(|l| l > c.data_len(alen))) {
+            let own = (2..).map(|n| format!("{name}-{n}")).find(|own| self.assets.iter().all(|a| a.name != *own));
+            let (id, own) = (self.assets.len() as u32, own.unwrap_or_default());
+            self.status = format!(
+                "automation: extended as \u{201c}{own}\u{201d} \u{b7} another clip repeats \u{201c}{name}\u{201d}"
+            );
+            self.assets.push(Asset::automation_asset(id, own, PathBuf::new(), Arc::new(longer), true).mark_project());
+            self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset = id;
+            return;
+        }
+        for c in others.into_iter().filter(|c| c.play_len.is_none()) {
+            c.play_len = Some(c.data_len(alen));
+        }
+        self.edit_asset_curve(k, |curve| {
+            *curve = longer;
+            Some(())
+        });
+        self.keep_asset_curve(k);
+        // The open editor follows, unless its length was changed there.
+        if let Some(ed) = self.auto_edit.as_mut().filter(|e| e.asset == Some(k) && e.len_samples as u64 == alen) {
+            ed.len_samples = len;
+            if let Some(base) = ed.hist.base.as_mut() {
+                Arc::make_mut(base).len_samples = len;
+            }
+        }
+        self.status = format!("automation \u{201c}{name}\u{201d} extended \u{b7} click the new part to add nodes");
     }
 
     /// The arranger edit is complete: publish it, and write the project's own
@@ -160,13 +265,13 @@ impl App {
         self.status = "automation: node edited \u{b7} drag dots, click to add, RMB deletes, wheel bends".into();
     }
 
-    /// An edit made straight on asset `k`, past any open editor: the wheel on
-    /// an arranger curve, or MCP. `old` is the curve before it.
+    /// An edit made straight on asset `k`, past any open editor: in the
+    /// arranger, or MCP. `old` is the curve before it.
     pub(super) fn record_asset_curve(&mut self, k: usize, old: Option<Arc<Automation>>) {
         let new = self.assets.get(k).and_then(|a| a.automation.clone());
         if let (Some(old), Some(new)) = (old, new) {
             let session = self.auto_log.direct_session(k as u32);
-            self.record_curve(session, Some(k), old, new);
+            self.record_curve(Scope { place: Place::Automation(session), item: 1 }, Some(k), old, new);
         }
     }
 
@@ -192,11 +297,11 @@ impl App {
         });
     }
 
-    fn record_curve(&mut self, session: u64, asset: Option<usize>, old: Arc<Automation>, new: Arc<Automation>) {
+    fn record_curve(&mut self, scope: Scope, asset: Option<usize>, old: Arc<Automation>, new: Arc<Automation>) {
         let label = match asset.and_then(|k| self.assets.get(k)) {
             Some(a) => format!("automation \u{201c}{}\u{201d}", a.name),
             None => "automation curve".to_string(),
         };
-        self.hist.record(Scope { place: Place::Automation(session), item: 0 }, label, old, new, apply_curve);
+        self.hist.record(scope, label, old, new, apply_curve);
     }
 }

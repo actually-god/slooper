@@ -134,6 +134,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | First section's tempo (built, v2450) | `Tempo`; item = bpm, beats or beat value | `u32` | a tempo edit is committed, see "Tempo" | write the box and commit it |
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation curve (built, v2490) | `Automation(session)` | `Arc<Automation>`: target, length, nodes | the curve changed since the last look | write the saved asset, the open editor, or both ("Automation curves" below) |
+| Clips, in a step that also changes a curve (built, v3500) | `Clips` | `Arrangement` | an automation clip's edge passes the end of its curve; MCP `clips.trim` | put the clips back |
 | Sample settings (built, v2560) | `Sample(asset)` | `SampleEdit` | a setting changes | store it and render from the source, see "Sample settings" |
 
 Rolls and automation editors use a session number because a new roll has no
@@ -258,6 +259,14 @@ and nodes. Name and snap settings are not part of it.
 * The wheel on a curve in the arranger and MCP `automation.write` with an `asset`
   change the asset directly and record it the same way. They use a session that
   counts as saved from the start.
+* Node edits in the arranger are recorded the same way, one step per click or
+  drag (v3500). A step made on the asset is put back exactly as recorded, without
+  the clean-up a save in the editor does.
+* **Dragging a clip's right edge past the end of its curve changes the clip and
+  the curve** (v3500). `clips_and_curves_step` makes that one step: the clips get a
+  part of their own (`Place::Clips`) and the history base is moved along, so no
+  snapshot follows. The curve grows when the edge is let go (`end_clip_edge`),
+  and nothing is committed while an edge is held.
 * Retargeting curves when effect slots move is part of the chain edit. When a
   script leaves the folder, slots move without a step: the recorded versions of
   the curves that were retargeted are renumbered in place (`History::revise`),
