@@ -439,7 +439,7 @@ transients are never cached. Status-line text announces every decision;
 
 A 2.9 k-param plugin is unautomatable in a raw list: every automation
 target picker has a search and renders at most 400 rows
-(`target_rows` in `src/ui.rs`). In the automation manager and the MIDI
+(`filtered_targets` in `src/ui.rs`). In the automation manager and the MIDI
 bindings window the search box is inside the open target dropdown. The
 parameter window has its own filter.
 

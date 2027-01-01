@@ -2539,7 +2539,7 @@ fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> Stri
 /// can publish THOUSANDS of parameters (Surge XT: ~2.9 k), so a raw list
 /// is both slow to lay out and impossible to read; a search (`hit` is its
 /// label test) and a 400-row cap keep any target reachable in a keystroke or two.
-fn target_rows(
+fn filtered_targets(
     targets: &[(String, String)],
     hit: impl Fn(&str) -> bool,
 ) -> impl Iterator<Item = &(String, String)> {
@@ -33240,7 +33240,7 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
             .selected_text(format!("bind to > {cur}"))
             .width(210.0)
             .show_ui(ui, crate::kit::searchable(|ui, find| {
-                for (id, label) in target_rows(&targets, |l| find.shows(l)) {
+                for (id, label) in filtered_targets(&targets, |l| find.shows(l)) {
                     if ui
                         .selectable_value(&mut target, id.clone(), label)
                         .changed()
@@ -59260,7 +59260,7 @@ mod tests {
                 (format!("vst:{i}"), label)
             })
             .collect();
-        let found = |q: &str| target_rows(&targets, |l| l.to_lowercase().contains(q)).collect::<Vec<_>>();
+        let found = |q: &str| filtered_targets(&targets, |l| l.to_lowercase().contains(q)).collect::<Vec<_>>();
         let all = found("");
         assert!(
             !all.is_empty() && all.len() <= 400,
