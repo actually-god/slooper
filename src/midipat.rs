@@ -209,10 +209,11 @@ impl From<(f32, f32)> for NBPt {
     }
 }
 
-/// Point cap the engine enforces on top of the UI's (the freehand-stroke
-/// RDP simplification lives in `ui::rdp_simplify`; the engine still
-/// refuses to evaluate runaway tables).
-pub const NB_MAX_PTS: usize = 16;
+/// Most points a curve can hold: one per 1/1000 step of the file, so a
+/// redrawn part always has room.
+pub const NB_MAX_PTS: usize = 1001;
+/// Most points one freehand stroke is fitted with.
+pub const NB_FIT_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
 /// Two points closer than this in `t` could be stored at the same time: the
@@ -269,14 +270,11 @@ impl NoteBend {
                     if t <= p[0].t {
                         return p[0].cents;
                     }
-                    let n = p.len().min(NB_MAX_PTS);
+                    let n = p.len();
                     if t >= p[n - 1].t {
                         return p[n - 1].cents;
                     }
-                    let mut k = 0usize;
-                    while k + 1 < n - 1 && t > p[k + 1].t {
-                        k += 1;
-                    }
+                    let k = p[1..n - 1].partition_point(|q| q.t < t);
                     let h = p[k + 1].t - p[k].t;
                     let s = ((t - p[k].t) / h).clamp(0.0, 1.0);
                     let sp = match p[k + 1].c {
@@ -302,48 +300,45 @@ impl NoteBend {
                 p[0].cents + (p[1].cents - p[0].cents) * ((t - p[0].t) / (p[1].t - p[0].t))
             }
             _ => {
-                let n = p.len().min(NB_MAX_PTS);
+                let n = p.len();
                 if t <= p[0].t {
                     return p[0].cents;
                 }
                 if t >= p[n - 1].t {
                     return p[n - 1].cents;
                 }
-                // Secant slopes d[i] over [i, i+1].
-                let mut d = [0f32; NB_MAX_PTS];
-                for i in 0..n - 1 {
-                    d[i] = (p[i + 1].cents - p[i].cents) / (p[i + 1].t - p[i].t);
-                }
                 // Segment k with p[k].t < t <= p[k+1].t.
-                let mut k = 0usize;
-                while k + 1 < n - 1 && t > p[k + 1].t {
-                    k += 1;
-                }
+                let k = p[1..n - 1].partition_point(|q| q.t < t);
+                // Secant slope over [i, i+1].
+                let d = |i: usize| (p[i + 1].cents - p[i].cents) / (p[i + 1].t - p[i].t);
                 // Fritsch–Carlson monotone tangents: simple ends, interior
                 // zero at sign changes else weighted harmonic mean of the
                 // adjacent secants — guarantees no overshoot.
-                let mut m = [0f32; NB_MAX_PTS];
-                m[0] = d[0];
-                m[n - 1] = d[n - 2];
-                for i in 1..n - 1 {
-                    m[i] = if d[i - 1] * d[i] <= 0.0 {
-                        0.0
-                    } else {
-                        let h0 = p[i].t - p[i - 1].t;
-                        let h1 = p[i + 1].t - p[i].t;
-                        let w1 = 2.0 * h1 + h0;
-                        let w2 = h1 + 2.0 * h0;
-                        (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
-                    };
-                }
+                let m = |i: usize| {
+                    if i == 0 {
+                        return d(0);
+                    }
+                    if i == n - 1 {
+                        return d(n - 2);
+                    }
+                    let (before, after) = (d(i - 1), d(i));
+                    if before * after <= 0.0 {
+                        return 0.0;
+                    }
+                    let h0 = p[i].t - p[i - 1].t;
+                    let h1 = p[i + 1].t - p[i].t;
+                    let w1 = 2.0 * h1 + h0;
+                    let w2 = h1 + 2.0 * h0;
+                    (w1 + w2) / (w1 / before + w2 / after)
+                };
                 let h = p[k + 1].t - p[k].t;
                 let s = (t - p[k].t) / h;
                 let s2 = s * s;
                 let s3 = s2 * s;
                 ((2.0 * s3 - 3.0 * s2 + 1.0) * p[k].cents
-                    + (s3 - 2.0 * s2 + s) * h * m[k]
+                    + (s3 - 2.0 * s2 + s) * h * m(k)
                     + (-2.0 * s3 + 3.0 * s2) * p[k + 1].cents
-                    + (s3 - s2) * h * m[k + 1])
+                    + (s3 - s2) * h * m(k + 1))
                     .clamp(-NB_MAX_CENTS, NB_MAX_CENTS)
             }
         }
@@ -387,6 +382,17 @@ impl NoteBend {
     /// Use an empty bend for an unbent note. `None` means leave it alone:
     /// never sanitize away points to make an edit fit.
     pub fn splice(&self, stroke: &[NBPt]) -> Option<Self> {
+        self.splice_with(stroke, true)
+    }
+
+    /// [`Self::splice`], but where the curve beside the stroke changes too
+    /// fast for the file's 1/1000 steps, take the closest curve that fits
+    /// them. Only pieces under two steps long can be more than 4 cents off.
+    pub fn splice_closest(&self, stroke: &[NBPt]) -> Option<Self> {
+        self.splice_with(stroke, false)
+    }
+
+    fn splice_with(&self, stroke: &[NBPt], strict: bool) -> Option<Self> {
         if !(2..=NB_MAX_PTS).contains(&stroke.len()) || self.pts.len() > NB_MAX_PTS {
             return None;
         }
@@ -409,7 +415,7 @@ impl NoteBend {
 
         // The old pitch owns each interior cut. If the pencil starts or
         // ends at a different pitch, put the short join INSIDE the edit.
-        let mut pts = Vec::with_capacity(NB_MAX_PTS);
+        let mut pts = Vec::with_capacity(self.pts.len() + draw.len() + 2);
         pts.extend(self.pts.iter().copied().take_while(|p| p.t < lo));
         if lo > 0.0 {
             let left = self.pts.iter().find(|p| p.t == lo).copied()
@@ -441,14 +447,14 @@ impl NoteBend {
             edited.pts[1].c = Some(0.0);
         }
         edited.keep_straight(self);
-        edited.fit_outside(self, lo, hi)?;
+        edited.fit_outside(self, lo, hi, strict)?;
         Some(edited)
     }
 
     // PCHIP depends on neighbours and one shaped point switches the entire
     // bend to warp interpolation. Check each retained span separately so a
     // narrow peak cannot disappear between samples of a note-wide grid.
-    fn fit_outside(&mut self, old: &Self, lo: f32, hi: f32) -> Option<()> {
+    fn fit_outside(&mut self, old: &Self, lo: f32, hi: f32, strict: bool) -> Option<()> {
         let mut i = 1;
         while i < self.pts.len() {
             let (a, b) = (self.pts[i - 1], self.pts[i]);
@@ -481,11 +487,17 @@ impl NoteBend {
                 }
                 if worst.1 > 3.9 {
                     // Bisect shaped spans: their largest residual may hug
-                    // one end, wasting the entire budget on tiny slivers.
+                    // one end, which would make many tiny slivers.
                     let t = if self.shaped() { at(0.5) } else { worst.0 };
-                    if self.pts.len() == NB_MAX_PTS || t - a.t < NB_MIN_DT || b.t - t < NB_MIN_DT {
-                        return None;
+                    if self.pts.len() == NB_MAX_PTS || b.t - a.t < 2.0 * NB_MIN_DT {
+                        if strict {
+                            return None;
+                        }
+                        // The file has no finer step to keep this piece with.
+                        i += 1;
+                        continue;
                     }
+                    let t = t.clamp(a.t + NB_MIN_DT, b.t - NB_MIN_DT);
                     self.pts.insert(i, NBPt::plain(t, old.cents_at(t)));
                     // A new PCHIP tangent can also change the preceding span.
                     i = i.saturating_sub(1).max(1);
@@ -500,7 +512,7 @@ impl NoteBend {
     /// Cut the curve at `t` (inside 0..1) for a note cut in two there. Each
     /// half is its own part of the curve, stretched to 0..=1. A straight part
     /// is exact; a curved one gets extra points where it would be more than
-    /// 4 cents off, as far as [`NB_MAX_PTS`] allows.
+    /// 4 cents off.
     pub fn split_at(&self, t: f32) -> [NoteBend; 2] {
         let mut all = self.clone();
         let cut = all.insert_on_curve(t);
@@ -2329,6 +2341,7 @@ mod tests {
         for i in 1..40 {
             pts.push((i as f32 / 60.0, 10.0));
         }
+        pts.extend((0..1100).map(|i| (i as f32 / 1100.0, 5.0)));
         let c = NoteBend::new(pts);
         assert!(c.pts.len() <= NB_MAX_PTS, "cap enforced");
         for w in c.pts.windows(2) {
@@ -2973,16 +2986,23 @@ mod tests {
 
     #[test]
     fn v2890_splice_reuses_only_the_covered_slots() {
-        let full = NoteBend::new((0..NB_MAX_PTS).map(|i| {
+        let sixteen = NoteBend::new((0..16).map(|i| {
             NBPt::shaped(i as f32 / 16.0, if i % 2 == 0 { 0.0 } else { 300.0 }, 0.5)
         }));
-        let mut stroke = full.pts[6..=8].to_vec();
+        let mut stroke = sixteen.pts[6..=8].to_vec();
         stroke[1].cents = -200.0;
-        let mut want = full.clone();
+        let mut want = sixteen.clone();
         want.pts[7].cents = -200.0;
-        assert_eq!(full.splice(&stroke), Some(want));
+        assert_eq!(sixteen.splice(&stroke), Some(want.clone()));
+        // v3010: one more point than it covers is simply added.
         stroke.insert(1, NBPt::plain(0.4, 500.0));
-        assert_eq!(full.splice(&stroke), None, "must not decimate");
+        want.pts.insert(7, stroke[1]);
+        assert_eq!(sixteen.splice(&stroke), Some(want));
+        // A point on every step of the file: a stroke still fits.
+        let full = NoteBend::new((0..NB_MAX_PTS).map(|i| (i as f32 / 1000.0, (i % 2) as f32)));
+        assert_eq!(full.pts.len(), NB_MAX_PTS);
+        let stroke = [full.pts[400], NBPt::plain(0.45, 300.0), full.pts[500]];
+        assert!(full.splice(&stroke).is_some_and(|nb| nb.pts.len() < NB_MAX_PTS));
     }
 
     #[test]
@@ -3098,12 +3118,10 @@ mod tests {
                     let n = half.pts.len();
                     assert!((2..=NB_MAX_PTS).contains(&n), "curve {k} at {cut}: {half:?}");
                     assert!(half.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "curve {k} at {cut}: {half:?}");
-                    // A full half has no room for the points that fix its shape.
-                    let max = if n == NB_MAX_PTS { 12.0 } else { 4.5 };
                     for i in 1..100 {
                         let u = i as f32 / 100.0;
                         let d = (half.cents_at(u) - whole.cents_at(a + u * (b - a))).abs();
-                        assert!(d < max, "curve {k} at {cut}, {a}..{b}: {d} cents off at {u}: {half:?}");
+                        assert!(d < 4.5, "curve {k} at {cut}, {a}..{b}: {d} cents off at {u}: {half:?}");
                     }
                 }
             }

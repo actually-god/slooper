@@ -6,12 +6,12 @@ const V3010_OLD: [(f32, f32); 5] = [(0.0, 0.0), (0.2, 300.0), (0.5, -200.0), (0.
 
 /// Notes 60 (four beats, curved) and 67 (sharing that curve), zoomed in on
 /// the middle of note 60. `simple` picks the draw mode.
-fn v3010_rig(tag: &str, curve: bool, simple: bool) -> (App, egui::Context) {
+fn v3010_rig(tag: &str, curve: Option<&crate::midipat::NoteBend>, simple: bool) -> (App, egui::Context) {
     let (mut app, ctx) = v1800_rig(tag, &[(60, 0, 1920), (67, 0, 1920)]);
     app.nb_draw_mode = simple as u8;
     let r = app.piano_roll.as_mut().unwrap();
-    if curve {
-        r.pat.note_bends = vec![crate::midipat::NoteBend::new(V3010_OLD)];
+    if let Some(nb) = curve {
+        r.pat.note_bends = vec![nb.clone()];
         for n in &mut r.pat.notes {
             n.bend = Some(0);
         }
@@ -85,48 +85,44 @@ fn v3010_check(new: &crate::midipat::NoteBend, old: &crate::midipat::NoteBend, p
     let mut s = pts.to_vec();
     s.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (lo, hi) = (s[0].0, s[s.len() - 1].0);
-    // A pixel of rounding and the join at either edge.
-    let slack = 0.003;
+    // A join takes one file step inside the edge.
+    let slack = 1.1e-3;
     for i in 0..=2000 {
         let t = i as f32 / 2000.0;
-        if t < lo - slack || t > hi + slack {
+        if t < lo || t > hi {
             let d = (new.cents_at(t) - old.cents_at(t)).abs();
             assert!(d <= 4.0, "{what}: {d} cents off at {t}, outside {lo}..{hi}: {new:?}");
         }
     }
     for &(t, c) in &s {
-        let t = t.clamp(lo + slack, hi - slack);
-        let d = (new.cents_at(t) - c).abs();
-        assert!(d <= 30.0, "{what}: {d} cents off the stroke at {t}: {new:?}");
+        let d = (-4..=4).map(|k| (t + slack * k as f32 / 4.0).clamp(lo, hi))
+            .map(|t| (new.cents_at(t) - c).abs()).fold(f32::MAX, f32::min);
+        assert!(d <= 15.0, "{what}: {d} cents off the stroke at {t}: {new:?}");
     }
 }
 
-#[test]
-fn v3010_stroke_redraws_only_its_own_range_in_both_directions_and_modes() {
-    let old = crate::midipat::NoteBend::new(V3010_OLD);
+/// Draw `pts` on `old` in both modes and directions, then undo. The first
+/// pressed point has to land on the note, so it starts on the curve.
+fn v3010_all_ways(tag: &str, old: &crate::midipat::NoteBend, pts: &[(f32, f32)], min_points: usize) {
     for simple in [false, true] {
         for back in [false, true] {
-            let what = format!("simple={simple} back={back}");
-            let (mut app, ctx) = v3010_rig(&format!("v3010-{simple}-{back}"), true, simple);
+            let what = format!("{tag} simple={simple} back={back}");
+            let (mut app, ctx) = v3010_rig(&format!("v3010-{tag}-{simple}-{back}"), Some(old), simple);
             let before = v1780_roll(&app).pat.clone();
             let undo = v1800_undo_len(&app);
-            let mut pts = if simple {
-                vec![(0.4, 100.0), (0.45, 150.0), (0.5, 200.0), (0.55, 250.0), (0.6, 300.0)]
-            } else {
-                vec![(0.4, 100.0), (0.45, 200.0), (0.5, 300.0), (0.55, 200.0), (0.6, 100.0)]
-            };
+            let mut pts = pts.to_vec();
             if back {
                 pts.reverse();
             }
-            // The press has to land on the note, so it starts on the curve.
             pts[0].1 = old.cents_at(pts[0].0);
             v3010_draw(&mut app, &ctx, &pts);
             let new = v3010_bend(&app, 60);
             assert!(app.status.contains("pitch curve on C4"), "{what}: {}", app.status);
+            assert!(new != *old && new.pts.len() >= min_points, "{what}: {new:?}");
             // Simple is one segment: only its two ends are exact.
-            let on: &[_] = if simple { &[pts[0], pts[4]] } else { &pts };
-            v3010_check(&new, &old, on, &what);
-            assert_eq!(v3010_bend(&app, 67), old, "{what}: the note sharing the curve keeps it");
+            let on: &[_] = if simple { &[pts[0], pts[pts.len() - 1]] } else { &pts };
+            v3010_check(&new, old, on, &what);
+            assert_eq!(v3010_bend(&app, 67), *old, "{what}: the note sharing the curve keeps it");
             let strip = |p: &Pattern| p.notes.iter().map(|n| (n.note, n.start, n.len, n.vel)).collect::<Vec<_>>();
             assert_eq!(strip(&v1780_roll(&app).pat), strip(&before), "{what}: notes stay");
             assert_eq!(v1800_undo_len(&app), undo + 1, "{what}: one undo step");
@@ -138,9 +134,33 @@ fn v3010_stroke_redraws_only_its_own_range_in_both_directions_and_modes() {
 }
 
 #[test]
+fn v3010_stroke_redraws_only_its_own_range_in_both_directions_and_modes() {
+    let pts = [(0.4, 100.0), (0.45, 200.0), (0.5, 300.0), (0.55, 200.0), (0.6, 100.0)];
+    v3010_all_ways("range", &crate::midipat::NoteBend::new(V3010_OLD), &pts, 5);
+}
+
+/// 16 points was the most a curve could hold.
+#[test]
+fn v3010_sixteen_point_curve_takes_a_redraw_and_keeps_the_rest() {
+    for (tag, c) in [("smooth", None), ("shaped", Some(0.5))] {
+        let old = crate::midipat::NoteBend::new((0..16).map(|i| crate::midipat::NBPt {
+            t: i as f32 / 15.0,
+            cents: if i % 2 == 0 { 0.0 } else { 90.0 },
+            c: c.filter(|_| i > 0),
+        }));
+        assert_eq!(old.pts.len(), 16);
+        // Between two of its points, where no old point makes room.
+        let pts = [(0.475, 100.0), (0.49, 250.0), (0.505, 300.0), (0.525, 150.0)];
+        v3010_all_ways(&format!("between-{tag}"), &old, &pts, 18);
+        // Over several of them.
+        v3010_all_ways(&format!("over-{tag}"), &old, &[(0.4, 100.0), (0.5, 300.0), (0.65, 0.0)], 14);
+    }
+}
+
+#[test]
 fn v3010_stroke_on_a_plain_note_leaves_the_rest_in_tune() {
     for simple in [false, true] {
-        let (mut app, ctx) = v3010_rig(&format!("v3010-plain-{simple}"), false, simple);
+        let (mut app, ctx) = v3010_rig(&format!("v3010-plain-{simple}"), None, simple);
         // Pressed 3 px above the note's middle: still in tune.
         let px = 300.0 / v1780_roll(&app).row_h;
         v3010_draw(&mut app, &ctx, &[(0.4, px), (0.5, 200.0), (0.6, 400.0)]);
@@ -156,8 +176,8 @@ fn v3010_stroke_on_a_plain_note_leaves_the_rest_in_tune() {
 
 #[test]
 fn v3010_turning_back_shortens_or_flips_the_stroke() {
-    let (mut app, ctx) = v3010_rig("v3010-turn", true, false);
     let old = crate::midipat::NoteBend::new(V3010_OLD);
+    let (mut app, ctx) = v3010_rig("v3010-turn", Some(&old), false);
     let c = old.cents_at(0.5);
     // Out to 0.62, back past the press, released at 0.4.
     v3010_draw(&mut app, &ctx, &[(0.5, c), (0.62, 300.0), (0.55, 300.0), (0.45, -400.0), (0.4, -400.0)]);
@@ -165,21 +185,58 @@ fn v3010_turning_back_shortens_or_flips_the_stroke() {
     v3010_check(&new, &old, &[(0.4, -400.0), (0.45, -400.0), (0.5, c)], "flip");
 }
 
+/// Every stroke long enough to see is committed, whatever the curve, and one
+/// that grew past 16 points is saved whole.
 #[test]
-fn v3010_full_curve_refuses_a_stroke_without_room_and_changes_nothing() {
-    let (mut app, ctx) = v3010_rig("v3010-full", true, false);
-    let full = crate::midipat::NoteBend::new((0..16).map(|i| (i as f32 / 15.0, if i % 2 == 0 { 0.0 } else { 90.0 })));
-    app.piano_roll.as_mut().unwrap().pat.note_bends[0] = full.clone();
-    app.roll_rebase();
-    frame(&mut app, &ctx, vec![]);
-    let undo = v1800_undo_len(&app);
-    // Between two points: nothing is covered, so nothing is freed.
-    v3010_draw(&mut app, &ctx, &[(0.475, 45.0), (0.49, 300.0), (0.52, 300.0)]);
-    assert!(app.status.contains("no room"), "{}", app.status);
-    assert_eq!((v3010_bend(&app, 60), v1800_undo_len(&app)), (full.clone(), undo));
-    // Over several points there is room again.
-    v3010_draw(&mut app, &ctx, &[(0.4, full.cents_at(0.4)), (0.5, 300.0), (0.65, 0.0)]);
-    let new = v3010_bend(&app, 60);
-    assert!(new != full && new.pts.len() <= 16, "{} {new:?}", app.status);
-    v3010_check(&new, &full, &[(0.4, full.cents_at(0.4)), (0.65, 0.0)], "room");
+fn v3010_repeated_redraws_always_commit_and_are_saved_whole() {
+    use crate::midipat::{NBPt, NoteBend};
+    let mut s = 12345u64;
+    let mut r = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / 16777216.0
+    };
+    let (mut most, mut rough, mut total) = (0, 0, 0);
+    for round in 0..300 {
+        let (shaped, simple) = (round % 2 == 1, round % 4 > 1);
+        let mut nb = NoteBend::new((0..16).map(|i| NBPt {
+            t: i as f32 / 15.0, cents: r() * 800.0 - 400.0, c: (shaped && i > 0).then(|| r() * 2.0 - 1.0),
+        }));
+        for _ in 0..8 {
+            let (from, step) = (r() * 0.9, 0.001 + r() * 0.009);
+            let mut live = vec![(from, nb.cents_at(from))];
+            let mut c = live[0].1;
+            for k in 1..=10 {
+                c = (c + r() * 120.0 - 60.0).clamp(-2400.0, 2400.0);
+                live.push((from + step * k as f32, c));
+            }
+            let (new, _, _) = pitch_stroke::redraw(Some(&nb), &live, None, simple, 0.11)
+                .unwrap_or_else(|why| panic!("{why}: {live:?} on {nb:?}"));
+            let to = live[10].0;
+            // Steep pieces under two file steps may be off; nothing else.
+            let off = (0..=4000).map(|k| k as f32 / 4000.0)
+                .filter(|u| *u < from - 1.1e-3 || *u > to + 1.1e-3)
+                .filter(|&u| (new.cents_at(u) - nb.cents_at(u)).abs() > 4.5).count();
+            assert!(off <= 16, "{off}/4000 of the note changed outside {from}..{to}: {nb:?} -> {new:?}");
+            rough += (off > 0) as u32;
+            total += 1;
+            nb = new;
+        }
+        most = most.max(nb.pts.len());
+        let mut p = Pattern::new(120);
+        p.notes.push(crate::midipat::Note { bend: Some(0), ..v386_note(60, 0, 1920) });
+        p.note_bends.push(nb.clone());
+        let f = std::env::temp_dir().join(format!("sp-v3010-{}.mid", std::process::id()));
+        p.save_mid(&f).unwrap();
+        let q = Pattern::load_mid(&f).unwrap();
+        std::fs::remove_file(&f).ok();
+        let got = &q.note_bends[q.notes[0].bend.expect("curve") as usize];
+        assert_eq!(got.pts.len(), nb.pts.len());
+        for (a, b) in got.pts.iter().zip(&nb.pts) {
+            assert!((a.t - b.t).abs() < 6e-4 && (a.cents - b.cents).abs() < 0.01, "{a:?} {b:?}");
+        }
+    }
+    println!("most {most} points, {rough} of {total} strokes with a steep piece off");
+    assert!(most > 16 && rough * 20 < total, "{most} {rough}/{total}");
 }

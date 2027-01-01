@@ -1080,16 +1080,14 @@ the note body, no separate lane to discover:
 - **Redraw a part**: zoom in and draw over the part you want to change.
   Only the curve between press and release changes; the rest keeps its
   shape. Press within 4 pixels of the curve to start exactly on it. Moving
-  back takes the end of the stroke off again. If the 16 points a curve can
-  hold are not enough for the change, nothing changes and the status line
-  says so.
+  back takes the end of the stroke off again.
 - **Draw mode** (the roll's top config row): **continuous** (the default)
   commits the stroke as a *smart fit* — the fewest points that stay within
   4 cents of what you drew, each with its own curvature; **simple** commits
   exactly ONE segment carrying the best-fit curvature. The choice is
   remembered, and a note with a curve draws its bar bent along it.
 - **Edit**: select the note and its **control points** appear as dots
-  (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
+  (±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
 - **Add a point**: **double-click** the note. The point lands on the curve

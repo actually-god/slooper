@@ -42018,7 +42018,7 @@ fn fit_pitch_stroke(pts: &[(f32, f32)], eps: f32) -> (Vec<crate::midipat::NBPt>,
             0.0,
         );
     }
-    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_MAX_PTS);
+    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_FIT_PTS);
     let nb = crate::midipat::NoteBend { pts: nodes.clone() };
     let err = pts
         .iter()
@@ -72970,9 +72970,8 @@ mod tests {
 
     #[test]
     fn v268_fit_node_cap_on_noise() {
-        // Pathological dense zigzag: the fit must respect the engine's
-        // NB_MAX_PTS cap so sanitize NEVER decimates a fitted curve
-        // (decimation would drop the curvature nodes it just chose).
+        // Pathological dense zigzag: one stroke gets at most NB_FIT_PTS
+        // points, so the curve stays editable by hand.
         let pts: Vec<(f32, f32)> = (0..=200)
             .map(|k| {
                 let t = k as f32 / 200.0;
@@ -72982,10 +72981,10 @@ mod tests {
             .collect();
         let (nodes, _) = fit_pitch_stroke(&pts, NB_FIT_EPS);
         assert!(
-            nodes.len() <= crate::midipat::NB_MAX_PTS,
+            nodes.len() <= crate::midipat::NB_FIT_PTS,
             "node cap: {} > {}",
             nodes.len(),
-            crate::midipat::NB_MAX_PTS
+            crate::midipat::NB_FIT_PTS
         );
     }
 

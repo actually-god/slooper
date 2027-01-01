@@ -2,7 +2,7 @@
 //! to the note's new curve. The gesture itself lives in `roll_body`.
 
 use super::{fit_best_segment, fit_node, fit_rec, NB_FIT_EPS};
-use crate::midipat::{NoteBend, NB_MAX_PTS};
+use crate::midipat::{NoteBend, NB_FIT_PTS};
 
 /// How close (px) a pitch stroke must come to a note's end, or to its curve,
 /// to count as on it.
@@ -90,35 +90,35 @@ pub(super) fn redraw(
         Some(nb) => nb.clone(),
         None => NoteBend::new([(0.0, 0.0), (1.0, 0.0)]),
     };
-    // Simple is one segment. Continuous takes the points it needs, fewer
-    // when the rest of the curve leaves no room. A curvature anywhere makes
-    // the whole curve shaped, which can cost a smooth curve extra points, so
-    // the same points without one are tried too.
+    // Simple is one segment, continuous the points it needs.
+    let fit = if simple {
+        let (c, _, _) = fit_best_segment(&pts, 0, last);
+        vec![fit_node(pts[0], 0.0), fit_node(pts[last], c)]
+    } else {
+        fit_rec(&pts, 0, last, NB_FIT_EPS, NB_FIT_PTS)
+    };
+    // Without any curvature the points join smoothly, with one they join
+    // straight (or as curved as they say). Try the fit as it is, then the
+    // other way; each can miss the stroke or cost the old curve points.
+    let mut other = fit.clone();
+    if fit.iter().any(|p| p.c.is_some()) {
+        other.iter_mut().for_each(|p| p.c = None);
+    } else {
+        other[1].c = Some(0.0);
+    }
     let mut best: Option<(NoteBend, f32)> = None;
-    let mut room = if simple { 2 } else { NB_MAX_PTS };
-    while room >= 2 {
-        let mut fit = if simple {
-            let (c, _, _) = fit_best_segment(&pts, 0, last);
-            vec![fit_node(pts[0], 0.0), fit_node(pts[last], c)]
-        } else {
-            fit_rec(&pts, 0, last, NB_FIT_EPS, room)
-        };
-        room = fit.len() - 1;
-        for _ in 0..2 {
-            if let Some(nb) = base.splice(&fit) {
-                let err = pts[1..last].iter().map(|&(t, c)| (nb.cents_at(t) - c).abs()).fold(0.0, f32::max);
-                if best.as_ref().is_none_or(|b| err < b.1) {
-                    best = Some((nb, err));
-                }
-            }
-            if simple && best.is_some() || best.as_ref().is_some_and(|b| b.1 <= NB_FIT_EPS) {
-                room = 0;
-                break;
-            }
-            fit.iter_mut().for_each(|p| p.c = None);
+    for (fit, strict) in [(&fit, true), (&other, true), (&fit, false)] {
+        if !strict && best.is_some() {
+            break;
+        }
+        let Some(nb) = (if strict { base.splice(fit) } else { base.splice_closest(fit) }) else { continue };
+        let err = pts[1..last].iter().map(|&(t, c)| (nb.cents_at(t) - c).abs()).fold(0.0, f32::max);
+        if best.as_ref().is_none_or(|b| err < b.1) {
+            best = Some((nb, err));
+        }
+        if simple || err <= NB_FIT_EPS {
+            break;
         }
     }
-    best.map(|(nb, err)| (nb, err, end_c)).ok_or(
-        "pitch curve unchanged \u{b7} no room for this stroke: a curve holds 16 points \u{b7} draw over a longer part",
-    )
+    best.map(|(nb, err)| (nb, err, end_c)).ok_or(SHORT)
 }
