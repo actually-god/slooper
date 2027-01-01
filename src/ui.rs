@@ -2263,18 +2263,22 @@ fn clip_color_items(ui: &mut egui::Ui) -> Option<Option<u8>> {
 /// its own popup.
 fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
     let mut pick: Option<Option<u8>> = None;
-    ui.menu_button("Track color", crate::kit::scrolled(|ui| {
+    // v3790: the colors have the shared search box. Reset is no color, so it
+    // stays below them whatever the search.
+    ui.menu_button("Track color", crate::kit::scrolled(crate::kit::searchable(|ui, find| {
         for (i, sw) in CLIP_PALETTE.iter().enumerate() {
             let nm = CLIP_PALETTE_NAMES[i];
-            if ui
-                .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
-                .on_hover_text("use this color for this track")
-                .clicked()
+            if find.shows(nm)
+                && ui
+                    .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
+                    .on_hover_text("use this color for this track")
+                    .clicked()
             {
                 pick = Some(Some(i as u8));
                 ui.close();
             }
         }
+        find.end_of_choices(ui);
         if ui
             .button("Reset")
             .on_hover_text("clear this track's color \u{b7} clips go back to the built-in blue/red")
@@ -2283,7 +2287,7 @@ fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
             pick = Some(None);
             ui.close();
         }
-    }));
+    })));
     if let Some(col) = pick {
         app.mix_edit(Bus::Track(t), Ctl::Color, |app| app.set_trk_color(t, col));
         app.status = match col {
@@ -127072,6 +127076,7 @@ mod tests {
     include!("ui/v760_window_keys_tests.rs");
     include!("ui/v1278_track_header_menu_tests.rs");
     include!("ui/v1490_menu_scroll_tests.rs");
+    include!("ui/v3790_track_color_search_tests.rs");
     include!("ui/v1281_column_header_menu_tests.rs");
     include!("ui/v1289_mixer_names_tests.rs");
 
