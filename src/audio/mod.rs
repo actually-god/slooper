@@ -113,6 +113,9 @@ pub const MAX_SC_EDGES: usize = MAX_LOOPS * MAX_LOOPS;
 /// Preview voice id for auditions that belong to no rack asset (piano-roll
 /// note taps, edit echoes). Stopping by this id never touches asset previews.
 pub const PREVIEW_TRANSIENT: u32 = u32::MAX;
+/// v3470: preview voice id of a clip audition. While it plays, it is the only
+/// thing in the output; the transport and every recorder run on unheard.
+pub const PREVIEW_ALONE: u32 = u32::MAX - 1;
 /// Per-track recording capacity: ~60 s @ 48 kHz (~30 s @ 96 kHz).
 pub const LOOP_CAP: u32 = 2_880_000;
 
@@ -2984,6 +2987,18 @@ impl Engine {
         &self, assets: Arc<AssetTable>, arr: Arc<Arrangement>,
     ) -> (Arc<AssetTable>, Arc<Arrangement>) {
         derive_stretch(&self.bake_cache, assets, arr)
+    }
+
+    /// v3470: like [`Self::stretched_project`], with the tempo map's warp on
+    /// top: what the mixer plays. Clips keep their places in `arr`.
+    pub(crate) fn playback_project(
+        &self, assets: Arc<AssetTable>, arr: Arc<Arrangement>,
+    ) -> (Arc<AssetTable>, Arc<Arrangement>) {
+        let (assets, arr) = self.stretched_project(assets, arr);
+        let map = self.tempo_map();
+        let (assets, arr, _) =
+            derive_rhythm(&self.bake_cache, map.as_deref(), self.sample_rate(), assets, arr, 0);
+        (assets, arr)
     }
 
     /// v431: derive the PRESERVE RHYTHM warp (and v3080 the clip stretches;
@@ -7240,6 +7255,9 @@ struct Proc {
     preview_live: bool,
     /// v1279: this block's preview samples while `preview_output` is open.
     preview_tap: Vec<f32>,
+    /// v3470: the last block held a [`PREVIEW_ALONE`] voice, so this one fades
+    /// the project back in.
+    was_alone: bool,
     /// Reusable per-block clip window list (taken out of self during the
     /// block so the sample loop can call `&mut self` effect code freely).
     clip_buf: Vec<ClipEntry>,
@@ -7574,6 +7592,7 @@ fn new_proc(
         preview_curs: Vec::new(),
         preview_live: false,
         preview_tap: Vec::with_capacity(8192),
+        was_alone: false,
         clip_buf: Vec::new(),
         xf_table: engine.xf_table(),
         xf_table_gen: engine.xf_table_gen(),
@@ -8909,6 +8928,7 @@ impl Proc {
         }
         self.preview_live =
             self.engine.preview_on.load(Ordering::Relaxed) != 0 && !self.preview_curs.is_empty();
+        let alone = self.preview_live && self.preview.iter().any(|v| v.1 == PREVIEW_ALONE);
 
         // Per-track output trim (volume x gain, linear) snapshotted once per
         // cycle; applied to each clip's PLAYBACK contribution only, so the
@@ -10111,11 +10131,12 @@ impl Proc {
         mix_l.resize(n, 0.0);
         mix_r.clear();
         mix_r.resize(n, 0.0);
-        // v1279: sized only while the drum window listens.
+        // v1279: sized only while the drum window listens, or (v3470) while a
+        // clip audition is the output.
         let preview_request = self.engine.preview_output.target();
         let mut preview_tap = std::mem::take(&mut self.preview_tap);
         preview_tap.clear();
-        if preview_request.is_some() {
+        if preview_request.is_some() || alone {
             preview_tap.resize(n, 0.0);
         }
         vst_tmp.clear();
@@ -10449,7 +10470,7 @@ impl Proc {
                     self.metro_start = self.sample_no as i64;
                     self.metro_tone = self.cin_lead.tone(key);
                 }
-            } else if live && metro_on && !self.preview_live {
+            } else if live && metro_on && (alone || !self.preview_live) {
                 let p = if advance {
                     (p0 + i as u64) as f64
                 } else {
@@ -10583,7 +10604,6 @@ impl Proc {
         if let Some(request) = preview_request {
             self.engine.preview_output.publish(request, &preview_tap, n);
         }
-        self.preview_tap = preview_tap;
 
         // Plugin chains: run the held-back track sums (pre-pan) and the
         // monitor tap through their full chains block-wise, folding each
@@ -10726,6 +10746,21 @@ impl Proc {
                 &[],
             );
         }
+
+        // v3470: a clip audition replaces the finished mix, effect tails
+        // included. Takes were captured above, so they never notice.
+        if alone {
+            for ((l, r), p) in mix_l.iter_mut().zip(&mut mix_r).zip(&preview_tap) {
+                (*l, *r) = (*p * F1S2, *p * F1S2);
+            }
+        } else if self.was_alone {
+            for (i, (l, r)) in mix_l.iter_mut().zip(&mut mix_r).take(n).enumerate() {
+                let g = i as f32 / n as f32;
+                (*l, *r) = (*l * g, *r * g);
+            }
+        }
+        self.was_alone = alone;
+        self.preview_tap = preview_tap;
 
         // v186 (MIX-RT-1): topological fan-out summing — RETIRED by v253.
         // The pre-chain tap (§ 4.1 amendment) makes the post-loop stage
@@ -13419,6 +13454,17 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             let io = V117Io { out: vec![0.0; block_frames] };
             proc.process_block(block_frames, &mut events, &io);
             io.out.iter().fold(0.0, |m, x| x.abs().max(m))
+        }
+    }
+
+    /// v3470: run real RT blocks on `input`; each call returns the output.
+    pub(crate) fn test_io_pump(e: &Arc<Engine>) -> impl FnMut(Vec<f32>) -> Vec<f32> {
+        let mut proc = v281_proc(e, 1);
+        move |inp| {
+            let n = inp.len();
+            let io = V281Io { inp, out: vec![0.0; n] };
+            proc.process_block(n, &mut Vec::new(), &io);
+            io.out
         }
     }
 
@@ -16226,7 +16272,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 }
 
 #[cfg(test)]
-pub(crate) use tests::{test_output_pump, test_synth_pump};
+pub(crate) use tests::{test_io_pump, test_output_pump, test_synth_pump};
 
 #[cfg(test)]
 // Drive exactly one queued project publish without opening an audio device.
