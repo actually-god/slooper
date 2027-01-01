@@ -705,7 +705,8 @@ its key to the tracks it started on, even if you change the selection first:
   kick (C1), snare (D1), closed/open hats (F#1/G#1, the open hat chokes on
   note-off), tom, crash, clap, ride, and a pitched tom on any other key.
 - **Drum kit editor** — click **+ add pad** next to **stock kit**. Drop
-  an audio file from your file manager onto a pad row to assign it.
+  an audio file from your file manager onto a pad row to assign it, or pick
+  one in the pad's sound dropdown: it opens with a search box.
 - **pad** — a bundled warm subtractive pad (three detuned partials, slow
   filter + LFO shimmer), plays polyphonically from any chord.
 - **sampler** — a bundled script that plays any rack asset pitched around a
