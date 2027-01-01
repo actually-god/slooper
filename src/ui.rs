@@ -75623,7 +75623,7 @@ mod tests {
     /// one of `needles`, then return every painted text galley of that
     /// frame. egui's first tooltip delay is 0.3 s; frames run on the
     /// 1/64 s test clock, so 70 idle frames bounds the wait.
-    fn hover_until_tip(
+    pub(super) fn hover_until_tip(
         app: &mut App,
         ctx: &egui::Context,
         p: egui::Pos2,

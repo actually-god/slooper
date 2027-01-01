@@ -1,6 +1,6 @@
 //! v3470 (card t_6aa33f89): the selected audio clip plays alone from the
 //! playhead, and nothing but the preview voice changes.
-use super::tests::{clear_canvas, click_pt, frame_keys, headless_app, label_center};
+use super::tests::{clear_canvas, click_pt, frame_keys, headless_app, hover_until_tip, label_center};
 use super::*;
 use std::sync::mpsc::Receiver;
 
@@ -369,6 +369,8 @@ fn v3480_play_from_playhead_toggles_only_this_clip() {
     assert_eq!(e.preview_snapshot()[0].2[..], ramp()[..]);
     assert_eq!(r.app.preview_playing.as_deref(), Some("ramp.wav"));
     let p = at(&mut r, play);
+    let tip = "Play only this clip from the playhead to its end. Playback and recording continue underneath.";
+    assert!(hover_until_tip(&mut r.app, &r.ctx, p, &[tip]).iter().any(|s| s == tip));
     click_pt(&mut r.app, &r.ctx, p);
     r.deliver();
     let voices = e.preview_snapshot();
@@ -381,6 +383,8 @@ fn v3480_play_from_playhead_toggles_only_this_clip() {
     at(&mut r, play);
     r.app.select_one((0, 0, 0));
     let p = at(&mut r, stop);
+    let tip = "Stop auditioning this clip";
+    assert!(hover_until_tip(&mut r.app, &r.ctx, p, &[tip]).iter().any(|s| s == tip));
     click_pt(&mut r.app, &r.ctx, p);
     r.deliver();
     assert!(!e.preview_active() && r.app.preview_playing.is_none());
