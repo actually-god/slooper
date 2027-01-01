@@ -382,6 +382,121 @@ impl NoteBend {
         at
     }
 
+    /// Replace just the span of a fitted roll stroke. Times are absolute note
+    /// fractions, in either order; `c` belongs to the later point in time.
+    /// Use an empty bend for an unbent note. `None` means leave it alone:
+    /// never sanitize away points to make an edit fit.
+    pub fn splice(&self, stroke: &[NBPt]) -> Option<Self> {
+        if !(2..=NB_MAX_PTS).contains(&stroke.len()) || self.pts.len() > NB_MAX_PTS {
+            return None;
+        }
+        let mut draw = stroke.to_vec();
+        draw.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let last = draw.len() - 1;
+        let (lo, hi) = (draw[0].t, draw[last].t);
+        let valid = |pts: &[NBPt]| {
+            pts.iter().all(|p| (0.0..=1.0).contains(&p.t) && p.cents.abs() <= NB_MAX_CENTS
+                && p.c.is_none_or(|c| c.abs() <= NB_MAX_C))
+                && pts.windows(2).all(|w| w[1].t - w[0].t >= 1e-5
+                    && (w[0].t * 1000.0).round() < (w[1].t * 1000.0).round())
+        };
+        if !valid(&draw) || !valid(&self.pts) {
+            return None;
+        }
+        if lo == 0.0 && hi == 1.0 {
+            return Some(Self { pts: draw });
+        }
+
+        // The old pitch owns each interior cut. If the pencil starts or
+        // ends at a different pitch, put the short join INSIDE the edit.
+        let mut pts = Vec::with_capacity(NB_MAX_PTS);
+        pts.extend(self.pts.iter().copied().take_while(|p| p.t < lo));
+        if lo > 0.0 {
+            let left = self.pts.iter().find(|p| p.t == lo).copied()
+                .unwrap_or_else(|| NBPt::plain(lo, self.cents_at(lo)));
+            if left.cents != draw[0].cents {
+                pts.push(left);
+                draw[0] = NBPt::plain(lo + NB_MIN_DT, draw[0].cents);
+            } else {
+                draw[0] = left;
+            }
+        }
+        let right = self.cents_at(hi);
+        let join = hi < 1.0 && right != draw[last].cents;
+        if join {
+            draw[last].t -= NB_MIN_DT;
+        }
+        pts.extend(draw);
+        if join {
+            pts.push(NBPt::plain(hi, right));
+        }
+        pts.extend(self.pts.iter().copied().filter(|p| p.t > hi));
+        if pts.len() > NB_MAX_PTS || !valid(&pts) {
+            return None;
+        }
+        let mut edited = Self { pts };
+        // On a flat note the join would turn a two-point straight glide
+        // into a three-point PCHIP and pull it away from the pencil.
+        if stroke.len() == 2 && edited.pts.len() > 2 && !edited.shaped() {
+            edited.pts[1].c = Some(0.0);
+        }
+        edited.keep_straight(self);
+        edited.fit_outside(self, lo, hi)?;
+        Some(edited)
+    }
+
+    // PCHIP depends on neighbours and one shaped point switches the entire
+    // bend to warp interpolation. Check each retained span separately so a
+    // narrow peak cannot disappear between samples of a note-wide grid.
+    fn fit_outside(&mut self, old: &Self, lo: f32, hi: f32) -> Option<()> {
+        let mut i = 1;
+        while i < self.pts.len() {
+            let (a, b) = (self.pts[i - 1], self.pts[i]);
+            if b.t <= lo || a.t >= hi {
+                let at = |u: f32| a.t + (b.t - a.t) * u;
+                // Cluster probes at both ends: warp_wide can concentrate
+                // almost the entire transition in the first or last 1%.
+                let error = |nb: &Self| (1..=64).flat_map(|k| {
+                    let u = 0.5 * (k as f32 / 64.0).powi(2);
+                    [at(u), at(1.0 - u)]
+                }).map(|t| (t, (nb.cents_at(t) - old.cents_at(t)).abs()))
+                    .max_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+                let mut worst = error(self);
+                // Leave a margin below the 4-cent fit budget between probes.
+                if worst.1 > 3.9 && self.shaped() && a.cents != b.cents {
+                    // Match a truncated warp at half its pitch change, not
+                    // half its duration (already flat for steep curves).
+                    let span = old.pts.windows(2).find(|w| w[0].t <= a.t && b.t <= w[1].t);
+                    self.pts[i].c = Some(match span {
+                        Some([p, q]) if old.shaped() => {
+                            let u = |t| (t - p.t) / (q.t - p.t);
+                            part_curvature(q.c.unwrap_or_default(), u(a.t), u(b.t))
+                        }
+                        _ => {
+                            let mid = (old.cents_at(at(0.5)) - a.cents) / (b.cents - a.cents);
+                            crate::automation::curvature_through(mid)
+                        }
+                    });
+                    worst = error(self);
+                }
+                if worst.1 > 3.9 {
+                    // Bisect shaped spans: their largest residual may hug
+                    // one end, wasting the entire budget on tiny slivers.
+                    let t = if self.shaped() { at(0.5) } else { worst.0 };
+                    if self.pts.len() == NB_MAX_PTS || t - a.t < NB_MIN_DT || b.t - t < NB_MIN_DT {
+                        return None;
+                    }
+                    self.pts.insert(i, NBPt::plain(t, old.cents_at(t)));
+                    // A new PCHIP tangent can also change the preceding span.
+                    i = i.saturating_sub(1).max(1);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        Some(())
+    }
+
     /// Cut the curve at `t` (inside 0..1) for a note cut in two there. Each
     /// half is its own part of the curve, stretched to 0..=1. A straight part
     /// is exact; a curved one gets extra points where it would be more than
@@ -2830,6 +2945,89 @@ mod tests {
         };
         wild.sanitize();
         assert_eq!(wild.pts[1].c, Some(2.0), "c clamped to +-NB_MAX_C");
+    }
+
+    #[test]
+    fn v2890_splice_keeps_both_sides_of_a_nonlinear_bend() {
+        let stroke = [NBPt::plain(0.35, 120.0), NBPt::shaped(0.5, -600.0, 0.75), NBPt::plain(0.72, 50.0)];
+        let mut reverse = stroke;
+        reverse.reverse();
+        for old in [
+            NoteBend::new([(0.0, 0.0), (0.25, 300.0), (0.5, -100.0), (0.85, 250.0), (1.0, 0.0)]),
+            NoteBend::new([NBPt::plain(0.0, 0.0), NBPt::shaped(0.5, 800.0, 0.75), NBPt::shaped(1.0, -100.0, -0.5)]),
+            NoteBend::default(),
+        ] {
+            let new = old.splice(&stroke).expect("room to splice");
+            assert_eq!(old.splice(&reverse).unwrap(), new);
+            assert_eq!(new.cents_at(0.5), -600.0);
+            assert!(new.cents_at(0.425) < -400.0, "keep the arriving curvature");
+            for i in 0..=10000 {
+                let t = i as f32 / 10000.0;
+                if !(0.35..=0.72).contains(&t) {
+                    let d = (old.cents_at(t) - new.cents_at(t)).abs();
+                    assert!(d <= 4.0, "{t}: {d} cents off; {new:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v2890_splice_reuses_only_the_covered_slots() {
+        let full = NoteBend::new((0..NB_MAX_PTS).map(|i| {
+            NBPt::shaped(i as f32 / 16.0, if i % 2 == 0 { 0.0 } else { 300.0 }, 0.5)
+        }));
+        let mut stroke = full.pts[6..=8].to_vec();
+        stroke[1].cents = -200.0;
+        let mut want = full.clone();
+        want.pts[7].cents = -200.0;
+        assert_eq!(full.splice(&stroke), Some(want));
+        stroke.insert(1, NBPt::plain(0.4, 500.0));
+        assert_eq!(full.splice(&stroke), None, "must not decimate");
+    }
+
+    #[test]
+    fn v2890_splice_rejects_colliding_and_invalid_points() {
+        let old = NoteBend::new([(0.0, 0.0), (0.3, 200.0), (1.0, 0.0)]);
+        for start in [0.3001, 0.5, f32::NAN, -0.1] {
+            assert_eq!(old.splice(&[NBPt::plain(start, 300.0), NBPt::plain(0.5, 200.0)]), None);
+        }
+    }
+
+    #[test]
+    fn v2890_splice_checks_the_steep_end_of_a_warp() {
+        // At c=2 nearly all the motion is before 1/64 of the span.
+        let old = NoteBend::new([NBPt::plain(0.0, 0.0), NBPt::shaped(1.0, 1000.0, NB_MAX_C)]);
+        let stroke = [NBPt::plain(0.3, 100.0), NBPt::plain(0.6, 0.0)];
+        let new = old.splice(&stroke).expect("room to refit the leading edge");
+        for i in 0..=3000 {
+            let t = i as f32 / 10000.0;
+            assert!((old.cents_at(t) - new.cents_at(t)).abs() <= 4.0, "at {t}: {new:?}");
+        }
+    }
+
+    #[test]
+    fn v2890_splice_plain_stroke_keeps_smooth_tails_under_pressure() {
+        let old = NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]);
+        let stroke = [NBPt::plain(0.4, 80.0), NBPt::plain(0.7, 600.0)];
+        let new = old.splice(&stroke).expect("a simple glide fits");
+        for i in 0..=10000 {
+            let t = i as f32 / 10000.0;
+            if !(0.4..=0.7).contains(&t) {
+                assert!((old.cents_at(t) - new.cents_at(t)).abs() <= 4.0, "at {t}: {new:?}");
+            }
+        }
+        assert!((new.cents_at(0.55) - 340.0).abs() < 1.0, "straight simple stroke: {new:?}");
+    }
+
+    #[test]
+    fn v2890_splice_straight_glide_is_local_on_a_flat_note() {
+        let flat = NoteBend::default();
+        let start = NBPt::plain(0.25, 0.0);
+        let end = NBPt::plain(0.75, 500.0);
+        let new = flat.splice(&[end, start]).unwrap();
+        assert_eq!(new.cents_at(0.1), 0.0);
+        assert!((new.cents_at(0.5) - 250.0).abs() < 2.0, "straight glide: {new:?}");
+        assert_eq!(new.cents_at(0.8), 0.0);
     }
 
     /// v1690 (card t_3da04092): a point added on the curve sits on it, leaves
