@@ -174,13 +174,19 @@ fn v3560_dragging_from_a_title_bar_button_moves_nothing() {
     let chip = win_link_chip_rect(&r).center();
     let collapse = pos2(r[0] + 14.0, r[1] + 17.0);
     let close = pos2(r[0] + r[2] - 16.0, r[1] + 17.0);
-    for (name, at) in [("link", chip), ("collapse", collapse), ("close", close)] {
+    let dock = win_dock_btn_rect(&r).center();
+    for (name, at) in [("link", chip), ("dock", dock), ("collapse", collapse), ("close", close)] {
         let (mut app, ctx) = rig("v3560btn", None);
+        let was = app.side_wins.dock;
         drag(&mut app, &ctx, at, at + vec2(-90.0, 130.0), 0);
         assert!(app.show_mixer, "{name}: the window closed");
         assert_rect(&app, 3, HOME, name);
-        assert!(!is_docked(&app, 3), "{name}: docked");
+        assert_eq!(app.side_wins.dock, was, "{name}: dock membership changed");
     }
+    // A click on the dock button still docks.
+    let (mut app, ctx) = rig("v3560btn", None);
+    drag(&mut app, &ctx, dock, dock + vec2(2.0, 1.0), 0);
+    assert!(is_docked(&app, 3), "a click on the dock button");
 }
 
 /// Resizing from an edge that runs along the title bar is not a carry, even

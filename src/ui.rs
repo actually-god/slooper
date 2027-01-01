@@ -31190,11 +31190,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         }
     }
     // v44 R3: before ANY carry, a press on a free window's title-bar dock
-    // button re-docks that window and is consumed here (the carry never
-    // sees it). Geometry comes from the same `win_dock_btn_rect` the paint
+    // button is consumed here (the carry never sees it). v3560: it re-docks
+    // on the click, so dragging off it does nothing. Geometry comes from the same `win_dock_btn_rect` the paint
     // pass uses; topmost (highest idx) wins like the header loop below.
     let mut btn_hit = false;
-    if pressed {
+    let clicked = ui.ctx().input(|i| i.pointer.primary_clicked());
+    if pressed || clicked {
         if let Some(p) = pos {
             for idx in (0..win_count(app)).rev() {
                 if !win_visible(app, idx) || is_docked(app, idx) {
@@ -31211,18 +31212,22 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 if !gesture_layer_owns(ui.ctx(), app, idx, p) {
                     continue;
                 }
-                // v277 (card t_e780ec9c): a press on the mixer float's link
-                // chip flips the bit and is consumed here (the carry never
-                // sees it) — the same consume-before-carry law as the dock
+                // v277 (card t_e780ec9c): a click on the mixer float's link
+                // chip flips the bit; its press is consumed here (the carry
+                // never sees it) — the same consume-before-carry law as the dock
                 // button below, the same rect fn the paint pass uses.
                 if idx == 3 && win_link_chip_rect(&r).expand(2.0).contains(p) {
-                    mixer_link_flip(app);
+                    if clicked {
+                        mixer_link_flip(app);
+                    }
                     app.win_menu = None;
                     btn_hit = true;
                     break;
                 }
                 if win_dock_btn_rect(&r).expand(2.0).contains(p) {
-                    dock_last(app, idx);
+                    if clicked {
+                        dock_last(app, idx);
+                    }
                     app.win_menu = None;
                     btn_hit = true;
                     break;

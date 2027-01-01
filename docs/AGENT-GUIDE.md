@@ -686,7 +686,8 @@ so concurrent additions survive. Do not add new registrations or pin
      stops egui's own Area/title drag, and `place_at` positions it. A hold
      arms the carry, the window follows only past `DOCK_CARRY_ARM_PX`. A
      press another widget drags (resize edge) or a popup covers
-     (`gesture_layer_owns`) starts nothing.
+     (`gesture_layer_owns`) starts nothing. The painted title-bar buttons
+     act on the click, not the press.
      (d) a dock edge owns its thickness (v3020, `App.dock_thick`): the first
      window on an empty edge brings its saved or default size, later ones
      take the edge's, and only the edge's divider changes it
