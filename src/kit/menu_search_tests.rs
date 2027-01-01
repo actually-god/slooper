@@ -225,6 +225,31 @@ fn v2970_a_list_that_stays_open_keeps_its_search_after_a_pick() {
 }
 
 #[test]
+fn v2970_each_list_has_its_own_search_and_focus() {
+    let mut b = Bench::new();
+    b.click_on("one");
+    let first = b.ctx.memory(|m| m.focused());
+    b.type_text("KICK");
+    // Straight to the other dropdown: no pass without an open list between.
+    b.click_on("two");
+    let second = b.ctx.memory(|m| m.focused());
+    assert!(b.has("search") && b.rows()[0] == "Layer 00", "no search carried over: {:?}", b.texts);
+    assert!(first.is_some() && second.is_some() && first != second, "{first:?} {second:?}");
+    b.key(Key::Escape, Default::default());
+
+    // A menu and its submenu are open together, each with its own search.
+    b.click_on("menu");
+    b.type_text("SU");
+    let outer = b.ctx.memory(|m| m.focused());
+    b.click_on("sub");
+    assert!(b.has("SU") && b.has("search"), "{:?}", b.texts);
+    assert_ne!(b.ctx.memory(|m| m.focused()), outer);
+    b.type_text("KICK");
+    assert!(b.has("SU") && b.has("KICK"), "{:?}", b.texts);
+    assert_eq!(b.rows(), ["Kick", "kick"]);
+}
+
+#[test]
 fn v2970_search_box_stays_in_view_while_the_rows_scroll() {
     let mut b = Bench::new();
     b.click_on("one");
