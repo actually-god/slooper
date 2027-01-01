@@ -11800,6 +11800,9 @@ mod v401_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod v3150_sibling_dll_tests;
+
 #[cfg(test)]
 mod v1580_tests {
     use super::*;
