@@ -3155,6 +3155,8 @@ pub struct App {
     /// merely renders it).
     win_menu: Option<(usize, [f32; 2])>,
     win_menu_armed: bool,
+    /// v3340: the Escape now held down closed a dropdown or menu.
+    escape_spent: bool,
     /// v47 R1: tab rects painted by `docked_head` THIS frame as
     /// `(window idx, rect)`. The carry/tap/double-click passes map a
     /// pointer over a tab strip onto the exact member (dragging a tab
@@ -4610,6 +4612,7 @@ impl App {
             dbl_dock_lock: 0.0,
             win_menu: None,
             win_menu_armed: false,
+            escape_spent: false,
             sett_filter: String::new(),
             show_midi: cfg.show_midi,
             light_theme: cfg.light_theme(),
@@ -5340,6 +5343,7 @@ impl App {
             ctx.request_repaint_after(crate::vstedit::knobs::NOTCH_REST);
         }
         self.plugin_window_keys();
+        self.escape_popup(ctx);
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -5390,17 +5394,15 @@ impl App {
 
         // v760: dismiss one surface before the text/modal guard or the
         // v670 selection fallback. Leave Escape to any active learner
-        // or egui popup instead. Consume it after closing so a later UI
-        // pass can't also dismiss a second surface on the same press.
-        // v3190: `any_popup_open` only knows popups drawn earlier in this
-        // pass, so it is always false here. `is_any_open` remembers them.
+        // instead (`escape_popup` took it for an egui popup). Consume it
+        // after closing so a later UI pass can't also dismiss a second
+        // surface on the same press.
         let escape_press = |event: &egui::Event| matches!(event,
             egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
         if self.learning_slot.is_none()
             && self.midi_learning_slot.is_none()
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
-            && !egui::Popup::is_any_open(ctx)
             && ctx.input(|i| i.events.iter().any(escape_press))
             && self.escape_close_topmost()
         {
@@ -5501,12 +5503,9 @@ impl App {
             // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
             // HERE (not in the roll window body) so the confirm-dialog /
             // learn-mode swallows above decide who owns the key BEFORE the
-            // dialog consumes its own Escape later in the frame. A popup /
-            // palette / mid-flight gesture keeps its Escape. v3250: ask egui's
-            // memory for the popup; `any_popup_open` only knows those already
-            // drawn in this pass, and this runs before all of them.
+            // dialog consumes its own Escape later in the frame. A
+            // palette / mid-flight gesture keeps its Escape.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                && !egui::Popup::is_any_open(ctx)
                 && !ctx.input(|i| i.pointer.any_down())
                 && self.learning_slot.is_none()
                 && self.midi_learning_slot.is_none()
@@ -6009,6 +6008,24 @@ impl App {
             self.save_config();
             format!("bound key {name} > {action}")
         };
+    }
+
+    /// v3340: an Escape that closes an open dropdown or menu does only that.
+    /// Selections, dialogs and learn modes read the key in the same frame, so
+    /// close the popup here and take the key out of the input, along with its
+    /// repeats while it stays down.
+    fn escape_popup(&mut self, ctx: &egui::Context) {
+        let press = |e: &egui::Event| match e {
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } => Some(*repeat),
+            _ => None,
+        };
+        let Some(repeat) = ctx.input(|i| i.events.iter().find_map(press)) else {
+            return;
+        };
+        self.escape_spent = (repeat && self.escape_spent) || crate::kit::close_popup(ctx);
+        if self.escape_spent {
+            ctx.input_mut(|i| i.events.retain(|e| press(e).is_none()));
+        }
     }
 
     /// Close one v760 surface, giving context menus priority over dialogs.
@@ -9931,10 +9948,9 @@ impl App {
     /// order mirrors Delete's: the surface the pointer rests on first (rack
     /// asset / sampler lane / mixer tracks), then the grid's clip selection.
     fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
-        // Something else owns this Escape: an open popup/menu/dialog
+        // Something else owns this Escape: an open menu/dialog
         // dismisses itself later in the frame; a held button = a gesture.
-        if egui::Popup::is_any_open(ctx)
-            || self.value_menu.is_some()
+        if self.value_menu.is_some()
             || self.win_menu.is_some()
             || self.palette.is_some()
             || self.rack_rename.is_some()
@@ -21764,17 +21780,21 @@ impl App {
             .collapsible(false)
             .constrain(false)
             .fade_in(false);
-        if self.dyn_rect(idx).is_none() {
-            // No remembered float rect yet: open just big enough to hold
-            // the plugin's own area (chrome borders included). W12c: the
-            // plugin's area is physical px, the chrome speaks points —
-            // convert through the live scale (borders stay points).
-            let (sw, sh) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
-            w = w.default_size(egui::vec2(sw + 16.0, sh + 30.0));
-        }
         // v348: remembered rect + carry follow through the shared scaffold
         // half; NO forced-rect adoption (the plugin owns this size, v305).
-        let (w, _) = self.dyn_float_prep(idx, w, false);
+        (w, _) = self.dyn_float_prep(idx, w, false);
+        if size.0 > 0 && size.1 > 0 {
+            // v3410: on every frame, because a default size only counts on
+            // the first one, before a VST2 plugin has told its size, and
+            // the plugin may change it later. W12c: physical px -> points at
+            // the live scale, borders stay points. The height is the room
+            // the body may use; the frame wraps what the body draws.
+            let (sw, _) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
+            let room = ctx.content_rect().size();
+            let borders = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
+            let width = (sw + borders).max(win_min_size(self, idx)[0]).min(room.x);
+            w = w.fixed_size(egui::vec2(width, room.y));
+        }
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
@@ -21830,8 +21850,14 @@ impl App {
             );
             return;
         }
-        if !painted {
+        let sized = size.0 > 0 && size.1 > 0;
+        if !painted || !sized {
             ui.label("waiting for the plugin to draw\u{2026}");
+        }
+        if !sized {
+            // v3410: a VST2 plugin tells its size only once it is open. No
+            // slot until then: the container waits out of sight.
+            return;
         }
         let offered = ui.available_rect_before_wrap().intersect(ui.max_rect());
         // W12c: the plugin's size is PHYSICAL px (its effEditRect) and
@@ -21940,9 +21966,16 @@ impl App {
                 // MUST re-land even if it equals the pre-detach value.
                 self.embed_vis.remove(&xid);
                 self.embed_sync.remove(&xid);
+                self.embed_scroll.remove(&xid); // detaching scrolled it back
                 continue;
             }
-            let want = !busy && self.embed_slot.contains_key(&xid);
+            let slotted = self.embed_slot.contains_key(&xid);
+            if !slotted && !self.embed_vis.contains_key(&xid) {
+                // v3410: still parked, so nothing shows. Hiding it would
+                // fail the live-child check, which needs it visible.
+                continue;
+            }
+            let want = !busy && slotted;
             if self.embed_vis.get(&xid) != Some(&want) {
                 self.embed_vis.insert(xid, want);
                 crate::vsthost::post(move || {
@@ -121585,6 +121618,17 @@ mod tests {
         }
         assert!(app.cable_choose.is_none(), "Esc closes the chooser");
         assert_eq!(snap(&app), s0, "still nothing moved");
+        // v3340: and only the chooser, with the app's own key handling.
+        frame(&mut app, &ctx, vec![key_up(egui::Key::Escape, Default::default())]);
+        drag(&mut app, &ctx, out_a, in_b, true);
+        assert!(app.cable_choose.is_some());
+        app.select_one((0, 0, 0));
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Escape));
+        frame_keys(&mut app, &ctx, vec![]);
+        assert!(app.cable_choose.is_none(), "Esc closes the chooser");
+        assert_eq!(app.sel_clips, [(0, 0, 0)], "and keeps the clip selection: {}", app.status);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Escape));
+        assert!(app.sel_clips.is_empty(), "the next Esc clears it");
         done();
     }
 

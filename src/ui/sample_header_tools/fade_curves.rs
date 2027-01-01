@@ -149,10 +149,10 @@ fn delete_menu(ui: &Ui, row: &Response, name: &str) {
         return;
     };
     let mut open = true;
-    Popup::menu(row)
+    crate::kit::own_popup(ui.ctx(), &mut open, |open| Popup::menu(row)
         // Its own per curve: a right-click on another one opens there.
         .id(id.with(name))
-        .open_bool(&mut open)
+        .open_bool(open)
         .at_position(at)
         .close_behavior(PopupCloseBehavior::CloseOnClick)
         .show(crate::kit::scrolled(|ui| {
@@ -165,7 +165,7 @@ fn delete_menu(ui: &Ui, row: &Response, name: &str) {
                     Err(e) => format!("fade curve \u{201c}{name}\u{201d} not deleted: {e}"),
                 });
             }
-        }));
+        })));
     ui.data_mut(|d| {
         if open {
             d.insert_temp(id, (name.to_owned(), at, frame));
