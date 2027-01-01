@@ -211,6 +211,15 @@ impl MenuFilter {
         self.shown.set(self.shown.get() || hit);
         hit
     }
+
+    /// Say so when the search matches none of the rows. [`searchable`] does
+    /// this after the last one; a list that ends in something else than a
+    /// choice calls it before that (v3350).
+    pub(crate) fn end_of_choices(&self, ui: &mut Ui) {
+        if !self.needle.is_empty() && !self.shown.replace(true) {
+            ui.weak("no matches");
+        }
+    }
 }
 
 /// One open dropdown's search, kept under that popup's own id.
@@ -275,9 +284,7 @@ pub(crate) fn searchable<R>(
             }
             menu_rows(ui, edit.changed(), |ui| {
                 let out = rows(ui, &find);
-                if searching && !find.shown.get() {
-                    ui.weak("no matches");
-                }
+                find.end_of_choices(ui);
                 out
             })
         });

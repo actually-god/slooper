@@ -9877,7 +9877,10 @@ impl App {
     fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
         // Something else owns this Escape: an open popup/menu/dialog
         // dismisses itself later in the frame; a held button = a gesture.
+        // v3270: egui's memory knows an open dropdown this early in the frame;
+        // `any_popup_open` only knows the popups already drawn in it.
         if ctx.any_popup_open()
+            || egui::Popup::is_any_open(ctx)
             || self.value_menu.is_some()
             || self.win_menu.is_some()
             || self.palette.is_some()
