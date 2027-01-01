@@ -223,8 +223,9 @@ jobs:
           set -x
           # Surge's nightlies live on the mutable "Nightly" tag (not
           # "latest"); pick the x64 build (juce6 default naming: no juce7/
-          # arm markers) from the newest asset list.
-          URL=$(curl -sL "https://api.github.com/repos/surge-synthesizer/surge/releases/tags/Nightly" | grep browser_download_url | grep "win64-NIGHTLY" | grep pluginsonly | head -1 | cut -d '"' -f 4)
+          # arm markers) from the newest asset list. The script waits out the
+          # minutes in which a new nightly is still being uploaded.
+          URL=$(bash scripts/ci-surge-asset.sh) || exit 1
           test -n "$URL" || { echo "::error::no Surge win64 pluginsonly zip found"; exit 1; }
           curl -sL "$URL" -o surge.zip
           rm -rf /c/surge && mkdir -p /c/surge
