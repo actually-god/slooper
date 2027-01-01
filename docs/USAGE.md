@@ -1176,8 +1176,10 @@ notices in every release artifact.
 
 **✎ Automation** on the grid toolbar opens the automation manager — a
 curve editor driving any automatable control (track volume, pan, sends,
-plugin/effect parameters, grid tempo, …). Look for **Select value…** and
-**draw mode** alongside the target search. If the window is too short,
+plugin/effect parameters, grid tempo, …). Pick what it drives in the
+**target** dropdown: it opens with a search box, so type part of the name and
+click the match; `Esc` closes it and changes nothing. **Select value…** and
+**draw mode** are in the row above it. If the window is too short,
 scroll the body to reach the controls below the curve. Use the title-bar
 **X** to close the window. When choosing a track's volume as the target,
 click its volume fader in the picker.
