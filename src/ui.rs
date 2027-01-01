@@ -125,6 +125,7 @@ mod fm_view;
 mod additive_view;
 mod grain_view;
 mod tri_view;
+mod topbar_fit;
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -26958,15 +26959,14 @@ impl App {
 }
 
 /// Top-bar layout budgets. Automatic tiers fold skips, follow, record, position and
-/// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
-/// Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the actual gap between
-/// the inline controls and the right-anchored file actions.
+/// grid controls into More… when the row no longer fits (`topbar_fit`), then
+/// fold Export, Load and Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the
+/// actual gap between the inline controls and the right-anchored file actions.
 const TOPBAR_TITLE_W: f32 = 140.0;
 /// Heading line height + the row gap under it (probe-measured 25.75/2.0).
 const TOPBAR_TITLE_H: f32 = 25.75;
 const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
-const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
 /// pins can FREEZE the contract (v182_echo_lifetime): fresh = full until
@@ -27061,19 +27061,20 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // The status strip reads one field, so within a frame the
                 // last write wins. `status_seen` tracks changes to the text.
                 let avail = ui.available_width();
+                let row_left = ui.cursor().left();
                 // THEME-3 (v304, card t_fdd2a34f): the `topbar.tier` surface
                 // hook forces an EXISTING tier at any width (design § 3.2 —
                 // "auto" keeps the width-derived math). Paint/visibility only:
                 // the fold/compact tiers and the More… hub are the same render
                 // fns either way (law 1).
                 let tier = crate::theme::surface_str("topbar.tier");
-                let fold = match tier.as_deref() {
-                    Some("fold") | Some("compact") => true,
-                    _ => avail < TOPBAR_FOLD_AVAIL,
-                };
                 let compact = match tier.as_deref() {
                     Some("compact") => true,
                     _ => avail < TOPBAR_COMPACT_AVAIL,
+                };
+                let fold = match tier.as_deref() {
+                    Some("fold") | Some("compact") => true,
+                    _ => compact || topbar_fit::folds(ui, avail),
                 };
                 let age_s = app.status_at.elapsed().as_secs_f64();
                 let xruns = app.backend.xruns.load(Ordering::Relaxed);
@@ -27298,6 +27299,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
                 let end = files.response.rect.left() - ui.spacing().item_spacing.x;
+                if !fold {
+                    let used = gap.left() - row_left + files.response.rect.width() + ui.spacing().item_spacing.x;
+                    topbar_fit::record(ui, avail, used, play, &pos_label(app));
+                }
                 if end > gap.left() {
                     let rect = egui::Rect::from_min_max(gap.min, egui::pos2(end, gap.bottom()));
                     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("topbar_diagnostics")

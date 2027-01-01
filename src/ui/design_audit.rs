@@ -573,7 +573,6 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const STATUS_FADE_START_S: f64 = 6.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const STATUS_TTL_S: f64 = 12.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const TOPBAR_COMPACT_AVAIL: f32 = 700.0;", 1), // v182 ts-026: topbar fold-tier single home (v182_topbar_narrow_floor)
-    ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1228.0;", 1), // v182 ts-026: topbar fold-tier single home; v444: 1138->1168 = TAIL_FULL 1072 + the 96 status floor, so the grown full row (COUNT-IN toggle + bars picker) never squeezes the status strip below its floor; the 1440 default pin tier stays full; v1025 (card t_29d2b1d7): 1168->1228 = +the go-to-start/end pair (2x22 px + 2 gaps) that left the grid toolbar for the top bar beside PLAY — the v444 invariant (TAIL_FULL + the 96 status floor) holds
     ("ui.rs", "const TOPBAR_STATUS_MAX_W: f32 = 300.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOOLBAR_NATURAL_W: f32 = 1256.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - natural row width (pinned >= measured content by v512), below it the row scrolls on kit::floating_scroll
@@ -585,6 +584,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const WIN_MENU_CHROME_H: f32 = 48.0;", 1), // v1036 t_433f7af3: window-menu single home - title bar + frame subtracted from the viewport for the scroll max-height
     // v1233: diagnostics now use the measured gap between the fixed
     // controls; the three estimated TOPBAR_TAIL_* budgets are retired.
+    // v3370 (t_059fc76a): TOPBAR_FOLD_AVAIL is retired too; `topbar_fit`
+    // measures the row.
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
