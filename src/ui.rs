@@ -81,6 +81,7 @@ mod sample_edit_window;
 mod sample_envelope_controls;
 mod clip_row;
 mod clip_audition;
+mod script_action;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -122,6 +123,7 @@ mod sample_undo;
 mod params_windows;
 mod chain_windows;
 mod track_guard;
+mod bus_view;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -3240,6 +3242,8 @@ pub struct App {
     /// Snapshot of the global tool table (MCP-02..05 register through
     /// `mcp::tools::install_all`; dispatch only ever sees THIS copy).
     pub(crate) mcp_tools: Vec<crate::mcp::ToolDef>,
+    /// v3580: the script started by "run script file", until it ends.
+    script_run: Option<script_action::ScriptRun>,
     /// v108/MCP-02: pending settings.set writes for RESTART-tier fields
     /// (persisted now, applied by `Config::load` on next start). `save_config`
     /// re-applies them (dropping any the user has since edited in the GUI),
@@ -4664,6 +4668,7 @@ impl App {
             mcp_token_shown: false,
             mcp: Some(crate::mcp::McpServer::new()),
             mcp_tools: crate::mcp::tools::table(),
+            script_run: None,
             vp_rect: [0.0, 0.0, 1440.0, 853.0],
             win_embed: cfg.win_editor_embed,
             // W9: restore the WinMM selection from the config; the picker
@@ -24673,6 +24678,7 @@ impl App {
             MidiAction::ZoomOut => self.set_gui_zoom(self.gui_scale - 0.1),
             MidiAction::ZoomReset => self.set_gui_zoom(1.0),
             MidiAction::AuditionClip => self.toggle_clip_audition(),
+            MidiAction::RunScript => self.run_script_action(),
             MidiAction::Reserved => {}
         }
     }
@@ -25300,6 +25306,7 @@ impl eframe::App for App {
         // push already pings (`mcp::http`), and the safety-net heartbeat
         // above bounds the worst case for any source that forgot one.
         self.mcp_frame(ctx);
+        self.script_frame();
 
         // Mirror the recorder arms into the RT flag. Whole-project LOOP
         // suspends wrapping while that flag is set; ordinary play runs past
@@ -32045,6 +32052,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         // Theme commands are local to this palette; their enum is not persisted.
         UiTheme(String),
         ReloadThemes,
+        RunScript,
     }
     let Some((query, sel)) = app.palette.clone() else {
         app.palette_armed = false;
@@ -32126,6 +32134,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ));
     }
     cmds.push(("reload themes".into(), "look", Act::ReloadThemes));
+    let script = if app.script_running() { "stop script" } else { "run script file\u{2026}" };
+    cmds.push((script.into(), "automation", Act::RunScript));
     let ql = query.to_lowercase();
     let toks: Vec<&str> = ql.split_whitespace().collect();
     let rows: Vec<(String, &str, Act)> = cmds
@@ -32296,6 +32306,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 let entries = crate::theme::rescan(&crate::theme::default_dir());
                 app.status = crate::theme::echo(&entries);
             }
+            Act::RunScript => app.run_script_action(),
         }
         app.palette = None;
         app.palette_armed = false;
@@ -40006,6 +40017,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 // per-event handlers keep reading the Vec (the source of truth).
                 app.sel_clips_set.clear();
                 app.sel_clips_set.extend(app.sel_clips.iter().copied());
+                bus_view::listen(app);
                 for t in 0..app.n_tracks {
                     track_block(ui, app, t, avail, px, sr, grid_area, cull_ok);
                 }
@@ -41226,6 +41238,11 @@ fn track_block(
     let nl = app.arr.tracks[t].lanes.len().max(1);
     let lane_h = th / nl as f32;
     let block_top = ui.cursor().min;
+    // v3590: one picture behind all lanes of a read-only track.
+    let live = app.track_read_only(t);
+    if live {
+        bus_view::paint(ui, app, t, egui::Rect::from_min_size(block_top, egui::vec2(w, th)));
+    }
     for k in 0..nl {
         // v3520: a menu on an earlier lane may just have removed this one.
         if k >= app.arr.tracks[t].lanes.len() {
@@ -41246,7 +41263,7 @@ fn track_block(
     // AND separation bars), so playhead continuity is untouched.
     // v3430: lanes shorter than two dividers go without, or the dividers
     // would hide the clips and reach past the track.
-    let dividers = if lane_h < 2.0 * TRACK_SEP { 1 } else { nl };
+    let dividers = if live || lane_h < 2.0 * TRACK_SEP { 1 } else { nl };
     for k in 1..dividers {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
@@ -41389,7 +41406,8 @@ fn lane_row(
     let x0 = rect.min.x - app.hscroll;
     let snapu = app.snap_unit();
     // v3520: on a read-only track a press still selects clips and seeks; the
-    // handles that change a clip are off.
+    // handles that change a clip are off. v3590: the track shows its live
+    // output, and of its clips only the outline of a selected one.
     let locked = app.track_read_only(t);
     let clips: Vec<(Clip, String)> = app.arr.tracks[t].lanes[k]
         .clips
@@ -41484,8 +41502,10 @@ fn lane_row(
     ui.shrink_clip_rect(rect);
     // v330 (card t_61687f01): the lane canvas wears the track's tint when a
     // color is set (ONE home: track_tint; None = SPEC_BG byte-for-byte).
-    let lane_tint = track_tint(app, t, TintSurface::Lane, crate::kit::SPEC_BG);
-    paint_grid(ui, app, rect, px, sr, false, x0, lane_tint);
+    if !locked {
+        let lane_tint = track_tint(app, t, TintSurface::Lane, crate::kit::SPEC_BG);
+        paint_grid(ui, app, rect, px, sr, false, x0, lane_tint);
+    }
     // Lane tag rides inside the strip's left edge: it must NOT take layout
     // room, or the lane grids would sit right of the ruler's.
     // v58: a track-color chip leads the tag when the track has a default
@@ -41496,7 +41516,7 @@ fn lane_row(
         .copied()
         .flatten()
         .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
-        .filter(|_| rect.height() >= 12.0);
+        .filter(|_| rect.height() >= 12.0 && !(locked && k > 0));
     if let Some(sw) = chip {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::vec2(7.0, 7.0)),
@@ -41508,14 +41528,18 @@ fn lane_row(
     // selection x can YIELD below it (`lane_yield_y`) instead of overprinting
     // it when a clip starts under / ends near the strip's left edge.
     let tag_g = ui.painter().layout_no_wrap(
-        format!("{} {}", app.trk_tag(t), if k == 0 { "track" } else { "child" }),
+        format!("{} {}", app.trk_tag(t), if locked { "live output" } else if k == 0 { "track" } else { "child" }),
         egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
         crate::kit::active_palette().muted,
     );
     let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
     let tag_rect = egui::Rect::from_min_size(tag_pos, tag_g.size());
     // v3430: text that a short lane would cut is left out.
-    if tag_rect.max.y <= rect.max.y {
+    if tag_rect.max.y <= rect.max.y && !(locked && k > 0) {
+        if locked {
+            // Loud sound must not run through the text.
+            ui.painter().rect_filled(tag_rect, 0.0, bus_view::bed(app, t));
+        }
         ui.painter().galley(tag_pos, tag_g, crate::kit::active_palette().muted);
     }
     for (ci, (c, name)) in clips.iter().enumerate() {
@@ -41527,6 +41551,13 @@ fn lane_row(
         }
         let sel = app.sel_clips_set.contains(&(t, k, ci));
         let cres = lane_clip_rect(rect, cx0, cx1);
+        if locked {
+            if sel {
+                let outline = egui::Stroke::new(2.0, COL_CLIP_SEL);
+                ui.painter().rect_stroke(cres, 2.0, outline, egui::StrokeKind::Inside);
+            }
+            continue;
+        }
         // Paint window = the VISIBLE slice of the source (span ∩ data),
         // never the full `avail`: passing avail made the whole remaining
         // asset scale into the trimmed rect, i.e. the content STRETCHED
@@ -41769,7 +41800,7 @@ fn lane_row(
     // Paint the rolling audio/preview take on the track's last lane.
     // Progress events grow it; the final take clears it before placing the
     // real clip (v169_ghost_grows_take_replaces).
-    if k + 1 == app.arr.tracks[t].lanes.len().max(1) {
+    if !locked && k + 1 == app.arr.tracks[t].lanes.len().max(1) {
         if let Some(live) = app.live_takes.get(t).and_then(|o| o.as_ref()) {
             let lx0 = x_of(x0, live.at, sr, px);
             let lx1 = x_of(x0, live.at + live.frames.len() as u64, sr, px);
@@ -46065,7 +46096,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "MIDI + KEYBOARD BINDINGS",
-                "midi keyboard keys shortcut binding bindings reset defaults global track transport save search rack zoom mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
+                "midi keyboard keys shortcut binding bindings reset defaults global track transport save search rack zoom mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end run script file",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -46778,7 +46809,7 @@ const SETTINGS_CHIPS: [(&str, &str); 9] = [
 /// per-track and editing families below. Track values bind in the project
 /// window; master volume remains app-global. See
 /// `v210_every_action_has_one_binding_home`.
-const SETTINGS_GLOBAL_ROWS: [MidiAction; 18] = [
+const SETTINGS_GLOBAL_ROWS: [MidiAction; 19] = [
     MidiAction::RecSelected,
     MidiAction::ClearSelected,
     MidiAction::PlaySelected,
@@ -46787,6 +46818,7 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 18] = [
     MidiAction::SaveProject,
     MidiAction::SaveProjectAs,
     MidiAction::Export,
+    MidiAction::RunScript,
     MidiAction::Metronome,
     MidiAction::SelectNext,
     MidiAction::SelectPrev,
@@ -47096,6 +47128,8 @@ pub(crate) enum ConfirmEffect {
     /// `Yes` copies `env` (the values the popup named) onto every OTHER
     /// audio recording. No never-warn latch.
     EnvApplyAll { src: PathBuf, env: EnvCopy },
+    /// v3580: run the script the question described.
+    RunScript(script_action::ScriptJob),
 }
 
 /// v1079: the five per-recording envelope fields as a value, captured when
@@ -47410,6 +47444,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                     app.se_commit_now(&key, SampleEdit::default(), true);
                 }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
+                ConfirmEffect::RunScript(job) => app.start_script(job),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() && !app.refuse_read_only_asset(asset) {
                         let name = app.assets[asset].name.clone();
@@ -47456,6 +47491,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 ConfirmEffect::EnvApplyAll { .. } => {
                     "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
                 }
+                ConfirmEffect::RunScript(_) => "script not run \u{2014} nothing changed".into(),
                 ConfirmEffect::RemoveAssetFromProject { asset } => format!(
                     "kept asset \u{201c}{}\u{201d} \u{2014} its clips are intact",
                     app.assets
@@ -47501,7 +47537,7 @@ mod tests {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
         // Persisted bindings index MidiAction::ALL. Check the current width
         // here; Config's migration translates the older table widths.
-        assert_eq!(N_ACTIONS, 117);
+        assert_eq!(N_ACTIONS, 118);
         // Space is the default global transport toggle.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -74184,6 +74220,7 @@ mod tests {
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
     include!("ui/v3520_read_only_guard_tests.rs");
+    include!("ui/v3590_bus_view_tests.rs");
     include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
@@ -120699,7 +120736,7 @@ mod tests {
 
     #[test]
     fn v377_undo_slots_appended_with_combo_defaults() {
-        assert_eq!(N_ACTIONS, 117);
+        assert_eq!(N_ACTIONS, 118);
         // the v363 nudge quartet keeps 104..=107; the history pair APPENDS after it
         assert_eq!(MidiAction::ALL[107], MidiAction::NudgeDown, "nothing moved");
         assert_eq!(MidiAction::ALL[108], MidiAction::Undo);
