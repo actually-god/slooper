@@ -484,7 +484,7 @@ pub type AssetTable = Vec<Arc<[f32]>>;
 
 /// v219 (CLIP-XF): one track's clip-overlap crossfade setting, published
 /// by the GUI (the arrangement never carries it). `id` is the `xfcurve`
-/// transport id (0..=5 built-ins, 255 = Custom node curve); `nodes` is
+/// transport id (0..=6 built-ins, 255 = Custom node curve); `nodes` is
 /// the RESOLVED node table for id 255 (the GUI resolves the named preset
 /// at publish — a dangling name publishes empty, and the § 4 degradation
 /// law evaluates linear, never a panic, never silence). The DEFAULT is
@@ -18631,7 +18631,7 @@ mod w12g_tests {
     #[test]
     fn v219_overlap_crossfades_per_curve() {
         // AC1/AC3: every built-in arm sums the overlap through weights().
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let e = v219_xf_project(id, vec![]);
             let out = e.render_project().expect("clips exist");
             for s in [1000usize, 1125, 1250, 1500, 1750, 1875, 1999] {
@@ -18689,12 +18689,15 @@ mod w12g_tests {
         // with flat sources the sample-to-sample jump stays under one
         // sample's worth of ramp slope for every arm (a hard cut jumps
         // 1.0: |Δ| ≤ (source step) · max per-sample weight delta ≈ 2e-3).
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let e = v219_xf_project(id, vec![]);
             let out = e.render_project().unwrap();
             for s in [1000usize, 2000] {
                 let jump = (out[s] - out[s - 1]).abs();
-                assert!(jump < 5e-3, "curve {id} boundary jump at {s}: {jump}");
+                // Root is steepest where a side is silent: its last step in an
+                // N-sample overlap is sqrt(1/N) of the outgoing level.
+                let limit = if id == 6 { (1.0f32 / 1000.0).sqrt() } else { 5e-3 };
+                assert!(jump < limit, "curve {id} boundary jump at {s}: {jump}");
             }
         }
     }
@@ -18711,7 +18714,7 @@ mod w12g_tests {
         let e0 = Engine::new();
         e0.set_project(Arc::new(vec![a1.clone(), a2.clone()]), Arc::new(arr.clone()), 4500);
         let base = e0.render_project().unwrap();
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let e = Engine::new();
             e.set_clip_xf(0, id, Arc::from(vec![crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 }, crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 2.0 }]));
             e.set_project(Arc::new(vec![a1.clone(), a2.clone()]), Arc::new(arr.clone()), 4500);
@@ -18833,7 +18836,7 @@ mod w12g_tests {
         assert!((clip_xf_gain(&cfg, &e, 450) - 0.5).abs() < 1e-6, "lo-slot weight");
         // Cross-check every arm sample-for-sample against pair_xf_gain.
         let pairs = vec![(9usize, 7usize, 100u64, 200u64), (7, 8, 400, 500)];
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let cv = crate::xfcurve::XfCurve::from_id(id);
             for s in [100u64, 133, 200, 402, 499] {
                 let want = pair_xf_gain(&pairs, 7, cv, &[], s);
