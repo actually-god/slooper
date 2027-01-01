@@ -484,14 +484,13 @@ pub type OutSel = (String, u8);
 /// as one Arc whenever the rack changes. Clip lengths are the asset lengths.
 pub type AssetTable = Vec<Arc<[f32]>>;
 
-/// v219 (CLIP-XF): one track's clip-overlap crossfade setting, published
-/// by the GUI (the arrangement never carries it). `id` is the `xfcurve`
-/// transport id (0..=6 built-ins, 255 = Custom node curve); `nodes` is
-/// the RESOLVED node table for id 255 (the GUI resolves the named preset
-/// at publish — a dangling name publishes empty, and the § 4 degradation
-/// law evaluates linear, never a panic, never silence). The DEFAULT is
-/// id 1 = `Sine` = equal power: same-lane clip overlaps crossfade out of
-/// the box (card t_9fa8e8ad AC1).
+/// v219 (CLIP-XF): one track's clip crossfade curve, published by the GUI
+/// (the arrangement never carries it). `id` is the `xfcurve` transport id
+/// (0..=6 built-ins, 255 = Custom node curve) or, by default,
+/// `XF_GLOBAL_ID`: the track follows the global setting. `nodes` is the
+/// RESOLVED node table for id 255 (the GUI resolves the named preset at
+/// publish — a dangling name publishes empty, and the § 4 degradation law
+/// evaluates linear, never a panic, never silence).
 #[derive(Clone)]
 pub struct ClipXfCfg {
     pub id: u8,
@@ -500,7 +499,80 @@ pub struct ClipXfCfg {
 
 impl Default for ClipXfCfg {
     fn default() -> Self {
-        Self { id: crate::xfcurve::XfCurve::Sine.id(), nodes: Arc::new([]) }
+        Self { id: crate::xfcurve::XF_GLOBAL_ID, nodes: Arc::new([]) }
+    }
+}
+
+/// v3290: every crossfade setting in one snapshot, so playback and a running
+/// export each see the switch and the curves change together.
+#[derive(Clone)]
+pub struct ClipXfTable {
+    /// `Config::auto_xf`: off means no automatic fade on any track.
+    on: bool,
+    /// `Config::auto_xf_curve`, for tracks without a curve of their own.
+    global: crate::xfcurve::XfCurve,
+    tracks: Vec<ClipXfCfg>,
+}
+
+impl Default for ClipXfTable {
+    fn default() -> Self {
+        Self {
+            on: true,
+            global: crate::xfcurve::XfCurve::Root,
+            tracks: vec![ClipXfCfg::default(); MAX_LOOPS],
+        }
+    }
+}
+
+impl ClipXfTable {
+    /// The curve track `t` crossfades with; `None` = automatic fades are off.
+    #[inline]
+    fn curve(&self, t: usize) -> Option<(crate::xfcurve::XfCurve, &Arc<[crate::xfcurve::XfNode]>)> {
+        let c = self.tracks.get(t).filter(|_| self.on)?;
+        let own = c.id != crate::xfcurve::XF_GLOBAL_ID;
+        Some((if own { crate::xfcurve::XfCurve::from_id(c.id) } else { self.global }, &c.nodes))
+    }
+
+    /// The automatic fades of track `t` among the clips `keep` accepts, for
+    /// code that mixes clips off the audio thread (export, merge).
+    pub(crate) fn track(
+        &self,
+        arr: &Arrangement,
+        t: usize,
+        assets: &AssetTable,
+        keep: &dyn Fn(usize, usize) -> bool,
+    ) -> TrackXf {
+        let Some((curve, nodes)) = self.curve(t) else { return TrackXf::default() };
+        let fades = arr.auto_fades_among(t, &audio_len(assets), keep);
+        TrackXf { curve, nodes: nodes.clone(), fades }
+    }
+}
+
+/// Asset id to samples of audio; 0 for MIDI, automation and missing files.
+fn audio_len(assets: &AssetTable) -> impl Fn(u32) -> u64 + '_ {
+    |id| assets.get(id as usize).map_or(0, |d| d.len() as u64)
+}
+
+/// v3290: see [`ClipXfTable::track`].
+pub(crate) struct TrackXf {
+    curve: crate::xfcurve::XfCurve,
+    nodes: Arc<[crate::xfcurve::XfNode]>,
+    fades: Vec<Vec<crate::arrange::AutoFades>>,
+}
+
+impl Default for TrackXf {
+    fn default() -> Self {
+        Self { curve: crate::xfcurve::XfCurve::Root, nodes: Arc::new([]), fades: Vec::new() }
+    }
+}
+
+impl TrackXf {
+    /// Gain of one clip at a timeline sample, to be asked in rising order.
+    /// `None` when nothing fades it, so the caller's sum stays bit-exact.
+    pub(crate) fn gain(&self, lane: usize, clip: usize) -> Option<impl FnMut(u64) -> f32 + '_> {
+        let f = self.fades.get(lane)?.get(clip)?;
+        let mut next = 0;
+        (*f != Default::default()).then_some(move |s| f.gain(self.curve, &self.nodes, s, &mut next))
     }
 }
 
@@ -1526,17 +1598,17 @@ pub struct Engine {
     assets_gen: AtomicU64,
     arr: std::sync::Mutex<Arc<Arrangement>>,
     arr_gen: AtomicU64,
-    /// v229 (OPT-R2): pre-built clip-xf PAIR table (`Engine::set_project`
+    /// v229 (OPT-R2): pre-built automatic-fade table (`Engine::set_project`
     /// derives it off the RT thread; the RT only Arc-clones on a gen
     /// bump). The v219 in-callback rebuild was O(clips²)+allocs at clip
     /// drag rate — see `Proc`'s refresh guard for the consistency law.
-    xf_table: std::sync::Mutex<Arc<[crate::arrange::XfPair]>>,
+    xf_table: std::sync::Mutex<Arc<[crate::arrange::XfRow]>>,
     xf_table_gen: AtomicU64,
-    // ---- v219 (CLIP-XF): per-track clip-overlap crossfade --------------
-    /// Per-track curve table (parallel to tracks) + gen; the RT swaps the
-    /// Arc on a gen bump (the v46 refresh discipline). Setters are
-    /// GUI-rate only (pick from the track-head menu / project load).
-    clip_xf: std::sync::Mutex<Arc<Vec<ClipXfCfg>>>,
+    // ---- v219 (CLIP-XF): how clip overlaps crossfade -------------------
+    /// The global switch and curve plus each track's own curve + gen; the
+    /// RT swaps the Arc on a gen bump (the v46 refresh discipline). Setters
+    /// are GUI-rate only (settings / track-head menu / project load).
+    clip_xf: std::sync::Mutex<Arc<ClipXfTable>>,
     clip_xf_gen: AtomicU64,
     // ---- MIDI snapshots ---------------------------------------------------
     /// MIDI pattern table, indexed in parallel with `assets` (audio slots
@@ -1955,9 +2027,7 @@ impl Engine {
             arr_gen: AtomicU64::new(0),
             xf_table: std::sync::Mutex::new(Arc::new([])),
             xf_table_gen: AtomicU64::new(0),
-            clip_xf: std::sync::Mutex::new(Arc::new(
-                (0..MAX_LOOPS).map(|_| ClipXfCfg::default()).collect(),
-            )),
+            clip_xf: Default::default(),
             clip_xf_gen: AtomicU64::new(0),
             midi: std::sync::Mutex::new(Arc::new(Vec::new())),
             midi_gen: AtomicU64::new(0),
@@ -2922,19 +2992,15 @@ impl Engine {
         let (assets, arr, len) = derive_project(
             &self.bake_cache, self.tempo_map().as_deref(), self.sample_rate(), assets, arr, len,
         );
-        // v229 (OPT-R2): the clip-xf pair table is derived HERE (manager
+        // v229 (OPT-R2): the automatic-fade table is derived HERE (manager
         // thread — this runs from `manager_loop`, never in the RT
-        // callback): the O(clips²) sweep + Vecs stay off the RT thread
+        // callback): the sort + Vecs stay off the RT thread
         // even when clip drags push a project every frame. Publish
         // ORDER assets → arr → table (gen bumps last-of-each): the RT
         // refresh guard only swaps the table while its arr/assets
         // snapshots match the engine's CURRENT gens, so a mid-publish
         // reader never pairs a new table with stale snapshots.
-        let table: Arc<[crate::arrange::XfPair]> = Arc::from(arr.xf_pair_table(
-            &|id: u32| -> u64 {
-                assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
-            },
-        ));
+        let table: Arc<[crate::arrange::XfRow]> = arr.xf_table(&audio_len(&assets)).into();
         *self.assets.lock().unwrap() = assets;
         self.assets_gen.fetch_add(1, Ordering::Relaxed);
         *self.arr.lock().unwrap() = arr;
@@ -2956,7 +3022,17 @@ impl Engine {
         self.midi_gen.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// v219 (CLIP-XF): publish track `t`'s overlap-crossfade setting
+    /// v3290: the global crossfade setting (`Config::auto_xf` and
+    /// `auto_xf_curve`): heard at once, and by exports started from now on.
+    pub fn set_auto_xf(&self, on: bool, curve: crate::xfcurve::XfCurve) {
+        let mut v = (*self.clip_xf_cfg()).clone();
+        (v.on, v.global) = (on, curve);
+        *self.clip_xf.lock().unwrap() = Arc::new(v);
+        self.clip_xf_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// v219 (CLIP-XF): publish track `t`'s own crossfade curve, or
+    /// `XF_GLOBAL_ID` to follow the global setting
     /// (xfcurve transport id + resolved Custom node table; pass an empty
     /// table for built-ins or a dangling preset name — `weights` then
     /// degrades to linear per the § 4 law). GUI-thread rate only.
@@ -2970,16 +3046,16 @@ impl Engine {
         // Valid tables (incl. the empty built-in arm) pass untouched.
         let nodes: Arc<[crate::xfcurve::XfNode]> =
             if crate::xfcurve::table_ok(&nodes) { nodes } else { Arc::new([]) };
-        let mut v: Vec<ClipXfCfg> = (**self.clip_xf.lock().unwrap()).clone();
-        if let Some(slot) = v.get_mut(t) {
+        let mut v = (*self.clip_xf_cfg()).clone();
+        if let Some(slot) = v.tracks.get_mut(t) {
             *slot = ClipXfCfg { id, nodes };
         }
         *self.clip_xf.lock().unwrap() = Arc::new(v);
         self.clip_xf_gen.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whole per-track clip-xf table (RT-snapshot shape; pins use it too).
-    pub fn clip_xf_cfg(&self) -> Arc<Vec<ClipXfCfg>> {
+    /// Every crossfade setting (the snapshot playback and exports read).
+    pub fn clip_xf_cfg(&self) -> Arc<ClipXfTable> {
         self.clip_xf.lock().unwrap().clone()
     }
 
@@ -2988,7 +3064,7 @@ impl Engine {
     /// MAX_LOOPS.
     #[cfg(test)]
     pub fn clip_xf_at(&self, t: usize) -> ClipXfCfg {
-        self.clip_xf_cfg().get(t).cloned().unwrap_or_default()
+        self.clip_xf_cfg().tracks.get(t).cloned().unwrap_or_default()
     }
 
     pub fn clip_xf_gen(&self) -> u64 {
@@ -3166,8 +3242,8 @@ impl Engine {
         self.arr_gen.load(Ordering::Relaxed)
     }
 
-    /// v229: live clip-xf pair table (RT snapshot shape; pins read it too).
-    pub fn xf_table(&self) -> Arc<[crate::arrange::XfPair]> {
+    /// v229: live automatic-fade table (RT snapshot shape; pins read it too).
+    pub fn xf_table(&self) -> Arc<[crate::arrange::XfRow]> {
         self.xf_table.lock().unwrap().clone()
     }
 
@@ -3561,7 +3637,7 @@ pub(crate) struct OfflineRender {
     project: OfflineProject,
     chains: Arc<[TrackFx; MAX_LOOPS]>,
     master_fx: TrackFx,
-    clip_xf: Arc<Vec<ClipXfCfg>>,
+    clip_xf: Arc<ClipXfTable>,
     tracks: [OfflineTrack; MAX_LOOPS],
     sc_recv: Vec<f32>,
     synths: Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>,
@@ -3925,20 +4001,11 @@ impl OfflineRender {
             // Audio clips: the clip is pinned at `pos` and the source
             // starts at `cut` (identical to the live callback); `play_len`
             // past the source contributes silence (nothing summed).
-            // v219 (CLIP-XF): same-lane overlap pairs, SAME law as the
-            // live callback — the earlier clip of a pair takes w_lo over
-            // the shared span, the later w_hi (weights = the ONE
-            // xfcurve law; outside any window the multiply is skipped and
-            // the arithmetic is the historical expression bit-for-bit).
-            let (xcv, x_nodes) = {
-                let cfg = &self.clip_xf;
-                let c = cfg.get(t).cloned().unwrap_or_default();
-                (crate::xfcurve::XfCurve::from_id(c.id), c.nodes)
-            };
-            for lane in &arr.tracks[t].lanes {
-                let pairs = crate::arrange::lane_xf_pairs(lane, &|id| {
-                    assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
-                });
+            // v3290: overlapping clips crossfade by the live callback's rule
+            // (`Arrangement::auto_pairs`); a clip nothing fades skips the
+            // multiply, so its samples stay bit-exact.
+            let xfs = self.clip_xf.track(arr, t, assets, &|_, _| true);
+            for (ln, lane) in arr.tracks[t].lanes.iter().enumerate() {
                 for (cj, cl) in lane.clips.iter().enumerate() {
                     let data = match assets.get(cl.asset as usize) {
                         Some(d) if !d.is_empty() => d,
@@ -3946,12 +4013,12 @@ impl OfflineRender {
                     };
                     let alen = data.len() as u64;
                     let fades = cl.fades(alen);
+                    let mut xf = xfs.gain(ln, cj);
                     for k in fades.start as usize..cl.read_end(alen).min(len as u64) as usize {
                         let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
                         let mut v = s * scale * cl.gain * fades.at(k as u64);
-                        let ks = k as u64;
-                        if !pairs.is_empty() {
-                            v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
+                        if let Some(gain) = &mut xf {
+                            v *= gain(k as u64);
                         }
                         trk[k] += v;
                     }
@@ -4272,15 +4339,13 @@ impl OfflineRender {
         let sr = self.sample_rate();
         let tmap = &self.project.tempo;
         let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
-        let clips: Vec<(usize, u32, crate::arrange::Clip)> = items
+        // (track, (lane, clip), the clip)
+        let clips: Vec<(usize, (usize, usize), crate::arrange::Clip)> = items
             .iter()
             .filter_map(|(t, k, c)| {
                 let cl = arr.tracks.get(*t)?.lanes.get(*k)?.clips.get(*c).copied()?;
                 if assets.get(cl.asset as usize).is_some() {
-                    // v219: keep the LANE id — overlap pairing (below) is
-                    // same-lane only, a cross-lane selection must never
-                    // crossfade.
-                    Some((*t, *k as u32, cl))
+                    Some((*t, (*k, *c), cl))
                 } else {
                     None
                 }
@@ -4311,7 +4376,8 @@ impl OfflineRender {
         // across clips and ring to the window end (state from before the
         // window is, by definition, not part of a range render; sidechain
         // sends feed the aligned dry taps of the SELECTED clips only).
-        let mut bytrk: Vec<(usize, Vec<(u32, crate::arrange::Clip)>)> = Vec::new();
+        type TrackClips = Vec<((usize, usize), crate::arrange::Clip)>;
+        let mut bytrk: Vec<(usize, TrackClips)> = Vec::new();
         for (t, ln, cl) in &clips {
             match bytrk.iter_mut().find(|(k, _)| *k == *t) {
                 Some(e) => e.1.push((*ln, *cl)),
@@ -4348,29 +4414,18 @@ impl OfflineRender {
             }
             // Audio clips: same clip-pinned-at-pos mapping as live playback
             // and render_tracks; the selection window slices the output.
-            // v219 (CLIP-XF): same-lane pairs over the SELECTED clips
-            // (lane-keyed — a cross-lane selection never crossfades; the
-            // law is the live callback's, weights included).
-            let sel_clips: Vec<crate::arrange::Clip> =
-                tclips.iter().map(|&(_, c)| c).collect();
-            let sel_keys: Vec<u32> = tclips.iter().map(|&(l, _)| l).collect();
-            let pairs = crate::arrange::clips_xf_pairs(
-                &sel_clips,
-                &sel_keys,
-                &|id| assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0),
-            );
-            let (xcv, x_nodes) = {
-                let cfg = &self.clip_xf;
-                let c = cfg.get(t).cloned().unwrap_or_default();
-                (crate::xfcurve::XfCurve::from_id(c.id), c.nodes)
-            };
-            for (cj, &(_, cl)) in tclips.iter().enumerate() {
+            // v3290: the live crossfade rule among the SELECTED clips (one
+            // that is left out fades nothing).
+            let chosen: std::collections::HashSet<_> = tclips.iter().map(|c| c.0).collect();
+            let xfs = self.clip_xf.track(arr, t, assets, &|k, c| chosen.contains(&(k, c)));
+            for &((ln, cj), cl) in &tclips {
                 let data = match assets.get(cl.asset as usize) {
                     Some(d) if !d.is_empty() => d,
                     _ => continue,
                 };
                 let alen = data.len() as u64;
                 let fades = cl.fades(alen);
+                let mut xf = xfs.gain(ln, cj);
                 for k in fades.start as usize..cl.read_end(alen) as usize {
                     let o = k - from as usize;
                     if o >= len {
@@ -4378,9 +4433,8 @@ impl OfflineRender {
                     }
                     let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
                     let mut v = s * tamp * cl.gain * fades.at(k as u64);
-                    let ks = k as u64;
-                    if !pairs.is_empty() {
-                        v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
+                    if let Some(gain) = &mut xf {
+                        v *= gain(k as u64);
                     }
                     trk[o] += v;
                 }
@@ -4896,19 +4950,10 @@ struct ClipEntry {
     /// Per-clip gain and ramps in absolute source timeline samples.
     gain: f32,
     fades: crate::arrange::ClipFades,
-    /// v219 (CLIP-XF): inline overlap ramps (resolved from the pair table
-    /// at collect time via the clip's walk-order serial) — for sample `s`
-    /// in `[xf_s[r], xf_e[r])` multiply by w_lo (this clip is the EARLIER
-    /// of the pair) or w_hi (`xf_hi[r]`: the LATER). Outside every window
-    /// the multiply is skipped entirely ⇒ non-overlap samples run the
-    /// exact historical expression (bit-identical). More than `MAX_XF_R`
-    /// pairs on one clip keeps the first `MAX_XF_R` (documented degradation
-    /// for a pathologic clip pile — a real lane never reaches this density).
-    xf_s: [u64; MAX_XF_R],
-    xf_e: [u64; MAX_XF_R],
-    xf_span: [f32; MAX_XF_R],
-    xf_hi: [bool; MAX_XF_R],
-    xf_n: u8,
+    /// v3290: this clip's automatic fades within the block, as an index
+    /// range of `Proc::xf_table` (which only changes between blocks). Empty
+    /// for most clips: they skip the multiply and stay bit-exact.
+    xf: (usize, usize),
     /// v790 (live look-ahead PDC): timeline position of output sample `i`
     /// minus `p0 + i` — the fades / overlap ramps evaluate at the SOURCE
     /// timeline, which a latent track reads `lead` samples ahead (and,
@@ -4917,55 +4962,14 @@ struct ClipEntry {
     shift: i64,
 }
 
-/// v219: inline overlap-ramp slots per clip entry (see `ClipEntry`).
-const MAX_XF_R: usize = 4;
-
-/// v219: the ONE offline overlap-gain law — multiply `clip j`'s sample by
-/// the pair weights of every window covering sample `ks` (earlier clip of
-/// a pair takes w_lo, later w_hi; `weights` owns the curve + § 4 custom
-/// degradation). `1.0` when no window covers — and callers keep an
-/// `is_empty` guard so a pair-free render stays bit-identical arithmetic.
-/// Shared by the project/track render AND the selection render (one law,
-/// one pin surface); the live RT callback carries the same law as inline
-/// arrays on the clip entry (`clip_xf_gain`).
+/// v219: what one clip's automatic fades (`rows`, all of one track) make of
+/// its level at timeline sample `s`, in the live callback. Allocation-free;
+/// exports use `TrackXf::gain`, over the same `arrange::xf_ramp`.
 #[inline]
-fn pair_xf_gain(
-    pairs: &[(usize, usize, u64, u64)],
-    cj: usize,
-    cv: crate::xfcurve::XfCurve,
-    nodes: &[crate::xfcurve::XfNode],
-    ks: u64,
-) -> f32 {
-    let mut g = 1.0f32;
-    for &(a, b, x0, x1) in pairs.iter() {
-        if (a == cj || b == cj) && ks >= x0 && ks < x1 {
-            let (lo, hi) =
-                crate::xfcurve::weights(cv, nodes, (ks - x0) as f32 / (x1 - x0) as f32);
-            g *= if a == cj { lo } else { hi };
-        }
-    }
-    g
-}
-
-/// v219: the live-callback twin of `pair_xf_gain` over the per-entry
-/// inline ramp arrays (allocation-free; RT hot loop). Product of every
-/// window's weight at `s`; the caller's `xf_n != 0` guard keeps the
-/// pair-free path bit-identical.
-#[inline]
-fn clip_xf_gain(cfg: &ClipXfCfg, e: &ClipEntry, s: u64) -> f32 {
-    let cv = crate::xfcurve::XfCurve::from_id(cfg.id);
-    let mut g = 1.0f32;
-    for r in 0..e.xf_n as usize {
-        if s >= e.xf_s[r] && s < e.xf_e[r] {
-            let (lo, hi) = crate::xfcurve::weights(
-                cv,
-                &cfg.nodes,
-                (s - e.xf_s[r]) as f32 / e.xf_span[r],
-            );
-            g *= if e.xf_hi[r] { hi } else { lo };
-        }
-    }
-    g
+fn clip_xf_gain(cfg: &ClipXfTable, rows: &[crate::arrange::XfRow], t: usize, s: u64) -> f32 {
+    let Some((cv, nodes)) = cfg.curve(t) else { return 1.0 };
+    let ramp = |r: &crate::arrange::XfRow| crate::arrange::xf_ramp(cv, nodes, r.range, r.fade_in, s);
+    rows.iter().map(ramp).product()
 }
 
 unsafe impl Send for ClipEntry {}
@@ -7249,19 +7253,16 @@ struct Proc {
     /// Reusable per-block clip window list (taken out of self during the
     /// block so the sample loop can call `&mut self` effect code freely).
     clip_buf: Vec<ClipEntry>,
-    /// v219 (CLIP-XF): same-lane overlap pairs `(track, serial_a,
-    /// serial_b, s, e)`. v229 (OPT-R2): the table arrives PRE-BUILT from
-    /// `Engine::set_project` (manager thread) as an Arc — the RT refresh
-    /// is a gen check + Arc clone, never the O(clips²) sweep the v219
-    /// in-callback rebuild ran at clip drag rate. Serial keying = the
-    /// `track_xf_serial_pairs` walk order, which `collect_clips` mirrors,
-    /// so entries resolve their ramps with no side channel. Empty (the
-    /// common case) ⇒ the sample loop never touches the crossfade path.
-    xf_table: Arc<[crate::arrange::XfPair]>,
+    /// v219 (CLIP-XF): the automatic fades of the whole project. v229
+    /// (OPT-R2): the table arrives PRE-BUILT from `Engine::set_project`
+    /// (manager thread) as an Arc — the RT refresh is a gen check + Arc
+    /// clone, never a sweep over the clips. Empty (the common case) ⇒ the
+    /// sample loop never touches the crossfade path.
+    xf_table: Arc<[crate::arrange::XfRow]>,
     xf_table_gen: u64,
     /// v219: per-track curve snapshot (gen swap, v46 discipline). RT only
     /// reads it after the swap; weights() is allocation-free.
-    xf_cfg: Arc<Vec<ClipXfCfg>>,
+    xf_cfg: Arc<ClipXfTable>,
     xf_cfg_gen: u64,
     // ---- MIDI playback ------------------------------------------------------
     synths_cache: Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>,
@@ -8169,7 +8170,7 @@ impl Proc {
                 continue;
             }
             // v219: serial counts EVERY clip of the walk (empty/MIDI ones
-            // too) — the exact order `track_xf_serial_pairs` numbered.
+            // too) — the exact order `Arrangement::xf_table` numbered.
             // v790: this track's read windows for the block — ONE segment
             // `(timeline start, out offset, len)` normally; a latent
             // track (`lead` > 0) reads `lead` samples ahead and, when the
@@ -8200,25 +8201,6 @@ impl Proc {
                         let off = (cl.cut + (wd0 - dstart)) as usize;
                         let off = off.min(data.len().saturating_sub(1));
                         let base = unsafe { data.as_ptr().add(off) };
-                        // v219: attach this clip's overlap ramps (empty pair
-                        // table — the common case — short-circuits at zero cost).
-                        let mut xf_s = [0u64; MAX_XF_R];
-                        let mut xf_e = [0u64; MAX_XF_R];
-                        let mut xf_span = [0.0f32; MAX_XF_R];
-                        let mut xf_hi = [false; MAX_XF_R];
-                        let mut xf_n = 0u8;
-                        for &(pt, a, b, s0, e0) in self.xf_table.iter() {
-                            if pt as usize == t
-                                && (a == my_serial || b == my_serial)
-                                && (xf_n as usize) < MAX_XF_R
-                            {
-                                xf_s[xf_n as usize] = s0;
-                                xf_e[xf_n as usize] = e0;
-                                xf_span[xf_n as usize] = (e0 - s0) as f32;
-                                xf_hi[xf_n as usize] = b == my_serial;
-                                xf_n += 1;
-                            }
-                        }
                         entries.push(ClipEntry {
                             track: t as u8,
                             ptr: base,
@@ -8226,11 +8208,7 @@ impl Proc {
                             i1: out_off + (wd1 - seg_t0) as usize,
                             gain: cl.gain,
                             fades: cl.fades(alen),
-                            xf_s,
-                            xf_e,
-                            xf_span,
-                            xf_hi,
-                            xf_n,
+                            xf: crate::arrange::xf_rows(&self.xf_table, t as u8, my_serial, wd0, wd1),
                             shift: seg_t0 as i64 - (p0 + out_off as u64) as i64,
                         });
                     }
@@ -10305,16 +10283,12 @@ impl Proc {
                             let mut v = unsafe { *e.ptr.add(i - e.i0) } * e.gain;
                             let s = (p0 as i64 + i as i64 + e.shift) as u64;
                             v *= e.fades.at(s);
-                            // v219 (CLIP-XF): same-lane overlap crossfade.
-                            // Weights are evaluated ONLY inside an overlap
-                            // window (outside, the sample keeps the exact
-                            // historical expression — bit-identical); the
-                            // curve + Custom node table are the per-track
-                            // snapshot, and the pair's EARLIER clip takes
-                            // w_lo, the LATER w_hi. Degradation (empty /
-                            // dangling table → linear) is `weights`' § 4 law.
-                            if e.xf_n != 0 {
-                                v *= clip_xf_gain(&self.xf_cfg[e.track as usize], e, s);
+                            // v219 (CLIP-XF): automatic crossfade. Only a
+                            // clip with a fade in this block multiplies;
+                            // the rest stay bit-exact.
+                            if e.xf.0 < e.xf.1 {
+                                let rows = &self.xf_table[e.xf.0..e.xf.1];
+                                v *= clip_xf_gain(&self.xf_cfg, rows, e.track as usize, s);
                             }
                             acc[e.track as usize] += v;
                         }
@@ -16251,6 +16225,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
     include!("v3080_audio_stretch_tests.rs");
+    include!("v3290_auto_xfade_tests.rs");
     include!("v2480_export_values_tests.rs");
     include!("v2510_export_curves_tests.rs");
     include!("v2540_export_plugin_curves_tests.rs");
@@ -18821,12 +18796,12 @@ mod w12g_tests {
 
     #[test]
     fn v219_sine_default_and_constant_power() {
-        // AC1: the Engine default (and the pre-v219-file project default)
-        // is equal power — and equal power keeps the SUM OF SQUARES of the
+        // AC1: the Engine default is equal power (v3290: the global Root) —
+        // and equal power keeps the SUM OF SQUARES of the
         // pair constant across the ramp (the law behind "no dip/boost";
         // the linear pair dips to half power at the midpoint).
         let e = Engine::new();
-        assert_eq!(e.clip_xf_at(0).id, crate::xfcurve::XfCurve::Sine.id());
+        assert_eq!(e.clip_xf_at(0).id, crate::xfcurve::XF_GLOBAL_ID);
         let (wlo0, whi0) =
             crate::xfcurve::weights(crate::xfcurve::XfCurve::Sine, &[], 0.0);
         let p0 = wlo0 * wlo0 + whi0 * whi0;
@@ -18841,8 +18816,8 @@ mod w12g_tests {
         }
         let (lo, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Linear, &[], 0.5);
         assert!((lo * lo + hi * hi - 0.5).abs() < 1e-6, "linear mid dips to half power");
-        // Rendered midpoint under the default = sine hand value (guards
-        // against the law itself breaking in lockstep with the pins).
+        // Rendered midpoint under the default = hand value (guards against
+        // the law itself breaking in lockstep with the pins).
         let a1: Arc<[f32]> = Arc::from(vec![1.0f32; 2000]);
         let a2: Arc<[f32]> = Arc::from(vec![2.0f32; 2000]);
         let mut arr = Arrangement::new();
@@ -18851,10 +18826,10 @@ mod w12g_tests {
         let e = Engine::new();
         e.set_project(Arc::new(vec![a1, a2]), Arc::new(arr), 3000);
         let out = e.render_project().unwrap();
-        // Midpoint: 1·cos(π/4) + 2·sin(π/4) = 3/√2 (the equal-power sum
-        // of a 1.0 and a 2.0 source — power held, no null/dip).
+        // Midpoint: (1 + 2)·√½ = 3/√2 (the equal-power sum of a 1.0 and a
+        // 2.0 source — power held, no null/dip).
         let mid = 3.0 * std::f32::consts::FRAC_1_SQRT_2;
-        assert!((out[1500] - mid).abs() < 1e-4, "default sine mid {} vs {mid}", out[1500]);
+        assert!((out[1500] - mid).abs() < 1e-4, "default mid {} vs {mid}", out[1500]);
     }
 
     #[test]
@@ -18963,54 +18938,24 @@ mod w12g_tests {
     }
 
     #[test]
-    fn v219_pair_xf_gain_units() {
-        // The shared offline law, isolated: no covering window = 1.0
-        // (identity), earlier clip takes w_lo, later takes w_hi, and a
-        // clip paired on BOTH sides gets the PRODUCT of both windows.
-        let pairs = vec![(0usize, 1usize, 100u64, 200u64), (1, 2, 100, 200)];
-        let cv = crate::xfcurve::XfCurve::Linear;
-        assert_eq!(pair_xf_gain(&[], 0, cv, &[], 150), 1.0, "no pairs = identity");
-        assert_eq!(pair_xf_gain(&pairs, 0, cv, &[], 50), 1.0, "outside any window");
-        assert!((pair_xf_gain(&pairs, 0, cv, &[], 150) - 0.5).abs() < 1e-6, "earlier = lo");
-        assert!((pair_xf_gain(&pairs, 1, cv, &[], 150) - 0.25).abs() < 1e-6, "middle = hi·lo");
-        assert!((pair_xf_gain(&pairs, 2, cv, &[], 150) - 0.5).abs() < 1e-6, "later = hi");
-        // Custom with a dangling (empty) table degrades to linear (§ 4).
-        let (lo, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Custom, &[], 0.5);
-        assert!((pair_xf_gain(&pairs, 0, crate::xfcurve::XfCurve::Custom, &[], 150) - lo).abs() < 1e-6);
-        let _ = hi;
-    }
-
-    #[test]
     fn v219_rt_ramp_gain_matches_the_offline_law() {
-        // The RT callback's array-based twin computes the SAME product
-        // (this is the only behavioral pin for the live mix multiply —
-        // Proc itself is RT-inline and cannot be built in unit tests).
-        let e = ClipEntry {
-            track: 0,
-            ptr: std::ptr::null(),
-            i0: 0,
-            i1: 0,
-            gain: 1.0,
-            fades: crate::arrange::Clip::new(0, 0).fades(0),
-            xf_s: [100, 400, 0, 0],
-            xf_e: [200, 500, 0, 0],
-            xf_span: [100.0, 100.0, 0.0, 0.0],
-            xf_hi: [true, false, false, false],
-            xf_n: 2,
-            shift: 0,
-        };
-        let cfg = ClipXfCfg { id: 0, nodes: std::sync::Arc::new([]) };
-        assert_eq!(clip_xf_gain(&cfg, &e, 50), 1.0, "outside every window");
-        assert!((clip_xf_gain(&cfg, &e, 150) - 0.5).abs() < 1e-6, "hi-slot weight");
-        assert!((clip_xf_gain(&cfg, &e, 450) - 0.5).abs() < 1e-6, "lo-slot weight");
-        // Cross-check every arm sample-for-sample against pair_xf_gain.
-        let pairs = vec![(9usize, 7usize, 100u64, 200u64), (7, 8, 400, 500)];
-        for id in 0..=6u8 {
-            let cv = crate::xfcurve::XfCurve::from_id(id);
-            for s in [100u64, 133, 200, 402, 499] {
-                let want = pair_xf_gain(&pairs, 7, cv, &[], s);
-                let got = clip_xf_gain(&ClipXfCfg { id, nodes: std::sync::Arc::new([]) }, &e, s);
-                assert!((want - got).abs() < 1e-6, "arm {id} @ {s}: {got} vs {want}");
+        // One clip that fades in over [100, 200) and out over [400, 500):
+        // the callback's rows and the export's fades give the same gain.
+        let fades = crate::arrange::AutoFades { fade_in: Some((100, 200)), fade_out: vec![(400, 500)] };
+        let row = |range, fade_in| crate::arrange::XfRow { track: 0, clip: 0, range, fade_in };
+        let rows = [row((100, 200), true), row((400, 500), false)];
+        for cv in crate::xfcurve::XfCurve::BUILTINS {
+            let cfg = ClipXfTable { global: cv, ..Default::default() };
+            let mut next = 0;
+            for s in [50u64, 100, 133, 199, 200, 400, 402, 499, 500] {
+                let (out, inn) = crate::xfcurve::weights(cv, &[], (s % 100) as f32 / 100.0);
+                let want = match s {
+                    100..200 => inn,
+                    400..500 => out,
+                    _ => 1.0,
+                };
+                assert_eq!(clip_xf_gain(&cfg, &rows, 0, s), want, "callback, {cv:?} @ {s}");
+                assert_eq!(fades.gain(cv, &[], s, &mut next), want, "export, {cv:?} @ {s}");
             }
         }
     }
@@ -19028,19 +18973,19 @@ mod w12g_tests {
                 .count()
         };
         assert_eq!(
-            active(concat!("v *= clip_xf_ga", "in(&self.xf_cfg[e.track as usize], e, s);")),
+            active(concat!("v *= clip_xf_ga", "in(&self.xf_cfg, rows, e.track as usize, s);")),
             1,
             "the live RT multiply calls the RT twin exactly once"
         );
         assert_eq!(
-            active(concat!("v *= pair_xf_ga", "in(&pairs, cj, xcv, &x_nodes, ks);")),
+            active(concat!("v *= ga", "in(k as u64);")),
             2,
             "project/track render AND selection render each call the offline law"
         );
         assert_eq!(
-            active(concat!("xf_hi[xf_n as usi", "ze] = b == my_serial;")),
+            active(concat!("xf: crate::arrange::xf_ro", "ws(&self.xf_table,")),
             1,
-            "collect_clips still attaches the serial-tagged ramps (RT path)"
+            "collect_clips still attaches each clip's fades (RT path)"
         );
     }
 
@@ -19049,29 +18994,12 @@ mod w12g_tests {
     #[test]
     fn v229_set_project_publishes_pair_table() {
         // AC2: the table is BUILT in the SetProject path (manager
-        // thread) and published with a gen — content twins the pinned
-        // scan through the real publish, follows edits, and the
+        // thread) and published with a gen — it follows edits, and the
         // v219-fixture literal pins the exact table.
         let e = v219_xf_project_at(0, vec![], 0, 1000); // overlap [1000,2000)
         assert_eq!(e.xf_table_gen(), 1, "one set_project = one table gen");
-        assert_eq!(
-            &e.xf_table()[..],
-            &[(0u8, 0u32, 1u32, 1000u64, 2000u64)][..],
-            "v219 overlap fixture = exactly one track-0 pair row"
-        );
-        let arr = e.arrangement();
-        let assets = e.assets();
-        let alen = |id: u32| -> u64 {
-            assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
-        };
-        let want: Vec<crate::arrange::XfPair> = (0..MAX_LOOPS)
-            .flat_map(|t| {
-                arr.track_xf_serial_pairs(t, &alen)
-                    .into_iter()
-                    .map(move |(a, b, s, ee)| (t as u8, a, b, s, ee))
-            })
-            .collect();
-        assert_eq!(&e.xf_table()[..], &want[..], "published table == pinned scan");
+        let row = |clip, fade_in| crate::arrange::XfRow { track: 0, clip, range: (1000, 2000), fade_in };
+        assert_eq!(e.xf_table()[..], [row(0, false), row(1, true)], "one fade-out, one fade-in");
         // Cross-lane placement (additive lane law) → no pairs at all.
         let e2 = v219_xf_project_at(0, vec![], 1, 1000);
         assert!(e2.xf_table().is_empty(), "cross-lane overlap must not pair");
@@ -19115,7 +19043,7 @@ mod w12g_tests {
         for gone in [
             concat!("rebuild_xf", "_pairs"),
             concat!("xf_", "dirty"),
-            concat!("track_xf_serial", "_pairs"),
+            concat!("self.arr.auto", "_"),
         ] {
             assert_eq!(
                 active(gone),
@@ -19134,14 +19062,14 @@ mod w12g_tests {
             "exactly one RT Arc-swap site"
         );
         assert_eq!(
-            active(concat!("in self.xf_tab", "le.iter()")),
+            active(concat!("xf_rows(&self.xf_tab", "le,")),
             1,
             "collect_clips consumes the swapped table"
         );
         assert_eq!(
-            active(concat!("arr.xf_pair_ta", "ble(")),
+            active(concat!("arr.xf_ta", "ble(")),
             1,
-            "the sweep builder is called exactly once — in set_project"
+            "the table builder is called exactly once — in set_project"
         );
         // PLACEMENT law: the table Arc-swap precedes clip-window build.
         let body = super::w4_tests::extract_fn(src, "fn process_block_core(");
@@ -19203,28 +19131,19 @@ mod w12g_tests {
             crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
         ];
         e.set_clip_xf(0, crate::xfcurve::XF_CUSTOM_ID, good.clone().into());
-        let cfg = e.clip_xf_at(0);
-        assert_eq!(&*cfg.nodes, &good[..], "gate forwards the valid table");
-        let ent = ClipEntry {
-            track: 0,
-            ptr: std::ptr::null(),
-            i0: 0,
-            i1: 0,
-            gain: 1.0,
-            fades: crate::arrange::Clip::new(0, 0).fades(0),
-            xf_s: [100, 0, 0, 0],
-            xf_e: [200, 0, 0, 0],
-            xf_span: [100.0, 0.0, 0.0, 0.0],
-            xf_hi: [true, false, false, false],
-            xf_n: 1,
-            shift: 0,
+        assert_eq!(&*e.clip_xf_at(0).nodes, &good[..], "gate forwards the valid table");
+        let cfg = e.clip_xf_cfg();
+        let rows = [crate::arrange::XfRow { track: 0, clip: 0, range: (100, 200), fade_in: true }];
+        let fades = crate::arrange::AutoFades { fade_in: Some((100, 200)), fade_out: Vec::new() };
+        let offline = |cfg: &ClipXfTable, s| {
+            let (cv, nodes) = cfg.curve(0).unwrap();
+            fades.gain(cv, nodes, s, &mut 0)
         };
-        let pairs = vec![(9usize, 7usize, 100u64, 200u64)];
         for s in [100u64, 133, 160, 199] {
             let t = (s - 100) as f32 / 100.0;
             let (_, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Custom, &good, t);
-            let rt = clip_xf_gain(&cfg, &ent, s);
-            let off = pair_xf_gain(&pairs, 7, crate::xfcurve::XfCurve::Custom, &cfg.nodes, s);
+            let rt = clip_xf_gain(&cfg, &rows, 0, s);
+            let off = offline(&cfg, s);
             assert!((rt - hi).abs() < 1e-9, "RT twin @ {s}: {rt} vs {hi}");
             assert!((off - hi).abs() < 1e-9, "offline twin @ {s}: {off} vs {hi}");
         }
@@ -19238,17 +19157,13 @@ mod w12g_tests {
             ]
             .into(),
         );
-        let cfg = e.clip_xf_at(0);
-        assert!(cfg.nodes.is_empty());
+        assert!(e.clip_xf_at(0).nodes.is_empty());
+        let cfg = e.clip_xf_cfg();
         for s in [100u64, 133, 160, 199] {
             let t = (s - 100) as f32 / 100.0;
             let (_, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Linear, &[], t);
-            assert_eq!(clip_xf_gain(&cfg, &ent, s), hi, "RT twin linear @ {s}");
-            assert_eq!(
-                pair_xf_gain(&pairs, 7, crate::xfcurve::XfCurve::Custom, &cfg.nodes, s),
-                hi,
-                "offline Custom+empty linear @ {s}"
-            );
+            assert_eq!(clip_xf_gain(&cfg, &rows, 0, s), hi, "RT twin linear @ {s}");
+            assert_eq!(offline(&cfg, s), hi, "offline Custom+empty linear @ {s}");
         }
     }
 

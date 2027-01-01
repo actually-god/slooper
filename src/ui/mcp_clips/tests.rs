@@ -306,12 +306,16 @@ fn v291_clips_move_overlap_is_allowed_and_reports_crossfade() {
     let s = structured(&mut app, "clips.move", json!({"track": 0, "lane": 0, "index": 1, "position": 3_000}));
     let xf = s["crossfades"].as_array().unwrap();
     assert_eq!(xf.len(), 1, "the new same-lane overlap is a CLIP-XF pair: {s}");
-    assert_eq!(xf[0]["with_index"], json!(0));
+    assert_eq!((&xf[0]["with_lane"], &xf[0]["with_index"]), (&json!(0), &json!(0)));
     assert_eq!(xf[0]["start"], json!(3_000));
     assert_eq!(xf[0]["end"], json!(4_000));
     assert_eq!(xf[0]["fades"], json!("in"), "the later row fades IN");
     let s = structured(&mut app, "clips.move", json!({"track": 0, "lane": 0, "index": 1, "position": 8_000}));
     assert!(s["crossfades"].as_array().unwrap().is_empty());
+    // v3290: with the global switch off an overlap only adds.
+    structured(&mut app, "settings.set", json!({"name": "auto_xf", "value": false}));
+    let s = structured(&mut app, "clips.move", json!({"track": 0, "lane": 0, "index": 1, "position": 3_000}));
+    assert!(s["crossfades"].as_array().unwrap().is_empty(), "{s}");
 }
 
 // ── clips.split ───────────────────────────────────────────────────────────

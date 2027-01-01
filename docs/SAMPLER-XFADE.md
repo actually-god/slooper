@@ -2,7 +2,8 @@
 
 > **Changed since this was written** (the text below is the design record):
 >
-> - Loop seams and clip overlaps default to equal-power sine; zone blends still default to linear.
+> - Loop seams default to equal-power sine; zone blends still default to linear. Clip overlaps follow
+>   the global crossfade setting, equal-power root by default.
 > - A Custom loop seam uses the track's selected custom curve, or linear if none is active.
 > - Projects with tempo sections or non-default follow modes are now saved as format 4.
 

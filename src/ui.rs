@@ -125,6 +125,7 @@ mod fm_view;
 mod additive_view;
 mod grain_view;
 mod tri_view;
+mod topbar_fit;
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -2307,7 +2308,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.unsolo_all();
         ui.close();
     }
-    // v219 (CLIP-XF): the curve for SAME-LANE clip overlaps on this track.
+    // v219 (CLIP-XF): the curve this track's clip overlaps crossfade with.
+    // v3290: by default the global one; a pick here is the track's own.
     // Built-ins are the ONE xfcurve arm table; the "custom" entries are the
     // track's existing crossfade presets (the sampler-map window's store —
     // this menu PICKS; drawing/saving lives there, so one store, one
@@ -2315,7 +2317,9 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // are auto-assigned by placement (ephemeral), so a per-lane pick would
     // reshuffle under the user and has no widget home.
     let (cur_id, cur_name) =
-        app.track_xf.get(t).cloned().unwrap_or((1, String::new()));
+        app.track_xf.get(t).cloned().unwrap_or((crate::xfcurve::XF_GLOBAL_ID, String::new()));
+    let global = if app.auto_xf { app.auto_xf_curve.label() } else { "off" };
+    let global = format!("global setting ({global})");
     let xf_lib: Vec<String> = app
         .sampler_maps
         .get(t)
@@ -2325,6 +2329,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let mut xf_pick: Option<(u8, String, String)> = None; // (id, name, echo)
     ui.menu_button("Clip crossfade", crate::kit::scrolled(|ui| {
         for (id, label) in [
+            (crate::xfcurve::XF_GLOBAL_ID, global.as_str()),
+            (6, "root (equal power)"),
             (0u8, "linear (equal gain)"),
             (1, "sine (equal power)"),
             (2, "cosine (S-curve)"),
@@ -2335,8 +2341,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             if ui
                 .selectable_label(cur_id == id && cur_name.is_empty(), label)
                 .on_hover_text(
-                    "crossfade clips that overlap on the SAME lane \
-                     (child tracks stack additively as before)",
+                    "how audio clips that overlap on this track crossfade \
+                     (a clip you put on a child lane is a layer: it adds)",
                 )
                 .clicked()
             {
@@ -3852,7 +3858,8 @@ pub struct App {
     /// piano-roll map (slots = (asset path, root note) + mode).
     sampler_maps: Vec<Option<crate::config::SamplerMapSave>>,
     /// v219 (CLIP-XF): per-track (curve id, custom preset name) for
-    /// same-lane clip-overlap crossfading — project-level mixer state
+    /// clip-overlap crossfading (v3290: `XF_GLOBAL_ID` follows
+    /// `auto_xf_curve`) — project-level mixer state
     /// (the `ProjTrack.clip_xf*` twins; a `custom` name resolves against
     /// the track's crossfade preset store at publish).
     track_xf: Vec<(u8, String)>,
@@ -4462,6 +4469,7 @@ impl App {
             backend.engine.set_loop_pan(t, pan01(trk_pan[t]));
             backend.engine.set_sc_send(t, sc_send[t]);
         }
+        backend.engine.set_auto_xf(cfg.auto_xf, cfg.auto_xf_curve);
         // v97 (sc-4): per-route sidechain receive levels → App mirror +
         // engine atomics. Absent routes stay at the unity table default.
         // v260 (SC-LISTEN) MIGRATION: v99-era SELF-PAIR entries (t == s)
@@ -4877,12 +4885,10 @@ impl App {
                 m
             },
             // v219: project-level state — the engine's own default table
-            // (sine everywhere) is the boot truth until a project loads;
-            // the app mirror starts identical so a save before any load
-            // round-trips the same values.
-            track_xf: (0..MAX_LOOPS)
-                .map(|_| (crate::xfcurve::XfCurve::Sine.id(), String::new()))
-                .collect(),
+            // (all tracks on the global curve) is the boot truth until a
+            // project loads; the app mirror starts identical so a save
+            // before any load round-trips the same values.
+            track_xf: vec![(crate::xfcurve::XF_GLOBAL_ID, String::new()); MAX_LOOPS],
 
             smap_holds: Vec::new(),
             drum_probe: Vec::new(),
@@ -10602,6 +10608,10 @@ impl App {
                 Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
                 Arc::new(self.arr.clone()),
             );
+            // v3290: the selected clips crossfade as they do in playback.
+            let chosen: HashSet<ClipId> = resolved.iter().map(|x| (x.0, x.1, x.2)).collect();
+            let cfg = self.backend.engine.clip_xf_cfg();
+            let mut xfs = std::collections::HashMap::new();
             let mut buf = vec![0.0f32; len as usize];
             for (t, k, c, _) in &resolved {
                 let cl = &arr.tracks[*t].lanes[*k].clips[*c];
@@ -10611,13 +10621,18 @@ impl App {
                 let alen = data.len() as u64;
                 let dstart = cl.data_start();
                 let dend = cl.read_end(alen).max(dstart);
+                let track = xfs.entry(*t).or_insert_with(|| {
+                    cfg.track(&arr, *t, &table, &|k, c| chosen.contains(&(*t, k, c)))
+                });
+                let mut xf = track.gain(*k, *c);
                 for j in dstart..dend {
                     let k = j.saturating_sub(base);
                     if k >= len {
                         continue;
                     }
                     let s = data[(cl.cut + (j - dstart)) as usize];
-                    buf[k as usize] += s * cl.gain * cl.fade_at(j, alen);
+                    let xf = xf.as_mut().map_or(1.0, |gain| gain(j));
+                    buf[k as usize] += s * cl.gain * cl.fade_at(j, alen) * xf;
                 }
             }
             let id = self.assets.len() as u32;
@@ -12018,8 +12033,8 @@ impl App {
             "count_in_bars" => {
                 self.count_in_bars = crate::config::sanitize_count_in(cfg.count_in_bars)
             }
-            "auto_xf" => self.auto_xf = cfg.auto_xf,
-            "auto_xf_curve" => self.auto_xf_curve = cfg.auto_xf_curve,
+            "auto_xf" => self.set_auto_xf(cfg.auto_xf, self.auto_xf_curve),
+            "auto_xf_curve" => self.set_auto_xf(self.auto_xf, cfg.auto_xf_curve),
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
             "mcp_port" => {
@@ -14346,6 +14361,28 @@ impl App {
         (healed, missing)
     }
 
+    /// v3290: change the global crossfade setting, here and in the engine.
+    fn set_auto_xf(&mut self, on: bool, curve: crate::xfcurve::XfCurve) {
+        (self.auto_xf, self.auto_xf_curve) = (on, curve);
+        self.backend.engine.set_auto_xf(on, curve);
+    }
+
+    /// v3290: does a loaded track follow the global crossfade curve? Older
+    /// files say sine even if nobody picked it. Such a track keeps sine only
+    /// if it has same-lane overlaps, which already crossfaded with it, so it
+    /// sounds as it did. A missing file counts as endless: it may overlap.
+    fn loaded_xf_is_global(&self, t: usize, pt: &ProjTrack) -> bool {
+        pt.clip_xf_global.unwrap_or_else(|| {
+            let alen = |id: u32| match self.assets.get(id as usize) {
+                Some(a) if a.missing.is_some() => u64::MAX,
+                a => a.map_or(0, |a| a.samples()),
+            };
+            let pairs = self.arr.auto_pairs(t, &alen, &|_, _| true);
+            pt.clip_xf == crate::xfcurve::XfCurve::Sine.id()
+                && !pairs.iter().any(|p| p.from.0 == p.to.0)
+        })
+    }
+
     /// Publish the track's clip-join crossfade to the engine (v219).
     /// Custom curves resolve in `SamplerMapSave.xf_curves`; built-in
     /// modes and unresolved names publish an empty node table.
@@ -14356,7 +14393,7 @@ impl App {
             .track_xf
             .get(t)
             .cloned()
-            .unwrap_or((crate::xfcurve::XfCurve::Sine.id(), String::new()));
+            .unwrap_or((crate::xfcurve::XF_GLOBAL_ID, String::new()));
         let nodes: std::sync::Arc<[crate::xfcurve::XfNode]> =
             if id == crate::xfcurve::XF_CUSTOM_ID {
                 let v: Vec<crate::xfcurve::XfNode> = self
@@ -22945,8 +22982,14 @@ impl App {
                 chain_on: self.backend.engine.chain_enabled(t), // v402
                 // v219: the per-track clip-xf mirror rides the save
                 // (custom name travels; resolution happens at publish).
-                clip_xf: self.track_xf[t].0,
+                // v3290: on the global curve it stores what an older build
+                // played by default, sine.
+                clip_xf: match self.track_xf[t].0 {
+                    crate::xfcurve::XF_GLOBAL_ID => crate::xfcurve::XfCurve::Sine.id(),
+                    own => own,
+                },
                 clip_xf_name: self.track_xf[t].1.clone(),
+                clip_xf_global: Some(self.track_xf[t].0 == crate::xfcurve::XF_GLOBAL_ID),
                 fx: self.fx_rows[t]
                     .iter()
                     .filter_map(|r| match r {
@@ -23474,6 +23517,11 @@ impl App {
         // now that the sampler-map preset store has been loaded — a
         // `custom` name resolves here, a dangling one publishes empty and
         // degrades to linear (the § 4 law lives in `weights`).
+        for (t, pt) in pr.tracks.iter().enumerate().take(MAX_LOOPS) {
+            if sel.mixer && self.loaded_xf_is_global(t, pt) {
+                self.track_xf[t] = (crate::xfcurve::XF_GLOBAL_ID, String::new());
+            }
+        }
         for t in 0..MAX_LOOPS {
             self.publish_clip_xf(t);
         }
@@ -26911,15 +26959,14 @@ impl App {
 }
 
 /// Top-bar layout budgets. Automatic tiers fold skips, follow, record, position and
-/// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
-/// Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the actual gap between
-/// the inline controls and the right-anchored file actions.
+/// grid controls into More… when the row no longer fits (`topbar_fit`), then
+/// fold Export, Load and Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the
+/// actual gap between the inline controls and the right-anchored file actions.
 const TOPBAR_TITLE_W: f32 = 140.0;
 /// Heading line height + the row gap under it (probe-measured 25.75/2.0).
 const TOPBAR_TITLE_H: f32 = 25.75;
 const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
-const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
 /// pins can FREEZE the contract (v182_echo_lifetime): fresh = full until
@@ -27014,19 +27061,20 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // The status strip reads one field, so within a frame the
                 // last write wins. `status_seen` tracks changes to the text.
                 let avail = ui.available_width();
+                let row_left = ui.cursor().left();
                 // THEME-3 (v304, card t_fdd2a34f): the `topbar.tier` surface
                 // hook forces an EXISTING tier at any width (design § 3.2 —
                 // "auto" keeps the width-derived math). Paint/visibility only:
                 // the fold/compact tiers and the More… hub are the same render
                 // fns either way (law 1).
                 let tier = crate::theme::surface_str("topbar.tier");
-                let fold = match tier.as_deref() {
-                    Some("fold") | Some("compact") => true,
-                    _ => avail < TOPBAR_FOLD_AVAIL,
-                };
                 let compact = match tier.as_deref() {
                     Some("compact") => true,
                     _ => avail < TOPBAR_COMPACT_AVAIL,
+                };
+                let fold = match tier.as_deref() {
+                    Some("fold") | Some("compact") => true,
+                    _ => compact || topbar_fit::folds(ui, avail),
                 };
                 let age_s = app.status_at.elapsed().as_secs_f64();
                 let xruns = app.backend.xruns.load(Ordering::Relaxed);
@@ -27251,6 +27299,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
                 let end = files.response.rect.left() - ui.spacing().item_spacing.x;
+                if !fold {
+                    let used = gap.left() - row_left + files.response.rect.width() + ui.spacing().item_spacing.x;
+                    topbar_fit::record(ui, avail, used, play, &pos_label(app));
+                }
                 if end > gap.left() {
                     let rect = egui::Rect::from_min_max(gap.min, egui::pos2(end, gap.bottom()));
                     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("topbar_diagnostics")
@@ -33458,12 +33510,10 @@ struct RackDirGroup {
     /// v1390: has sub-folders on disk, filtered out or not — picks the
     /// collapse key, so a filter never loses a collapsed parent.
     nested: bool,
-    /// Unfiltered subtree file count — the parent header's `(n)` was
-    /// `files.iter().filter(in_top).count()` (NOT kind-filtered; same here).
-    total: usize,
-    /// Header-skip flags matching the old `files.iter().any(in_top &&
-    /// filter)`: slot 0 = every kind, 1..=3 = kind 0..=2 (audio/midi/auto).
-    any: [bool; 4],
+    /// v3360: subtree file count per view slot, the header's `(n)`. Slot 0 =
+    /// every kind (folder view), 1..=3 = kind 0..=2 (audio/midi/auto), so a
+    /// type section counts only its own files. 0 = no header in that slot.
+    totals: [usize; 4],
     /// `(file index, kind)` rows for `dir == top`, in file scan order —
     /// the exact order the old `files.iter().filter(…)` produced.
     direct: Vec<(u32, u8)>,
@@ -33474,8 +33524,9 @@ struct RackDirGroup {
 /// One child group: the old per-kid `mine` collection + `kc` count.
 struct RackKidView {
     dir: String,
-    /// Unfiltered subtree count (`dir == kd || dir.starts_with(kd + "/")`).
-    total: usize,
+    /// Subtree count (`dir == kd || dir.starts_with(kd + "/")`) per view
+    /// slot, like `RackDirGroup::totals`.
+    totals: [usize; 4],
     /// `(file index, kind)` rows for `dir == kd`, in file scan order.
     rows: Vec<(u32, u8)>,
 }
@@ -33500,7 +33551,7 @@ fn rack_tree_model(
                 .iter()
                 .map(|dir| RackKidView {
                     dir: dir.clone(),
-                    total: 0,
+                    totals: [0; 4],
                     rows: Vec::new(),
                 })
                 .collect();
@@ -33508,8 +33559,7 @@ fn rack_tree_model(
                 top,
                 nested: !kids.is_empty(),
                 kids,
-                total: 0,
-                any: [false; 4],
+                totals: [0; 4],
                 direct: Vec::new(),
                 kid,
             }
@@ -33533,16 +33583,18 @@ fn rack_tree_model(
             continue;
         };
         let kind = rack_kind_of(f);
+        let count = |totals: &mut [usize; 4]| {
+            totals[0] += 1;
+            totals[1 + kind as usize] += 1;
+        };
         let g = &mut groups[gi];
-        g.total += 1;
-        g.any[0] = true;
-        g.any[1 + kind as usize] = true;
+        count(&mut g.totals);
         if !f.dir.contains('/') {
             g.direct.push((ix as u32, kind));
             continue;
         }
         if let Some(&(_, ki)) = kid_at.get(f.dir.as_str()) {
-            g.kid[ki].total += 1;
+            count(&mut g.kid[ki].totals);
             g.kid[ki].rows.push((ix as u32, kind));
         }
         // Child header counts (the old `kc`): this file also lands in every
@@ -33556,7 +33608,7 @@ fn rack_tree_model(
             }
         }
         for ki in anc.iter() {
-            g.kid[*ki].total += 1;
+            count(&mut g.kid[*ki].totals);
         }
     }
     RackDirCache {
@@ -34608,7 +34660,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // Shared tree renderer for both grouping modes.
                         // v237: `slot` picks which files of a group get rows
                         // — 0 = every kind (folder view), 1..=3 = kind
-                        // 0..=2 (type view) — exactly the cached `any[]`
+                        // 0..=2 (type view) — exactly the cached `totals`
                         // slots; replaces the pre-v237 filter closure that
                         // made every group re-scan `files` per frame.
                         let mut render_tree = |ui: &mut egui::Ui,
@@ -34856,9 +34908,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 open
                             };
                             for g in cache.groups.iter() {
-                                // Use the cached membership flags and row
-                                // indices; `files` supplies the row data.
-                                if !g.any[slot as usize] {
+                                // Use the cached counts and row indices;
+                                // `files` supplies the row data.
+                                if g.totals[slot as usize] == 0 {
                                     continue;
                                 }
                                 let open = header(
@@ -34870,7 +34922,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         g.top.clone()
                                     },
                                     g.top.clone(),
-                                    g.total,
+                                    g.totals[slot as usize],
                                     is_rec(&g.top),
                                     false,
                                     g.top.clone(),
@@ -34910,7 +34962,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         app,
                                         kid.dir.clone(),
                                         kid.dir.clone(),
-                                        kid.total,
+                                        kid.totals[slot as usize],
                                         is_rec(&kid.dir),
                                         true,
                                         kid.dir.clone(),
@@ -66973,11 +67025,12 @@ mod tests {
         app.rack_group_by_dir = false;
         let p3 = {
             frame(&mut app, &ctx, vec![]);
-            let g = galley_centers(&mut app, &ctx, "- kringel (5)", false);
-            // Two sections (AUDIO and MIDI) each carry the tree — the v28
-            // header-count semantics (all kinds) carried over deliberately.
-            assert_eq!(g.len(), 2, "type view nests too (audio + midi)");
-            g[0]
+            // Two sections (AUDIO and MIDI) each carry the tree, and v3360:
+            // each counts only its own files (four wavs, one .mid).
+            let audio = galley_centers(&mut app, &ctx, "- kringel (4)", false);
+            let midi = galley_centers(&mut app, &ctx, "- kringel (1)", false);
+            assert_eq!((audio.len(), midi.len()), (1, 1), "type view nests too (audio + midi)");
+            audio[0]
         };
         click_pt(&mut app, &ctx, p3);
         // v2910: collapsing the audio tree leaves the MIDI copy open.
@@ -105550,8 +105603,8 @@ mod tests {
     }
 
     /// v219 (CLIP-XF, card t_9fa8e8ad AC2/AC4): the track-head menu's
-    /// *Clip crossfade* submenu lists the six built-in arms (equal power
-    /// = the sine default marked selected); picking one mirrors it into
+    /// *Clip crossfade* submenu lists the built-in arms under the global
+    /// setting, which is the default; picking one mirrors it into
     /// `App::track_xf`, publishes it to the engine, and echoes in the
     /// status line. Menu clicked through the real mixer head (rmb).
     #[test]
@@ -105576,7 +105629,7 @@ mod tests {
             ],
         );
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.backend.engine.clip_xf_at(1).id, 1, "sine default");
+        assert_eq!(app.backend.engine.clip_xf_at(1).id, 254, "follows the global curve");
         let h = app.mix_geom.head[1];
         assert!(h.height() > 0.0, "column 2 visible");
         rmb(&mut app, &ctx, h.center());
@@ -108257,9 +108310,8 @@ mod tests {
     }
 
     /// AC1: the cached model equals the pre-v237 per-frame scans EXACTLY —
-    /// dirs order, tree, per-group totals (UNFILTERED like the old
-    /// `total`/`kc`), per-slot skip flags, and direct/kid row lists in
-    /// file scan order, for all four view slots (all/audio/midi/auto).
+    /// dirs order, tree, per-group subtree totals, and direct/kid row lists
+    /// in file scan order, for all four view slots (all/audio/midi/auto).
     #[test]
     fn v237_tree_model_matches_direct_scan() {
         let (app, _ctx, base) = v237_rig("v237oracle");
@@ -108282,17 +108334,12 @@ mod tests {
             assert_eq!(g.kids, *kids);
             let prefix = format!("{top}/");
             let in_top = |r: &RackFile| r.dir == top || r.dir.starts_with(&prefix);
-            assert_eq!(
-                g.total,
-                files.iter().filter(|r| in_top(r)).count(),
-                "parent header count (unfiltered) group {top}"
-            );
             for slot in 0..4usize {
                 let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
                 assert_eq!(
-                    g.any[slot],
-                    files.iter().any(|r| in_top(r) && filt(r)),
-                    "skip flag group {top} slot {slot}"
+                    g.totals[slot],
+                    files.iter().filter(|r| in_top(r) && filt(r)).count(),
+                    "parent header count group {top} slot {slot}"
                 );
                 let want: Vec<(u32, u8)> = files
                     .iter()
@@ -108312,15 +108359,16 @@ mod tests {
             for (kd, kid) in kids.iter().zip(g.kid.iter()) {
                 assert_eq!(kid.dir, *kd);
                 let kprefix = format!("{kd}/");
-                assert_eq!(
-                    kid.total,
-                    files
-                        .iter()
-                        .filter(|r| r.dir == *kd || r.dir.starts_with(&kprefix))
-                        .count(),
-                    "kid subtree count (unfiltered) {kd}"
-                );
                 for slot in 0..4usize {
+                    let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
+                    assert_eq!(
+                        kid.totals[slot],
+                        files
+                            .iter()
+                            .filter(|r| (r.dir == *kd || r.dir.starts_with(&kprefix)) && filt(r))
+                            .count(),
+                        "kid subtree count {kd} slot {slot}"
+                    );
                     let want: Vec<(u32, u8)> = files
                         .iter()
                         .enumerate()

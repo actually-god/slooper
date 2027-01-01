@@ -1467,10 +1467,10 @@ pub struct Config {
     /// on the downbeat. The click sounds even when the metronome is off.
     #[serde(default, deserialize_with = "de_count_in")]
     pub count_in_bars: u32,
-    /// v3020: the user wants new clip overlaps faded automatically. Only
-    /// the preference is kept here; the renderer does not read it yet.
-    /// Crossfade curves saved in a project are separate
-    /// (`ProjTrack::clip_xf`) and never follow this.
+    /// v3020: overlapping audio clips crossfade automatically, in playback
+    /// and export. Off: no automatic fade on any track; fades set by hand
+    /// stay. A track with a curve of its own (`ProjTrack::clip_xf`) uses
+    /// that instead of `auto_xf_curve`.
     #[serde(default = "default_true")]
     pub auto_xf: bool,
     /// v3020: the curve for those automatic fades, by name. Built-in arms
