@@ -15,10 +15,10 @@
 //   * search row: target_search_inline - the shared search box renderer
 //     (v584/v597), so the two surfaces cannot drift.
 //   * target combo: default ComboBox chrome (the v1064 SETTINGS contract).
-//   * "bind knob…": 13 px STRONG primary-action label on the default 18 px /
+//   * "bind knob…": STRONG primary-action label on the default 18 px /
 //     2 px button chrome (kit::dialog_primary's weight family).
-//   * row labels: 13 px body; "relearn" / "×": the small_button row
-//     action idiom - 13 px label, trimmed padding (chain-row, plugin-folder and
+//   * row labels: body; "relearn" / "×": the small_button row
+//     action idiom - label, trimmed padding (chain-row, plugin-folder and
 //     search-clear × all wear it).
 
 type V1070Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
@@ -107,27 +107,27 @@ fn v1070_bindings_controls_share_one_style() {
     // the reference is the other three windows' titles - one renderer).
     let ti = v1070_find(&v, "MIDI BINDINGS");
     assert!(
-        ti.1 >= 13.0,
+        ti.1 >= crate::kit::TEXT_BODY_PX,
         "title is at least body size (measured {})",
         ti.1
     );
 
-    // ---- notes: weak 9 px (kit::dialog_note, the v1037 recipe v1064 adopted
+    // ---- notes: weak small (kit::dialog_note, the v1037 recipe v1064 adopted
     // on SETTINGS) - never a spelled-out twin.
     for note in [
         "project value bindings \u{b7} always linked to the main GUI",
         "bound controls",
     ] {
         let n = v1070_find(&v, note);
-        assert_eq!(n.1, 9.0, "{note:?}: note is the 9 px small style");
+        assert_eq!(n.1, crate::kit::TEXT_SMALL_PX, "{note:?}: note is the small style");
         assert_eq!(n.2, st.weak_text_color(), "{note:?}: note wears the weak tone");
     }
 
-    // ---- the primary action: 13 px STRONG on the default button chrome
+    // ---- the primary action: STRONG on the default button chrome
     // (2 px rounding, 18 px tall - the v1037/v1064 button contract; the strong
     // weight is kit::dialog_primary's primary-action convention).
     let b = v1070_find(&v, "bind knob\u{2026}");
-    assert_eq!(b.1, 13.0, "bind knob…: button label is 13 px");
+    assert_eq!(b.1, crate::kit::TEXT_BODY_PX, "bind knob…: button label is body size");
     assert_eq!(
         b.2,
         st.strong_text_color(),
@@ -145,17 +145,17 @@ fn v1070_bindings_controls_share_one_style() {
     assert_eq!(fr.0, 2.0, "bind knob…: frame rounding is the 2 px button chrome");
     assert_eq!(fr.1.height(), 18.0, "bind knob…: frame is 18 px tall");
 
-    // ---- the target combo: default chrome, 13 px selected text.
+    // ---- the target combo: default chrome, body size selected text.
     let cb = v
         .iter()
         .find(|(s, ..)| s.starts_with("bind to > "))
         .unwrap_or_else(|| panic!("combo selected text not painted"));
-    assert_eq!(cb.1, 13.0, "combo text is the 13 px body size");
+    assert_eq!(cb.1, crate::kit::TEXT_BODY_PX, "combo text is the body size");
 
     // ---- the search row: the shared target_search_inline renderer (the
-    // automation manager rides the same fn) - 13 px hint on the ~19 px row.
+    // automation manager rides the same fn) - hint on the ~19 px row.
     let sb = v1070_find(&v, "filter binding target");
-    assert_eq!(sb.1, 13.0, "search hint is the 13 px body size");
+    assert_eq!(sb.1, crate::kit::TEXT_BODY_PX, "search hint is the body size");
     let bx = st.extreme_bg_color;
     let sc = sb.3.center();
     let box_h = v
@@ -169,18 +169,18 @@ fn v1070_bindings_controls_share_one_style() {
         "search box is the {box_h} px singleline row (~19)"
     );
 
-    // ---- row labels: 13 px body (the main-GUI row size).
+    // ---- row labels: body (the main-GUI row size).
     let row = v
         .iter()
         .find(|(s, ..)| s.contains("> T1 ") && !s.starts_with("bind to"))
         .unwrap_or_else(|| panic!("no bound-control row label painted"));
-    assert_eq!(row.1, 13.0, "row label is the 13 px body size");
+    assert_eq!(row.1, crate::kit::TEXT_BODY_PX, "row label is the body size");
 
     // ---- the row actions: the small_button idiom (chain-row, plugin-folder and
     // search-clear × all wear it). egui's `small_button` trims the frame's
-    // vertical padding only - the label stays the 13 px body size (measured; a
+    // vertical padding only - the label stays the body size (measured; a
     // first draft of this pin assumed 9 px and the painted frame corrected it).
-    // Every relearn and every × inside the window: 13 px, 2 px rounding, and ONE
+    // Every relearn and every × inside the window: body size, 2 px rounding, and ONE
     // shared frame height (the small variant, shorter than the 18 px full button).
     let frame_of = |r: &egui::Rect| {
         v.iter()
@@ -195,7 +195,7 @@ fn v1070_bindings_controls_share_one_style() {
     let mut heights: Vec<f32> = Vec::new();
     for (s, px, _, r) in v.iter() {
         if (s == "relearn" || s == "\u{00d7}") && wr.contains(r.center()) {
-            assert_eq!(*px, 13.0, "row action {s:?} keeps the 13 px body label");
+            assert_eq!(*px, crate::kit::TEXT_BODY_PX, "row action {s:?} keeps the body label");
             let fr = frame_of(r).unwrap_or_else(|| panic!("{s:?}: no button frame"));
             assert_eq!(fr.0, 2.0, "row action {s:?}: 2 px button rounding");
             heights.push(fr.1.height());

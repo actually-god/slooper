@@ -139,6 +139,9 @@ impl App {
                     // ---- v34 R1: the manager's OWN snap selector ------
                     // (persisted in config; previously the canvas only
                     // ever beat-snapped in bars mode, with no choice)
+                    // v3450: a tighter gap after the picker leaves its width
+                    // alone at the larger text size.
+                    crate::kit::compact_gap(ui);
                     ui.separator();
                     let mut so = ed.snap_on;
                     if ui
@@ -296,7 +299,7 @@ impl App {
                     // v588: caption via kit::caption (law 6/7).
                     crate::kit::caption_col(ui, "name");
                     if ui
-                        .add(egui::TextEdit::singleline(&mut ed.name).desired_width(160.0))
+                        .add(crate::kit::text_box(&mut ed.name).desired_width(160.0))
                         .on_hover_text(
                             "asset name \u{b7} \u{201c}Save as new asset + clip\u{201d} files the curve under this name",
                         )
@@ -941,7 +944,7 @@ impl App {
             // v588: caption via kit::caption (law 6/7).
             crate::kit::caption_col(ui, "save:");
             ui.add(
-                egui::TextEdit::singleline(&mut self.auto_preset_name)
+                crate::kit::text_box(&mut self.auto_preset_name)
                     .desired_width(110.0)
                     .hint_text("new preset name"),
             );

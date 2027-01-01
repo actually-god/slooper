@@ -1405,7 +1405,7 @@ fn snap_selector_body(
         ui.label("/");
         let te = ui
             .add(
-                egui::TextEdit::singleline(draft)
+                crate::kit::text_box(draft)
                     .desired_width(44.0)
                     .hint_text("N"),
             )
@@ -2550,7 +2550,7 @@ pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
     // above the row's controls and whose box started 12 px off the other rows.
     crate::kit::caption_col(ui, "search");
     ui.add(
-        egui::TextEdit::singleline(&mut q2)
+        crate::kit::text_box(&mut q2)
             .desired_width(170.0)
             .hint_text(placeholder),
     );
@@ -8163,7 +8163,7 @@ impl App {
             crate::presetbar::bar_label(ui, "filter", crate::presetbar::LABEL_COL, false);
             let avail = ui.available_width();
             ui.add(
-                egui::TextEdit::singleline(&mut new_filter)
+                crate::kit::text_box(&mut new_filter)
                     .hint_text("parameter name")
                     // v82: the box shrinks with the window (docked narrow
                     // panels clip NOTHING at the row's right edge).
@@ -19876,7 +19876,7 @@ impl App {
             }
             ui.separator();
             ui.add(
-                egui::TextEdit::singleline(&mut self.synth_wins[win].map.xf_name)
+                crate::kit::text_box(&mut self.synth_wins[win].map.xf_name)
                     .desired_width(110.0)
                     .hint_text("new curve name"),
             );
@@ -21095,6 +21095,9 @@ impl App {
             _ => {}
         }
         self.synth_wins[win].output.show(ui, &self.backend.engine, t, &inst);
+        // v3450: the effect rows' value box, so a longer value keeps its
+        // caption in line with the others.
+        let min_w = std::mem::replace(&mut ui.spacing_mut().interact_size.x, crate::kit::FX_VALUE_BOX_W);
         for (k, pd) in desc.params.iter().enumerate() {
             if picks_sample && k == 0 {
                 continue; // the picker replaces the raw id slider
@@ -21163,6 +21166,7 @@ impl App {
                 dirty = true;
             }
         }
+        ui.spacing_mut().interact_size.x = min_w;
         // The sampler alone has a key map. Neither sample picker window
         // includes the drum kit.
         if sampler {
@@ -21201,7 +21205,7 @@ impl App {
             hint: "kit name",
             // Pay for the fixed label cell here, not at the row's tail:
             // stock kit and + add pad still fit the v1086 default width.
-            name_width: 82.0,
+            name_width: 78.0,
             save_text: "save kit",
             save_hover: "save this track's whole kit — every pad's name, sound, velocity and mute — as a named preset",
             load_text: "load kit",
@@ -21264,7 +21268,7 @@ impl App {
             let rowr = ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut kit[p].name)
+                        crate::kit::text_box(&mut kit[p].name)
                             .desired_width(56.0),
                     )
                     // v178 (TS-023): the box is the pad's rename
@@ -25857,6 +25861,9 @@ impl App {
         if let Some(msg) = self.theme_state.sync(ui.ctx(), self.light_theme, &self.ui_theme) {
             self.status = msg;
         }
+        // v3450: egui made this root before the sync; lay the frame out in
+        // the style its popups and windows already get.
+        ui.set_style(ui.ctx().global_style());
         // THEME-2 hot reload (design D5): 1 Hz stat of the ACTIVE theme
         // file from the existing paint tick — no new repaint wake (v251).
         if self.theme_state.poll(std::time::Instant::now()) {
@@ -27764,7 +27771,7 @@ fn windows_menu_body(ui: &mut egui::Ui, app: &mut App) {
     ui.label(RichText::new("layout templates").weak());
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut app.layout_name)
+            crate::kit::text_box(&mut app.layout_name)
                 .hint_text("new layout name\u{2026}")
                 .desired_width(150.0),
         );
@@ -31525,9 +31532,15 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         let mut title = None;
         let tabbed = r.width() > 90.0 && is_tabbed(app, idx);
         let scroll_chip = idx == 3 && mix_scroll_in_head(app, r.width());
-        let mut room = r.width()
-            - titlebar_band_w(ui, idx, scroll_chip)
-            - ui.spacing().item_spacing.x;
+        let band = titlebar_band_w(ui, idx, scroll_chip);
+        // Leave a narrow title room for its ellipsis without widening the dock.
+        let band = if !tabbed && r.width() - band < ui.spacing().interact_size.x {
+            crate::kit::compact_gap(ui);
+            titlebar_band_w(ui, idx, scroll_chip)
+        } else {
+            band
+        };
+        let mut room = r.width() - band - ui.spacing().item_spacing.x;
         // v3020: in a narrow tab group the tabs come before the mixer's two
         // chips; Settings has both switches.
         let chips = idx == 3 && !(tabbed && room < MIN_SHARE);
@@ -31566,6 +31579,7 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 // sweep's first-boot artifact); the >90 px fold gate, the
                 // hover identity and the buttons themselves stay as they
                 // were — only the title gives way.
+
                 title = Some(ui.label(
                     RichText::new(fit_title(ui.ctx(), &win_title(app, idx), room, egui::TextStyle::Body))
                         .strong(),
@@ -31943,7 +31957,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             // search); `rows`/`cmds` were built BEFORE the closure, so the
             // live edit of app.palette below cannot collide with them.
             if let Some((q, s)) = app.palette.as_mut() {
-                let te = egui::TextEdit::singleline(q)
+                let te = crate::kit::text_box(q)
                     .hint_text("type to filter commands\u{2026}")
                     .desired_width(430.0);
                 ui.add(te).request_focus();
@@ -33792,11 +33806,11 @@ fn rack_tree_model(
 }
 
 /// v1032 (card t_60f958bf): width a rack row's name gives up so it never
-/// runs under the right-aligned kind badge. The 72 px budget was sized for
-/// centered labels: twice the 5 px inset, 27 px widest badge and 4 px gap.
-/// v1099 keeps that budget when aligning the names to the leading edge.
+/// runs under the right-aligned kind badge. With v1099 leading labels the
+/// old double reserve for centering is unnecessary: allow for the widest
+/// badge (28), its inset (5), name padding and a gap, even with a theme.
 /// One home for disk files, project assets and saved projects.
-const RACK_BADGE_RESERVE: f32 = 72.0;
+const RACK_BADGE_RESERVE: f32 = 52.0;
 
 /// v76 R4b one-line HARD truncation of a rack row name against `max_w`
 /// (Button::truncate() and RichText wrapping are both word-based and keep a
@@ -34260,7 +34274,7 @@ fn rack_search_row(ui: &mut egui::Ui, app: &mut App) -> bool {
         let box_w = (ui.available_width() - 40.0).max(40.0);
         let re = ui
             .add(
-                egui::TextEdit::singleline(&mut search.query)
+                crate::kit::text_box(&mut search.query)
                     .id(egui::Id::new("rack_search_box"))
                     .desired_width(box_w)
                     .hint_text("name or folder"),
@@ -34347,7 +34361,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     ui.horizontal_wrapped(|ui| {
         // v1370: a tighter gap keeps the magnifier on this row at the
         // default width, also with the longer "group: folder".
-        ui.spacing_mut().item_spacing.x = 4.0;
+        crate::kit::compact_buttons(ui);
         if ui
             .button("+ folder")
             .on_hover_text("Add an audio folder to the rack")
@@ -34639,6 +34653,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             // v209: buttons step aside during a move drag
                             // (see above); a release lands as a drop.
                             if !mv_armed {
+                                // v3450: the rack toolbar's gap and padding
+                                // leave the folder name its room.
+                                crate::kit::compact_buttons(ui);
                                 if ui
                                     .small_button("scan")
                                     .on_hover_text(
@@ -36390,7 +36407,7 @@ const MIX_STRIP_CHIP_W: f32 = 3.0;
 const MIX_STRIP_REC_W: f32 = 40.0;
 const MIX_STRIP_SRC_W: f32 = 12.0;
 const MIX_STRIP_MUTE_W: f32 = 38.0; // mute and solo ride equal cells
-const MIX_STRIP_FX_W: f32 = 18.0;
+const MIX_STRIP_FX_W: f32 = 20.0;
 const MIX_STRIP_ROUTE_W: f32 = 38.0;
 const MIX_STRIP_SC_W: f32 = 24.0;
 const MIX_STRIP_GUI_W: f32 = 26.0;
@@ -38425,10 +38442,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v312 (card t_171f4c92): a theme's spacing.button_padding.y (2..=3) makes
     // every strip button taller than its row_h cell, so the 6-row stack
     // overflows the clip-fenced strip rect and the whole tail row (synth chip /
-    // Route / SC / +) vanishes at the 96pt floor. Pin the vertical padding to
-    // the built-in value (1.0, egui default) like interact_size above; the
-    // horizontal padding (theme-owned) is untouched, popups are separate Uis.
-    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
+    // Route / SC / +) vanishes at the 96pt floor. Pin the vertical padding
+    // like interact_size above; the horizontal padding (theme-owned) is
+    // untouched, popups are separate Uis.
+    // v3450: 0, because 1 px made the text rows taller than row_h and pushed
+    // the tail row's larger badges past the strip's edge.
+    ui.spacing_mut().button_padding.y = 0.0;
     // v312: same class, text axis — egui's Slider thickness is the BODY row
     // height at_least interact_size.y, so a theme text.scale > 1 (minimal =
     // 1.05) grows every level row past row_h. Fit Body/Button/Monospace to the row INSIDE the
@@ -39048,7 +39067,12 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.vst_rescan();
     }
     let cur = app.bound_synth_stem(t);
-    let caption = crate::kit::section_title("Synthesizers (click binds to this track):");
+    // Leave room for the scan note without widening the picker.
+    let caption = crate::kit::section_title(if app.vst_scan_rx.is_some() {
+        "Synthesizers (click binds here):"
+    } else {
+        "Synthesizers (click binds to this track):"
+    });
     // Keep the v76 in-flight cue visible even with cached rows. The short
     // note shares the caption's row when it fits; the explanation is on hover.
     if app.vst_scan_rx.is_some() {
@@ -43818,7 +43842,7 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
             }
         };
         let mut btn =
-            egui::Button::new(RichText::new(txt).monospace()).min_size(egui::vec2(150.0, 0.0));
+            egui::Button::new(RichText::new(txt).monospace()).min_size(egui::vec2(134.0, 0.0));
         if listening || learning_knob {
             btn = btn.fill(COL_LEARN_FILL);
         }
@@ -43991,7 +44015,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             let cap_w = crate::kit::dialog_label_col(ui, &[dest_cap, "Format:"]);
             ui.horizontal(|ui| {
                 crate::kit::dialog_label(ui, dest_cap, cap_w);
-                crate::kit::dialog_field(ui, &mut app.export_path, 220.0, false, None);
+                crate::kit::dialog_field(ui, &mut app.export_path, 212.0, false, None);
                 if ui.button("Browse…").on_hover_text("choose the destination file").clicked() {
                     if app.export_tracks {
                         // v212: the batch scope writes MANY files — the
@@ -55838,6 +55862,8 @@ mod tests {
         assert!(app.auto_edit.is_none(), "dock close discards the buffer");
 
         // ---- SYNTHS picker (slot 7) ----
+        // No scan: its caption is shorter while one runs (v1039 pins that).
+        app.vst_scanned = true;
         app.synth_pick = Some(0);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(win_count(&app), 8, "picker slot registered");
@@ -79025,6 +79051,8 @@ mod tests {
             let ctx = egui::Context::default();
             let _key = v63_open_editor(&mut app, &ctx, "v1030al");
             app.sample_rate = 48_000;
+            // Their buttons would paint behind the rows.
+            (app.show_midi, app.show_binds) = (false, false);
             ctx.global_style_mut(|s| s.animation_time = 0.0);
             let mut texts: Vec<(String, egui::Rect)> = Vec::new();
             let mut rects: Vec<egui::Rect> = Vec::new();
@@ -96388,7 +96416,7 @@ mod tests {
         // Reference = the roll's own checkbox/selectable/combo row (13 px body,
         // the main-GUI button text size) and the main header's `Save` button.
         let body = find("snap");
-        assert_eq!(body.2, 13.0, "reference body size");
+        assert_eq!(body.2, crate::kit::TEXT_BODY_PX, "reference body size");
         let combo_h = v565_frame_of(&rects, find("sixteenth note").1).height();
         for w in ["clear", "save", "preview", "preview:"] {
             let g = find(w);
@@ -96402,7 +96430,7 @@ mod tests {
         // `trace:` is weak + 9 px): same size, weak tone - widening them to
         // body size overflowed the default window width (v382 budget).
         let cap = find("draw mode:");
-        assert_eq!(cap.2, 9.0, "draw mode: caption size");
+        assert_eq!(cap.2, crate::kit::TEXT_SMALL_PX, "draw mode: caption size");
         assert_eq!(cap.3, ctx.global_style().visuals.weak_text_color(), "draw mode: caption tone = weak");
         // The collapsed preview-route combo text is the body size too.
         let route = t.iter().find(|x| x.0.contains("default (piano)")).expect("route combo text");
@@ -98732,7 +98760,7 @@ mod tests {
         let srch = v86_fn_region(prod, "pub fn target_search_inline(");
         assert!(srch.contains(concat!("kit::caption_", "col(ui, \"search\")")), "search caption rides the column");
         assert!(!srch.contains(concat!("RichText::new(\"search\")", ".weak()")), "raw search twin retired");
-        assert_eq!(crate::kit::CAPTION_COL_W, 40.0);
+        assert_eq!(crate::kit::CAPTION_COL_W, 44.0);
     }
 
     /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
@@ -99187,6 +99215,9 @@ mod tests {
         });
         frame(&mut app, &ctx, vec![]);
         app.show_settings = true;
+        // The panel takes its final width on its second frame. The narrower
+        // first one wraps more text, which can push the button out of view.
+        frame(&mut app, &ctx, vec![]);
         let p = label_center(&mut app, &ctx, "Reset to Defaults").expect("reset button");
         click_pt(&mut app, &ctx, p);
         assert!(
@@ -123045,9 +123076,11 @@ mod tests {
         let src = crate::ui::ui_src();
         let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
         let body = v86_fn_region(prod, "fn snap_selector_body(");
-        assert_eq!(body.matches(concat!("TextEdit::", "singleline")).count(), 1, "one field");
+        let fields = body.matches(concat!("kit::", "text_box(")).count()
+            + body.matches(concat!("TextEdit::", "singleline")).count();
+        assert_eq!(fields, 1, "one field");
         assert!(body.contains(concat!("RichText::new(\"1\")", ".strong()")), "fixed numerator label");
-        assert!(body.contains(concat!("TextEdit::singleline(", "draft)")), "field edits the denominator draft only");
+        assert!(body.contains(concat!("kit::text_box(", "draft)")), "field edits the denominator draft only");
     }
 
     /// Enter commits (not just the save button), valid or not.
@@ -126766,10 +126799,7 @@ mod tests {
     /// chips read the same size.
     #[test]
     fn v555_mixer_entry_chips_share_one_text_step() {
-        let small = {
-            let ctx = egui::Context::default();
-            ctx.global_style().text_styles[&egui::TextStyle::Small].size
-        };
+        let small = crate::kit::TEXT_SMALL_PX;
         // strip view
         let (mut strip, sctx) = v541_strip_rig("v555s", 373.0, 2);
         for _ in 0..3 {

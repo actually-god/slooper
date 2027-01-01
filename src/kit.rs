@@ -54,7 +54,7 @@ pub(crate) const INTRO_LINE: Color32 = Color32::from_rgb(79, 209, 197); // #4FD1
 pub(crate) const RULER_NUM: Color32 = Color32::GRAY;
 pub(crate) const RULER_NUM_PX: f32 = 10.0;
 /// v582 (card t_0346d1f4, UI sweep roll-align): the ONE caption-in-a-control-row
-/// helper. A `.weak().small()` label in a row of 13 px controls is centred on
+/// helper. A `.weak().small()` label in a row of body-size controls is centred on
 /// the row, which leaves its BASELINE 1.5 px above the controls' (123.0 vs
 /// 124.5 measured on the roll toolbar) - the label read as floating. This
 /// allocates the row's full interact height and paints the small galley so its
@@ -77,9 +77,9 @@ pub(crate) fn caption_col(ui: &mut Ui, text: impl Into<String>) -> Response {
 /// panel margins and room for the scrolling toolbar, ruler and first lane.
 pub(crate) const ARRANGE_DOCK_RESERVE: egui::Vec2 = egui::vec2(176.0, 176.0);
 
-/// v597: width of the leading-caption column (widest manager caption "presets:"
-/// = 31.9 px at the small style; "node 123" = 39 px).
-pub(crate) const CAPTION_COL_W: f32 = 40.0;
+/// v597: width of the leading-caption column (widest manager caption "node 123"
+/// = 43 px at the small style).
+pub(crate) const CAPTION_COL_W: f32 = 44.0;
 /// v1030 (card t_6ccb67dc, UI sweep sampleedit-align): leading caption in a
 /// CALLER-SIZED cell (`caption_col` is fixed at CAPTION_COL_W). The Edit
 /// sample window's six labelled rows (pitch / bend start / fade in / fade out
@@ -90,8 +90,8 @@ pub(crate) fn caption_cell(ui: &mut Ui, text: impl Into<String>, w: f32) -> Resp
     caption_w(ui, text, false, w)
 }
 /// v1030: width of the Edit-sample leading-caption cell (widest caption
-/// "attack skip" = 42.5 px at the small style; 1.5 px of slack).
-pub(crate) const SE_CAPTION_COL_W: f32 = 44.0;
+/// "attack skip" = 47 px at the small style).
+pub(crate) const SE_CAPTION_COL_W: f32 = 48.0;
 /// Preferred width of the shared sample export name field.
 pub(crate) const SE_EXPORT_NAME_W: f32 = 140.0;
 fn caption_w(ui: &mut Ui, text: impl Into<String>, truncate: bool, min_w: f32) -> Response {
@@ -261,7 +261,7 @@ pub(crate) fn searchable<R>(
         let box_w = if ui.is_sizing_pass() { 0.0 } else { f32::INFINITY };
         let edit = ui
             .add(
-                egui::TextEdit::singleline(&mut st.query)
+                text_box(&mut st.query)
                     .id(id)
                     .hint_text("search")
                     .min_size(egui::vec2(MENU_SEARCH_W, 0.0))
@@ -414,7 +414,49 @@ pub(crate) const TB_TOGGLE_W: f32 = 58.0;
 pub(crate) const TB_TOGGLE_WIDE_W: f32 = 84.0;
 /// The 1 / 2 / 4 bars pick buttons (inline picker AND the More... twin).
 pub(crate) const TB_PICK_W: f32 = 24.0;
-/// The ONE top-bar toggle label: 9 px (`TextStyle::Small`) bold caps.
+/// Keep a dense row on one line without increasing its panel width. Never
+/// expand gaps or padding a theme has already reduced.
+pub(crate) fn compact_gap(ui: &mut Ui) {
+    let gap = &mut ui.spacing_mut().item_spacing.x;
+    *gap = gap.min(4.0);
+}
+
+pub(crate) fn compact_buttons(ui: &mut Ui) {
+    compact_gap(ui);
+    let pad = &mut ui.spacing_mut().button_padding.x;
+    *pad = pad.min(3.0);
+}
+
+/// v3450: the default text sizes, each one point above egui's own. Heading,
+/// monospace and every explicit `FontId` keep their size.
+pub(crate) const TEXT_SMALL_PX: f32 = 10.0;
+pub(crate) const TEXT_BODY_PX: f32 = 14.0;
+
+/// v3450: give a style the default text sizes. `ThemeState::sync` calls it once
+/// per context, before a theme's `text.scale` applies.
+pub(crate) fn default_text_sizes(style: &mut egui::Style) {
+    let defaults = egui::style::default_text_styles();
+    for (text, px) in [
+        (TextStyle::Small, TEXT_SMALL_PX),
+        (TextStyle::Body, TEXT_BODY_PX),
+        (TextStyle::Button, TEXT_BODY_PX),
+    ] {
+        if let Some(font) = style.text_styles.get_mut(&text) {
+            // An embedding context can already have its own typography.
+            if *font == defaults[&text] {
+                font.size = px;
+            }
+        }
+    }
+}
+
+/// v3450: the one-line text box. Its margin is 1 px less than egui's, so the
+/// larger body text leaves the box at 19 px, in line with the buttons beside it.
+pub(crate) fn text_box(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(egui::Margin { left: 4, right: 4, top: 1, bottom: 2 })
+}
+
+/// The ONE top-bar toggle label: small (`TextStyle::Small`) bold caps.
 pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).strong().small()
 }
@@ -501,7 +543,7 @@ pub(crate) const REC_ON: Color32 = Color32::from_rgb(255, 90, 90);
 pub(crate) const WARN: Color32 = Color32::from_rgb(220, 180, 120);
 pub(crate) const CLIP_LED: Color32 = Color32::from_rgb(235, 60, 50);
 /// v555 (card t_1d9ec2bf, UI sweep mixer-style): the ONE small-chip label -
-/// the 9 px (`TextStyle::Small`) text every width-budgeted mixer entry
+/// the small (`TextStyle::Small`) text every width-budgeted mixer entry
 /// button wears (strip FX / Route / SC / lane +-, master FX chip). The mix
 /// COLUMN's FX and synth entries were 13 px `small_button`s - a twin of the
 /// strip's chips that drifted a full text step; both now read this one
@@ -521,7 +563,7 @@ pub(crate) fn chip(text: impl Into<String>) -> egui::RichText {
 pub(crate) fn dialog_title(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).strong()
 }
-/// v1037: the ONE dialog note / hint line (weak 9 px) - the look Rename /
+/// v1037: the ONE dialog note / hint line (weak, small) - the look Rename /
 /// New sub-folder / Set value / SAVE PROJECT already shared as a spelled-out
 /// `.weak().small()` recipe. Tone = `weak_text_color` UNCHANGED (no new tone):
 /// measured 2.70:1 on the dark dialog fill (pre-existing app-wide `.weak()`
@@ -530,17 +572,17 @@ pub(crate) fn dialog_note(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).weak().small()
 }
 /// v1064 (card t_b407654f, UI sweep settings-style): the monospace twin of
-/// `dialog_note` - the weak 9 px caption in the monospace family (SETTINGS port
+/// `dialog_note` - the weak small caption in the monospace family (SETTINGS port
 /// paths / disabled-card ids). Same tone and size as `dialog_note`, only the
 /// family differs; no new colour (law 8: weak tone UNCHANGED, 2.70:1 on the
 /// dark panel - the shared pre-existing shortfall pinned by v1037).
 pub(crate) fn note_mono(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).weak().small().monospace()
 }
-/// v1064: the ONE in-panel section title - 13 px (`TextStyle::Body`) STRONG.
+/// v1064: the ONE in-panel section title - `TextStyle::Body`, STRONG.
 /// The SETTINGS section headings (`settings_sect`), the INPUTS / OUTPUTS port
 /// lists and the MIDI DEVICES list each re-spelled `RichText::new(t).strong()`;
-/// one constructor now (zero px / tone change: strong_text_color, 13 px).
+/// one constructor now (zero px / tone change: strong_text_color, body size).
 pub(crate) fn section_title(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).strong()
 }
@@ -555,10 +597,12 @@ pub(crate) fn dialog_field(
     mono: bool,
     hint: Option<&str>,
 ) -> Response {
-    let mut te = egui::TextEdit::singleline(text).desired_width(width);
-    if mono {
-        te = te.font(TextStyle::Monospace);
+    let mut te = if mono {
+        egui::TextEdit::singleline(text).font(TextStyle::Monospace)
+    } else {
+        text_box(text)
     }
+    .desired_width(width);
     if let Some(h) = hint {
         te = te.hint_text(h);
     }
@@ -570,7 +614,7 @@ pub(crate) fn dialog_field(
 /// EXPORT `Export` plain natural width: one action role, three looks.
 pub(crate) const DIALOG_PRIMARY_MIN_W: f32 = 90.0;
 /// v1040: the ONE dialog primary-action button (strong label, 90 px floor, the
-/// theme's normal 13 px / 18 px-tall / 2 px-corner chrome). Callers test
+/// theme's normal body text / 18 px-tall / 2 px-corner chrome). Callers test
 /// `.clicked()` exactly as on a plain button; the hover text is a required
 /// argument (every action says what it does - law of the v173 hover audit).
 pub(crate) fn dialog_primary(ui: &mut Ui, label: &str, hover: &str) -> Response {

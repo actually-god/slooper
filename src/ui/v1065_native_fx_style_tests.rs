@@ -4,8 +4,8 @@
 //! DRIFT FOUND (before -> after, measured on the painted chorus frame at the
 //! default 1440x853; reference named per widget):
 //!   * preset-name box: typed text painted 9 px (`TextStyle::Small` font on a
-//!     bare `TextEdit`) next to its own 13 px hint, while the hosted PARAMETERS
-//!     preset bar and every dialog box paint 13 px
+//!     bare `TextEdit`) next to its own hint, while the hosted PARAMETERS
+//!     preset bar and every dialog box paint body size
 //!     -> `kit::dialog_field` (ref: SAVE PROJECT / PARAMETERS name box).
 //!   * `Delete`: plain-tone label, but presetbar's in-picker delete wears the
 //!     kit DESTROY identity (v181 TS-025 R6) -> `kit::chip(..).color(destroy)`
@@ -19,7 +19,7 @@
 //!     sliders (gain / fades) paint it -> `slider_trailing_fill` on, row height
 //!     `kit::CLIP_SLIDER_H` (18 px; value box measured 18 px - zero layout move).
 //!
-//! Buttons / combo (13 px default chrome, 2 px corners, 60-gray fill) already
+//! Buttons / combo (body size default chrome, 2 px corners, 60-gray fill) already
 //! matched the main GUI and are asserted so they stay that way.
 use super::tests::{frame, headless_app, test_time};
 use super::*;
@@ -89,17 +89,17 @@ fn v1065_native_fx_controls_wear_the_shared_style_tokens() {
     let pal = crate::kit::active_palette();
     let (t, rects) = settle(&mut app, &ctx, vec![]);
 
-    // Notes: weak 9 px, the dialog_note look (caption, description).
+    // Notes: weak small, the dialog_note look (caption, description).
     let weak = ctx.global_style().visuals.weak_text_color();
     let cap = find(&t, "user preset");
-    assert_eq!((cap.1, cap.2), (9.0, weak.gamma_multiply(1.0)), "caption = dialog_note: {cap:?}");
+    assert_eq!((cap.1, cap.2), (crate::kit::TEXT_SMALL_PX, weak.gamma_multiply(1.0)), "caption = dialog_note: {cap:?}");
     let desc = t.iter().find(|(s, ..)| s.starts_with("Modulated-delay chorus")).expect("description");
-    assert_eq!((desc.1, desc.2), (9.0, cap.2), "description = dialog_note: {desc:?}");
+    assert_eq!((desc.1, desc.2), (crate::kit::TEXT_SMALL_PX, cap.2), "description = dialog_note: {desc:?}");
 
-    // Buttons: kit::chip 9 px; Delete wears DESTROY, Save the widget tone.
+    // Buttons: kit::chip small; Delete wears DESTROY, Save the widget tone.
     let (save, del) = (find(&t, "Save"), find(&t, "Delete"));
-    assert_eq!(save.1, 9.0, "Save is a chip");
-    assert_eq!(del.1, 9.0, "Delete is a chip");
+    assert_eq!(save.1, crate::kit::TEXT_SMALL_PX, "Save is a chip");
+    assert_eq!(del.1, crate::kit::TEXT_SMALL_PX, "Delete is a chip");
     assert_eq!(del.2, pal.destroy, "Delete wears the kit DESTROY identity (as presetbar's)");
     assert_ne!(save.2, pal.destroy, "Save keeps the plain widget tone");
     // Button chrome = the main GUI's 2 px / 60-gray fill, equal heights.
@@ -113,9 +113,9 @@ fn v1065_native_fx_controls_wear_the_shared_style_tokens() {
         assert!((chrome.2.height() - 18.0).abs() < 0.6, "{n} chrome 18 px tall: {:?}", chrome.2);
     }
 
-    // Name box: the hint is 13 px; TYPED text must be the same 13 px (was 9).
+    // Name box: the hint is body size; TYPED text must be the same body size (was 9).
     let hint = find(&t, "new preset name").clone();
-    assert_eq!(hint.1, 13.0, "hint 13 px");
+    assert_eq!(hint.1, crate::kit::TEXT_BODY_PX, "hint body size");
     let click = |app: &mut App, ctx: &egui::Context, p: egui::Pos2| {
         let ev = |pressed| egui::Event::PointerButton {
             pos: p,
@@ -131,7 +131,7 @@ fn v1065_native_fx_controls_wear_the_shared_style_tokens() {
     frame(&mut app, &ctx, vec![egui::Event::Text("ab".into())]);
     let (t2, _) = settle(&mut app, &ctx, vec![]);
     let typed = find(&t2, "ab");
-    assert_eq!(typed.1, 13.0, "typed text paints at the hint's 13 px: {typed:?}");
+    assert_eq!(typed.1, crate::kit::TEXT_BODY_PX, "typed text paints at the hint's body size: {typed:?}");
     let boxr = rects
         .iter()
         .find(|(fill, _, r)| *fill == ctx.global_style().visuals.extreme_bg_color && r.contains(hint.3.center()))

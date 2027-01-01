@@ -179,6 +179,7 @@ fn v1078_chain_controls_share_one_style() {
     let strong = st.visuals.strong_text_color();
     let small_px = st.text_styles[&egui::TextStyle::Small].size;
     let body_px = st.text_styles[&egui::TextStyle::Body].size;
+    let mono_px = st.text_styles[&egui::TextStyle::Monospace].size;
     drop(st);
 
     let v = v1078_open("v1078-chain", v1078_rows());
@@ -196,7 +197,7 @@ fn v1078_chain_controls_share_one_style() {
     // slot tags: the stock monospace idiom, 13 px (one per row).
     let tags: Vec<_> = v.iter().filter(|(s, ..)| s.starts_with("[fx")).collect();
     assert_eq!(tags.len(), 3, "every row paints its tag");
-    assert!(tags.iter().all(|t| t.1 == body_px), "the tag rides the body size");
+    assert!(tags.iter().all(|t| t.1 == mono_px), "the tag is monospace text");
 
     // row names: loaded+live = strong, bypassed or inert = weak (the v25/v80
     // honesty pair). Both Compressor rows paint the display name; the y

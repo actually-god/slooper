@@ -190,6 +190,7 @@ fn v3260_closed_envelope_curve_keeps_its_dimensions() {
         let mut plain = egui::Vec2::ZERO;
         let mut out = egui::Context::default().run_ui(Default::default(), |ui| {
             ui.ctx().set_global_style(rig.ctx.global_style());
+            ui.set_style(rig.ctx.global_style());
             let combo = egui::ComboBox::from_id_salt("plain").selected_text("curve: linear (auto)");
             plain = combo.show_ui(ui, |_| ()).response.rect.size();
         });
