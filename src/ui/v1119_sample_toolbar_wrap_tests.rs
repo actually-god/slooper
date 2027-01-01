@@ -35,6 +35,10 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
         }
     }
     assert!(win_visible(&app, 3) && is_docked(&app, 3) && dock_edge(&app, 3) == 1);
+    // v3020: the edge keeps the width it shared with MASTER OUT. Use the
+    // mixer's own default, which this layout is measured against.
+    app.dock_thick = Default::default();
+    app.side_wins.mixer[2] = def_w(3);
     let fixture = sample_header_tools::wrap_test_tools(&ctx);
     // Enable in reverse insertion order; layout order belongs to the registry.
     app.sample_header_tools.extend(fixture.iter().rev().map(|t| t.id.to_owned()));
