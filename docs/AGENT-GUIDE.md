@@ -363,6 +363,10 @@ src/            application source (Rust 2021 edition)
   ui/sampler_windows.rs
                   v2660: what one sampler window owns: selected layer, name
                   boxes, and the notes its keys preview
+  ui/bus_view.rs
+                  v3590: a read-only track shows its live output (the v2950
+                  columns) across its lanes. Paint only: the lanes and clips
+                  keep their places and can still be selected
   ui/track_guard.rs
                   v3520: a read-only track keeps its clips and lanes. Every
                   path that writes clips asks `refuse_read_only` (MCP:
