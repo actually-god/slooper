@@ -269,6 +269,8 @@
 #[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
 // v3190: the load dropdown of every preset bar has a search box.
 #[path = "v3190_preset_load_search_tests.rs"] mod v3190_preset_load_search_pins;
+// v3710: the sound dropdown of a drum kit pad has a search box.
+#[path = "v3710_kit_pad_search_tests.rs"] mod v3710_kit_pad_search_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
 // v2450: tempo and time signature edits undo.
