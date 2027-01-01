@@ -2305,6 +2305,22 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if track_color_submenu(ui, app, t) {
         ui.close();
     }
+    // v3620: the clip guard (track_guard) and the live view (bus_view) both
+    // read this flag.
+    let mut on = app.track_read_only(t);
+    if ui
+        .checkbox(&mut on, "Read only")
+        .on_hover_text(
+            "show this track's live output instead of its clips, and keep the \
+             clips from being changed \u{b7} the mixer still works",
+        )
+        .changed()
+    {
+        app.arr.tracks[t].read_only = on;
+        let now = if on { "on \u{b7} showing its live output" } else { "off \u{b7} showing its clips" };
+        app.status = format!("{}: read only {now}", app.trk_phrase(t));
+        ui.close();
+    }
     // Per-track solo lives on the mixer strip/column. This menu action
     // clears every solo (v446_head_menu_solo_item_retired_unsolo_all_stays).
     if app.backend.engine.solo_active()
@@ -74269,6 +74285,7 @@ mod tests {
     include!("ui/v1311_shift_erase_tests.rs");
     include!("ui/v3520_read_only_guard_tests.rs");
     include!("ui/v3590_bus_view_tests.rs");
+    include!("ui/v3620_read_only_menu_tests.rs");
     include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
