@@ -131,6 +131,10 @@ src/            application source (Rust 2021 edition)
                   faster; it never edits the shared nodes or length
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
+                  v3080 `stretch_to` bakes one stretched CLIP. The audio
+                  mixers never see a clip stretch: `derive_stretch` in
+                  audio/mod.rs swaps those clips for plain buffers on
+                  project publish and export prepare, off the RT thread
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
                   (feeds the MASTER OUT window)
   wake.rs         v251: the ONE seam background threads use to wake the egui
