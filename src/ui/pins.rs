@@ -331,3 +331,6 @@
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
+
+// v3570: each row of the roll's preview list opens the synth picker for itself.
+#[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;

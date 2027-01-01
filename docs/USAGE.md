@@ -776,8 +776,12 @@ through the *selected track's* synth + chain, so what you audition is what
 mixes. With several tracks selected, those previews (and piano keys) play
 through all of them. The piano roll's **preview:** list shows what will sound.
 A pick made there, including **default (piano)**, holds until you select a
-track again; it is saved and used after the next launch until then. A track
-with no instrument previews on the default piano. Audio samples and drum pads
+track again; it is saved and used after the next launch until then. The
+**♪ synth** button on a row opens the synth picker for that row's track and
+leaves the ticks alone. On the **default** row it picks the script synth for
+previews that go through no track (the row then reads, say, **default (pad)**);
+a plugin instrument or a sampler needs a track, so they are not offered there. A
+track with no instrument previews on the default piano. Audio samples and drum pads
 still audition straight at the master output.
 
 ## Clip merging (`Ctrl+M`)

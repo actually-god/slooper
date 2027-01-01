@@ -1045,6 +1045,10 @@ pub struct Config {
     /// picked; false = nothing was picked, so previews follow the selection.
     #[serde(default)]
     pub preview_piano: bool,
+    /// v3570: stem of the script synth that previews play through when no
+    /// track is picked; empty = the bundled piano.
+    #[serde(default)]
+    pub preview_synth: String,
     /// Grid snap on/off (main header checkbox). True = placement snaps to
     /// the subdivision grid; false = one sample (the minimum resolution).
     #[serde(default = "default_true")]
@@ -1590,6 +1594,7 @@ impl Default for Config {
             preview_tracks: Vec::new(),
             preview_track: None,
             preview_piano: false,
+            preview_synth: String::new(),
             snap_on: true,
             vol_scale_v2: true,
             project_dir: String::new(),
@@ -2645,6 +2650,7 @@ mod tests {
             preview_tracks: vec![3],
             preview_track: None,
             preview_piano: true,
+            preview_synth: "pad".into(),
             snap_on: false,
             vol_scale_v2: true,
             project_dir: "/tmp/projects".into(),
@@ -2788,6 +2794,7 @@ mod tests {
         assert!((back.preview_secs - 2.5).abs() < f32::EPSILON);
         assert_eq!(back.preview_tracks, vec![3], "preview track set round-trips");
         assert!(back.preview_piano, "piano pick round-trips");
+        assert_eq!(back.preview_synth, "pad", "preview synth round-trips");
         assert!(!back.snap_on, "snap toggle round-trips");
         assert_eq!(back.fx_dir, "/tmp/effects");
         // v25: panel visibility + theme ride the config file.

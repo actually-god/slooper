@@ -2958,6 +2958,10 @@ impl LoadSel {
 /// stop at MAX_LOOPS. The master chain accepts script effects only.
 pub const FX_MASTER: usize = MAX_LOOPS;
 
+/// v3570: stands in for a track in the synth picker: the synth of previews
+/// that go through no track. Like [`FX_MASTER`], NEVER a track index.
+pub(crate) const PREVIEW_SYNTH: usize = MAX_LOOPS;
+
 /// v286 (card t_8fc836c2): what the status bar says when an async rack
 /// index job lands. The folder-level seams keep their historic echo text
 /// — it now rides the landing frame instead of a blocking inline walk.
@@ -3708,6 +3712,9 @@ pub struct App {
     /// v1660: the picker's empty set is a "default (piano)" pick, not "never
     /// picked". Persisted with `preview_tracks`.
     preview_piano: bool,
+    /// v3570: script synth of previews that go through no track; "" = the
+    /// piano. Tracks never read it. See [`App::preview_stem`].
+    preview_synth: String,
     /// v1307: the pick outranks the track selection. True at launch and after
     /// a pick, false once the selection changes.
     preview_picked: bool,
@@ -4841,6 +4848,7 @@ impl App {
             preview_secs: cfg.preview_secs.max(0.0).to_string(),
             preview_tracks: preview_set_from_cfg(&cfg),
             preview_piano: cfg.preview_piano,
+            preview_synth: cfg.preview_synth.clone(),
             preview_picked: true,
             roll_clip: None,
             auto_clip: None,
@@ -11723,6 +11731,7 @@ impl App {
             preview_tracks: self.preview_tracks.iter().map(|&t| t as u32).collect(),
             preview_track: None,
             preview_piano: self.preview_piano,
+            preview_synth: self.preview_synth.clone(),
             snap_on: self.snap_on,
             auto_snap_on: self.auto_snap_on,
             auto_snap_sub: SUBDIVISIONS[self.auto_snap_sub].0,
@@ -11989,6 +11998,7 @@ impl App {
                 }
                 self.preview_picked = true;
             }
+            "preview_synth" => self.use_preview_synth(&cfg.preview_synth),
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
             "roll_vel_step" => self.roll_vel_step = cfg.roll_vel_step,
@@ -17416,12 +17426,52 @@ impl App {
         };
     }
 
-    /// The default script synth instance used when no track is picked for
-    /// auditioning: the bundled piano, then any stem.
-    fn preview_synth_instance(&self) -> Option<std::sync::Arc<crate::synth::Instance>> {
+    /// v3570: can this script sound with no track behind it? One that plays a
+    /// sample takes the sample from its track.
+    fn previews_alone(&self, stem: &str) -> bool {
+        self.synth_registry.desc(stem).is_some_and(|d| !d.plays_sample())
+    }
+
+    /// v3570: the script that previews without a track play through: the
+    /// picked one while it is usable, otherwise "" for the piano.
+    fn preview_stem(&self) -> &str {
+        if self.previews_alone(&self.preview_synth) { &self.preview_synth } else { "" }
+    }
+
+    /// What the roll calls the route without a track: "default (piano)".
+    fn preview_default_label(&self) -> String {
+        format!("default ({})", self.instrument_name(self.preview_stem()))
+    }
+
+    fn use_preview_synth(&mut self, stem: &str) {
+        self.preview_synth = stem.to_string();
+        // Both were built for the previous pick.
+        self.aud_default_inst = None;
+        self.aud_pv_copy = None;
+    }
+
+    /// v3570: the picker's click for previews without a track. Neither a
+    /// track's instrument nor the preview ticks change.
+    fn set_preview_synth(&mut self, stem: &str) {
+        self.use_preview_synth(stem);
+        self.save_config();
+        self.status = format!("preview without a track: {}", self.preview_default_label());
+    }
+
+    /// Open the synth picker of track `t` (or [`PREVIEW_SYNTH`]) in front.
+    fn open_synth_pick(&mut self, ctx: &egui::Context, t: usize) {
+        self.synth_pick = Some(t);
+        let idx = self.dyn_reg(DynKind::Synths(t), synths_title(&self.arr, t));
+        self.reveal_window(ctx, idx, synth_pick_id(t));
+    }
+
+    /// A fresh instance of script `stem`, else of the bundled piano, else of
+    /// any script.
+    fn preview_synth_instance(&self, stem: &str) -> Option<std::sync::Arc<crate::synth::Instance>> {
         let reg = &self.synth_registry;
         let sr = self.sample_rate.max(1) as f64;
-        reg.create_instance("piano", sr, &[]).or_else(|| {
+        let piano = || reg.create_instance("piano", sr, &[]);
+        reg.create_instance(stem, sr, &[]).or_else(piano).or_else(|| {
             let alt = reg.stems().into_iter().next()?;
             reg.create_instance(&alt, sr, &[])
         })
@@ -17511,7 +17561,7 @@ impl App {
         let inst = self
             .aud_default_inst
             .clone()
-            .or_else(|| self.preview_synth_instance())?;
+            .or_else(|| self.preview_synth_instance(self.preview_stem()))?;
         if self.aud_default_inst.is_none() {
             self.aud_default_inst = Some(inst.clone());
         }
@@ -17576,7 +17626,7 @@ impl App {
                 // the real instrument while the UI thread is busy.
                 if self.aud_pv_copy.is_none() {
                     self.aud_pv_copy = self
-                        .preview_synth_instance()
+                        .preview_synth_instance(self.preview_stem())
                         .map(|i| Arc::new(crate::audio::SynthHandle::Script(i)));
                 }
                 let inst = self.aud_pv_copy.clone();
@@ -17588,7 +17638,7 @@ impl App {
                 self.backend
                     .engine
                     .play_audition(crate::audio::AUD_PV, ev.into(), inst);
-                self.status = format!("\u{266a} {nm} \u{b7} default (piano)", nm = note_name(note));
+                self.status = format!("\u{266a} {} \u{b7} {}", note_name(note), self.preview_default_label());
         }
     }
 
@@ -17677,7 +17727,7 @@ impl App {
             .flatten()
             .or_else(|| self.backend.engine.default_synth())
             .or_else(|| {
-                self.preview_synth_instance()
+                self.preview_synth_instance("")
                     .map(|i| Arc::new(crate::audio::SynthHandle::Script(i)))
             })?;
         match live.as_ref() {
@@ -17843,7 +17893,7 @@ impl App {
                     samples: buf,
                 });
                 self.preview_playing = Some(key);
-                self.status = "preview playing \u{b7} default (piano)".into();
+                self.status = format!("preview playing \u{b7} {}", self.preview_default_label());
             }
             None => self.status = ECHO_PREVIEW_NO_SYNTH.into(),
         }
@@ -17912,9 +17962,10 @@ impl App {
                     samples: buf,
                 });
                 self.preview_playing = Some("piano roll".into());
-                self.status =
-                    "preview playing \u{b7} default (piano) \u{b7} space or STOP ends it"
-                        .into();
+                self.status = format!(
+                    "preview playing \u{b7} {} \u{b7} space or STOP ends it",
+                    self.preview_default_label()
+                );
             } else {
                 self.status = ECHO_PREVIEW_NO_SYNTH.into();
             }
@@ -29052,7 +29103,7 @@ pub(crate) struct DynWin {
 
 impl DynKind {
     /// Stable config key (v35 persistence): "params:synth:<track>"
-    /// | "params:chain:<track>:<row>" | "settings" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
+    /// | "params:chain:<track>:<row>" | "settings" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>" | "synths:preview".
     fn key(self) -> String {
         match self {
             DynKind::Params(None) => "params".into(),
@@ -29065,6 +29116,7 @@ impl DynKind {
             DynKind::Settings => "settings".into(),
             DynKind::Roll => "roll".into(),
             DynKind::Auto => "auto".into(),
+            DynKind::Synths(PREVIEW_SYNTH) => "synths:preview".into(),
             DynKind::Synths(t) => format!("synths:{t}"),
             DynKind::Vst(t) => format!("vst:{t}"),
             DynKind::VstFx(t, r) => format!("vstfx:{t}:{r}"),
@@ -29090,6 +29142,9 @@ impl DynKind {
         if let Some(rest) = s.strip_prefix("params:") {
             return GuiTarget::from_key(rest).map(|target| DynKind::Params(Some(target)));
         }
+        if s == "synths:preview" {
+            return Some(DynKind::Synths(PREVIEW_SYNTH));
+        }
         let mut parts = s.splitn(2, ':');
         let head = parts.next()?;
         let arg = parts.next().and_then(|a| a.parse::<usize>().ok());
@@ -29102,7 +29157,7 @@ impl DynKind {
             ("auto", _) => DynKind::Auto,
             ("chain", Some(t)) => DynKind::Chain(t),
             ("synth", Some(t)) => DynKind::Synth(t),
-            ("synths", Some(t)) => DynKind::Synths(t),
+            ("synths", Some(t)) if t != PREVIEW_SYNTH => DynKind::Synths(t),
             _ => return None,
         })
     }
@@ -29610,6 +29665,9 @@ fn synth_title(arr: &Arrangement, t: usize, stem: &str) -> String {
 }
 
 fn synths_title(arr: &Arrangement, t: usize) -> String {
+    if t == PREVIEW_SYNTH {
+        return "SYNTHS \u{2014} preview".into();
+    }
     format!("SYNTHS \u{2014} {}", arr.track_label(t, LabelForm::Prose))
 }
 
@@ -39166,6 +39224,10 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     }
 }
 
+fn synth_pick_id(t: usize) -> egui::Id {
+    egui::Id::new(("dynwin-synthpick", t))
+}
+
 /// Track synth picker: script and plugin folders, kind-tagged choices
 /// and a border around the current instrument. Selecting a hosted
 /// instrument also opens its editor.
@@ -39179,7 +39241,7 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
         idx,
         true,
         RichText::new(title).strong(),
-        egui::Id::new(("dynwin-synthpick", t)),
+        synth_pick_id(t),
         // Leave room for the single scrollbar gutter without wrapping the
         // caption's scan note on the first open. Saved sizes still win.
         |w| w.default_width(360.0).default_height(460.0),
@@ -39209,19 +39271,24 @@ fn synth_pick_scrolled(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// v35: SYNTHS picker body — ONE body shared by the floating window and
 /// the docked panel.
 fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
-    if !app.vst_scanned && app.vst_scan_rx.is_none() {
+    // v3570: previews without a track have no place to keep a hosted plugin
+    // or a sample, so their picker lists neither.
+    let alone = t == PREVIEW_SYNTH;
+    if !alone && !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
-    let cur = app.bound_synth_stem(t);
+    let cur = if alone { app.preview_stem().to_string() } else { app.bound_synth_stem(t) };
     // Leave room for the scan note without widening the picker.
-    let caption = crate::kit::section_title(if app.vst_scan_rx.is_some() {
+    let caption = crate::kit::section_title(if alone {
+        "Synthesizers (click picks the preview sound):"
+    } else if app.vst_scan_rx.is_some() {
         "Synthesizers (click binds here):"
     } else {
         "Synthesizers (click binds to this track):"
     });
     // Keep the v76 in-flight cue visible even with cached rows. The short
     // note shares the caption's row when it fits; the explanation is on hover.
-    if app.vst_scan_rx.is_some() {
+    if !alone && app.vst_scan_rx.is_some() {
         ui.horizontal_wrapped(|ui| {
             ui.label(caption);
             ui.label(crate::kit::dialog_note("scanning plugin folders\u{2026}"))
@@ -39242,7 +39309,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         sdir.join("piano.rs").to_string_lossy().into_owned(),
     )];
     for stem in app.synth_registry.stems() {
-        if stem != "piano" {
+        if stem != "piano" && (!alone || app.previews_alone(&stem)) {
             rows.push((
                 "rust",
                 stem.clone(),
@@ -39252,7 +39319,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }
     }
     for e in app.vst_scan.iter() {
-        if !e.instrument || e.error.is_some() {
+        if alone || !e.instrument || e.error.is_some() {
             continue;
         }
         let tag: &'static str = match e.kind {
@@ -39270,6 +39337,11 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let scanning = !app.vst_scanned || app.vst_scan_rx.is_some();
     let full_w = ui.available_width();
     let n_rows = rows.len();
+    let action = if alone {
+        "preview through this synth when no track is ticked"
+    } else {
+        "switch this track to this instrument"
+    };
     let mut pick: Option<String> = None;
     for (tag, label, stem, path) in rows {
         let active = stem == cur;
@@ -39307,9 +39379,9 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
             )
             .inner;
         let tip = if clipped {
-            format!("{txt}\n{path}\nswitch this track to this instrument")
+            format!("{txt}\n{path}\n{action}")
         } else {
-            "switch this track to this instrument".to_string()
+            action.to_string()
         };
         let resp = resp.on_hover_text(tip);
         if resp.clicked() && !active {
@@ -39327,7 +39399,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
             );
         }
     }
-    if n_rows <= 2 {
+    if n_rows <= 2 && !alone {
         ui.label(crate::kit::dialog_note(if scanning {
             "scanning plugin folders\u{2026}"
         } else {
@@ -39336,14 +39408,18 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }));
     }
     if let Some(stem) = pick {
-        // set_track_synth_stem auto-opens the plugin's GUI
-        // (v0.10 standard) and persists the binding.
-        app.set_track_synth_stem(t, &stem);
+        if alone {
+            app.set_preview_synth(&stem);
+        } else {
+            // set_track_synth_stem auto-opens the plugin's GUI
+            // (v0.10 standard) and persists the binding.
+            app.set_track_synth_stem(t, &stem);
+        }
     }
     // v76 R1c: a failed probe is never invisible — count it here, name
     // it in the MIXER CHAIN window's + VST list.
     let failed = app.vst_scan.iter().filter(|e| e.error.is_some()).count();
-    if failed > 0 {
+    if failed > 0 && !alone {
         ui.label(
             crate::kit::dialog_note(format!(
                 "{failed} plugin file(s) failed to open \u{2014} the MIXER CHAIN \
@@ -39352,11 +39428,14 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
             .color(crate::kit::active_palette().danger),
         );
     }
-    ui.label(crate::kit::dialog_note(
+    ui.label(crate::kit::dialog_note(if alone {
+        "Script synths only: a plugin instrument or a sampler needs a track. \
+                     A border marks the synth in use. No track changes."
+    } else {
         "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
                      [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin \
-                     folders). A border marks the synth this track is playing.",
-    ));
+                     folders). A border marks the synth this track is playing."
+    }));
     ui.separator();
 
     // --- where synthesizers live ----------------------------------
@@ -39393,7 +39472,9 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // the same renderer the MIXER CHAIN window paints (Add folder… and a
     // per-folder ×); the system defaults list read-only. No rescan button
     // here (v980: the chain window owns that seam) — add/remove trigger one.
-    plugin_folders_block(ui, app, None, |_, _| {});
+    if !alone {
+        plugin_folders_block(ui, app, None, |_, _| {});
+    }
 }
 
 /// v1066 (card t_add6f3ce): THE plugin-folder list renderer, shared by the
