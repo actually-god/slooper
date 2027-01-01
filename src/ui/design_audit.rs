@@ -701,6 +701,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("midipat.rs", "pub const NB_MAX_CENTS: f32 = 2400.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("midipat.rs", "pub const MAX_NOTE_TICKS: u32 = 1024 * 4 * PPQ as u32;", 1), // v2000 (t_421b9efa): cap in ticks on the note length saved in the config, not geometry
     ("midipat.rs", "pub const NB_MAX_PTS: usize = 1001;", 1), // non-UI file midipat.rs: ABI/plumbing const; v3010 (card t_a97f1f6f) raised it from 16 to one point per file step
+    ("midipat.rs", "const NB_JOIN_DT: f32 = 1e-3;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) time of the jump at a pitch stroke's edge, as a fraction of the note; not a layout size
     ("midipat.rs", "pub const NB_FIT_PTS: usize = 16;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) point budget of one fitted stroke, the value NB_MAX_PTS had
     ("vsthost.rs", "pub const PRESET_KIND_FILE: u32 = 0;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_PLUGIN: u32 = 1;", 1), // non-UI file vsthost.rs: ABI/plumbing const
