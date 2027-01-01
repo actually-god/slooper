@@ -15,7 +15,8 @@ fn v2370_cells(app: &mut App) -> [String; 3] {
 /// What the key cell of each Settings row (named by its label) reads.
 fn v2370_row_cells<const N: usize>(app: &mut App, labels: [&str; N]) -> [String; N] {
     let ctx = egui::Context::default();
-    (app.show_rack, app.show_mixer, app.show_settings) = (false, false, true);
+    (app.show_rack, app.show_mixer) = (false, false);
+    super::tests::dock_settings(app);
     let mut texts: Vec<(String, egui::Rect)> = Vec::new();
     for _ in 0..4 {
         let raw = egui::RawInput {

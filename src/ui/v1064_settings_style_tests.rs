@@ -72,7 +72,7 @@ fn v1064_paint(app: &mut App, ctx: &egui::Context) -> V1064Paint {
 fn v1064_open() -> (V1064Paint, egui::Context) {
     let ctx = egui::Context::default();
     let mut app = headless_app("v1064-settings");
-    app.show_settings = true;
+    super::tests::dock_settings(&mut app);
     (v1064_paint(&mut app, &ctx), ctx)
 }
 
@@ -89,14 +89,9 @@ fn v1064_settings_controls_share_one_style() {
     let (v, ctx) = v1064_open();
     let st = ctx.global_style().visuals.clone();
 
-    // ---- title: the 18 px STRONG heading (kit::dialog_title = file-dialog chrome)
-    let t = v1064_find(&v, "SETTINGS");
-    assert_eq!(t.1, 18.0, "SETTINGS title is the 18 px heading");
-    assert_eq!(
-        t.2,
-        st.strong_text_color(),
-        "SETTINGS title is STRONG like the file dialogs"
-    );
+    // ---- title: v3490 left it to the window header, painted once
+    let titles = v.iter().filter(|(s, ..)| s == "SETTINGS").count();
+    assert_eq!(titles, 1, "one SETTINGS title, in the window header");
 
     // ---- section headings: 13 px STRONG (kit::section_title == the settings_sect idiom)
     for head in ["MONITORING", "ASSET PREVIEW", "PROJECTS"] {

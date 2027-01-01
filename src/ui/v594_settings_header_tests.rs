@@ -6,8 +6,8 @@
 //   BINDINGS: caption + separator + search row + combo row + bind row
 //             (caption top -> 'bound controls' top = 95 px; header = 5 rows);
 //   MONITOR:  status row + a lone Clear row (2 rows).
-// AFTER: SETTINGS heading+search share ONE row (first chip 25.5 px under the
-// heading top, 2 bands); BINDINGS search+combo+bind share ONE wrapped row
+// AFTER: SETTINGS search row + chip rows (v3490: the heading is the window
+// header); BINDINGS search+combo+bind share ONE wrapped row
 // (caption top -> 'bound controls' top = 44 px); MONITOR Clear rides the status row (wrapped).
 // Laws 3 (config controls in the top row), 6 (same widgets:
 // target_search_inline), 10 (pin in the same commit).
@@ -55,10 +55,11 @@ fn v594_find(t: &[(String, egui::Rect)], text: &str, x0: f32, x1: f32) -> Option
         .next_back()
 }
 
-/// SETTINGS: the title and the search box share ONE row; the chip row sits
-/// directly under it (no overlap) at default / 853 fold / min screens.
+/// SETTINGS: v3490 left the title to the window header, so the body starts with
+/// the search box; the chip row sits directly under it (no overlap) at
+/// default / 853 fold / min screens.
 #[test]
-fn v594_settings_title_and_search_share_one_row() {
+fn v594_settings_search_then_chips() {
     for (label, sz) in [
         ("default", egui::vec2(1440.0, 853.0)),
         ("fold853", egui::vec2(853.0, 600.0)),
@@ -66,40 +67,19 @@ fn v594_settings_title_and_search_share_one_row() {
     ] {
         let mut app = headless_app("v594set");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        super::tests::dock_settings(&mut app);
         let t = v594_settle(&mut app, &ctx, sz);
         let title = v594_find(&t, "SETTINGS", 0.0, 120.0).unwrap_or_else(|| panic!("{label}: title"));
         let search = v594_find(&t, "search settings\u{2026}", 0.0, 420.0)
             .unwrap_or_else(|| panic!("{label}: search box hint"));
         let all = v594_find(&t, "all", 0.0, 60.0).unwrap_or_else(|| panic!("{label}: all chip"));
-        eprintln!(
-            "v594 {label}: title y {:.1}..{:.1} search y {:.1}..{:.1} all.top-title.top {:.1}",
-            title.min.y,
-            title.max.y,
-            search.min.y,
-            search.max.y,
-            all.min.y - title.min.y
-        );
+        assert!(title.max.y <= search.min.y, "{label}: the search box is under the header");
+        assert!(all.min.y >= search.max.y - 1.0, "{label}: the chips are under the search box");
         assert!(
-            (title.center().y - search.center().y).abs() < 6.0,
-            "{label}: title + search share one row ({title:?} vs {search:?})"
+            all.min.y - search.min.y <= 32.0,
+            "{label}: one row from search to chips: {:.1}",
+            all.min.y - search.min.y
         );
-        assert!(title.max.x <= search.min.x, "{label}: title and search do not overlap");
-        // 2 stacked header bands (title+search, chips) - was 3 (title, search, chips).
-        let mut bands: Vec<f32> = Vec::new();
-        for r in [title, search, all] {
-            if !bands.iter().any(|b| (b - r.center().y).abs() < 6.0) {
-                bands.push(r.center().y);
-            }
-        }
-        assert_eq!(bands.len(), 2, "{label}: SETTINGS header = title+search row + chip row: {bands:?}");
-        assert!(all.min.y >= search.max.y - 1.0, "{label}: chip row sits under the shared row");
-        assert!(
-            all.min.y - title.min.y <= 32.0,
-            "{label}: header regrew past 2 rows: {:.1}",
-            all.min.y - title.min.y
-        );
-        // every control that was in a merged row is still painted.
         for n in ["all", "GUI", "monitoring", "preview", "projects", "MPE", "MIDI keys", "ports", "automation", "tuning"] {
             assert!(v594_find(&t, n, 0.0, 450.0).is_some(), "{label}: chip {n:?} stays reachable");
         }
@@ -210,8 +190,7 @@ fn v594_bindings_search_combo_bind_share_one_row() {
 }
 
 /// Source pin (concat-split needles): the binds body uses the row-less search
-/// (law 6, same widget as the automation manager) and the settings heading is
-/// built INSIDE the first wrapped (search) row.
+/// (law 6, same widget as the automation manager).
 #[test]
 fn v594_header_source_shape() {
     let src = crate::ui::ui_src();
@@ -223,13 +202,4 @@ fn v594_header_source_shape() {
     let binds = &prod[b0..b0 + 2500];
     assert!(binds.contains(concat!("target_search_", "inline(ui, \"filter binding target\")")));
     assert!(!binds.contains(concat!("target_search_", "box(")), "no own search row");
-    let s0 = prod.find(concat!("fn settings_", "panel(")).expect("settings_panel");
-    let s1 = prod.find(concat!("fn settings_", "sect(")).expect("settings_sect");
-    let sp = &prod[s0..s1];
-    // v1064 retarget (mirror rule): the heading now rides kit::dialog_title.
-    let needle = concat!("ui.heading(crate::kit::dialog_title(\"SET", "TINGS\")");
-    assert_eq!(sp.matches(needle).count(), 1);
-    let h = sp.find(needle).unwrap();
-    let r = sp.find("horizontal_wrapped(|ui| {").unwrap();
-    assert!(r < h, "the heading is built inside the first wrapped row, not before it");
 }

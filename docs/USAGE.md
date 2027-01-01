@@ -39,7 +39,7 @@ run live and in export.
    or jack2). slooper never starts one for you.
 2. Launch slooper. The top bar shows `slooper @ 48000 Hz` once the
    audio engine is up.
-3. Click the **hamburger ☰** (top-left) → settings panel:
+3. Click the **hamburger ☰** (top-left) → the **SETTINGS** window:
    - **INPUTS** — tick the remote output ports you want to record (your mic /
      instrument chain). With several ticked, each device records as its own
      clip (see [Recording takes](#recording-takes)).
@@ -75,7 +75,7 @@ run live and in export.
 | Region | Contents |
 | --- | --- |
 | **Top bar** | ☰ settings · **PLAY/STOP** (transport) · **LOOP REC** and **COUNT-IN** ([recording](#recording-takes)) · **FOLLOW** · bar.beat position · **METRO** button + bpm + beats/measure · **+ time** ([time sections](#time-sections)) · status messages and diagnostics (they sit to the right of the playhead, so changing text never moves it; hover for the full line) · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
-| **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
+| **Left panel** | the [asset rack](#the-asset-rack) |
 | **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider, then the icon tools (**Split** and **Clip color** to start; right-click the toolbar to show or hide these and the others) |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
 | **Mixer** (right dock) | one strip per track, aligned to the exact pixel its timeline block occupies (shared heights + scroll): **name · REC/STOP · on/mute · MREC · +/− child** header row, then **vol / gain / pan** sliders (−∞…+6 dB / raw MIDI readout / **0** reset button), an **FX** chip + enabled chain-slot buttons, and a **synth picker** + **sliders** — strips scroll in lockstep with the timeline. (The master volume/meters are NOT here — they live in the **master out** window, one place, one set of controls. **F9** flips the mixer window between its strip and column layouts — see [the mixer layouts](#the-mixer-layouts-f9).) |
@@ -293,9 +293,12 @@ either **docked** into a screen edge or a **free-floating** window:
   `reset`…), `↑`/`↓` to choose, `Enter` runs, `Esc` closes. Settings
   rows open Settings straight at that category. Scroll the results if they
   don't all fit.
-- **Settings** has a search box beside the heading and category chips
-  below it. Type (e.g. `theme`) or tap a chip to filter; click **all** to
-  clear the filter.
+- **Settings** is a window like the others: ☰ opens it over the arranger, and
+  you can move it, resize it or dock it to any edge. Click ☰ again to bring it
+  to the front. Close it with its `x`, with `Esc` while it floats, or with
+  *hide window SETTINGS* in **Ctrl+K**. It reopens where you left it.
+  Its search box and category chips filter the list: type (e.g. `theme`) or
+  tap a chip; click **all** to clear the filter.
 
 #### Synth, effect and chain windows
 
@@ -1611,7 +1614,7 @@ redo, a zoom key or an arrow key repeats it; plain keys such as `Space` act once
 | `Ctrl+Z` | undo the latest change, whichever window it was made in — clip edits, piano-roll notes, automation curves, clear-track, lane add/remove, binding clears, mixer changes (volume, gain, pan, mute, solo, color, sidechain, routing, master volume; not moves from a MIDI controller), the tempo and time signature (not moves from a MIDI controller or a tempo curve), choosing, swapping or removing a track's instrument, loading a track template, sample-editor settings (fades, pitch, stretch, loop, trims, envelope, sample reset), settings of built-in effects and instruments, knobs of VST2/VST3/CLAP plugins turned in slooper's parameter window or in the plugin's own window (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl+Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
-| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
+| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). With nothing to let go of, it closes the floating **SETTINGS** window. An open menu, dialog, palette or text field takes the `Esc` first |
 | `Ctrl+C` | copy the selection (or the selected rack asset). Copy, cut and paste are rebindable rows under Settings ▸ editing; a text field always keeps the system's own copy and paste keys |
 | `Ctrl+X` | cut the selected clips |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |

@@ -371,21 +371,16 @@ fn v1028_monitor_floor_reaches_clear_and_log() {
     );
 }
 
-/// v1028 ACCEPTANCE PIN 3 (SETTINGS reachability contract): the panel keeps
-/// its PRE-EXISTING vertical ScrollArea (the shared-helper restyle was tried
-/// and reverted — it clamped the area to the band and broke the v302 slack
-/// law + the v210/v307 keybinding click geometry; see the `settings_panel`
-/// comment). The card's ask for this surface is that the footer — the v91
-/// footer law's LAST block, after every section — stays reachable at the
-/// default open: it is NOT shown at offset 0, and wheel-to-end brings it
-/// into the viewport (the scroll range reaches the full content).
+/// v1028 ACCEPTANCE PIN 3 (SETTINGS reachability contract): the footer, the
+/// last block after every section, is not shown at offset 0, and wheel-to-end
+/// brings it into the viewport (the scroll range reaches the full content).
 #[test]
 fn v1028_settings_footer_reaches_wheel() {
     let screen = egui::vec2(1440.0, 853.0);
     let run = |wheel_frames: usize| -> Vec<(String, egui::Rect, egui::Rect)> {
         let mut app = headless_app("v1028set");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        super::tests::dock_settings(&mut app);
         app.show_rack = false;
         app.show_binds = false;
         app.show_midi = false;
@@ -413,8 +408,7 @@ fn v1028_settings_footer_reaches_wheel() {
     );
 }
 
-/// Retargeted for 2026-12-22 UX intake item 6: settings keeps vertical-only
-/// behavior while all three bodies now use the common floating chrome.
+/// 2026-12-22 UX intake item 6: all three bodies use the common floating chrome.
 #[test]
 fn v1028_shared_helper_source_polarity() {
     let prod = v178_prod();
@@ -440,7 +434,7 @@ fn v1028_shared_helper_source_polarity() {
     );
     let sb = v86_fn_region(prod, "fn settings_panel(");
     assert!(
-        sb.contains(concat!("kit::floating_", "scroll(ui, |a| a.hscroll(false)")),
-        "settings keeps vertical-only scrolling with shared chrome"
+        sb.contains(concat!("kit::floating_", "scroll(")),
+        "settings body uses the shared helper"
     );
 }
