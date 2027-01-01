@@ -21543,8 +21543,8 @@ impl App {
                             .selected_text(label.clone())
                             .width(combo_w)
                             .truncate()
-                            .show_ui(ui, |ui| {
-                                if ui
+                            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                                if find.shows("(silent)") && ui
                                     .selectable_label(cur_path.is_empty(), "(silent)")
                                     .on_hover_text("unassign the sample (pad stays silent)")
                                     .clicked()
@@ -21559,7 +21559,7 @@ impl App {
                                         p + 1
                                     );
                                 }
-                                for (path, nm) in &audio_rows {
+                                for (path, nm) in audio_rows.iter().filter(|(_, nm)| find.shows(nm)) {
                                     if ui
                                         .selectable_label(&cur_path == path, nm.as_str())
                                         .on_hover_text("assign this sample to the pad")
@@ -21578,7 +21578,7 @@ impl App {
                                         );
                                     }
                                 }
-                            })
+                            }))
                             .response
                             .on_hover_text(kit_hover);
                     },
