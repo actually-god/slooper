@@ -111,7 +111,8 @@ independent strip keeps a uniform height, so resizing a track in the arranger
 changes the plate only on tied strips):
 strip plate long side = 30 pt x `clamp(track_h / 96, 1, 2)`, column plate =
 30 pt x `clamp(page_h / 362, 1, 2)` (`MIX_JACK_GROW_MAX`; 1.0 at the minimum
-height = the v358 plate exactly). A new anchor key `scale_to: [w, h]` (a 0
+height = the v358 plate exactly). On a track dragged shorter than the plate,
+the plate is as tall as its strip (at least 2 pt, v3430). A new anchor key `scale_to: [w, h]` (a 0
 axis is ignored) gives the theme the live factor `$a[i].k = min(rect.w / w,
 rect.h / h)` (clamped 0.25..4) and scales the anchor's own `offset` by it;
 the analog cables multiply their sag, the plug radii and the plate paint by

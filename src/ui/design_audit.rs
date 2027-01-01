@@ -550,7 +550,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/x11.rs", "const IS_VIEWABLE: i32 = 2;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
     ("ui/roll_body.rs", "const KEYS_W: f32 = 58.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
-    ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const LANE_DETAIL_MIN_H: f32 = 22.0;", 1), // v3430 (card t_f7f5abda): room an automation point or the "original" mark needs; replaces the retired 36 px lane floor
     ("meter.rs", "const LUFS_OFFSET: f64 = -0.691;", 1), // non-UI file meter.rs: ABI/plumbing const
     ("assets.rs", "const MAX_DEPTH: usize = 4;", 1), // non-UI file assets.rs: ABI/plumbing const
     ("audio/mod.rs", "const MIDI_QUIET_BLOCKS: u32 = 6;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
@@ -620,6 +620,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOP_DB: f32 = 6.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     // v296 (t_4b38360f): height of the roll's ruler band (the bar-number strip) — the seek/start-marker grab area; ~ one 9 px bar numeral + padding, same family as the v271 grab bands.
     ("ui.rs", "const ROLL_RULER_H: f32 = 16.0;", 1),
+    ("ui.rs", "const TRACK_FLOOR_H: f32 = 1.0;", 1), // v3430 (card t_f7f5abda): shortest height a track can be dragged to (owner: "essentially 1 pixel")
     ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed) — v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
