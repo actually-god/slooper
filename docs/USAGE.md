@@ -1215,6 +1215,10 @@ click its volume fader in the picker.
   box) to record movement into a curve or create one from scratch; the
   manager's node canvas lets you add/move/delete points, snap, and shape
   curvature — every gesture echoes with the target named.
+- **Edited curves belong to the project.** Editing a curve from a library
+  folder, in the manager or in the grid, turns it into this project's own
+  asset: it is listed under **project assets**, its clips stay linked, and the
+  library file is not changed. Save the project to keep the edit.
 - **Draw a curve**: hold **Z** and drag across the canvas. **draw mode**
   decides what the stroke becomes: *simple* is one curve point, *continuous*
   is a multi-point curve that follows it. `Ctrl+Z` undoes the stroke.

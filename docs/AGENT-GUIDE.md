@@ -132,7 +132,10 @@ src/            application source (Rust 2021 edition)
                   (a clip longer than its curve repeats it instead).
                   `Automation::in_clip` is the one clip-time rule (playback +
                   export): v3090 reads a stretched clip's curve slower or
-                  faster; it never edits the shared nodes or length
+                  faster; it never edits the shared nodes or length.
+                  v3460: change an asset's curve through `Asset::set_curve`
+                  (arranger: `App::edit_asset_curve`), never in place: it
+                  makes a library curve the project's own and marks it unsaved
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
                   v3080 `stretch_to` bakes one stretched CLIP. The audio
