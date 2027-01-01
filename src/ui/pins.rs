@@ -334,6 +334,8 @@
 #[path = "v3580_script_action_tests.rs"] mod v3580_script_action_pins;
 // v3600: scripts added as actions, by name and key across a restart.
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
+// v3680: the global crossfade switch and curve in Settings.
+#[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
