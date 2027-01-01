@@ -581,7 +581,8 @@ end):
   destroyed.
 - **Drag the tail past the asset's end** for a **silent extension** (render
   padding — drawn as a dark tail with an amber *original* marker where the
-  real audio stops).
+  real audio stops). An automation clip gets a
+  [longer curve](#automation-and-value-automation) instead.
 - Edges snap to the **asset's own boundaries** regardless of the grid-snap
   setting; the minimum span is one snap unit. With the grid-toolbar **snap**
   checkbox off, edges land on any single sample.
@@ -1219,6 +1220,13 @@ click its volume fader in the picker.
   folder, in the manager or in the grid, turns it into this project's own
   asset: it is listed under **project assets**, its clips stay linked, and the
   library file is not changed. Save the project to keep the edit.
+- **Make a curve longer**: drag the right edge of its clip past the end and let
+  go. The curve keeps its points and holds its last value; click the new part to
+  add more. Take the edge above or below the last point, since a drag on the
+  point moves the point. `Ctrl+Z` takes the clip and the curve back together.
+  Other clips of the same curve keep their length. If one of them repeats the
+  curve, the dragged clip gets its own copy; a clip that already repeats its
+  curve goes on repeating.
 - **Draw a curve**: hold **Z** and drag across the canvas. **draw mode**
   decides what the stroke becomes: *simple* is one curve point, *continuous*
   is a multi-point curve that follows it. `Ctrl+Z` undoes the stroke.

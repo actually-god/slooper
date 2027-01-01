@@ -383,7 +383,8 @@ src/            application source (Rust 2021 edition)
                   setter call in `App::mix_edit`, MIDI/automation do not
   ui/auto_history.rs
                   v2490: Ctrl+Z for automation curves, in the editor and after
-                  saving (docs/UNDO-DESIGN.md "Automation curves")
+                  saving (docs/UNDO-DESIGN.md "Automation curves"); v3500: the
+                  longer curve when a clip's right edge is dragged past its end
   ui/tempo_undo.rs v2450: Ctrl+Z for the first section's tempo; user seams call
                   `App::tempo_edit` (docs/UNDO-DESIGN.md "Tempo")
   ui/sample_undo.rs
