@@ -7,8 +7,8 @@ use crate::midipat::{NoteBend, NB_FIT_PTS};
 /// How close (px) a pitch stroke must come to a note's end, or to its curve,
 /// to count as on it.
 pub(super) const NB_GRAB_PX: f32 = 4.0;
-/// Room one stroke sample needs beside its neighbour, in note lengths: a step
-/// of the file (1/1000) for the point, one for a join.
+/// Room one stroke sample needs beside its neighbour, in note lengths: 1/1000
+/// for the join at an edge, and as much again after it.
 const NB_SAMPLE_DT: f32 = 2.1e-3;
 
 /// `c`, or the pitch the curve has at `t` when the pen is on it.
@@ -56,17 +56,7 @@ pub(super) fn redraw(
     if back {
         pts.reverse();
     }
-    // An old point closer than the file can tell apart IS the stroke's edge.
     let last = pts.len() - 1;
-    for i in [0, last] {
-        let (t, c) = pts[i];
-        let near = old.into_iter().flat_map(|nb| &nb.pts).map(|p| p.t)
-            .filter(|p| (p - t).abs() < 1.1e-3)
-            .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()));
-        if let (Some(nb), Some(p)) = (old, near) {
-            pts[i] = (p, if c == nb.cents_at(t) { nb.cents_at(p) } else { c });
-        }
-    }
     let (lo, hi) = (pts[0].0, pts[last].0);
     // Two points and a join at each side.
     if hi - lo < 1.5 * NB_SAMPLE_DT {
@@ -107,11 +97,8 @@ pub(super) fn redraw(
         other[1].c = Some(0.0);
     }
     let mut best: Option<(NoteBend, f32)> = None;
-    for (fit, strict) in [(&fit, true), (&other, true), (&fit, false)] {
-        if !strict && best.is_some() {
-            break;
-        }
-        let Some(nb) = (if strict { base.splice(fit) } else { base.splice_closest(fit) }) else { continue };
+    for fit in [fit, other] {
+        let Some(nb) = base.splice(&fit) else { continue };
         let err = pts[1..last].iter().map(|&(t, c)| (nb.cents_at(t) - c).abs()).fold(0.0, f32::max);
         if best.as_ref().is_none_or(|b| err < b.1) {
             best = Some((nb, err));
@@ -120,5 +107,5 @@ pub(super) fn redraw(
             break;
         }
     }
-    best.map(|(nb, err)| (nb, err, end_c)).ok_or(SHORT)
+    best.map(|(nb, err)| (nb, err, end_c)).ok_or("no room for this stroke \u{b7} draw over a longer part of the curve")
 }

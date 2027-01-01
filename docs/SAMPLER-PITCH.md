@@ -128,8 +128,7 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   existing curve (0 ¢ on a note without one) it starts on that curve, and
   within 4 px of a note end it reaches that end. Only the span from press
   to release is replaced (`NoteBend::splice`); the rest of the curve stays
-  within ε, except in pieces under two file steps (2/1000 of the note)
-  where the old curve is too steep to store more finely. Release
+  within 1 ¢, steep segments included. Release
   commits through the deterministic
   SMART FIT (v268, card t_91a42416): the FEWEST nodes such that the
   curve reconstructed WITH per-node curvature stays within ε = 4 ¢ of
@@ -140,8 +139,10 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   optimizes the curve the synth actually plays. A node whose best
   curvature is ≈0 stays UNSHAPED (straight strokes keep the v264
   zero-extra-bytes wire), and one stroke gets at most `NB_FIT_PTS` (16)
-  nodes. A curve redrawn in parts can hold more, up to `NB_MAX_PTS`: one
-  point per 1/1000 step of the file.
+  nodes. A curve redrawn in parts can hold more, up to `NB_MAX_PTS`.
+  Point times are stored in 1/1000 of the note, and where a point needs
+  finer, also in 1/1,000,000 in the additive `slooper-nbt` meta (v3010),
+  which older readers ignore.
 - **Draw modes** (v268; MOVED to the roll's TOP config row by v273, card
   t_001da578 — the bottom band overlapped the velocity lane): toggles how
   a stroke commits — **continuous** = the smart-fit

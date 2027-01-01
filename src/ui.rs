@@ -619,7 +619,7 @@ fn roll_resize_delta(notes: &[(usize, crate::midipat::Note)], tail: bool, d: i64
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
 /// the pitch the curve has there. A note without a curve gets a flat one.
 /// `same` = how close in `t` counts as the time of an existing point; never
-/// less than the 1/1000 step the file stores. Returns the new point's index,
+/// less than 1/1000 of the note. Returns the new point's index,
 /// or why nothing was added.
 fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, same: f32) -> Result<usize, String> {
     let bend = pat.notes.get(idx).ok_or("the note is gone")?.bend.map(|c| c as usize);

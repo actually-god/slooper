@@ -80,20 +80,29 @@ fn v3010_draw(app: &mut App, ctx: &egui::Context, pts: &[(f32, f32)]) {
     }
 }
 
+/// Where outside `lo..hi` `new` is furthest from `old`, and by how many
+/// cents. Looks closer and closer towards both edges, where a steep part
+/// would hide between even steps. 2e-7 of the note is f32 rounding.
+fn v3010_moved(new: &crate::midipat::NoteBend, old: &crate::midipat::NoteBend, lo: f32, hi: f32) -> (f32, f32) {
+    let even = (0..=4000).map(|i| i as f32 / 4000.0);
+    let close = (0..400).flat_map(|i| {
+        let d = 2e-7 + 0.1 * (i as f32 / 400.0).powi(4);
+        [lo - d, hi + d]
+    });
+    even.chain(close).filter(|t| (0.0..lo - 1e-7).contains(t) || (*t > hi + 1e-7 && *t <= 1.0))
+        .map(|t| (t, (new.cents_at(t) - old.cents_at(t)).abs()))
+        .fold((0.0, 0.0), |a, b| if b.1 > a.1 { b } else { a })
+}
+
 /// `new` goes through `pts` and keeps `old` outside them.
 fn v3010_check(new: &crate::midipat::NoteBend, old: &crate::midipat::NoteBend, pts: &[(f32, f32)], what: &str) {
     let mut s = pts.to_vec();
     s.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (lo, hi) = (s[0].0, s[s.len() - 1].0);
-    // A join takes one file step inside the edge.
+    // A join takes this much of the edge inside.
     let slack = 1.1e-3;
-    for i in 0..=2000 {
-        let t = i as f32 / 2000.0;
-        if t < lo || t > hi {
-            let d = (new.cents_at(t) - old.cents_at(t)).abs();
-            assert!(d <= 4.0, "{what}: {d} cents off at {t}, outside {lo}..{hi}: {new:?}");
-        }
-    }
+    let (t, d) = v3010_moved(new, old, lo, hi);
+    assert!(d <= 1.1, "{what}: {d} cents off at {t}, outside {lo}..{hi}: {new:?}");
     for &(t, c) in &s {
         let d = (-4..=4).map(|k| (t + slack * k as f32 / 4.0).clamp(lo, hi))
             .map(|t| (new.cents_at(t) - c).abs()).fold(f32::MAX, f32::min);
@@ -137,6 +146,39 @@ fn v3010_all_ways(tag: &str, old: &crate::midipat::NoteBend, pts: &[(f32, f32)],
 fn v3010_stroke_redraws_only_its_own_range_in_both_directions_and_modes() {
     let pts = [(0.4, 100.0), (0.45, 200.0), (0.5, 300.0), (0.55, 200.0), (0.6, 100.0)];
     v3010_all_ways("range", &crate::midipat::NoteBend::new(V3010_OLD), &pts, 5);
+}
+
+/// Strokes that start and end in the middle of a steep part of the curve,
+/// whose remainder is shorter than 1/1000 of the note.
+#[test]
+fn v3010_stroke_edge_on_a_steep_segment_keeps_the_pitch_outside_it() {
+    use crate::midipat::{NBPt, NoteBend};
+    for (tag, c) in [("straight", 0.0), ("settle", 2.0), ("rush", -2.0), ("smooth", f32::NAN)] {
+        // A 1000 cent jump up around 0.45 and one down around 0.55.
+        let len = if c.abs() == 2.0 { 0.02 } else { 0.0016 };
+        let c = (!c.is_nan()).then_some(c);
+        let old = NoteBend::new([
+            NBPt::plain(0.0, 0.0),
+            NBPt { t: 0.45 - len / 2.0, cents: 0.0, c: c.map(|_| 0.0) },
+            NBPt { t: 0.45 + len / 2.0, cents: 1000.0, c },
+            NBPt { t: 0.55 - len / 2.0, cents: 1000.0, c: c.map(|_| 0.0) },
+            NBPt { t: 0.55 + len / 2.0, cents: 0.0, c },
+            NBPt::plain(1.0, 200.0),
+        ]);
+        // Where each jump is half done.
+        let half = |a: f32, b: f32| {
+            let (mut a, mut b) = (a, b);
+            let up = old.cents_at(a) < old.cents_at(b);
+            for _ in 0..30 {
+                let m = 0.5 * (a + b);
+                if (old.cents_at(m) < 500.0) == up { a = m } else { b = m }
+            }
+            0.5 * (a + b)
+        };
+        let (lo, hi) = (half(0.45 - len / 2.0, 0.45 + len / 2.0), half(0.55 - len / 2.0, 0.55 + len / 2.0));
+        let pts = [(lo, 800.0), (0.48, 700.0), (0.5, 600.0), (0.52, 700.0), (hi, 800.0)];
+        v3010_all_ways(&format!("steep-{tag}"), &old, &pts, 6);
+    }
 }
 
 /// 16 points was the most a curve could hold.
@@ -186,8 +228,8 @@ fn v3010_turning_back_shortens_or_flips_the_stroke() {
     v3010_check(&new, &old, &[(0.4, -400.0), (0.45, -400.0), (0.5, c)], "flip");
 }
 
-/// Every stroke long enough to see is committed, whatever the curve, and one
-/// that grew past 16 points is saved whole.
+/// Every stroke long enough to see is committed and keeps the rest of the
+/// note, whatever the curve, and the result is saved whole.
 #[test]
 fn v3010_repeated_redraws_always_commit_and_are_saved_whole() {
     use crate::midipat::{NBPt, NoteBend};
@@ -198,11 +240,11 @@ fn v3010_repeated_redraws_always_commit_and_are_saved_whole() {
         s ^= s << 17;
         (s >> 40) as f32 / 16777216.0
     };
-    let (mut most, mut rough, mut total) = (0, 0, 0);
+    let mut most = 0;
     for round in 0..300 {
         let (shaped, simple) = (round % 2 == 1, round % 4 > 1);
         let mut nb = NoteBend::new((0..16).map(|i| NBPt {
-            t: i as f32 / 15.0, cents: r() * 800.0 - 400.0, c: (shaped && i > 0).then(|| r() * 2.0 - 1.0),
+            t: i as f32 / 15.0, cents: r() * 800.0 - 400.0, c: (shaped && i > 0).then(|| (r() * 4.0 - 2.0).round() / 2.0 + r() * 0.01 - 0.005),
         }));
         for _ in 0..8 {
             let (from, step) = (r() * 0.9, 0.001 + r() * 0.009);
@@ -215,13 +257,8 @@ fn v3010_repeated_redraws_always_commit_and_are_saved_whole() {
             let (new, _, _) = pitch_stroke::redraw(Some(&nb), &live, None, simple, 0.11)
                 .unwrap_or_else(|why| panic!("{why}: {live:?} on {nb:?}"));
             let to = live[10].0;
-            // Steep pieces under two file steps may be off; nothing else.
-            let off = (0..=4000).map(|k| k as f32 / 4000.0)
-                .filter(|u| *u < from - 1.1e-3 || *u > to + 1.1e-3)
-                .filter(|&u| (new.cents_at(u) - nb.cents_at(u)).abs() > 4.5).count();
-            assert!(off <= 16, "{off}/4000 of the note changed outside {from}..{to}: {nb:?} -> {new:?}");
-            rough += (off > 0) as u32;
-            total += 1;
+            let (t, d) = v3010_moved(&new, &nb, from, to);
+            assert!(d <= 1.5, "{d} cents off at {t}, outside {from}..{to}: {nb:?} -> {new:?}");
             nb = new;
         }
         most = most.max(nb.pts.len());
@@ -235,9 +272,9 @@ fn v3010_repeated_redraws_always_commit_and_are_saved_whole() {
         let got = &q.note_bends[q.notes[0].bend.expect("curve") as usize];
         assert_eq!(got.pts.len(), nb.pts.len());
         for (a, b) in got.pts.iter().zip(&nb.pts) {
-            assert!((a.t - b.t).abs() < 6e-4 && (a.cents - b.cents).abs() < 0.01, "{a:?} {b:?}");
+            assert!((a.t - b.t).abs() < 6e-7 && (a.cents - b.cents).abs() < 0.01, "{a:?} {b:?}");
         }
     }
-    println!("most {most} points, {rough} of {total} strokes with a steep piece off");
-    assert!(most > 16 && rough * 20 < total, "{most} {rough}/{total}");
+    println!("most {most} points");
+    assert!(most > 16, "{most}");
 }
