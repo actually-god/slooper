@@ -48125,7 +48125,7 @@ mod tests {
 
         // 3. Click the ruler between copy and paste. This test checks the
         // clipboard, not the seek destination.
-        let r = egui::pos2(650.0, 128.0); // pinned ruler band
+        let r = app.ruler_rect.expect("ruler painted").center();
         frame_keys(
             &mut app,
             &ctx,
@@ -48140,6 +48140,8 @@ mod tests {
             &ctx,
             vec![btn(r, egui::PointerButton::Primary, false)],
         );
+        // A dropdown under the click would take Ctrl+V into its search box.
+        assert!(!egui::Popup::is_any_open(&ctx), "the click hit the ruler only");
 
         // 4. Ctrl+V -> a second clip exists.
         frame_keys(
