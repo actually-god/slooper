@@ -140,11 +140,21 @@ fn v1040_file_dialogs_use_the_kit_chrome() {
     assert_eq!(segs[1].matches(concat!("kit::dialog_", "primary(")).count(), 1, "SAVE PROJECT Save");
     assert_eq!(segs[4].matches(concat!("kit::dialog_", "primary(")).count(), 1, "Load project Import");
     assert_eq!(segs[4].matches(concat!("min_size(egui::vec2(", "110")).count(), 0, "no 110 px Import twin");
-    let kit = include_str!("../kit.rs");
-    let i = kit.find(concat!("pub(crate) fn dialog_", "primary(")).expect("dialog_primary");
-    let body = &kit[i..i + kit[i..].find("\n}\n").unwrap()];
+    let body = v1040_kit_body(concat!("pub(crate) fn dialog_", "primary("));
     assert!(body.contains(".strong()") && body.contains("DIALOG_PRIMARY_MIN_W"), "{body}");
-    let c0 = kit.find(concat!("pub(crate) fn con", "firm(")).unwrap();
-    let conf = &kit[c0..c0 + kit[c0..].find("\n}\n").unwrap()];
-    assert!(conf.contains(concat!("dialog_", "primary(ui, ask.confirm_label,")), "kit::confirm rides the primary");
+    let renderer = v1040_kit_body(concat!("pub(crate) fn confirm_", "with("));
+    assert!(renderer.lines().any(|l| l.trim_start().starts_with(concat!("if dialog_", "primary(ui, ask.confirm_label,"))),
+        "kit::confirm_with rides the primary");
+}
+
+fn v1040_kit_body(signature: &str) -> &'static str {
+    let (_, rest) = include_str!("../kit.rs").split_once(signature).expect(signature);
+    rest.split_once("\n}\n").expect("end of kit function").0
+}
+
+#[test]
+fn v3660_plain_confirm_uses_the_script_plan_renderer() {
+    let wrapper = v1040_kit_body(concat!("pub(crate) fn con", "firm("));
+    assert!(wrapper.lines().any(|l| l.trim_start().starts_with(concat!("confirm_", "with(ui, ask,"))),
+        "kit::confirm delegates to the shared renderer");
 }
