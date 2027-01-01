@@ -1347,6 +1347,9 @@ fn assets_remove(app: &mut App, args: &Value) -> ToolResult {
 fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
     let target = want_str(args, "target")?;
     let t = want_track(app, args)?;
+    if target == "channel" {
+        super::mcp_clips::writable(app, t)?; // before a `path` is imported
+    }
     if args.get("asset").is_some() == args.get("path").is_some() {
         return Err(ToolError::invalid(
             "assets.assign needs EXACTLY ONE source: {asset: id} or {path: \"file\"}",
@@ -1484,7 +1487,6 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
                     "track {t} has no arrange row yet"
                 )));
             }
-            super::mcp_clips::writable(app, t)?;
             // The lane-strip rack-drop contract (27049+): insert, select,
             // persist, echo — only the pointer-snapped pos becomes an
             // explicit sample position.

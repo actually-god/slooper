@@ -363,6 +363,11 @@ src/            application source (Rust 2021 edition)
   ui/sampler_windows.rs
                   v2660: what one sampler window owns: selected layer, name
                   boxes, and the notes its keys preview
+  ui/track_guard.rs
+                  v3520: a read-only track keeps its clips and lanes. Every
+                  path that writes clips asks `refuse_read_only` (MCP:
+                  `mcp_clips::writable`); `v3520_every_clip_writer_asks_the_guard`
+                  fails on a new one that does not
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")

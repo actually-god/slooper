@@ -217,17 +217,38 @@ fn v3520_lane_curve_edits_leave_a_read_only_track_alone() {
         nodes: vec![node(0), node(sr as i64), node(2 * sr as i64)],
     };
     for on in [true, false] {
-        app.assets[k].set_curve(Arc::new(curve.clone()));
-        app.arr.tracks[0].read_only = on;
-        for _ in 0..3 {
-            frame_keys(&mut app, &ctx, vec![]);
+        for what in ["add a point", "drag a dot", "remove a dot", "bend with the wheel"] {
+            app.assets[k].set_curve(Arc::new(curve.clone()));
+            app.arr.tracks[0].read_only = on;
+            app.cancel_grid_gestures();
+            for _ in 0..30 {
+                frame_keys(&mut app, &ctx, vec![]);
+            }
+            let lane = app.lane_rects.iter().find(|(id, _)| *id == (0, 0)).expect("lane").1;
+            let (x0, sr, px) = (lane.min.x - app.hscroll, sr as f64, app.px_per_sec as f64);
+            let clip = app.arr.tracks[0].lanes[0].clips[0];
+            let body = lane_clip_rect(lane, x_of(x0, clip.pos, sr, px), x_of(x0, clip.end(curve.len_samples as u64), sr, px));
+            let dot = auto_node_center(&app, &clip, &curve.nodes[1], x0, sr, px, body).expect("dot");
+            match what {
+                "add a point" => click_pt(&mut app, &ctx, dot + egui::vec2(50.0, 0.0)),
+                "drag a dot" => {
+                    let to = dot + egui::vec2(20.0, 8.0);
+                    frame(&mut app, &ctx, vec![moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
+                    frame(&mut app, &ctx, vec![moved(dot + egui::vec2(12.0, 4.0))]);
+                    frame(&mut app, &ctx, vec![moved(to)]);
+                    frame(&mut app, &ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+                }
+                "remove a dot" => rmb(&mut app, &ctx, dot),
+                _ => {
+                    frame(&mut app, &ctx, vec![moved(dot)]);
+                    frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+                }
+            }
+            frame(&mut app, &ctx, vec![]);
+            egui::Popup::close_all(&ctx);
+            let same = app.assets[k].automation.as_deref() == Some(&curve);
+            assert_eq!(same, on, "{what}, read-only {on}: {}", app.status);
         }
-        // Click the clip's body, between two dots: adds a point.
-        let p = v1252_at(&app, 0, 5.5);
-        click_pt(&mut app, &ctx, p);
-        frame(&mut app, &ctx, vec![]);
-        let n = app.assets[k].automation.as_ref().unwrap().nodes.len();
-        assert_eq!(n == 3, on, "read-only {on}: {n} points, {}", app.status);
     }
 }
 
@@ -355,7 +376,12 @@ fn v3520_mcp_clip_writes_refuse_a_read_only_track() {
         structured(&mut app, tool, args);
         assert_ne!(app.arr.tracks[0].lanes, base.tracks[0].lanes, "{tool} works with the flag off");
     }
+    // A file is not imported either.
     app.arr.tracks[0].read_only = true;
+    let wav = write_test_wav(&std::env::temp_dir().join("sp-uity-v3520-mcp").join("in"), "zap.wav", 4_800, 0.2);
+    let n = app.assets.len();
+    is_error(&mut app, "assets.assign", json!({"target": "channel", "track": 0, "path": wav.to_string_lossy()}));
+    assert_eq!(app.assets.len(), n);
     app.rec_src[0] = RecSrc { audio: false, preview: false, midi: true, auto: false };
     is_error(&mut app, "mixer.set", json!({"control": "arm", "track": 0, "value": true}));
     is_error(&mut app, "automation.record", json!({"track": 0, "armed": true}));
