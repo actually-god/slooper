@@ -8238,6 +8238,7 @@ impl App {
                         display: p.chars().take(40).collect::<String>(),
                         hover: p.clone(),
                         clip_dir: None,
+                        full: Some(p.clone()),
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -8284,6 +8285,7 @@ impl App {
                             },
                             hover: format!("wheel goes {n} semitones up AND down"),
                             clip_dir: None,
+                            full: None,
                         })
                         .collect();
                     ui.horizontal(|ui| {
@@ -8350,9 +8352,12 @@ impl App {
                     .iter()
                     .map(|l| {
                         let mut disp = l.name.chars().take(40).collect::<String>();
+                        let mut full = l.name.clone();
                         if let Some(k) = l.location.as_deref() {
                             if let Some(b) = std::path::Path::new(k).file_name() {
-                                disp.push_str(&format!(" \u{b7} {}", b.to_string_lossy()));
+                                let file = format!(" \u{b7} {}", b.to_string_lossy());
+                                disp.push_str(&file);
+                                full.push_str(&file);
                             }
                         }
                         let hover = if l.factory {
@@ -8361,7 +8366,7 @@ impl App {
                             "preset file the plugin discovered \u{b7} loading changes the sound immediately"
                         }
                         .to_string();
-                        crate::presetbar::PickerItem { display: disp, hover, clip_dir: None }
+                        crate::presetbar::PickerItem { display: disp, hover, clip_dir: None, full: Some(full) }
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -84214,12 +84219,12 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         assert_eq!(
-            bar_nospace.matches("picker_rows(ui,items,current)").count(),
+            bar_nospace.matches("picker_rows(ui,items,current,Some(find))").count(),
             1,
             "picker_row paints through the shared row painter"
         );
         assert_eq!(
-            bar_nospace.matches("picker_rows(ui,&items,None)").count(),
+            bar_nospace.matches("picker_rows(ui,&items,None,None)").count(),
             1,
             "the Load picker paints through the shared row painter"
         );

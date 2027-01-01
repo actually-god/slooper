@@ -237,6 +237,8 @@
 #[path = "v2660_sampler_state_tests.rs"] mod v2660_sampler_state_pins;
 // v2670: PARAMETERS windows of hosted plugins stay open side by side.
 #[path = "v2670_many_params_windows_tests.rs"] mod v2670_many_params_windows_pins;
+// v3180: their program, bend range and preset dropdowns have a search box.
+#[path = "v3180_preset_picker_search_tests.rs"] mod v3180_preset_picker_search_pins;
 // v2620: they stay open through chain edits.
 #[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
 // v2500: windows of hosted plugins stay open side by side.
