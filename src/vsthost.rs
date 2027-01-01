@@ -7961,9 +7961,9 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         let job = |slot: usize| ProbeJob {
             slot,
-            lib: PathBuf::from(format!("{}{slot}", if slot % 2 == 0 { "wine" } else { "native" })),
+            lib: PathBuf::from(format!("{}{slot}", if slot.is_multiple_of(2) { "wine" } else { "native" })),
             kind: VstKind::V2,
-            wine: slot % 2 == 0,
+            wine: slot.is_multiple_of(2),
         };
         let (all, wine) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (peak, wine_peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
