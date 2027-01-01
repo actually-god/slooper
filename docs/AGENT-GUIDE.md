@@ -304,6 +304,9 @@ src/            application source (Rust 2021 edition)
                   v2750: the piano roll's body (`App::roll_body`): toolbar,
                   keys, note grid, lanes and their gestures; the window, focus
                   and saving stay in ui.rs (`roll_pass`, `roll_inner`)
+  ui/pitch_stroke.rs
+                  v3010: one freehand pitch stroke on a note, from the pen's
+                  samples to the note's new curve (only its range changes)
   ui/sample_edit_window.rs
                   v2760: the "Edit sample" window (`App::sample_edit_window`):
                   canvas, trim and fade handles, controls; opening, commits
