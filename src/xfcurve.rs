@@ -67,6 +67,17 @@ pub enum XfCurve {
 }
 
 impl XfCurve {
+    /// Every arm that is complete without a node table, in id order.
+    pub const BUILTINS: [XfCurve; 7] = [
+        XfCurve::Linear,
+        XfCurve::Sine,
+        XfCurve::Cosine,
+        XfCurve::ExpIn,
+        XfCurve::ExpOut,
+        XfCurve::Log,
+        XfCurve::Root,
+    ];
+
     /// Map a transport id (map bits 8..15) to an arm; unknown ids degrade
     /// to `Linear` (§ 4 degradation law).
     pub fn from_id(id: u8) -> XfCurve {

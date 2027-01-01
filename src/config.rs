@@ -1467,6 +1467,17 @@ pub struct Config {
     /// on the downbeat. The click sounds even when the metronome is off.
     #[serde(default, deserialize_with = "de_count_in")]
     pub count_in_bars: u32,
+    /// v3020: the user wants new clip overlaps faded automatically. Only
+    /// the preference is kept here; the renderer does not read it yet.
+    /// Crossfade curves saved in a project are separate
+    /// (`ProjTrack::clip_xf`) and never follow this.
+    #[serde(default = "default_true")]
+    pub auto_xf: bool,
+    /// v3020: the curve for those automatic fades, by name. Built-in arms
+    /// only: custom curves belong to a track. Anything else loads as Root.
+    /// Kept while `auto_xf` is off.
+    #[serde(default = "default_auto_xf_curve", deserialize_with = "de_auto_xf_curve")]
+    pub auto_xf_curve: crate::xfcurve::XfCurve,
     /// W8b (Windows): open plugin editors INSIDE the main window (child
     /// HWND under the winit window, slooper-drawn chrome) instead of as
     /// free top-level windows. Ignored on Linux — editors there are always
@@ -1636,6 +1647,8 @@ impl Default for Config {
             ui_theme: String::new(),
             mpe: false,
             count_in_bars: 0,
+            auto_xf: default_true(),
+            auto_xf_curve: default_auto_xf_curve(),
             win_editor_embed: false,
             win_midi_inputs: Vec::new(),
             win_audio_backend: default_audio_backend(),
@@ -1737,6 +1750,23 @@ pub fn sanitize_count_in(bars: u32) -> u32 {
 fn de_count_in<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     use serde::Deserialize;
     Ok(sanitize_count_in(u32::deserialize(d)?))
+}
+
+fn default_auto_xf_curve() -> crate::xfcurve::XfCurve {
+    crate::xfcurve::XfCurve::Root
+}
+
+/// An unknown name (a newer build's curve, a hand edit) must not fail the
+/// whole config file, which would reset every other setting.
+fn de_auto_xf_curve<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::xfcurve::XfCurve, D::Error> {
+    use serde::Deserialize;
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v)
+        .ok()
+        .filter(|c| crate::xfcurve::XfCurve::BUILTINS.contains(c))
+        .unwrap_or_else(default_auto_xf_curve))
 }
 
 fn default_metro_num() -> u32 {

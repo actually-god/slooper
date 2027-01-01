@@ -264,6 +264,23 @@ pub enum PluginLoadError {
     InvalidApiVersion,
 }
 
+// Vendored patch: by default Windows looks for a plugin's own DLLs beside the
+// host exe, never beside the plugin. This flag swaps in the plugin's folder for
+// this one load; system folders and PATH still apply. It needs a full path.
+#[cfg(windows)]
+unsafe fn open_library(path: &Path) -> Result<Library, libloading::Error> {
+    use libloading::os::windows::{Library as WinLibrary, LOAD_WITH_ALTERED_SEARCH_PATH};
+    match std::path::absolute(path) {
+        Ok(full) => WinLibrary::load_with_flags(full, LOAD_WITH_ALTERED_SEARCH_PATH).map(Into::into),
+        Err(_) => Library::new(path),
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn open_library(path: &Path) -> Result<Library, libloading::Error> {
+    Library::new(path)
+}
+
 // Vendored patch: classify only after a failed load. Do not reject plugins
 // by extension or try loading them twice. dlerror text can be localized.
 fn unsupported_file(path: &Path, error: &libloading::Error) -> bool {
@@ -474,7 +491,7 @@ impl<T: Host> PluginLoader<T> {
     pub fn load(path: &Path, host: Arc<Mutex<T>>) -> Result<PluginLoader<T>, PluginLoadError> {
         // Try loading the library at the given path
         unsafe {
-            let lib = Library::new(path).map_err(|e| {
+            let lib = open_library(path).map_err(|e| {
                 if unsupported_file(path, &e) {
                     PluginLoadError::UnsupportedFile(e)
                 } else {
