@@ -149,8 +149,9 @@ fn v3010_sixteen_point_curve_takes_a_redraw_and_keeps_the_rest() {
             c: c.filter(|_| i > 0),
         }));
         assert_eq!(old.pts.len(), 16);
-        // Between two of its points, where no old point makes room.
-        let pts = [(0.475, 100.0), (0.49, 250.0), (0.505, 300.0), (0.525, 150.0)];
+        // Between two of its points, where no old point makes room. The ends
+        // are more than 4 px off the curve, so a release there is not on it.
+        let pts = [(0.475, 200.0), (0.49, 250.0), (0.505, 300.0), (0.525, 150.0)];
         v3010_all_ways(&format!("between-{tag}"), &old, &pts, 18);
         // Over several of them.
         v3010_all_ways(&format!("over-{tag}"), &old, &[(0.4, 100.0), (0.5, 300.0), (0.65, 0.0)], 14);
