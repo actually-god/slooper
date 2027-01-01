@@ -621,7 +621,7 @@ so concurrent additions survive. Do not add new registrations or pin
    changing behavior means deliberately updating tests + docs.
    **Track geometry is shared state**: the timeline and the Mixer dock draw
    from `App::track_h(t)` (user height from `trk_height`, else auto =
-   `lanes × LANE_H`, at least `TRACK_MIN_H`, the height where the mixer
+   `lanes × LANE_H`, at least `TRACK_AUTO_H`, the height where the mixer
    strip's six rows stop moving; v3540) plus the
    per-frame `grid_anchor` (top of the track stack) and shared `vscroll` —
    if you touch track layout, both consumers must agree. The separation bar

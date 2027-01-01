@@ -2410,13 +2410,16 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
 }
 
 /// Nominal lane-strip height in the grid. A track's block is
-/// `lanes × LANE_H`, never shorter than `TRACK_MIN_H` (the height its
+/// `lanes × LANE_H`, never shorter than `TRACK_AUTO_H` (the height its
 /// mixer strip needs) until the user resizes it, so clips get tall waveforms and the mixer stays
 /// aligned strip-to-track.
 const LANE_H: f32 = 48.0;
+/// Strip height in the mixer's own layout, and the strip height where the
+/// patch-cable jack plates start to grow.
+const TRACK_MIN_H: f32 = 96.0;
 /// v3540: the six strip rows with their full gaps. On a shorter strip the
 /// gaps shrink and the rows move; on a taller one they stay put.
-const TRACK_MIN_H: f32 =
+const TRACK_AUTO_H: f32 =
     MIX_STRIP_ROWS * MIX_STRIP_ROW_MIN_H + (MIX_STRIP_ROWS - 1.0) * MIX_STRIP_GAP_MIN;
 /// v3430: shortest height a track can be dragged to, whatever its lane count.
 /// The separator below it is not part of it and keeps its size.
@@ -9845,7 +9848,7 @@ impl App {
 
     fn track_h(&self, t: usize) -> f32 {
         let lanes = self.arr.tracks[t].lanes.len().max(1) as f32;
-        let auto = (lanes * LANE_H).max(TRACK_MIN_H);
+        let auto = (lanes * LANE_H).max(TRACK_AUTO_H);
         match self.trk_height.get(t).copied().unwrap_or(0.0) {
             0.0 => auto,
             h => h.max(TRACK_FLOOR_H),
@@ -48128,12 +48131,12 @@ mod tests {
     #[test]
     fn separator_resize_is_per_track_and_clamped() {
         let mut app = headless_app("resize");
-        assert_eq!(app.track_h(0), TRACK_MIN_H, "automatic height");
+        assert_eq!(app.track_h(0), TRACK_AUTO_H, "automatic height");
         app.set_track_h(0, 200.0);
         assert_eq!(app.track_h(0), 200.0);
         assert_eq!(
             app.track_h(1),
-            TRACK_MIN_H,
+            TRACK_AUTO_H,
             "a sibling keeps its own height"
         );
         app.set_track_h(0, 10.0);
@@ -72528,7 +72531,7 @@ mod tests {
             .expect("strip 2 paints");
         let pitch_free = t2.y - t1.y;
         assert!(
-            (pitch_free - (TRACK_MIN_H + TRACK_SEP_HIT)).abs() < 2.0,
+            (pitch_free - (96.0 + TRACK_SEP_HIT)).abs() < 2.0,
             "independent strips are uniform: pitch {pitch_free}"
         );
     }
@@ -108754,7 +108757,7 @@ mod tests {
         assert!(render < back, "the cache must be handed back AFTER the folder loop consumes it");
     }
 
-    /// v240 helper: 12-track rig (every track: TRACK_MIN_H 110 +
+    /// v240 helper: 12-track rig (every track: TRACK_AUTO_H 110 +
     /// TRACK_SEP_HIT 7 = 117 px of the shared pitch). The track stack
     /// measures ~1404 px — far taller than the 853 px viewport, so the
     /// bottom lanes start fully off-screen. Returns after two settle
@@ -109888,9 +109891,9 @@ mod tests {
         v253_mixer_docked(&mut app, &ctx);
         let p_free = pitch(&mut app, &ctx);
         assert!(
-            (p_free - (TRACK_MIN_H + TRACK_SEP_HIT)).abs() < 2.0,
+            (p_free - (96.0 + TRACK_SEP_HIT)).abs() < 2.0,
             "unlinked strips go uniform IMMEDIATELY: {p_free} vs {}",
-            TRACK_MIN_H + TRACK_SEP_HIT
+            96.0 + TRACK_SEP_HIT
         );
         // Re-link: the SAME button, grid geometry re-adopted.
         let g2 = galley_centers(&mut app, &ctx, "link: own layout", true)
@@ -118785,7 +118788,7 @@ mod tests {
         eprintln!("DIAG v383 label contrast: worst {:.2} ({})", worst.0, worst.1);
     }
 
-    /// AC2: the jack plate GROWS with the track (strip: track_h / TRACK_MIN_H,
+    /// AC2: the jack plate GROWS with the track (strip: track_h / 96 pt,
     /// column: page / MIX_COL_MIN_H, both clamped 1..=2) and the cable's
     /// sag bulge + plug radius follow it — monotone across a track-height
     /// sweep, byte-v358 at the minimum height, whole cable + plugs inside

@@ -103,3 +103,22 @@ fn v3540_saved_heights_and_alignment_stay() {
         assert!(app.grid_vis.contains(pos2(app.grid_vis.center().x, top)), "track {t} is on screen");
     }
 }
+
+/// The mixer's own layout keeps its 96 px strips, and a jack plate still
+/// starts to grow at 96 px.
+#[test]
+fn v3540_own_layout_and_jack_plates_stay() {
+    let (mut app, ctx) = rig("v3540-own");
+    for (h, plate) in [(96.0, MIX_JACK_PLATE_H), (120.0, MIX_JACK_PLATE_H * 120.0 / 96.0)] {
+        app.trk_height[0] = h;
+        settle(&mut app, &ctx);
+        let got = app.mix_geom.strip_jack[0].height();
+        assert!((got - plate).abs() < 0.05, "plate on a {h} px strip: {got}");
+    }
+    app.mixer_follow_tracks = false;
+    settle(&mut app, &ctx);
+    assert!(mixer_independent(&app));
+    for t in 0..3 {
+        assert!((strip(&app, t).height() - 96.0).abs() < 0.05, "strip {t}: {:?}", strip(&app, t));
+    }
+}
