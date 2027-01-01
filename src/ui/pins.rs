@@ -260,5 +260,7 @@
 // v2610: a dragged clip stays under the grab point.
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 
+// v3020: the global auto-crossfade preferences persist.
+#[path = "v3020_auto_xf_tests.rs"] mod v3020_auto_xf_pins;
 // v2100: named synth settings are a dropdown in the instrument window.
 #[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
