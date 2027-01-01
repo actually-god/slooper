@@ -192,6 +192,7 @@ impl App {
                             .show_ui(ui, |ui| {
                                 r_changed = snap_selector_body(
                                     ui,
+                                    &Default::default(),
                                     &mut self.snap_sub,
                                     &mut self.snap_custom,
                                     &mut self.snap_custom_presets,
