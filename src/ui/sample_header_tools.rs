@@ -732,8 +732,11 @@ pub(super) fn loop_seam_curve(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     let before = ed.loop_xf_curve;
     let mut combo = egui::ComboBox::from_id_salt("se_loop_xfcurve")
         .selected_text(XfCurve::from_id(ed.loop_xf_curve).label())
-        .show_ui(ui, |ui| {
+        .show_ui(ui, crate::kit::searchable(|ui, find| {
             for a in [XfCurve::Linear, XfCurve::Sine, XfCurve::Cosine, XfCurve::ExpIn, XfCurve::ExpOut, XfCurve::Custom] {
+                if !find.shows(a.label()) {
+                    continue;
+                }
                 if ui.selectable_label(ed.loop_xf_curve == a.id(), egui::RichText::new(a.label()).small())
                     .on_hover_text("crossfade shape at the loop wrap (tail blends into head across the seam span); inert while the loop is off")
                     .clicked()
@@ -741,7 +744,7 @@ pub(super) fn loop_seam_curve(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
                     ed.loop_xf_curve = a.id();
                 }
             }
-        })
+        }))
         .response
         .on_hover_text("how the loop tail fades into the head at each wrap; drawn in the preview at right, live from the next loop turn");
     // `show_ui` only reports the trigger response; the popup pick is the edit.
