@@ -162,20 +162,139 @@ pub(crate) fn scrolled<R>(body: impl FnOnce(&mut Ui) -> R) -> impl FnOnce(&mut U
         // A popup only offers last frame's size (400 px on the first one):
         // re-open the whole window height before the ScrollArea measures.
         ui.set_max_height(ui.ctx().content_rect().height() - frame);
-        let out = floating_scroll(ui, |a| a.hscroll(false), body);
-        let view = out.inner_rect;
-        let on_bar = out.content_size.y > view.height()
-            && ui.input(|i| {
-                i.pointer.any_click()
-                    && i.pointer.interact_pos().is_some_and(|p| {
-                        view.y_range().contains(p.y)
-                            && (view.right()..=view.right() + SCROLLBAR_W).contains(&p.x)
-                    })
-            });
-        if on_bar {
+        menu_rows(ui, false, body)
+    }
+}
+
+/// The scrolling rows of a menu. `to_top` starts them at the first row.
+fn menu_rows<R>(ui: &mut Ui, to_top: bool, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let out = floating_scroll(
+        ui,
+        |a| {
+            let a = a.hscroll(false);
+            if to_top { a.vertical_scroll_offset(0.0) } else { a }
+        },
+        body,
+    );
+    let view = out.inner_rect;
+    let bar = Rect::from_min_max(
+        view.right_top(),
+        egui::pos2(view.right() + SCROLLBAR_W, view.bottom()),
+    );
+    if out.content_size.y > view.height() && clicked_in(ui, bar) {
+        keep_menu_open(ui);
+    }
+    out.inner
+}
+
+fn clicked_in(ui: &Ui, rect: Rect) -> bool {
+    ui.input(|i| {
+        i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
+    })
+}
+
+/// v2970: the narrowest search box an open dropdown gets.
+pub(crate) const MENU_SEARCH_W: f32 = 96.0;
+
+/// v2970: what the user typed into an open dropdown's search box. The rows
+/// closure of [`searchable`] skips each row whose label this does not show.
+pub(crate) struct MenuFilter {
+    needle: String,
+    shown: std::cell::Cell<bool>,
+}
+
+impl MenuFilter {
+    /// Whether the row with this full label belongs in the list. The case of
+    /// letters does not matter.
+    #[allow(dead_code)] // as `searchable`
+    pub(crate) fn shows(&self, label: &str) -> bool {
+        let hit = self.needle.is_empty() || label.to_lowercase().contains(&self.needle);
+        self.shown.set(self.shown.get() || hit);
+        hit
+    }
+}
+
+/// One open dropdown's search, kept under that popup's own id.
+#[derive(Clone, Default)]
+struct MenuSearch {
+    query: String,
+    /// Size of the full list, held while the query narrows it: egui offers a
+    /// popup only last frame's size, so a list that shrank could not grow back.
+    full: egui::Vec2,
+    last_pass: u64,
+}
+
+/// v2970: a dropdown body with a search box pinned above its rows. The box has
+/// the keyboard as soon as the dropdown opens, and every opening starts with an
+/// empty search. Wrap the rows closure, and keep picking by the row's own index
+/// or id, never by its position in the narrowed list:
+///
+/// `combo.show_ui(ui, kit::searchable(|ui, find| ..))`
+/// `ui.menu_button(name, kit::scrolled(kit::searchable(|ui, find| ..)))`
+#[allow(dead_code)] // the dropdowns adopt it one card at a time (t_cba2e12f)
+pub(crate) fn searchable<R>(
+    rows: impl FnOnce(&mut Ui, &MenuFilter) -> R,
+) -> impl FnOnce(&mut Ui) -> R {
+    move |ui: &mut Ui| {
+        let menu = egui::containers::menu::find_menu_root(ui).id;
+        let id = menu.with("menu_search");
+        let pass = ui.ctx().cumulative_pass_nr();
+        // A search not drawn in the last pass belongs to an earlier opening.
+        let kept = ui.data(|d| d.get_temp::<MenuSearch>(id)).filter(|s| s.last_pass + 1 >= pass);
+        let opened = kept.is_none();
+        let mut st = kept.unwrap_or_default();
+        st.last_pass = pass;
+        if opened {
+            // Also forget the cursor and the undo steps of the last search.
+            egui::TextEdit::store_state(ui.ctx(), id, Default::default());
+        }
+        // The first pass only measures: the box must not widen the menu then.
+        let box_w = if ui.is_sizing_pass() { 0.0 } else { f32::INFINITY };
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(&mut st.query)
+                    .id(id)
+                    .hint_text("search")
+                    .min_size(egui::vec2(MENU_SEARCH_W, 0.0))
+                    .desired_width(box_w)
+                    .return_key(None),
+            )
+            .on_hover_text("Type to show only the matching entries (Esc closes the list)");
+        if opened {
+            edit.request_focus();
+        }
+        if clicked_in(ui, edit.rect) {
             keep_menu_open(ui);
         }
-        out.inner
+        let find = MenuFilter {
+            needle: st.query.trim().to_lowercase(),
+            shown: Default::default(),
+        };
+        let searching = !find.needle.is_empty();
+        let list = ui.scope(|ui| {
+            if searching {
+                ui.set_min_size(st.full);
+            }
+            menu_rows(ui, edit.changed(), |ui| {
+                let out = rows(ui, &find);
+                if searching && !find.shown.get() {
+                    ui.weak("no matches");
+                }
+                out
+            })
+        });
+        if !searching {
+            st.full = list.response.rect.size();
+        }
+        ui.data_mut(|d| d.insert_temp(id, st));
+        // A press elsewhere drops the focus: on the button of a submenu that
+        // opened on hover, or on a row that leaves the list open. Take it back,
+        // unless a submenu with its own search is open.
+        let free = ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Escape));
+        if free && egui::containers::menu::MenuState::is_deepest_open_sub_menu(ui.ctx(), menu) {
+            edit.request_focus();
+        }
+        list.inner
     }
 }
 
@@ -1721,6 +1840,9 @@ pub fn modifier_cursor(
         }
     }
 }
+
+#[cfg(test)]
+mod menu_search_tests;
 
 #[cfg(test)]
 mod tests {
