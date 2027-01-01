@@ -3264,6 +3264,8 @@ pub struct App {
     pub(crate) mcp_tools: Vec<crate::mcp::ToolDef>,
     /// v3580: the script started by "run script file", until it ends.
     script_run: Option<script_action::ScriptRun>,
+    /// v3610: the notice of the last script error, until dismissed.
+    script_error: Option<script_action::ScriptError>,
     /// v108/MCP-02: pending settings.set writes for RESTART-tier fields
     /// (persisted now, applied by `Config::load` on next start). `save_config`
     /// re-applies them (dropping any the user has since edited in the GUI),
@@ -4692,6 +4694,7 @@ impl App {
             mcp: Some(crate::mcp::McpServer::new()),
             mcp_tools: crate::mcp::tools::table(),
             script_run: None,
+            script_error: None,
             vp_rect: [0.0, 0.0, 1440.0, 853.0],
             win_embed: cfg.win_editor_embed,
             // W9: restore the WinMM selection from the config; the picker
@@ -6139,6 +6142,9 @@ impl App {
             || self.value_dialog.is_some()
         {
             return false;
+        }
+        if self.script_error.take().is_some() {
+            return true;
         }
         if self.drum_commit_note.is_some() {
             self.drum_commit_note = None;
@@ -26585,6 +26591,7 @@ impl App {
         load_window(ui, self);
         track_template_window(ui, self);
         standard_confirm_window(ui, self);
+        script_action::error_window(ui, self);
         self.load_opts_window(ui);
         self.sample_edit_window(ui);
         knob_learn_window(ui, self);
@@ -32089,6 +32096,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ReloadThemes,
         RunScript,
         UserScript(usize),
+        AddScript,
+        RemoveScript(usize),
     }
     let Some((query, sel)) = app.palette.clone() else {
         app.palette_armed = false;
@@ -32176,6 +32185,11 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         let verb = if app.user_script_runs(i) { "stop" } else { "run" };
         cmds.push((format!("{verb} script \u{201c}{}\u{201d}", s.name), "automation", Act::UserScript(i)));
     }
+    cmds.push(("add script\u{2026}".into(), "automation", Act::AddScript));
+    // After every run row: Enter on a script's name runs it.
+    for (i, s) in app.user_scripts.iter().enumerate() {
+        cmds.push((format!("remove script \u{201c}{}\u{201d}", s.name), "automation", Act::RemoveScript(i)));
+    }
     let ql = query.to_lowercase();
     let toks: Vec<&str> = ql.split_whitespace().collect();
     let rows: Vec<(String, &str, Act)> = cmds
@@ -32257,12 +32271,15 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                         .auto_shrink([false, false])
                 },
                 |ui| {
-                    for (n, (label, hint, _)) in rows.iter().enumerate() {
-                        let row = ui.add(
+                    for (n, (label, hint, act)) in rows.iter().enumerate() {
+                        let mut row = ui.add(
                             egui::Button::selectable(n == nsel, format!("{label}  \u{b7}  {hint}"))
                                 .truncate()
                                 .min_size(egui::vec2(ui.available_width(), 0.0)),
                         );
+                        if let Act::UserScript(i) | Act::RemoveScript(i) = act {
+                            row = row.on_hover_text(&app.user_scripts[*i].path);
+                        }
                         if row.clicked() {
                             click_run = Some(n);
                         }
@@ -32348,6 +32365,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             }
             Act::RunScript => app.run_script_action(),
             Act::UserScript(i) => app.run_user_script(*i),
+            Act::AddScript => app.add_user_script(),
+            Act::RemoveScript(i) => app.remove_user_script(*i),
         }
         app.palette = None;
         app.palette_armed = false;
@@ -47471,7 +47490,12 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
     let Some(mut p) = app.pending_confirm.take() else {
         return;
     };
-    let verdict = crate::kit::confirm(ui, &mut p.ask);
+    let verdict = match &p.effect {
+        ConfirmEffect::RunScript(job) => {
+            crate::kit::confirm_with(ui, &mut p.ask, |ui| script_action::plan_list(ui, job))
+        }
+        _ => crate::kit::confirm(ui, &mut p.ask),
+    };
     match verdict {
         crate::kit::Confirm::Open => app.pending_confirm = Some(p),
         // v181: the Alt hatch shares the Yes dispatch — each effect

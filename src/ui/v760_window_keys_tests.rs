@@ -35,6 +35,11 @@ fn v760_escape_closes_each_dialog_and_menu() {
             |a| a.drum_commit_note.is_some(),
         ),
         (
+            "script error",
+            |a| a.script_failed("Script not run", "error: a.slscript:2: no".into(), "Nothing changed."),
+            |a| a.script_error.is_some(),
+        ),
+        (
             "value menu",
             |a| {
                 a.value_menu = Some((

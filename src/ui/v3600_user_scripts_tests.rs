@@ -9,10 +9,10 @@ use egui::{Event, Key, Modifiers, Rect};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-const LEVELS: &str = r#"{"slscript":1,"mode":"write","name":"levels"}
+pub(super) const LEVELS: &str = r#"{"slscript":1,"mode":"write","name":"levels"}
 {"call":"mixer.set","args":{"track":0,"control":"vol","value":77}}
 "#;
-const WAIT: &str = r#"{"slscript":1,"mode":"read","name":"wait"}
+pub(super) const WAIT: &str = r#"{"slscript":1,"mode":"read","name":"wait"}
 {"poll":"mixer.get","args":{"track":0},"until":[{"path":"vol","eq":1}],"every_ms":10000,"max":2}
 "#;
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
@@ -29,25 +29,26 @@ fn text_at(shapes: &[egui::epaint::ClippedShape], want: &str) -> Vec<(Rect, Rect
         .collect()
 }
 
-struct Rig {
-    app: App,
-    ctx: egui::Context,
-    dir: PathBuf,
+pub(super) struct Rig {
+    pub(super) app: App,
+    pub(super) ctx: egui::Context,
+    pub(super) dir: PathBuf,
+    pub(super) screen: egui::Vec2,
 }
 
 impl Rig {
-    fn new(tag: &str) -> Rig {
+    pub(super) fn new(tag: &str) -> Rig {
         let app = headless_app(tag);
         let dir = std::env::temp_dir().join(format!("slooper-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut r = Rig { app, ctx: egui::Context::default(), dir };
+        let mut r = Rig { app, ctx: egui::Context::default(), dir, screen: egui::vec2(1440.0, 3400.0) };
         r.show_settings();
         r
     }
 
     /// Close the app and start it again on the same config.
-    fn restart(&mut self) {
+    pub(super) fn restart(&mut self) {
         self.app = App::new(Backend::start());
         self.app.drain_events();
         self.ctx = egui::Context::default();
@@ -55,7 +56,7 @@ impl Rig {
     }
 
     /// SETTINGS at its opening width, tall enough for every row.
-    fn show_settings(&mut self) {
+    pub(super) fn show_settings(&mut self) {
         let i = self.app.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
         self.app.dyn_wins[i - 4].dock = [0, 0, 0];
         self.app.dyn_wins[i - 4].rect = [0.0, 46.0, SETTINGS_W, 3300.0];
@@ -64,9 +65,9 @@ impl Rig {
         self.frame(vec![]);
     }
 
-    fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 3400.0))),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
             time: Some(test_time()),
             events,
             ..Default::default()
@@ -80,7 +81,7 @@ impl Rig {
         out.shapes
     }
 
-    fn press(&mut self, key: Key, modifiers: Modifiers) {
+    pub(super) fn press(&mut self, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
             self.frame(vec![
                 Event::ModifiersChanged(modifiers),
@@ -90,7 +91,7 @@ impl Rig {
         self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
-    fn click(&mut self, pos: egui::Pos2) {
+    pub(super) fn click(&mut self, pos: egui::Pos2) {
         for pressed in [true, false] {
             let button = egui::PointerButton::Primary;
             self.frame(vec![
@@ -101,14 +102,14 @@ impl Rig {
         self.frame(vec![]);
     }
 
-    fn click_text(&mut self, want: &str) {
+    pub(super) fn click_text(&mut self, want: &str) {
         let shapes = self.frame(vec![]);
         let (rect, _) = *text_at(&shapes, want).first().unwrap_or_else(|| panic!("no {want:?} on screen"));
         self.click(rect.center());
     }
 
     /// Click the text in `name`'s Settings row whose text is `cell`.
-    fn click_row(&mut self, name: &str, cell: &str) {
+    pub(super) fn click_row(&mut self, name: &str, cell: &str) {
         let shapes = self.frame(vec![]);
         let (row, _) = text_at(&shapes, name)[0];
         let y = row.center().y;
@@ -119,20 +120,20 @@ impl Rig {
         self.click(hit.center());
     }
 
-    fn write(&self, file: &str, text: &str) -> PathBuf {
+    pub(super) fn write(&self, file: &str, text: &str) -> PathBuf {
         let path = self.dir.join(file);
         std::fs::write(&path, text).unwrap();
         path
     }
 
     /// Settings ▸ Add Script…, with `text` in the picked file.
-    fn add(&mut self, file: &str, text: &str) {
+    pub(super) fn add(&mut self, file: &str, text: &str) {
         TEST_PICK.set(Some(self.write(file, text)));
         self.click_text("Add Script\u{2026}");
     }
 
     /// The palette rows that match `query`.
-    fn palette(&mut self, query: &str) -> Vec<String> {
+    pub(super) fn palette(&mut self, query: &str) -> Vec<String> {
         self.app.palette = Some((query.into(), 0));
         self.frame(vec![]);
         let rows = self
@@ -150,19 +151,19 @@ impl Rig {
         rows
     }
 
-    fn choose(&mut self, query: &str) {
+    pub(super) fn choose(&mut self, query: &str) {
         self.app.palette = Some((query.into(), 0));
         self.frame(vec![]);
         self.press(Key::Enter, Modifiers::NONE);
     }
 
-    fn tick(&mut self) {
+    pub(super) fn tick(&mut self) {
         let mut f = eframe::Frame::_new_kittest();
         self.app.logic(&self.ctx, &mut f);
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         let t0 = Instant::now();
         while self.app.script_running() {
             assert!(t0.elapsed() < Duration::from_secs(30), "the script never ended: {}", self.app.status);
@@ -170,19 +171,19 @@ impl Rig {
         }
     }
 
-    fn vol(&mut self) -> i64 {
+    pub(super) fn vol(&mut self) -> i64 {
         structured(&mut self.app, "mixer.get", json!({"track": 0}))["vol"].as_i64().unwrap()
     }
 
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         self.app.pending_confirm.is_none() && !self.app.script_running()
     }
 
-    fn asked(&self) -> bool {
+    pub(super) fn asked(&self) -> bool {
         self.app.pending_confirm.as_ref().is_some_and(|p| p.ask.kind == "script_run")
     }
 
-    fn names(&self) -> Vec<&str> {
+    pub(super) fn names(&self) -> Vec<&str> {
         self.app.user_scripts.iter().map(|s| s.name.as_str()).collect()
     }
 }
@@ -196,7 +197,8 @@ fn v3600_an_added_script_is_found_by_name_and_runs_after_a_restart() {
     r.add("a.slscript", LEVELS);
     assert!(r.app.status.starts_with("added script \u{201c}levels\u{201d}"), "{}", r.app.status);
     for _ in 0..2 {
-        assert_eq!(r.palette("levels"), ["run script \u{201c}levels\u{201d}"]);
+        // v3610: removing it is a row too, after the one that runs it.
+        assert_eq!(r.palette("levels"), ["run script \u{201c}levels\u{201d}", "remove script \u{201c}levels\u{201d}"]);
         for _ in 0..5 {
             r.tick();
         }
@@ -398,7 +400,7 @@ fn v3600_the_same_key_stops_a_running_script_and_another_waits() {
     r.press(Key::J, Modifiers::NONE);
     r.click_text("Run");
     assert!(r.app.script_running(), "{}", r.app.status);
-    assert_eq!(r.palette("wait"), ["stop script \u{201c}wait\u{201d}"]);
+    assert_eq!(r.palette("wait")[0], "stop script \u{201c}wait\u{201d}");
     r.choose("levels");
     assert_eq!(r.app.status, "w.slscript is still running: stop it first");
     assert!(r.app.script_running() && r.app.pending_confirm.is_none());

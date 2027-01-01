@@ -135,10 +135,11 @@ impl App {
     pub(super) fn add_user_script(&mut self) {
         let Some(path) = pick_script(self, "Add script action") else { return };
         self.note_dir("script", &path);
+        self.script_error = None;
         let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // The config is text. A lossy path would name another file.
         let Some(saved) = path.to_str() else {
-            self.status = format!("error: {file}: slooper cannot save this file name, rename the file first");
+            self.not_added(format!("error: {file}: slooper cannot save this file name, rename the file first"));
             return;
         };
         if let Some(s) = self.user_scripts.iter().find(|s| s.path == saved) {
@@ -152,7 +153,7 @@ impl App {
         let header = match script {
             Ok(s) => s.header.name.split_whitespace().collect::<Vec<_>>().join(" "),
             Err(e) => {
-                self.status = e;
+                self.not_added(e);
                 return;
             }
         };
@@ -171,6 +172,10 @@ impl App {
             format!("added script \u{201c}{name}\u{201d} \u{b7} run it from the command palette or give it a key");
         self.user_scripts.push(UserScript { name, path: saved.into(), key: None });
         self.save_config();
+    }
+
+    fn not_added(&mut self, error: String) {
+        self.script_failed("Script not added", error, "The list of scripts is unchanged.");
     }
 
     pub(super) fn remove_user_script(&mut self, i: usize) {
