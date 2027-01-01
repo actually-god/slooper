@@ -201,6 +201,8 @@
 
 // v1740: the track head menu has no record-group entries.
 #[path = "v1740_no_rec_group_menu_tests.rs"] mod v1740_no_rec_group_menu_pins;
+// v3340: an Escape that closes a dropdown or menu does only that.
+#[path = "v3340_escape_popup_tests.rs"] mod v3340_escape_popup_pins;
 
 // v1680: two hovers that described retired playback behaviour.
 #[path = "v1680_stale_tooltip_tests.rs"] mod v1680_stale_tooltip_pins;

@@ -1615,8 +1615,10 @@ Track templates, Export, Rename, New folder and Set value boxes and the drum "co
 notice: Space, Home and End don't reach the transport until you close them. A button
 you reached with Tab uses `Space` / `Enter` for itself and does not also start playback.
 
-**Escape dismisses one menu or dialog at a time.** It closes a right-click
-value or window menu before dismissing the dialog underneath. It also closes
+**Escape dismisses one menu or dialog at a time.** With a dropdown or menu open
+it closes only that: the selection, the windows and the learn mode behind it stay.
+It closes a right-click value or window menu before dismissing the dialog
+underneath. It also closes
 Save, Load, Load-options, Export, Track templates, the drum-commit notice and
 the automation target picker. Key learn and the command palette keep their
 own Escape behavior. The reserved `F9` shortcut and a separate mixer-layout
