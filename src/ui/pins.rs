@@ -335,3 +335,6 @@
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
 // v3540: the automatic track height fits the mixer strip.
 #[path = "v3540_track_height_tests.rs"] mod v3540_track_height_pins;
+
+// v3570: each row of the roll's preview list opens the synth picker for itself.
+#[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
