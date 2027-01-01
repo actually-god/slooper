@@ -143,7 +143,7 @@ pub struct ProjTrack {
     pub name: Option<String>,
     /// v219 (CLIP-XF): curve applied to SAME-LANE clip overlaps on this
     /// track — the `xfcurve` transport id (0 linear, 1 sine, 2 cosine,
-    /// 3 exp in, 4 exp out, 5 log, 255 = Custom named preset). serde
+    /// 3 exp in, 4 exp out, 5 log, 6 root, 255 = Custom named preset). serde
     /// default = sine: pre-v219 files load with overlap crossfades ON
     /// (equal power is the new normal — card t_9fa8e8ad AC1).
     #[serde(default = "default_clip_xf")]
