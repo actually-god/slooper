@@ -179,6 +179,9 @@ pub const LIVE: &[&str] = &[
     // v439 (card t_7474aac2): count-in bars - the GUI mirror pushes the
     // request at every recorder arm, so a live write is honest.
     "count_in_bars",
+    // v3020: plain preferences with no boot-time setup, so live is correct.
+    "auto_xf",
+    "auto_xf_curve",
     "win_editor_embed",
     "mcp_enabled",
     "mcp_port",
@@ -266,6 +269,8 @@ fn meta(name: &str) -> Value {
             Some(2),
             Some(json!(["area", "current longest", "whole song"])),
         ),
+        // The config file loads an unknown curve as Root; a live write is refused.
+        "auto_xf_curve" => meta(None, None, None, Some(json!(crate::xfcurve::XfCurve::BUILTINS))),
         "win_audio_backend" => meta(None, None, None, Some(json!(["auto", "wasapi", "jack"]))),
         "metro_bpm" => meta(Some("BPM"), Some(20), Some(300), None), // App::bpm() clamp
         "metro_num" => meta(Some("beats/measure"), Some(1), Some(16), None), // App::beats()
