@@ -401,7 +401,8 @@ pub struct Track {
     pub name: Option<String>,
     /// v2940: the track is marked read-only. Off for every new track. It is
     /// stored here, like the name, so it travels with the track and with
-    /// undo. This is only the saved setting: it blocks no edit by itself.
+    /// undo. This is only the saved setting; `ui/track_guard.rs` keeps the
+    /// track's clips unchanged while it is on.
     pub read_only: bool,
 }
 

@@ -94,7 +94,10 @@ fn v2940_read_only_survives_undo_and_clearing_the_track() {
     frame_keys(&mut app, &ctx, undo_key(true));
     assert_eq!(v2940_on(&app), vec![0], "redo");
 
+    // v3520: the app refuses to clear it while the setting is on.
     app.clear_track(0);
+    assert!(app.arr.tracks[0].lanes.iter().any(|l| !l.clips.is_empty()), "{}", app.status);
+    app.arr.clear_track(0);
     assert!(app.arr.tracks[0].lanes.iter().all(|l| l.clips.is_empty()), "cleared");
     assert_eq!(v2940_on(&app), vec![0], "a cleared track keeps its setting");
 }

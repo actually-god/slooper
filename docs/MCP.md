@@ -114,7 +114,7 @@ On Windows the same works with `curl.exe` in PowerShell.
   plugin params in their declared `min..max` (presets' own numbers), MIDI
   notes `0..=127`, `start`/`len` in pattern ticks, every id 0-based.
 - **Addresses** are stable keys, never slot positions: windows by id
-  (`rack`, `binds`, `monitor`, `mixer`, `drums`, `master`,
+  (`rack`, `binds`, `monitor`, `mixer`, `drums`, `master`, `settings`,
   `chain:<track>`, `synth:<track>`, `roll:<asset>`, … — `windows.list` is
   the live truth); everything else by flat indices (`track`, `row`, `slot`,
   `pad`, `lane`, `param`).
@@ -181,7 +181,7 @@ No arguments.
 No arguments.
 
 #### `windows.open`
-*write.* Open a window by id. Primaries (rack/binds/monitor/mixer) and drums/master/chain:<track>/synths:<track> always; synth:<track> opens the slider window ONLY for a bound script synth (unbound = not_found naming the ♪ picker — instruments bind outside chain.*; hosted-plugin = wrong_kind — its own editor is the surface); roll with optional {asset} (MIDI asset id — absent = fresh pattern); auto with optional {asset} (automation asset); params ONLY by target id (params:synth:<track> or params:chain:<track>:<row>, needs a live plugin instance); fx:<track>:<row> needs a script FX on that row (in chain: and fx: ids track 128 = MASTER). Native plugin EDITOR windows (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI action) — an already-open editor id returns its state. Ack echoes the window through the windows.list getter.
+*write.* Open a window by id. Primaries (rack/binds/monitor/mixer) and drums/master/settings/chain:<track>/synths:<track> always; synth:<track> opens the slider window ONLY for a bound script synth (unbound = not_found naming the ♪ picker — instruments bind outside chain.*; hosted-plugin = wrong_kind — its own editor is the surface); roll with optional {asset} (MIDI asset id — absent = fresh pattern); auto with optional {asset} (automation asset); params ONLY by target id (params:synth:<track> or params:chain:<track>:<row>, needs a live plugin instance); fx:<track>:<row> needs a script FX on that row (in chain: and fx: ids track 128 = MASTER). Native plugin EDITOR windows (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI action) — an already-open editor id returns its state. Ack echoes the window through the windows.list getter.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -664,7 +664,7 @@ No arguments.
 
 ### clips.* — arrangement clips: list, move, split, delete, trim
 
-Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's position in the lane as `clips.list` returns it. **Addresses are table indices and shift**: a delete or split moves every later clip of the lane, and a lane/track move re-appends the clip at the end of the destination lane. So: every write re-validates its address against the live arrangement (`not_found` naming the real lane/clip counts), every ack returns the OBSERVED new row(s) — never an echo of the request — and each addressed write accepts optional stale guards `expect_asset` / `expect_pos` that refuse when the clip there is no longer the one you listed. Prefer `clips.delete`'s batch form (`clips: [...]`) over repeated single deletes. All writes go through the arrangement grid's own code (the S key, Delete key, edge-resize drag, vertical drag and the *Move to track* menu share their bodies with these tools) and honour the read-only latch.
+Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's position in the lane as `clips.list` returns it. **Addresses are table indices and shift**: a delete or split moves every later clip of the lane, and a lane/track move re-appends the clip at the end of the destination lane. So: every write re-validates its address against the live arrangement (`not_found` naming the real lane/clip counts), every ack returns the OBSERVED new row(s) — never an echo of the request — and each addressed write accepts optional stale guards `expect_asset` / `expect_pos` that refuse when the clip there is no longer the one you listed. Prefer `clips.delete`'s batch form (`clips: [...]`) over repeated single deletes. All writes go through the arrangement grid's own code (the S key, Delete key, edge-resize drag, vertical drag and the *Move to track* menu share their bodies with these tools) and honour the read-only latch. A track marked read-only refuses every clip write, and recording on it, with `wrong_kind`; its mixer and routing calls still work.
 
 #### `clips.list`
 *read.* The arrangement: per track and lane, every clip with its address (track, lane, index) and its asset, kind (audio | midi | automation), timeline position/length/end in samples, source trim (`cut` = source samples skipped at the start, `pre_pad` = silence prepended, `play_len` = bounded length or null = open to the source end), gain, fades, color and whether the clip is GUI-selected. Optional `track` / `lane` filters. Addresses are table indices — re-list after any write that names a shift. Read-only.

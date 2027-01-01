@@ -33,7 +33,7 @@ fn table(entries: &[(usize, &str)], width: usize) -> Vec<Option<String>> {
 
 /// Open Settings and click the go-to-start key cell, so it listens.
 fn click_goto_start_cell(app: &mut App, ctx: &egui::Context) {
-    app.show_settings = true;
+    super::tests::dock_settings(app);
     frame(app, ctx, vec![]);
     frame(app, ctx, vec![egui::Event::PointerMoved(egui::pos2(100.0, 400.0))]);
     let wheel = egui::Event::MouseWheel {
@@ -298,14 +298,29 @@ fn v2030_learning_over_a_focused_roll_keeps_the_notes() {
 fn v2030_longest_combo_fits_the_settings_row() {
     let mut app = headless_app("v2030wide");
     let ctx = egui::Context::default();
-    (app.show_rack, app.show_mixer, app.show_settings) = (false, false, true);
+    (app.show_rack, app.show_mixer) = (false, false);
+    // v3490: the floating window at its default width, tall enough for every row.
+    let i = app.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
+    app.dyn_wins[i - 4].rect = [0.0, 46.0, SETTINGS_W, 3300.0];
+    app.show_settings = true;
     app.short_keys[MidiAction::idx(MidiAction::NudgeRight)] = KeyBind::parse("Ctrl+Shift+ArrowRight");
     for width in [560.0, 853.0, 1440.0] {
         let mut seen = None;
-        for _ in 0..4 {
+        for n in 0..12 {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 3400.0))),
                 time: Some(super::tests::test_time()),
+                // Narrower than the window wants to be: scroll it sideways.
+                events: if width < SETTINGS_W && n > 3 {
+                    vec![egui::Event::PointerMoved(egui::pos2(200.0, 900.0)), egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(-60.0, 0.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: Modifiers::NONE,
+                    }]
+                } else {
+                    vec![]
+                },
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));

@@ -53,7 +53,7 @@ fn v1087_mixer_scroll_setting_preserves_bindings_reset_fold() {
     let mut app = headless_app("v1087-reset-fold");
     let ctx = egui::Context::default();
     clear_canvas(&mut app);
-    app.show_settings = true;
+    super::tests::dock_settings(&mut app);
     assert!(app.sett_filter.is_empty());
     frame(&mut app, &ctx, vec![]);
     let (texts, _) = v1028_frame(&mut app, &ctx, egui::vec2(1440.0, 853.0), vec![]);

@@ -295,6 +295,8 @@
 #[path = "v3430_track_min_tests.rs"] mod v3430_track_min_pins;
 // v3060: which overlaps crossfade, through paste, drag, trim, undo and reload.
 #[path = "v3060_paired_fades_tests.rs"] mod v3060_paired_fades_pins;
+// v3490: SETTINGS is a dockable window, not a sidebar.
+#[path = "v3490_settings_window_tests.rs"] mod v3490_settings_window_pins;
 // v2610: a dragged clip stays under the grab point.
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 // v3460: an edited automation curve is saved in the project.
