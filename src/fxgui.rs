@@ -1500,14 +1500,17 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
             .selected_text(status)
             .width(150.0);
         ui.add_enabled_ui(has_presets, |ui| {
-            cb.show_ui(ui, |ui| {
+            // v3170: the open list has a search box; a row keeps its place in
+            // `preset_list`, whatever the search leaves of the others.
+            let rows = crate::kit::searchable(|ui, find| {
                 // Snapshot the names: the closure must not hold a borrow of
                 // `ed` while `load_user_preset` mutably borrows it.
                 let names: Vec<String> = ed.preset_list.to_vec();
                 for (i, name) in names.iter().enumerate() {
-                    if ui
-                        .selectable_value(&mut ed.preset_sel, Some(i), name)
-                        .clicked()
+                    if find.shows(name)
+                        && ui
+                            .selectable_value(&mut ed.preset_sel, Some(i), name)
+                            .clicked()
                     {
                         // Clicking even the selected row reapplies it after edits.
                         ed.load_user_preset(name);
@@ -1515,6 +1518,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                     }
                 }
             });
+            cb.show_ui(ui, rows);
         });
         // v1065 (card t_747a4ba4, UI sweep native-fx-style, law 6/7): the name
         // box is the shared `kit::dialog_field` (13 px like the hosted
