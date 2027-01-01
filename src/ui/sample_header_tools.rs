@@ -506,11 +506,13 @@ fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     // egui grants only one memory-backed popup per viewport; let the EXISTING
     // ComboBox own it. Ignore clicks in the parent while the combo handles a
     // choice or an outside click, instead of closing the parent on the pick.
-    let popup = Popup::from_response(&button)
-        .id(id)
-        .open_bool(&mut open)
-        .close_behavior(PopupCloseBehavior::IgnoreClicks)
-        .show(|ui| ui.horizontal_wrapped(|ui| bend_controls(ui, ed)).inner);
+    let popup = crate::kit::own_popup(ui.ctx(), &mut open, |open| {
+        Popup::from_response(&button)
+            .id(id)
+            .open_bool(open)
+            .close_behavior(PopupCloseBehavior::IgnoreClicks)
+            .show(|ui| ui.horizontal_wrapped(|ui| bend_controls(ui, ed)).inner)
+    });
     if !opening && popup.is_some_and(|popup| !popup.inner && popup.response.clicked_elsewhere()) {
         open = false;
     }
