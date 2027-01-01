@@ -305,7 +305,8 @@ fn v1078_chain_uses_the_kit_chrome() {
             .unwrap_or_else(|| panic!("{b} not found after {a}"));
         &prod[i..j]
     };
-    let chain = region("fn chain_win_body(", "fn arrow_button(");
+    // v3690: the add dropdowns draw their rows in chain_windows.rs.
+    let chain = [region("fn chain_win_body(", "fn arrow_button("), include_str!("chain_windows.rs")].concat();
     let flat: String = chain.chars().filter(|c| !c.is_whitespace()).collect();
 
     assert_eq!(
