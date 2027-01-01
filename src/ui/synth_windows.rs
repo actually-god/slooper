@@ -103,19 +103,8 @@ impl App {
     /// the pointer, else the last opened one that plays samples.
     pub(super) fn synth_window_for_drop(&self, ctx: &egui::Context) -> Option<usize> {
         let under = ctx.input(|i| i.pointer.hover_pos()).and_then(|p| {
-            let top = ctx.layer_id_at(p).filter(|l| l.order == egui::Order::Middle);
-            self.synth_wins.iter().map(|w| w.track).find(|&t| {
-                let Some(n) = self.dyn_wins.iter().position(|w| w.kind == DynKind::Synth(t)) else {
-                    return false;
-                };
-                let idx = 4 + n;
-                if !is_docked(self, idx) {
-                    return top.is_some() && self.win_float_layers.get(idx).copied().flatten() == top;
-                }
-                let [x, y, w, h] = self.dock_rects.get(idx).copied().unwrap_or_default();
-                let panel = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
-                top.is_none() && w > 8.0 && panel.contains(p)
-            })
+            let mut tracks = self.synth_wins.iter().map(|w| w.track);
+            tracks.find(|&t| self.dyn_win_under(ctx, DynKind::Synth(t), p))
         });
         under.or_else(|| {
             let plays = |t: &usize| self.is_sampler_window(*t) || self.track_plays_one_sample(*t);

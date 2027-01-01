@@ -44,6 +44,29 @@ fn v1040_seed_opts(a: &mut App) {
     a.start_project_load(&crate::project::project_path(&dir, "v1040opt"));
 }
 
+fn v1040_assert_primary(v: &V1037Paint, ctx: &egui::Context, label: &str, btn: &str) {
+    // windows paint last: the dialog button is the LAST galley of that text
+    // (the main GUI has its own "Export" / "Save" toolbar items).
+    let t = v.iter().rev().find(|(s, ..)| s == btn).unwrap_or_else(|| panic!("{btn} not painted"));
+    assert_eq!(t.1, crate::kit::TEXT_BODY_PX, "{label}: {btn} label is body size");
+    assert_eq!(t.2, ctx.global_style().visuals.strong_text_color(), "{label}: {btn} is the strong primary");
+    let c = t.3.center();
+    let fr = v
+        .iter()
+        .filter(|(s, _, _, r)| s == "R" && r.contains(c) && r.width() < 400.0 && r.height() < 30.0)
+        .map(|(_, rad, _, r)| (*rad, *r))
+        .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+        .unwrap_or_else(|| panic!("{label}: no button frame around {btn:?}"));
+    assert_eq!(fr.0, 2.0, "{label}: {btn} 2 px corner");
+    assert_eq!(fr.1.height(), 18.0, "{label}: {btn} 18 px tall");
+    assert!(
+        fr.1.width() >= crate::kit::DIALOG_PRIMARY_MIN_W - 0.5,
+        "{label}: {btn} >= the {} px primary floor, got {}",
+        crate::kit::DIALOG_PRIMARY_MIN_W,
+        fr.1.width()
+    );
+}
+
 #[test]
 fn v1040_file_dialog_controls_share_one_style() {
     type Seed<'a> = &'a dyn Fn(&mut App);
@@ -69,26 +92,7 @@ fn v1040_file_dialog_controls_share_one_style() {
         ("opts", &v1040_seed_opts, "Import"),
     ] {
         let (v, ctx) = v1037_open(&mut app, seed);
-        // windows paint last: the dialog button is the LAST galley of that text
-        // (the main GUI has its own "Export" / "Save" toolbar items).
-        let t = v.iter().rev().find(|(s, ..)| s == btn).unwrap_or_else(|| panic!("{btn} not painted"));
-        assert_eq!(t.1, crate::kit::TEXT_BODY_PX, "{label}: {btn} label is body size");
-        assert_eq!(t.2, ctx.global_style().visuals.strong_text_color(), "{label}: {btn} is the strong primary");
-        let c = t.3.center();
-        let fr = v
-            .iter()
-            .filter(|(s, _, _, r)| s == "R" && r.contains(c) && r.width() < 400.0 && r.height() < 30.0)
-            .map(|(_, rad, _, r)| (*rad, *r))
-            .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
-            .unwrap_or_else(|| panic!("{label}: no button frame around {btn:?}"));
-        assert_eq!(fr.0, 2.0, "{label}: {btn} 2 px corner");
-        assert_eq!(fr.1.height(), 18.0, "{label}: {btn} 18 px tall");
-        assert!(
-            fr.1.width() >= crate::kit::DIALOG_PRIMARY_MIN_W - 0.5,
-            "{label}: {btn} >= the {} px primary floor, got {}",
-            crate::kit::DIALOG_PRIMARY_MIN_W,
-            fr.1.width()
-        );
+        v1040_assert_primary(&v, &ctx, label, btn);
     }
     // text boxes: the 19 px SAVE PROJECT row height on both file-dialog boxes.
     let (sv, sctx) = v1037_open(&mut app, &v1040_seed_save);
@@ -141,10 +145,27 @@ fn v1040_file_dialogs_use_the_kit_chrome() {
     assert_eq!(segs[4].matches(concat!("kit::dialog_", "primary(")).count(), 1, "Load project Import");
     assert_eq!(segs[4].matches(concat!("min_size(egui::vec2(", "110")).count(), 0, "no 110 px Import twin");
     let kit = include_str!("../kit.rs");
-    let i = kit.find(concat!("pub(crate) fn dialog_", "primary(")).expect("dialog_primary");
-    let body = &kit[i..i + kit[i..].find("\n}\n").unwrap()];
-    assert!(body.contains(".strong()") && body.contains("DIALOG_PRIMARY_MIN_W"), "{body}");
-    let c0 = kit.find(concat!("pub(crate) fn con", "firm(")).unwrap();
-    let conf = &kit[c0..c0 + kit[c0..].find("\n}\n").unwrap()];
-    assert!(conf.contains(concat!("dialog_", "primary(ui, ask.confirm_label,")), "kit::confirm rides the primary");
+    let body = |signature: &str| {
+        let (_, rest) = kit.split_once(signature).unwrap_or_else(|| panic!("{signature} missing"));
+        rest.split_once("\n}\n").unwrap().0
+    };
+    let primary = body(concat!("pub(crate) fn dialog_", "primary("));
+    assert!(primary.contains(".strong()") && primary.contains("DIALOG_PRIMARY_MIN_W"), "{primary}");
+    // Plain confirmations delegate to the same renderer as script previews.
+    let plain = body(concat!("pub(crate) fn con", "firm("));
+    let shared = body(concat!("pub(crate) fn confirm_", "with("));
+    assert_eq!(v251_active_calls(plain, concat!("confirm_", "with(ui, ask,")), 1, "confirm delegates to confirm_with");
+    assert_eq!(v251_active_calls(shared, concat!("dialog_", "primary(ui, ask.confirm_label,")), 1, "confirm_with rides the primary");
+}
+
+#[test]
+fn v3650_script_preview_keeps_the_strong_run_button() {
+    use super::v3600_user_scripts_pins::{Rig, LEVELS};
+    let mut r = Rig::new("v3650run");
+    r.add("levels.slscript", LEVELS);
+    r.app.show_settings = false;
+    r.choose("levels");
+    assert!(r.asked(), "{}", r.app.status);
+    let paint = v1037_paint(&mut r.app, &r.ctx);
+    v1040_assert_primary(&paint, &r.ctx, "script preview", "Run");
 }

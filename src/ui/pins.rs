@@ -336,12 +336,16 @@
 #[path = "v3580_script_action_tests.rs"] mod v3580_script_action_pins;
 // v3600: scripts added as actions, by name and key across a restart.
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
+// v3610: scripts are added, previewed, run and removed from the palette.
+#[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
 // v3540: the automatic track height fits the mixer strip.
 #[path = "v3540_track_height_tests.rs"] mod v3540_track_height_pins;
 
+// v3630: the search key filters the synth picker while it is in use.
+#[path = "v3630_synth_find_tests.rs"] mod v3630_synth_find_pins;
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
