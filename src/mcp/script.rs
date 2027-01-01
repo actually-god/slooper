@@ -92,7 +92,8 @@ pub enum ExitCode {
     Latched = 4,
     /// Transport / UI-thread trouble (-32002, -32000, malformed reply…).
     Transport = 5,
-    /// An `expect` / `assert` condition (or an unresolvable reference) failed.
+    /// An `expect` / `assert` condition (or an unresolvable reference) failed,
+    /// or a loop's live list was not a list of at most `max` items.
     Expect = 6,
 }
 
@@ -172,6 +173,11 @@ pub enum Step {
     /// v417: a loop variable binding, emitted by `for` expansion at parse
     /// time (silent: no log record, no seq).
     Bind { name: String, value: Value },
+    /// v3120: a `for` over a list that is a `$name.path` reference. It cannot
+    /// be expanded at parse time, so the declared `max` bounds it instead:
+    /// the step cap charges `max` iterations, and a longer list is a failure
+    /// before its first iteration. `list` is always one bare reference.
+    Each { var: String, list: Value, max: usize, body: Vec<Line> },
     Set { name: String, value: Value },
     Assert { conds: Vec<Cond> },
 }
@@ -204,35 +210,50 @@ fn is_ident(s: &str) -> bool {
 }
 
 /// An open `for` while parsing: its body is collected, then expanded
-/// STATICALLY in index order (design §5 rule 5) when its `end` arrives.
+/// STATICALLY in index order (design §5 rule 5) when its `end` arrives. A
+/// loop over a reference becomes one [`Step::Each`] instead.
 struct Frame {
     var: String,
-    values: Vec<Value>,
+    over: Over,
     line: usize,
     body: Vec<Line>,
+    /// Worst-case step count of `body` (see [`pending_cost`]).
+    cost: usize,
+}
+
+/// What a `for` iterates.
+enum Over {
+    /// `range` or a literal `in` list: expanded at parse time.
+    Values(Vec<Value>),
+    /// v3120: `in` is a reference, resolved when the loop is reached.
+    List { list: Value, max: usize },
 }
 
 /// What one source line means to the parser.
 enum Parsed {
     Skip,
     Step(Step),
-    For { var: String, values: Vec<Value> },
+    For { var: String, over: Over },
     End,
 }
 
-fn pending_steps(steps: &[Line], frames: &[Frame]) -> usize {
-    steps.len() + frames.iter().map(|f| f.body.len()).sum::<usize>()
+/// Steps the script can reach so far, every [`Step::Each`] charged at its
+/// `max` — so the whole-script cap holds before anything runs.
+fn pending_cost(top: usize, frames: &[Frame]) -> usize {
+    frames.iter().fold(top, |n, f| n.saturating_add(f.cost))
 }
 
 /// Parse a `.slscript` text. Blank lines and `#` comment lines are
 /// ignored but still count for line numbers; `\r\n` and a leading BOM
-/// (Windows editors) are fine. `for`/`end` loops are expanded here (the
-/// returned steps are flat, every cloned body step keeps its SOURCE line).
+/// (Windows editors) are fine. `for`/`end` loops over literal values are
+/// expanded here (every cloned body step keeps its SOURCE line); a loop over
+/// a reference stays one [`Step::Each`].
 pub fn parse(text: &str) -> Result<Script, ScriptError> {
     let text = text.trim_start_matches('\u{feff}');
     let mut header: Option<Header> = None;
     let mut steps: Vec<Line> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
+    let mut cost = 0usize;
     let too_big = |no: usize| ScriptError::invalid(no, format!("script exceeds {MAX_STEPS} steps (after loop expansion)"));
     for (i, raw) in text.lines().enumerate() {
         let no = i + 1;
@@ -253,14 +274,20 @@ pub fn parse(text: &str) -> Result<Script, ScriptError> {
             Parsed::Skip => {}
             Parsed::Step(step) => {
                 match frames.last_mut() {
-                    Some(f) => f.body.push(Line { no, step }),
-                    None => steps.push(Line { no, step }),
+                    Some(f) => {
+                        f.body.push(Line { no, step });
+                        f.cost += 1;
+                    }
+                    None => {
+                        steps.push(Line { no, step });
+                        cost += 1;
+                    }
                 }
-                if pending_steps(&steps, &frames) > MAX_STEPS {
+                if pending_cost(cost, &frames) > MAX_STEPS {
                     return Err(too_big(no));
                 }
             }
-            Parsed::For { var, values } => {
+            Parsed::For { var, over } => {
                 if frames.len() >= MAX_LOOP_DEPTH {
                     return Err(ScriptError::invalid(no, format!("loops nest at most {MAX_LOOP_DEPTH} deep")));
                 }
@@ -270,25 +297,43 @@ pub fn parse(text: &str) -> Result<Script, ScriptError> {
                         format!("loop variable `{var}` would shadow a header var or an enclosing loop variable"),
                     ));
                 }
-                frames.push(Frame { var, values, line: no, body: Vec::new() });
+                frames.push(Frame { var, over, line: no, body: Vec::new(), cost: 0 });
             }
             Parsed::End => {
                 let f = frames
                     .pop()
                     .ok_or_else(|| ScriptError::invalid(no, "`end` without a matching `for`"))?;
                 // Size check BEFORE cloning anything (4096^4 must never allocate).
-                let each = f.body.len() + 1;
-                if pending_steps(&steps, &frames).saturating_add(f.values.len().saturating_mul(each)) > MAX_STEPS {
+                let times = match &f.over {
+                    Over::Values(v) => v.len(),
+                    Over::List { max, .. } => *max,
+                };
+                let add = times.saturating_mul(f.cost.saturating_add(1));
+                if pending_cost(cost, &frames).saturating_add(add) > MAX_STEPS {
                     return Err(too_big(f.line));
                 }
-                let mut out = Vec::with_capacity(f.values.len() * each);
-                for val in &f.values {
-                    out.push(Line { no: f.line, step: Step::Bind { name: f.var.clone(), value: val.clone() } });
-                    out.extend(f.body.iter().cloned());
-                }
+                let out = match f.over {
+                    Over::Values(values) => {
+                        let mut out = Vec::with_capacity(values.len() * (f.body.len() + 1));
+                        for value in values {
+                            out.push(Line { no: f.line, step: Step::Bind { name: f.var.clone(), value } });
+                            out.extend(f.body.iter().cloned());
+                        }
+                        out
+                    }
+                    Over::List { list, max } => {
+                        vec![Line { no: f.line, step: Step::Each { var: f.var, list, max, body: f.body } }]
+                    }
+                };
                 match frames.last_mut() {
-                    Some(p) => p.body.extend(out),
-                    None => steps.extend(out),
+                    Some(p) => {
+                        p.body.extend(out);
+                        p.cost += add;
+                    }
+                    None => {
+                        steps.extend(out);
+                        cost += add;
+                    }
                 }
             }
         }
@@ -490,12 +535,32 @@ fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Parsed, ScriptError> 
             Ok(Parsed::Step(Step::Poll { tool, args, until, every_ms, max, capture }))
         }
         "for" => {
-            only_keys(no, o, &["for", "range", "in"], "a for step")?;
+            // `max` belongs to the reference form only; the literal forms keep
+            // their exact v1 grammar (and messages).
+            let list = o.get("in").filter(|v| v.is_string());
+            let keys: &[&str] = if list.is_some() { &["for", "in", "max"] } else { &["for", "range", "in"] };
+            only_keys(no, o, keys, "a for step")?;
             let var = o["for"]
                 .as_str()
                 .filter(|s| is_ident(s))
                 .ok_or_else(|| ScriptError::invalid(no, "\"for\" must be an identifier string"))?
                 .to_string();
+            if let Some(list) = list {
+                if !is_bare_ref(list) {
+                    return Err(ScriptError::invalid(no, "\"in\" takes a list or exactly one `$name.path` reference"));
+                }
+                let max = o
+                    .get("max")
+                    .and_then(|v| v.as_u64())
+                    .filter(|n| (1..=MAX_LOOP_ITERS as u64).contains(n))
+                    .ok_or_else(|| {
+                        ScriptError::invalid(
+                            no,
+                            format!("a loop over a reference needs \"max\": an integer 1..={MAX_LOOP_ITERS}"),
+                        )
+                    })?;
+                return Ok(Parsed::For { var, over: Over::List { list: list.clone(), max: max as usize } });
+            }
             let values = match (o.get("range"), o.get("in")) {
                 (Some(Value::Array(r)), None) => match r.as_slice() {
                     [a, b] => match (a.as_i64(), b.as_i64()) {
@@ -518,7 +583,7 @@ fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Parsed, ScriptError> 
                 }
                 _ => return Err(ScriptError::invalid(no, "a for step needs exactly one of \"range\": [a, b) or \"in\": [values…]")),
             };
-            Ok(Parsed::For { var, values })
+            Ok(Parsed::For { var, over: Over::Values(values) })
         }
         "end" => {
             only_keys(no, o, &["end"], "an end step")?;
@@ -607,6 +672,12 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+/// Exactly one `$name.path` reference, nothing around it.
+fn is_bare_ref(v: &Value) -> bool {
+    let toks = v.as_str().map(tokenize);
+    matches!(toks, Some(Ok(t)) if matches!(t.as_slice(), [Tok::Ref { braced: false, .. }]))
+}
+
 fn has_ref(v: &Value) -> bool {
     match v {
         Value::String(s) => tokenize(s).map(|t| t.iter().any(|x| matches!(x, Tok::Ref { .. }))).unwrap_or(true),
@@ -621,6 +692,28 @@ struct Env {
     vals: BTreeMap<String, Value>,
     /// Plan time only: names whose value exists only at run time (captures).
     runtime: BTreeSet<String>,
+}
+
+impl Env {
+    fn knows(&self, name: &str) -> bool {
+        self.vals.contains_key(name) || self.runtime.contains(name)
+    }
+
+    /// Plan time: `name` holds a value only the run knows.
+    fn set_pending(&mut self, name: &str) {
+        self.vals.remove(name);
+        self.runtime.insert(name.to_string());
+    }
+
+    fn forget(&mut self, name: &str) {
+        self.vals.remove(name);
+        self.runtime.remove(name);
+    }
+
+    fn set(&mut self, name: &str, value: Value) {
+        self.runtime.remove(name);
+        self.vals.insert(name.to_string(), value);
+    }
 }
 
 enum Look {
@@ -809,6 +902,18 @@ pub struct PlanStep {
     pub idempotent: bool,
     /// v417: this call is a `poll` (repeated until its condition holds).
     pub poll: bool,
+    /// v3120: the loops over a live result this call sits in, outermost
+    /// first. Such a call is planned ONCE and runs up to `max` times per loop.
+    each: Vec<PlanLoop>,
+}
+
+/// v3120: a loop whose list exists only at run time.
+#[derive(Clone, Debug)]
+struct PlanLoop {
+    var: String,
+    /// The list as the plan prints references: `<$name.path>`.
+    list: Value,
+    max: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -821,6 +926,11 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The most calls a run can make (each `poll` counts once).
+    fn max_calls(&self) -> usize {
+        self.steps.iter().map(|s| s.each.iter().map(|l| l.max).product::<usize>()).sum()
+    }
+
     /// JSONL plan: header, one record per call, a closing summary line.
     pub fn render(&self) -> String {
         let mut out = Vec::new();
@@ -833,12 +943,20 @@ impl Plan {
             if s.poll {
                 rec["poll"] = json!(true);
             }
+            if !s.each.is_empty() {
+                rec["each"] = s.each.iter().map(|l| json!({"for": l.var, "in": l.list, "max": l.max})).collect();
+            }
             out.push(rec);
         }
-        out.push(json!({
+        let mut done = json!({
             "plan_done": true, "calls": self.steps.len(),
             "mode_required": self.mode_required.name(), "exit": 0,
-        }));
+        });
+        // Only a loop over a live result makes the two counts differ.
+        if self.steps.iter().any(|s| !s.each.is_empty()) {
+            done["max_calls"] = json!(self.max_calls());
+        }
+        out.push(done);
         out.iter().map(|v| v.to_string() + "\n").collect()
     }
 }
@@ -870,82 +988,166 @@ pub fn plan(
 ) -> Result<Plan, ScriptError> {
     let vars = effective_vars(script, overrides)?;
     let mut env = Env { vals: vars.clone(), runtime: BTreeSet::new() };
-    let mut steps = Vec::new();
-    let mut required = Mode::Read;
-    let mut seq = 0usize;
-    for l in &script.steps {
-        let bad = |m: String| ScriptError::invalid(l.no, m);
-        match &l.step {
-            Step::Call { tool, args, capture, expect, .. } | Step::Poll { tool, args, capture, until: expect, .. } => {
-                let is_poll = matches!(&l.step, Step::Poll { .. });
-                let def = find_tool(tools, tool)
-                    .ok_or_else(|| bad(format!("unknown tool `{tool}` (tools/list has the live registry)")))?;
-                let mode = Mode::of_tool(def);
-                if is_poll && mode != Mode::Read {
-                    return Err(bad(format!(
-                        "`poll` repeats a call, so it only accepts READ tools; `{tool}` is a {} tool (use a `call`)",
-                        mode.name()
-                    )));
-                }
-                if mode > script.header.mode {
-                    return Err(bad(format!(
-                        "`{tool}` is a {} tool but the script header declares mode \"{}\"",
-                        mode.name(),
-                        script.header.mode.name()
-                    )));
-                }
-                if mode > max_mode {
-                    return Err(bad(format!(
-                        "`{tool}` needs mode \"{}\" but the invoker cap (--max-mode) is \"{}\"",
-                        mode.name(),
-                        max_mode.name()
-                    )));
-                }
-                let (resolved, _) = resolve(args, &env).map_err(bad)?;
-                if let Some(n) = protected_setting(tool, &resolved) {
-                    return Err(bad(format!("a script may not change `{n}` (the user's Settings toggle is the only lever)")));
-                }
-                check_schema(def, args).map_err(bad)?;
-                for c in expect {
-                    resolve(&c.operand, &env).map_err(bad)?;
-                }
-                seq += 1;
-                required = required.max(mode);
-                steps.push(PlanStep {
-                    seq,
-                    line: l.no,
-                    tool: tool.clone(),
-                    args: resolved,
-                    mode,
-                    idempotent: def.idempotent,
-                    poll: is_poll,
-                });
-                if let Some(c) = capture {
-                    env.vals.remove(c);
-                    env.runtime.insert(c.clone());
-                }
-            }
-            Step::Set { name, value } | Step::Bind { name, value } => {
-                let (v, pending) = resolve(value, &env).map_err(bad)?;
-                if pending {
-                    env.vals.remove(name);
-                    env.runtime.insert(name.clone());
-                } else {
-                    env.runtime.remove(name);
-                    env.vals.insert(name.clone(), v);
-                }
-            }
-            Step::Assert { conds } => {
-                for c in conds {
-                    if let Subject::Ref(r) = &c.subject {
-                        subject_ref(r, &env).map_err(bad)?;
+    let mut p = Planner { tools, mode: script.header.mode, max_mode, steps: Vec::new(), each: Vec::new() };
+    p.walk(&script.steps, &mut env)?;
+    let mode_required = p.steps.iter().map(|s| s.mode).max().unwrap_or(Mode::Read);
+    Ok(Plan { name: script.header.name.clone(), vars, steps: p.steps, mode_required })
+}
+
+/// [`plan`]'s walk over the (possibly nested) steps.
+struct Planner<'a> {
+    tools: &'a [ToolDef],
+    mode: Mode,
+    max_mode: Mode,
+    steps: Vec<PlanStep>,
+    /// The enclosing loops over a live result, outermost first.
+    each: Vec<PlanLoop>,
+}
+
+impl Planner<'_> {
+    fn walk(&mut self, lines: &[Line], env: &mut Env) -> Result<(), ScriptError> {
+        for l in lines {
+            let bad = |m: String| ScriptError::invalid(l.no, m);
+            match &l.step {
+                Step::Call { tool, args, capture, expect, .. } | Step::Poll { tool, args, capture, until: expect, .. } => {
+                    let is_poll = matches!(&l.step, Step::Poll { .. });
+                    let def = find_tool(self.tools, tool)
+                        .ok_or_else(|| bad(format!("unknown tool `{tool}` (tools/list has the live registry)")))?;
+                    let mode = Mode::of_tool(def);
+                    if is_poll && mode != Mode::Read {
+                        return Err(bad(format!(
+                            "`poll` repeats a call, so it only accepts READ tools; `{tool}` is a {} tool (use a `call`)",
+                            mode.name()
+                        )));
                     }
-                    resolve(&c.operand, &env).map_err(bad)?;
+                    if mode > self.mode {
+                        return Err(bad(format!(
+                            "`{tool}` is a {} tool but the script header declares mode \"{}\"",
+                            mode.name(),
+                            self.mode.name()
+                        )));
+                    }
+                    if mode > self.max_mode {
+                        return Err(bad(format!(
+                            "`{tool}` needs mode \"{}\" but the invoker cap (--max-mode) is \"{}\"",
+                            mode.name(),
+                            self.max_mode.name()
+                        )));
+                    }
+                    let (resolved, _) = resolve(args, env).map_err(bad)?;
+                    if let Some(n) = protected_setting(tool, &resolved) {
+                        return Err(bad(format!("a script may not change `{n}` (the user's Settings toggle is the only lever)")));
+                    }
+                    check_schema(def, args).map_err(bad)?;
+                    for c in expect {
+                        resolve(&c.operand, env).map_err(bad)?;
+                    }
+                    self.steps.push(PlanStep {
+                        seq: self.steps.len() + 1,
+                        line: l.no,
+                        tool: tool.clone(),
+                        args: resolved,
+                        mode,
+                        idempotent: def.idempotent,
+                        poll: is_poll,
+                        each: self.each.clone(),
+                    });
+                    if let Some(c) = capture {
+                        env.set_pending(c);
+                    }
+                }
+                Step::Set { name, value } | Step::Bind { name, value } => {
+                    let (v, pending) = resolve(value, env).map_err(bad)?;
+                    if pending {
+                        env.set_pending(name);
+                    } else {
+                        env.set(name, v);
+                    }
+                }
+                Step::Each { var, list, max, body } => {
+                    let (resolved, pending) = resolve(list, env).map_err(bad)?;
+                    if !pending {
+                        // A header var or `set` literal: the plan is exact.
+                        for v in loop_items(list, &resolved, *max).map_err(bad)? {
+                            env.set(var, v.clone());
+                            self.walk(body, env)?;
+                        }
+                        continue;
+                    }
+                    // Walked ONCE for up to `max` iterations, so a name the body
+                    // assigns is unknown on entry (iteration 2 sees what 1 left).
+                    let mut names = BTreeSet::from([var.as_str()]);
+                    assigned(body, &mut names);
+                    let known: Vec<&str> = names.iter().copied().filter(|n| env.knows(n)).collect();
+                    for n in &known {
+                        env.set_pending(n);
+                    }
+                    env.set_pending(var);
+                    self.each.push(PlanLoop { var: var.clone(), list: resolved, max: *max });
+                    self.walk(body, env)?;
+                    self.each.pop();
+                    // The list may be empty: a name only the body assigns does not
+                    // exist afterwards, so using it there is a validation error.
+                    for n in names {
+                        env.forget(n);
+                    }
+                    for n in known {
+                        env.set_pending(n);
+                    }
+                }
+                Step::Assert { conds } => {
+                    for c in conds {
+                        if let Subject::Ref(r) = &c.subject {
+                            subject_ref(r, env).map_err(bad)?;
+                        }
+                        resolve(&c.operand, env).map_err(bad)?;
+                    }
                 }
             }
         }
+        Ok(())
     }
-    Ok(Plan { name: script.header.name.clone(), vars, steps, mode_required: required })
+}
+
+/// Every name `lines` can assign: captures, `set`, loop variables.
+fn assigned<'a>(lines: &'a [Line], out: &mut BTreeSet<&'a str>) {
+    for l in lines {
+        match &l.step {
+            Step::Call { capture, .. } | Step::Poll { capture, .. } => out.extend(capture.as_deref()),
+            Step::Set { name, .. } | Step::Bind { name, .. } => {
+                out.insert(name);
+            }
+            Step::Each { var, body, .. } => {
+                out.insert(var);
+                assigned(body, out);
+            }
+            Step::Assert { .. } => {}
+        }
+    }
+}
+
+/// The items of a resolved loop list. Too long is refused whole, never cut
+/// short: a silent partial pass over the tracks would look like success.
+fn loop_items<'a>(list: &Value, resolved: &'a Value, max: usize) -> Result<&'a [Value], String> {
+    let name = list.as_str().unwrap_or_default();
+    let Value::Array(items) = resolved else {
+        return Err(format!("`for` over `{name}` needs a list, got {}", json_kind(resolved)));
+    };
+    if items.len() > max {
+        return Err(format!("`for` over `{name}` has {} items, more than its max={max}", items.len()));
+    }
+    Ok(items)
+}
+
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// An assert subject must be exactly one `$name.path` reference; checks
@@ -953,7 +1155,7 @@ pub fn plan(
 fn subject_ref(r: &str, env: &Env) -> Result<(String, Vec<String>), String> {
     match tokenize(r)?.as_slice() {
         [Tok::Ref { name, path, braced: false }] => {
-            if !env.vals.contains_key(name) && !env.runtime.contains(name) {
+            if !env.knows(name) {
                 return Err(format!("unknown variable `${name}`"));
             }
             Ok((name.clone(), path.clone()))
@@ -1135,6 +1337,37 @@ impl Sleeper for NoSleep {
     fn sleep_ms(&mut self, _ms: u64) {}
 }
 
+/// Where the interpreter is: one entry per open [`Step::Each`], innermost
+/// last, above the script's own steps.
+enum Work<'a> {
+    Lines(std::slice::Iter<'a, Line>),
+    Loop { var: &'a str, items: std::vec::IntoIter<Value>, body: &'a [Line] },
+}
+
+/// The next step to execute, binding loop variables on the way.
+fn next_line<'a>(work: &mut Vec<Work<'a>>, env: &mut Env) -> Option<&'a Line> {
+    loop {
+        let body = match work.last_mut()? {
+            Work::Lines(it) => match it.next() {
+                Some(l) => return Some(l),
+                None => None,
+            },
+            // The item goes in as is: text from a live result is data, a
+            // `$` in it is never substituted again.
+            Work::Loop { var, items, body } => items.next().map(|v| {
+                env.set(var, v);
+                *body
+            }),
+        };
+        match body {
+            Some(b) => work.push(Work::Lines(b.iter())),
+            None => {
+                work.pop();
+            }
+        }
+    }
+}
+
 /// Validate, then execute `script` strictly in order through `transport`.
 /// Stops at the first failure (unless the call is `optional` and merely
 /// failed). Never panics on script content. Polls do not wait
@@ -1188,8 +1421,9 @@ pub(crate) fn run_with_sleeper(
         }};
     }
 
-    for l in &script.steps {
-        if !matches!(l.step, Step::Bind { .. }) {
+    let mut work = vec![Work::Lines(script.steps.iter())];
+    while let Some(l) = next_line(&mut work, &mut env) {
+        if !matches!(l.step, Step::Bind { .. } | Step::Each { .. }) {
             seq += 1;
         }
         match &l.step {
@@ -1200,6 +1434,14 @@ pub(crate) fn run_with_sleeper(
                 }
                 Err(m) => fail!(l.no, ExitCode::Expect, m),
             },
+            // Silent like a bind: the log shows what the iterations did.
+            Step::Each { var, list, max, body } => {
+                let items = resolve(list, &env).and_then(|(v, _)| loop_items(list, &v, *max).map(<[Value]>::to_vec));
+                match items {
+                    Ok(items) => work.push(Work::Loop { var, items: items.into_iter(), body }),
+                    Err(m) => fail!(l.no, ExitCode::Expect, m),
+                }
+            }
             Step::Poll { tool, args, until, every_ms, max, capture } => {
                 let args = match resolve(args, &env) {
                     Ok((a, _)) => a,
