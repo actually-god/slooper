@@ -331,3 +331,5 @@
 
 // v3510: a carried window docks only when released on a visible target.
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
+// v3540: the automatic track height fits the mixer strip.
+#[path = "v3540_track_height_tests.rs"] mod v3540_track_height_pins;

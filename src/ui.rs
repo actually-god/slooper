@@ -2411,11 +2411,17 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
 }
 
 /// Nominal lane-strip height in the grid. A track's block is
-/// `lanes × LANE_H`, never shorter than `TRACK_MIN_H` (the height its
+/// `lanes × LANE_H`, never shorter than `TRACK_AUTO_H` (the height its
 /// mixer strip needs) until the user resizes it, so clips get tall waveforms and the mixer stays
 /// aligned strip-to-track.
 const LANE_H: f32 = 48.0;
+/// Strip height in the mixer's own layout, and the strip height where the
+/// patch-cable jack plates start to grow.
 const TRACK_MIN_H: f32 = 96.0;
+/// v3540: the six strip rows with their full gaps. On a shorter strip the
+/// gaps shrink and the rows move; on a taller one they stay put.
+const TRACK_AUTO_H: f32 =
+    MIX_STRIP_ROWS * MIX_STRIP_ROW_MIN_H + (MIX_STRIP_ROWS - 1.0) * MIX_STRIP_GAP_MIN;
 /// v3430: shortest height a track can be dragged to, whatever its lane count.
 /// The separator below it is not part of it and keeps its size.
 const TRACK_FLOOR_H: f32 = 1.0;
@@ -9866,7 +9872,7 @@ impl App {
 
     fn track_h(&self, t: usize) -> f32 {
         let lanes = self.arr.tracks[t].lanes.len().max(1) as f32;
-        let auto = (lanes * LANE_H).max(TRACK_MIN_H);
+        let auto = (lanes * LANE_H).max(TRACK_AUTO_H);
         match self.trk_height.get(t).copied().unwrap_or(0.0) {
             0.0 => auto,
             h => h.max(TRACK_FLOOR_H),
@@ -36535,6 +36541,8 @@ const MIX_STRIP_CONTENT_W: f32 = 296.0;
 /// centers the six-row stack; the default remains top-anchored
 /// (v327_strip_controls_keep_fixed_rects_across_track_heights).
 const MIX_STRIP_ROW_MIN_H: f32 = 15.0;
+/// Header, vol, gain, pan, chain and tail.
+const MIX_STRIP_ROWS: f32 = 6.0;
 const MIX_STRIP_ROW_MAX_H: f32 = 26.0;
 const MIX_STRIP_GAP_MIN: f32 = 4.0;
 const MIX_STRIP_GAP_MAX: f32 = 10.0;
@@ -38550,7 +38558,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // keep row height fixed and put surplus space below the stack; only
     // the theme's layout.scale_interactables opt-in grows and centers it.
     let sh_h = strip_rect.height();
-    let rows = 6.0;
+    let rows = MIX_STRIP_ROWS;
     let scale = crate::theme::scale_interactables();
     let row_h = if scale {
         ((sh_h - (rows - 1.0) * MIX_STRIP_GAP_MIN) / rows)
@@ -48085,7 +48093,8 @@ mod tests {
         // Drag: press, move past the drag threshold, hover the lane strip of
         // track 1, release there (well inside the lane: the separation bar
         // under track 0 owns a few pixels above it now).
-        let lane = egui::pos2(500.0, 240.0);
+        let lane = app.lane_rects.iter().find(|(id, _)| *id == (1, 0)).expect("track 2").1;
+        let lane = egui::pos2(500.0, lane.center().y);
         frame(
             &mut app,
             &ctx,
@@ -48191,9 +48200,9 @@ mod tests {
     #[test]
     fn track_height_grows_with_lanes() {
         let mut app = headless_app("trackh");
-        assert_eq!(app.track_h(0), 96.0, "one lane = the mixer minimum");
+        assert_eq!(app.track_h(0), 110.0, "one lane = the mixer minimum");
         app.arr.add_lane(0);
-        assert_eq!(app.track_h(0), 96.0, "two lanes still fit the minimum");
+        assert_eq!(app.track_h(0), 110.0, "two lanes still fit the minimum");
         app.arr.add_lane(0);
         assert_eq!(app.track_h(0), 144.0, "three lanes extend the track");
     }
@@ -48251,12 +48260,12 @@ mod tests {
     #[test]
     fn separator_resize_is_per_track_and_clamped() {
         let mut app = headless_app("resize");
-        assert_eq!(app.track_h(0), TRACK_MIN_H, "automatic height");
+        assert_eq!(app.track_h(0), TRACK_AUTO_H, "automatic height");
         app.set_track_h(0, 200.0);
         assert_eq!(app.track_h(0), 200.0);
         assert_eq!(
             app.track_h(1),
-            TRACK_MIN_H,
+            TRACK_AUTO_H,
             "a sibling keeps its own height"
         );
         app.set_track_h(0, 10.0);
@@ -55446,7 +55455,8 @@ mod tests {
             0.2,
         );
         let n0 = app.assets.len();
-        let p = egui::pos2(500.0, 240.0); // lane strip of track 2 (DnD-pin geometry)
+        let lane = app.lane_rects.iter().find(|(id, _)| *id == (1, 0)).expect("track 2").1;
+        let p = egui::pos2(500.0, lane.center().y);
         frame_files(&mut app, &ctx, vec![moved(p)], vec![wav]);
         frame(&mut app, &ctx, vec![moved(p)]);
         assert_eq!(
@@ -79174,7 +79184,7 @@ mod tests {
             let _key = v63_open_editor(&mut app, &ctx, "v1030al");
             app.sample_rate = 48_000;
             // Their buttons would paint behind the rows.
-            (app.show_midi, app.show_binds) = (false, false);
+            (app.show_midi, app.show_binds, app.show_mixer) = (false, false, false);
             ctx.global_style_mut(|s| s.animation_time = 0.0);
             let mut texts: Vec<(String, egui::Rect)> = Vec::new();
             let mut rects: Vec<egui::Rect> = Vec::new();
@@ -95195,6 +95205,7 @@ mod tests {
         let mut app = headless_app("v174fold");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
+        app.show_master = false; // the whole dock height for the strips
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -101329,7 +101340,7 @@ mod tests {
 
     /// Layout contract (RETARGETED v218 MIX-DENSE): the fold tiers are
     /// GONE — the docked strip shows the full Route control at EVERY
-    /// height (152 / 126 / the 96pt defaults), and the 96pt floor strip's
+    /// height (152 / 126 / the 96pt floor), and the 96pt floor strip's
     /// control is the REAL one (the v254 permissive last-toggle proves
     /// the seam wiring).
     #[test]
@@ -101339,6 +101350,7 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         // Mixer docked (default): the v94-proven band x > 1000.
+        app.trk_height.fill(96.0);
         app.trk_height[0] = 152.0; // tall strip
         app.trk_height[1] = 126.0; // mid strip
         let ctx = egui::Context::default();
@@ -101359,7 +101371,7 @@ mod tests {
         }
         assert!(!bands.is_empty(), "the strip band table painted");
         // The 96pt floor strip carries the REAL control: y-sorted =
-        // strip order, rs[2] = track 2 (a 96pt default strip).
+        // strip order, rs[2] = track 2 (a 96pt strip).
         let mut rs: Vec<egui::Pos2> = galley_centers(&mut app, &ctx, "Route", true)
             .into_iter()
             .filter(|p| p.x > 1000.0 && p.y < 853.0)
@@ -106247,7 +106259,7 @@ mod tests {
     }
 
     /// AC: the fold tier is GONE and the deepest rows (chain + tail)
-    /// paint on the default 96pt strip directly — nothing is
+    /// paint on a 96pt strip directly — nothing is
     /// popup-only anymore.
     #[test]
     fn v218_strip_floor_paints_full_stack() {
@@ -106255,6 +106267,7 @@ mod tests {
         app.drain_events();
         clear_canvas(&mut app);
         app.show_master = false;
+        app.trk_height.fill(96.0);
         let ctx = egui::Context::default();
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
@@ -106680,6 +106693,7 @@ mod tests {
             app.drain_events();
             clear_canvas(&mut app);
             app.show_master = false;
+            app.trk_height.fill(96.0);
             app.ui_theme = theme.to_string();
             let ctx = egui::Context::default();
             ctx.global_style_mut(|s| s.animation_time = 0.0);
@@ -108872,9 +108886,9 @@ mod tests {
         assert!(render < back, "the cache must be handed back AFTER the folder loop consumes it");
     }
 
-    /// v240 helper: 12-track rig (every track: TRACK_MIN_H 96 +
-    /// TRACK_SEP_HIT 7 = 103 px of the shared pitch). The track stack
-    /// measures ~1236 px — far taller than the 853 px viewport, so the
+    /// v240 helper: 12-track rig (every track: TRACK_AUTO_H 110 +
+    /// TRACK_SEP_HIT 7 = 117 px of the shared pitch). The track stack
+    /// measures ~1404 px — far taller than the 853 px viewport, so the
     /// bottom lanes start fully off-screen. Returns after two settle
     /// frames with the body hook cleared.
     fn v240_rig(app: &mut App, ctx: &egui::Context) {
