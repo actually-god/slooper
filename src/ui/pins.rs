@@ -267,6 +267,8 @@
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 // v2950: a curve extended by a bar is edited and heard there.
 #[path = "v2950_auto_extend_tests.rs"] mod v2950_auto_extend_pins;
+// v3200: the editor's length unit dropdown has a search box.
+#[path = "v3200_auto_len_search_tests.rs"] mod v3200_auto_len_search_pins;
 
 // v3020: the global auto-crossfade preferences persist.
 #[path = "v3020_auto_xf_tests.rs"] mod v3020_auto_xf_pins;
