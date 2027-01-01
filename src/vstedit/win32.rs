@@ -58,7 +58,7 @@ use windows::core::PCWSTR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -359,6 +359,16 @@ pub fn detach_to_toplevel(handle: u64) -> bool {
         }
         let mut rc = RECT::default();
         let _ = GetWindowRect(win, &mut rc);
+        // Still parked (its chrome never drew a slot): as a top-level it
+        // would open beside the main window, possibly off the screen.
+        // Start at the main window's corner instead.
+        if let Some(p) = parent_of(win) {
+            let mut o = POINT { x: 0, y: 0 };
+            if ClientToScreen(p, &mut o).as_bool() && rc.right <= o.x && rc.bottom <= o.y {
+                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+                rc = RECT { left: o.x, top: o.y, right: o.x + w, bottom: o.y + h };
+            }
+        }
         SetWindowLongW(
             win,
             GWL_STYLE,
@@ -404,13 +414,16 @@ pub fn redock_to_embed(handle: u64) -> bool {
         if SetParent(win, Some(parent)).is_err() {
             return false;
         }
-        // Park at the parent's client origin keeping the size: the chrome
-        // sync pass lands the slot rect on the next UI frame.
+        // Park keeping the size: the chrome sync pass lands the slot rect
+        // on the next UI frame.
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(win, &mut rc);
+        let (x, y) = parked(rc.right - rc.left, rc.bottom - rc.top);
         let _ = SetWindowPos(
             win,
             None,
-            0,
-            0,
+            x,
+            y,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
@@ -577,6 +590,15 @@ fn container_style(embedded: bool, probe: bool) -> WINDOW_STYLE {
     style
 }
 
+/// Where an embedded container waits for its first chrome slot: just past
+/// the top left of the parent's client area, where Windows clips all of it.
+/// At (0, 0) the editor flashed over the main window's corner until the slot
+/// landed (v3160). Hiding it instead would fail the live-child check, which
+/// needs the plugin's window to be visible.
+fn parked(w: i32, h: i32) -> (i32, i32) {
+    (-w.max(8), -h.max(8))
+}
+
 /// Same, but the embed parent is EXPLICIT. v270 (card t_36d000e8): the
 /// production open paths capture `embed_parent()` ON the GUI lane at
 /// open time — the caller's `set_embed_parent` wrap is strictly ordered
@@ -594,14 +616,18 @@ unsafe fn create_container_at(
     let tname = utf16(&format!("slooper \u{2014} {title}"));
     let style = container_style(embedded.is_some(), probe_mode());
     let (w, h) = (size.0.max(8), size.1.max(8));
+    let (x, y) = match embedded {
+        Some(_) => parked(w, h),
+        None => (CW_USEDEFAULT, CW_USEDEFAULT),
+    };
     unsafe {
         let win = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name(),
             PCWSTR(tname.as_ptr()),
             style,
-            if embedded.is_some() { 0 } else { CW_USEDEFAULT },
-            if embedded.is_some() { 0 } else { CW_USEDEFAULT },
+            x,
+            y,
             w,
             h,
             embedded,
@@ -2762,7 +2788,6 @@ pub fn probe_child(spec: &str) -> i32 {
 #[cfg(all(test, windows))]
 mod embed_tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, IsChild, SendMessageW, WM_DPICHANGED,
     };
@@ -2906,9 +2931,9 @@ mod embed_tests {
         let mut r = RECT::default();
         unsafe { GetWindowRect(win, &mut r) }.expect("child rect");
         assert_eq!(
-            (r.left, r.top),
+            (r.right, r.bottom),
             (ox, oy),
-            "born at the parent's client origin"
+            "born parked, just outside the parent's client area"
         );
     }
 
@@ -3048,6 +3073,38 @@ mod embed_tests {
             (ox + 200, oy + 90, 300, 160),
             "a fixed-size editor still follows its slot"
         );
+    }
+
+    /// Until the chrome lands a slot, no pixel of an embedded container may
+    /// fall inside the main window, while Windows still calls it visible
+    /// (the live-child check needs that). Same after a re-dock.
+    #[test]
+    fn v3160_embedded_container_waits_out_of_sight() {
+        let p = make_parent();
+        set_embed_parent(p.0 .0 as u64);
+        let win = unsafe { create_container("V3160", (480, 256)) }.expect("embedded container");
+        set_embed_parent(0);
+        let _c = Ctx(win);
+        let (ox, oy) = client_origin(p.0);
+        let unseen = |what: &str| {
+            let (x, y, w, h) = placed(win);
+            assert_eq!((w, h), (480, 256), "{what}: keeps the plugin's size");
+            assert!(x + w <= ox && y + h <= oy, "{what}: at {x},{y}, client origin {ox},{oy}");
+        };
+        assert_ne!(container_style(true, false).0 & WS_VISIBLE.0, 0, "not hidden");
+        unseen("created");
+        unsafe { set_client_size(win, 920, 345) };
+        unseen("resized by the plugin");
+
+        // Detached before any slot landed: it must come up on the main
+        // window, not beside it.
+        assert!(detach_to_toplevel(win.0 as u64), "detach accepted");
+        assert_eq!((placed(win).0, placed(win).1), (ox, oy), "detached in view");
+        assert!(redock_to_embed(win.0 as u64), "redock accepted");
+        unseen("re-docked");
+
+        assert!(set_container_rect(win.0 as u64, 120, 57, 480, 256));
+        assert_eq!(placed(win), (ox + 120, oy + 57, 480, 256), "the slot brings it in");
     }
 
     /// A top-level editor (detached by the user, or never embedded) follows
