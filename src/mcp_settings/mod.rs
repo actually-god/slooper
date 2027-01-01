@@ -88,6 +88,7 @@ pub const LIVE: &[&str] = &[
     "preview_secs",
     "preview_tracks",
     "preview_piano",
+    "preview_synth",
     "snap_on",
     "auto_snap_on",
     "auto_snap_sub",

@@ -984,6 +984,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\tdock_last\tdock_last", n: 1, why: "skip:window-chrome — dock/float visibly rearranges windows; echo would be noise (v76 R3)" },
     Ex { kind: "fn", site: "ui.rs\tdock_tab_into\tdock_tab_into", n: 1, why: "skip:window-chrome — tabbing visibly merges windows (v76 R3)" },
     Ex { kind: "fn", site: "ui.rs\topen_fx_editor\topen_fx_editor", n: 1, why: "skip:window-open — the opened editor IS the feedback (v72 open_*)" },
+    Ex { kind: "fn", site: "ui.rs\topen_synth_pick\topen_synth_pick", n: 1, why: "skip:window-open — the picker comes to the front (v72 open_*)" },
     Ex { kind: "fn", site: "ui.rs\tselect_toggle\tselect_toggle", n: 1, why: "skip:view-state — selection toggle paints itself (v86 R3 same-view)" },
     Ex { kind: "fn", site: "ui.rs\tset_group_active\tset_group_active", n: 1, why: "skip:view-state — group tab highlight shows the change (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_master_midi\tset_master_midi", n: 1, why: "skip:midi-binding — bound indicator shows state (v72 MIDI-bind skip)" },

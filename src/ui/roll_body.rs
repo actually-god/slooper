@@ -5,6 +5,27 @@
 use super::*;
 
 impl App {
+    /// v3570: one row of the `preview:` list, its name filling the width left
+    /// by the mixer's synth chip. Returns (name clicked, chip clicked).
+    fn preview_list_row(ui: &mut egui::Ui, on: bool, name: &str, tip: &str, chip_tip: String) -> (bool, bool) {
+        let h = ui.spacing().interact_size.y;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                // The first pass only measures: a filled row would widen the list.
+                let w = if ui.is_sizing_pass() { 0.0 } else { ui.available_width() };
+                rack_aligned_button(ui, egui::vec2(w, h), egui::Button::selectable(on, fit_row(ui, name)))
+                    .on_hover_text(tip)
+                    .clicked()
+            },
+            |ui| {
+                ui.add_sized([MIX_STRIP_SYNTH_W, h], egui::Button::new(crate::kit::chip("\u{266a} synth")))
+                    .on_hover_text(chip_tip)
+                    .clicked()
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn roll_body(
         &mut self,
@@ -63,15 +84,18 @@ impl App {
                     // The egui 0.36 ComboBox defaults to CloseOnClick,
                     // which would kill the popup after the first toggle —
                     // CloseOnClickOutside keeps it open for a run of
-                    // clicks; "default (piano)" = clear the set.
+                    // clicks; the default row = clear the set.
                     let route = self.preview_route();
+                    let default_row = self.preview_default_label();
                     let cur_label = if route.is_empty() {
-                        "\u{266a} default (piano)".to_string()
+                        format!("\u{266a} {default_row}")
                     } else {
                         format!("\u{266a} {}", self.preview_set_label(&route))
                     };
                     let mut toggle: Option<usize> = None;
                     let mut to_default = false;
+                    // v3570: the row whose synth chip was clicked.
+                    let mut synth_of: Option<usize> = None;
                     egui::ComboBox::from_id_salt("roll_track_pick")
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         // v382: kept narrow because this row sets the window
@@ -82,14 +106,19 @@ impl App {
                         // v3240: the open list has a search box. A row stays
                         // its own track, and is found by its whole name.
                         .show_ui(ui, crate::kit::searchable(|ui, find| {
-                            let mut divide = find.shows("default (piano)");
-                            if divide
-                                && ui
-                                    .selectable_label(route.is_empty(), "default (piano)")
-                                    .on_hover_text("Bundled piano script, no track chain")
-                                    .clicked()
-                            {
-                                to_default = true;
+                            let mut divide = find.shows(&default_row);
+                            if divide {
+                                let (named, chip) = Self::preview_list_row(
+                                    ui,
+                                    route.is_empty(),
+                                    &default_row,
+                                    "Preview through this script synth alone, with no track and no effects chain",
+                                    "Choose the synth this row previews with \u{b7} no track changes".into(),
+                                );
+                                to_default = named;
+                                if chip {
+                                    synth_of = Some(PREVIEW_SYNTH);
+                                }
                             }
                             // v38 R3: every row reads the ENGINE TABLE —
                             // the instrument actually loaded on that
@@ -102,15 +131,31 @@ impl App {
                                 if std::mem::take(&mut divide) {
                                     ui.separator();
                                 }
-                                if ui
-                                    .selectable_label(route.contains(&t), fit_row(ui, &name))
-                                    .on_hover_text("Toggle this track in/out of the preview route — its CURRENT instrument AND its effects chain")
-                                    .clicked()
-                                {
+                                let (named, chip) = Self::preview_list_row(
+                                    ui,
+                                    route.contains(&t),
+                                    &name,
+                                    "Toggle this track in/out of the preview route — its CURRENT instrument AND its effects chain",
+                                    format!(
+                                        "Choose the synth of {} \u{b7} opens the synth picker, the preview ticks stay",
+                                        self.arr.track_label(t, LabelForm::Prose)
+                                    ),
+                                );
+                                if named {
                                     toggle = Some(t);
                                 }
+                                if chip {
+                                    synth_of = Some(t);
+                                }
+                            }
+                            // The list would cover the picker.
+                            if synth_of.is_some() {
+                                ui.close();
                             }
                         }));
+                    if let Some(t) = synth_of {
+                        self.open_synth_pick(ui.ctx(), t);
+                    }
                     if to_default || toggle.is_some() {
                         // v1307: edit what the popup shows as ticked.
                         self.preview_tracks = route;
@@ -122,7 +167,7 @@ impl App {
                         self.save_config();
                         // v38 R6: picking a route confirms itself in the
                         // status line (instant feedback).
-                        self.status = "preview \u{b7} default (piano)".into();
+                        self.status = format!("preview \u{b7} {default_row}");
                     } else if let Some(t) = toggle {
                         if self.preview_tracks.contains(&t) {
                             self.preview_tracks.retain(|&j| j != t);
@@ -135,7 +180,7 @@ impl App {
                         self.save_config();
                         let route = self.preview_route();
                         self.status = if route.is_empty() {
-                            "preview \u{b7} default (piano)".into()
+                            format!("preview \u{b7} {default_row}")
                         } else if route.len() == 1 {
                             format!("preview \u{b7} {} \u{b7} live instrument + chain", self.roll_track_label(route[0]))
                         } else {
