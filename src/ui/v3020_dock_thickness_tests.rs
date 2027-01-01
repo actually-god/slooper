@@ -78,16 +78,21 @@ fn click_tab(app: &mut App, ctx: &egui::Context, idx: usize) {
     assert!(get_tab_act(app, idx), "the click shows window {idx}");
 }
 
-fn drop_beside(edge: i16) {
-    let (mut app, ctx) = rig("v3020beside", edge, 220.0);
-    let before = seam(&app, edge);
-    let vp = egui::Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 853.0));
-    let to = match edge {
+/// A drop point on `edge` that makes a slot of its own next to the rack.
+fn beside_point(edge: i16) -> Pos2 {
+    match edge {
         0 => pos2(6.0, 700.0),
         1 => pos2(1434.0, 700.0),
         2 => pos2(1100.0, 847.0),
         _ => pos2(1100.0, 106.0), // below the rack's header, inside the band
-    };
+    }
+}
+
+fn drop_beside(edge: i16) {
+    let (mut app, ctx) = rig("v3020beside", edge, 220.0);
+    let before = seam(&app, edge);
+    let vp = egui::Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 853.0));
+    let to = beside_point(edge);
     assert_eq!(snap_zone(vp, to), Some(edge), "the drop point is in the edge's band");
     let ghost = dock_slot_rect(&app, 3, edge, to, vp);
     let from = mixer_title(&app);
@@ -281,5 +286,86 @@ fn v3020_collapse_and_expand_return_to_the_same_thickness() {
         app.dock_collapsed[0] = false;
         settle(&mut app, &ctx);
         same(&app, edge, before, "expanded again");
+    }
+}
+
+/// The wheel takes the sampler's body to the end of both axes, and the edge's
+/// own axis has something to scroll.
+fn scrolls_to_the_end(app: &mut App, ctx: &egui::Context, edge: i16, what: &str) {
+    let key = SYNTH_SCROLL_EXTENT;
+    let read = |ctx: &egui::Context| -> ((egui::Vec2, egui::Vec2), (Pos2, egui::Vec2)) {
+        ctx.data(|d| (d.get_temp(egui::Id::new(key)).unwrap(), d.get_temp(egui::Id::new((key, "probe"))).unwrap()))
+    };
+    let ((content, view), (center, _)) = read(ctx);
+    let axis = usize::from(edge >= 2);
+    assert!(content[axis] > view[axis] + 20.0, "edge {edge}, {what}: too big for the dock, {content:?} in {view:?}");
+    assert!(view[axis] <= 220.0, "edge {edge}, {what}: the viewport is inside the dock, {view:?}");
+    for dir in [1.0, -1.0] {
+        for _ in 0..60 {
+            frame(app, ctx, vec![
+                moved(center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(120.0, 120.0) * dir,
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let ((content, view), (_, offset)) = read(ctx);
+        for a in 0..2 {
+            let end = if dir > 0.0 { 0.0 } else { (content[a] - view[a]).max(0.0) };
+            assert!((offset[a] - end).abs() <= 1.0, "edge {edge}, {what}, axis {a}: at {offset:?}, end {end}");
+        }
+    }
+}
+
+/// The sampler, much larger than the dock, dropped next to the rack or onto
+/// its header.
+fn oversized_content(edge: i16, tab: bool) {
+    let (mut app, ctx) = rig("v3020content", edge, 220.0);
+    app.show_mixer = false;
+    app.set_track_synth_stem(0, "sampler");
+    assert!(app.track_synth_inst[0].is_some(), "sampler bound");
+    settle(&mut app, &ctx);
+    app.open_synth_window(0);
+    settle(&mut app, &ctx);
+    let idx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Synth(0)).expect("sampler window");
+    app.dyn_wins[idx - 4].dock = [0, 1, 0];
+    *win_rect_mut(&mut app, idx) = [330.0, 190.0, 860.0, 560.0];
+    app.request_float_rect(idx, [330.0, 190.0, 860.0, 560.0]);
+    settle(&mut app, &ctx);
+    let before = seam(&app, edge);
+    let r = win_rect(&app, idx);
+    assert!(r[2] > 600.0 && r[3] > 400.0, "much larger than the dock: {r:?}");
+    let head = app.dock_rects[0];
+    let to = if tab { pos2(head[0] + 60.0, head[1] + 8.0) } else { beside_point(edge) };
+    drag(&mut app, &ctx, pos2(r[0] + 120.0, r[1] + 12.0), to);
+    assert!(is_docked(&app, idx) && dock_edge(&app, idx) == edge, "landed on edge {edge}");
+    assert_eq!(is_tabbed(&app, idx), tab);
+    same(&app, edge, before, "sampler dropped");
+    scrolls_to_the_end(&mut app, &ctx, edge, if tab { "as a tab" } else { "beside" });
+    same(&app, edge, before, "sampler scrolled");
+    if tab {
+        for shown in [0, idx] {
+            click_tab(&mut app, &ctx, shown);
+            same(&app, edge, before, "tab switched");
+        }
+        scrolls_to_the_end(&mut app, &ctx, edge, "after switching tabs");
+        same(&app, edge, before, "scrolled after switching tabs");
+    }
+}
+
+#[test]
+fn v3020_oversized_content_dropped_beside_scrolls_on_every_edge() {
+    for edge in 0..4 {
+        oversized_content(edge, false);
+    }
+}
+
+#[test]
+fn v3020_oversized_content_in_a_tab_scrolls_on_every_edge() {
+    for edge in 0..4 {
+        oversized_content(edge, true);
     }
 }
