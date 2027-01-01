@@ -219,9 +219,7 @@ fn glide_line(clips: &[(&Pattern, Clip)], controls: &[MidiEv], ch: u8, sr: u32, 
             // The same trim and place as staging: outside the clip nothing plays.
             let points: Vec<(u64, f32)> = baked
                 .iter()
-                .map(|b| (tc.at(pat, cl, b.at, sr), bend_to_st(b.val)))
-                .filter(|p| p.0 >= cl.cut && p.0 - cl.cut < span)
-                .map(|(s, st)| (cl.pos.saturating_sub(cl.cut) + s, st))
+                .filter_map(|b| Some((tc.place(pat, cl, b.at, span, sr)?, bend_to_st(b.val))))
                 .collect();
             if let Some(first) = points.first() {
                 glides.push((first.0, seg.t0, points));
