@@ -189,27 +189,32 @@ impl Automation {
     /// faster. Only the time read here scales; the nodes and the curve's
     /// length are shared with its other clips and stay as they are.
     pub fn in_clip(&self, clip: &crate::arrange::Clip, pos: i64) -> Option<f32> {
-        let (mut win, mut off) = (clip.play_len, pos - clip.pos as i64);
+        let (mut cut, mut win, mut off) = (clip.cut, clip.play_len, pos - clip.pos as i64);
         if !clip.stretch.is_identity() && off >= 0 && self.len_samples > 0 {
             off = i64::try_from(clip.stretch.to_source(off as u64)).unwrap_or(i64::MAX);
-            win = win.map(|w| self.stretched_window(clip, w));
+            let (c, w) = self.stretched_window(clip);
+            (cut, win) = (c, Some(w));
         }
-        clip_source_pos(self.len_samples, clip.cut, win, off).map(|t| self.eval(t))
+        clip_source_pos(self.len_samples, cut, win, off).map(|t| self.eval(t))
     }
 
-    /// v3090: the source samples that `play_len` timeline samples of a stretched
-    /// clip cover. Splits round the cut, so a window that should stop at the
-    /// curve's end can come out a few samples longer; it would start over and
-    /// hold the FIRST value after the clip. Such a sliver is no repeat: drop it.
-    fn stretched_window(&self, clip: &crate::arrange::Clip, play_len: u64) -> u64 {
+    /// v3090: first source sample and number of source samples a stretched clip
+    /// plays. Splits round the cut, so a clip that should stop at the curve's
+    /// end can come out a few samples past it; it would start over and hold the
+    /// FIRST value from there on. Such a sliver is no repeat: stop at the end.
+    fn stretched_window(&self, clip: &crate::arrange::Clip) -> (u64, u64) {
         const SLIVER: u64 = 16;
-        let (len, win) = (self.len_samples as u64, clip.stretch.to_source(play_len));
-        let end = clip.cut.saturating_add(win);
-        let over = end % len;
-        if end > len && over < win && over <= SLIVER.max(clip.stretch.to_source(1)) {
-            win - over
+        let (len, cut) = (self.len_samples as u64, clip.cut);
+        let win = clip.play_len.map_or(clip.avail(len), |w| clip.stretch.to_source(w));
+        let end = cut.saturating_add(win);
+        // The last time the curve ends inside the window.
+        let turn = end - end % len;
+        if turn == 0 || end - turn > SLIVER.max(clip.stretch.to_source(1)) {
+            (cut, win)
+        } else if turn > cut {
+            (cut, turn - cut)
         } else {
-            win
+            (turn - 1, 1)
         }
     }
 
