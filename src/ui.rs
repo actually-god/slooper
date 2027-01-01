@@ -81,6 +81,7 @@ mod sample_edit_window;
 mod sample_envelope_controls;
 mod clip_row;
 mod clip_audition;
+mod xfade_view;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -41478,6 +41479,7 @@ fn lane_row(
     };
     // v18: one shared hover point for all hover reactions below.
     let hover_pt = resp.hover_pos();
+    let auto_fades = xfade_view::of_lane(app, t, k);
 
     // ---- paint (clipped to this strip) ----
     let old_clip = ui.clip_rect();
@@ -41664,6 +41666,10 @@ fn lane_row(
                     egui::Stroke::NONE,
                 ));
             }
+        }
+        // v3600: the automatic fades on top of them, as playback has them.
+        if let Some(auto) = &auto_fades {
+            auto.paint(ui.painter(), ci, cres, &|s| x_of(x0, s, sr, px));
         }
         if cx1 - cx0 > 36.0 && !name.is_empty() {
             // v492: the name is ELIDED to the clip body (minus the

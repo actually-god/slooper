@@ -531,7 +531,8 @@ on the clip). Three buttons then act on the selected asset:
   curve is **root** (equal power) unless you change the global setting
   (`auto_xf_curve`; `auto_xf` turns automatic crossfades off). Right-click the
   track head → **Clip crossfade** to give one track a curve of its own. A fade
-  you set by hand stays and plays on top of the automatic one.
+  you set by hand stays and plays on top of the automatic one. Lines on the
+  clips show both automatic fades; a fade set by hand is a shaded corner.
 - **Paint copies**: right-click the arranger toolbar, enable **Paint** in the
   checklist, select a rack asset and click the brush icon. Press on a lane
   and drag: copies land back to back along that lane, spaced by the asset

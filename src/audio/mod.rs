@@ -531,7 +531,7 @@ impl Default for ClipXfTable {
 impl ClipXfTable {
     /// The curve track `t` crossfades with; `None` = automatic fades are off.
     #[inline]
-    fn curve(&self, t: usize) -> Option<(crate::xfcurve::XfCurve, &Arc<[crate::xfcurve::XfNode]>)> {
+    pub(crate) fn curve(&self, t: usize) -> Option<(crate::xfcurve::XfCurve, &Arc<[crate::xfcurve::XfNode]>)> {
         let c = self.tracks.get(t).filter(|_| self.on)?;
         let own = c.id != crate::xfcurve::XF_GLOBAL_ID;
         Some((if own { crate::xfcurve::XfCurve::from_id(c.id) } else { self.global }, &c.nodes))
