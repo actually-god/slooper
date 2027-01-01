@@ -212,6 +212,10 @@ pub struct Track {
     /// through [`Arrangement::set_track_name`], read it through
     /// [`Arrangement::track_label`].
     pub name: Option<String>,
+    /// v2940: the track is marked read-only. Off for every new track. It is
+    /// stored here, like the name, so it travels with the track and with
+    /// undo. This is only the saved setting: it blocks no edit by itself.
+    pub read_only: bool,
 }
 
 /// v1282: which spelling of a track's label a surface has room for.
@@ -242,6 +246,7 @@ impl Default for Track {
         Track {
             lanes: vec![Lane::default()],
             name: None,
+            read_only: false,
         }
     }
 }
@@ -448,13 +453,9 @@ impl Arrangement {
     }
 
     /// Remove every clip and child lane from a track (back to one empty
-    /// lane). The track keeps its name.
+    /// lane). The track keeps its name and its read-only flag.
     pub fn clear_track(&mut self, t: usize) {
-        let name = self.tracks[t].name.take();
-        self.tracks[t] = Track {
-            name,
-            ..Track::default()
-        };
+        self.tracks[t].lanes = Track::default().lanes;
     }
 
     /// Name track `t`. Control characters and outer blanks are dropped and
