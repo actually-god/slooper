@@ -49,16 +49,17 @@ pub(super) fn curve(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     let mut picked = None;
     let mut response = egui::ComboBox::from_id_salt("se_env_curve")
         .selected_text(format!("curve: {}{suffix}", XfCurve::from_id(cur_id).label()))
-        .show_ui(ui, |ui| {
+        .show_ui(ui, crate::kit::searchable(|ui, find| {
             for k in [XfCurve::Linear, XfCurve::Sine, XfCurve::Cosine, XfCurve::ExpIn, XfCurve::ExpOut, XfCurve::Log] {
-                if ui.selectable_label(cur_id == k.id(), RichText::new(k.label()).small())
-                    .on_hover_text("envelope curve shape: how the attack / decay / release ramps move")
-                    .clicked()
+                if find.shows(k.label())
+                    && ui.selectable_label(cur_id == k.id(), RichText::new(k.label()).small())
+                        .on_hover_text("envelope curve shape: how the attack / decay / release ramps move")
+                        .clicked()
                 {
                     picked = Some(k.id());
                 }
             }
-        })
+        }))
         .response
         .on_hover_text("envelope curve shape for the attack, decay and release ramps (auto = linear)");
     // ComboBox's button does not report a selection as a value change.
