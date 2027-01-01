@@ -1740,6 +1740,9 @@ struct ClipResize {
     cut0: u64,
     end0: u64,
     pre_pad0: u64,
+    /// v3710: Alt was held at the press: the drag stretches this clip, as it
+    /// was then, instead of trimming it.
+    stretch0: Option<Clip>,
 }
 
 const COL_PLAYHEAD: Color32 = Color32::from_rgb(255, 95, 86);
@@ -10304,6 +10307,23 @@ impl App {
         let mut cand = cand;
         let asset = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset;
         let alen = self.asset_len(asset);
+        if let Some(c0) = r.stretch0 {
+            // v3710: always from the clip at the press, so a drag back ends
+            // exactly where it began. The other edge stays put.
+            let clip = if r.edge == 1 {
+                c0.stretch_right_to(cand.max(r.pos0 + unit), alen)
+            } else {
+                c0.stretch_left_to(cand.min(r.end0.saturating_sub(unit)), alen)
+            };
+            self.arr.tracks[r.t].lanes[r.lane].clips[r.c] = clip;
+            let (num, den) = clip.stretch.into();
+            self.status = format!(
+                "clip length {} \u{b7} {}",
+                se_seconds(clip.span(alen) as f64 / self.sample_rate.max(1) as f64),
+                se_stretch_caption((num as f64 / den as f64) as f32)
+            );
+            return;
+        }
         // Guaranteed snap at the asset's ORIGINAL boundaries,
         // regardless of the snap setting.
         if r.edge == 1 {
@@ -10340,15 +10360,19 @@ impl App {
                 .map(|a| a.pattern.is_none() && a.automation.is_none())
                 .unwrap_or(false);
             let audio0 = r.pos0 + r.pre_pad0;
+            // v3710: `cut` counts source samples; on the timeline the hidden
+            // part is as long as the clip's stretch makes it.
+            let stretch = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].stretch;
+            let hidden = stretch.to_timeline(r.cut0);
             let orig_start = if paddable {
                 0
             } else {
-                audio0.saturating_sub(r.cut0)
+                audio0.saturating_sub(hidden)
             };
-            if (cand as i64 - (audio0 - r.cut0) as i64).abs()
+            if (cand as i64 - (audio0 as i64 - hidden as i64)).abs()
                 <= (unit / 2).max(1) as i64
             {
-                cand = audio0.saturating_sub(r.cut0);
+                cand = audio0.saturating_sub(hidden);
             }
             cand = cand.max(orig_start).min(r.end0.saturating_sub(unit));
             // Moving right eats the pad, then the source;
@@ -10357,7 +10381,7 @@ impl App {
             let (new_pad, new_cut) = if cand >= audio0 {
                 // Edge is past the audio start: silence gone,
                 // audio skipped from the front.
-                (0u64, r.cut0 + (cand - audio0))
+                (0u64, r.cut0 + stretch.first_source_at(cand - audio0))
             } else {
                 let gap = audio0 - cand;
                 if gap <= r.pre_pad0 {
@@ -10367,18 +10391,19 @@ impl App {
                     // Pad gone: reveal hidden source first;
                     // anything past full reveal becomes new
                     // silence again (R14 both-ends extend).
-                    let reveal = (gap - r.pre_pad0).min(r.cut0);
-                    (gap - reveal, r.cut0 - reveal)
+                    let reveal = (gap - r.pre_pad0).min(hidden);
+                    (gap - reveal, stretch.to_source(hidden - reveal).min(r.cut0))
                 }
             };
             let new_len = r.end0 - cand;
-            let avail = alen.saturating_sub(new_cut);
             let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
             cl.pos = cand;
             cl.pre_pad = new_pad;
             cl.cut = new_cut;
+            let avail = cl.data_len(alen);
             let audio_len = new_len.saturating_sub(new_pad);
-            cl.play_len = if audio_len >= avail {
+            // A stretched tail is rounded; its length keeps the right edge put.
+            cl.play_len = if audio_len == avail || (audio_len > avail && stretch.is_identity()) {
                 None
             } else {
                 Some(audio_len)
@@ -41489,7 +41514,8 @@ fn lane_row(
         // when the user dragged an edge (the "clips stretch instead of
         // clip" report). Content now stays anchored per-sample; the trim
         // hides it exactly like the engine does.
-        let vlen = (c.span(alen) - c.pre_pad).min(c.avail(alen));
+        // v3710: in SOURCE samples, so a stretched clip shows all it plays.
+        let vlen = c.stretch.to_source((c.span(alen) - c.pre_pad).min(c.data_len(alen)));
         // v0.11 R5: automation clips are the third kind and wear red.
         let is_auto = app
             .assets
@@ -41651,13 +41677,13 @@ fn lane_row(
         // Trimmed state: mark where the asset's ORIGINAL data boundary
         // sits, so the user can see what a re-extend would reveal.
         let trimmed_left = c.cut > 0;
-        let trimmed_right = c.play_len.is_some_and(|l| l < c.avail(alen));
-        let extended = c.play_len.is_some_and(|l| l > c.avail(alen));
+        let trimmed_right = c.play_len.is_some_and(|l| l + c.rounding() < c.data_len(alen));
+        let extended = c.play_len.is_some_and(|l| l > c.data_len(alen) + c.rounding());
         if sel && (trimmed_left || trimmed_right || extended) {
             for bx in [
                 (dend, true),
                 (
-                    x_of(x0, c.data_start().saturating_sub(c.cut), sr, px),
+                    x_of(x0, c.data_start().saturating_sub(c.stretch.to_timeline(c.cut)), sr, px),
                     false,
                 ),
             ] {
@@ -41809,7 +41835,13 @@ fn lane_row(
                 ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
                 app.tool_cursor = Some(crate::kit::ToolCursor::ArrangerPaint);
             } else if let Some((ci, edge)) = edge_at(app, pt) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                // v3710: Alt stretches, and shows it before the press.
+                let stretches = app.clip_resize.map_or(mods.alt, |r| r.stretch0.is_some());
+                ui.ctx().set_cursor_icon(if stretches {
+                    egui::CursorIcon::ResizeColumn
+                } else {
+                    egui::CursorIcon::ResizeHorizontal
+                });
                 let (c, _) = &clips[ci];
                 let alen = app.asset_len(c.asset);
                 let ex = if edge == 0 {
@@ -42045,7 +42077,8 @@ fn lane_row(
                 // v34 R13: a NODE DOT beats every clip gesture — the dot
                 // is what the user sees under the pointer, even when it
                 // happens to sit on the clip's edge (t=0 / t=end nodes).
-                let node_press = clips
+                // v3710: with Alt the edge wins: that drag stretches.
+                let node_press = if mods.alt && edge_at(app, pt).is_some() { None } else { clips
                     .iter()
                     .enumerate()
                     .filter(|(_, (c, _))| {
@@ -42061,7 +42094,7 @@ fn lane_row(
                             x_of(x0, c.end(alen0), sr, px),
                         );
                         auto_node_hit(app, c, pt, 8.0, (x0, sr, px), cres0).map(|idx| (ci, idx))
-                    });
+                    }) };
                 app.auto_press_pt = Some(pt);
                 if let Some((ci, idx)) = node_press {
                     app.auto_node = Some((t, k, ci, idx));
@@ -42089,6 +42122,7 @@ fn lane_row(
                         end0: c.end(app.asset_len(c.asset)),
                         cut0: c.cut,
                         pre_pad0: c.pre_pad,
+                        stretch0: mods.alt.then_some(c),
                     });
                 } else {
                     let hit = clips
@@ -42205,7 +42239,8 @@ fn lane_row(
                     let raw = s_at(x0, pt.x, sr, px);
                     // A tempo map snaps by section; a constant tempo
                     // uses the integer sample unit for this edge drag.
-                    let cand = if app.tempo_compiled().is_some() {
+                    // v3710: a stretch is for fitting the beat: exact grid.
+                    let cand = if app.tempo_compiled().is_some() || r.stretch0.is_some() {
                         app.snap_to(raw)
                     } else {
                         snap_start(raw, unit as f64)

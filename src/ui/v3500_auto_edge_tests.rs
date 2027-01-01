@@ -376,7 +376,7 @@ fn v3500_the_open_editor_shows_the_longer_curve() {
     g.r.app.hist.reset();
     g.idle();
     let clip = g.clip(0);
-    let drag = ClipResize { t: 0, lane: g.lane, c: 0, edge: 1, pos0: clip.pos, cut0: 0, end0: AT + BAR, pre_pad0: 0 };
+    let drag = ClipResize { t: 0, lane: g.lane, c: 0, edge: 1, pos0: clip.pos, cut0: 0, end0: AT + BAR, pre_pad0: 0, stretch0: None };
     g.r.app.clip_resize = Some(drag);
     g.r.app.apply_clip_edge(drag, AT + 2 * BAR, 1);
     // No button is down, so the next frame lets the edge go.

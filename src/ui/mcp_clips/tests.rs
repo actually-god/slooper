@@ -544,6 +544,7 @@ fn v291_clips_trim_both_edges_and_matches_the_drag_math() {
         cut0: c.cut,
         end0: c.end(alen),
         pre_pad0: c.pre_pad,
+        stretch0: None,
     };
     a2.apply_clip_edge(r(1, &c0), 30_000, 1);
     let c1 = a2.arr.tracks[0].lanes[0].clips[0];
