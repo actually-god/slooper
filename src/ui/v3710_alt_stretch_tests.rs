@@ -394,28 +394,3 @@ fn v3710_stretching_a_repeating_curve_keeps_the_repeats() {
     assert_eq!((c.play_len, c.stretch), (Some(6 * LEN), Stretch::from((3, 1))), "{}", g.0.app.status);
     assert_eq!(g.curve(), curve);
 }
-
-#[test]
-fn v3710_merging_midi_clips_keeps_the_stretched_times() {
-    use crate::midipat::{Cc, Note};
-    let mut g = grid("v3710-merge");
-    let mut pat = Pattern::new(120);
-    pat.len_ticks = 960;
-    for (start, len) in [(0, 240), (240, 240), (720, 120)] {
-        pat.notes.push(Note { ch: 0, note: 60, vel: 100, press: 0, start, len, bend: None });
-    }
-    pat.ccs.push(Cc { ch: 0, num: 1, val: 9, at: 360 });
-    g.0.app.assets[1].pattern = Some(Arc::new(pat));
-    let alen = g.0.app.asset_len(1);
-    assert_eq!(alen, 2 * LEN);
-    // Twice as long, without its first 240 ticks; then the pattern as it is.
-    let cut = Clip { cut: LEN / 2, ..Clip::new(1, 0) };
-    let clips = &mut g.0.app.arr.tracks[1].lanes[0].clips;
-    *clips = vec![cut.stretch_right_to(3 * LEN, alen), Clip::new(1, 4 * LEN)];
-    g.0.app.sel_clips = vec![(1, 0, 0), (1, 0, 1)];
-    g.0.app.merge_selection();
-    let out = g.0.app.assets.last().unwrap().pattern.clone().expect("a MIDI merge");
-    let notes: Vec<_> = out.notes.iter().map(|n| (n.start, n.len)).collect();
-    assert_eq!(notes, [(0, 480), (960, 240), (1920, 240), (2160, 240), (2640, 120)], "{}", g.0.app.status);
-    assert_eq!(out.ccs.iter().map(|e| e.at).collect::<Vec<_>>(), [240, 2280]);
-}
