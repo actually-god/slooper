@@ -183,6 +183,11 @@ impl Clip {
     pub fn data_len(&self, alen: u64) -> u64 {
         self.stretch.to_timeline(self.avail(alen))
     }
+    /// v3710: how far rounding can put the end of a trimmed, stretched clip
+    /// from the end of its data. Less than this is no silence and no repeat.
+    pub fn rounding(&self) -> u64 {
+        if self.stretch.is_identity() { 0 } else { self.stretch.to_timeline(1) + 1 }
+    }
     /// v34 R14: timeline sample where the SOURCE audio starts (after any
     /// left pad).
     pub fn data_start(&self) -> u64 {

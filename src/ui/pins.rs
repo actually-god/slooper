@@ -283,6 +283,8 @@
 #[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
 // v3280: the sample loop seam curve dropdown has a search box.
 #[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
+// v3730: the curve dropdown of the sampler key map has a search box.
+#[path = "v3730_smap_curve_search_tests.rs"] mod v3730_smap_curve_search_pins;
 // v3090: a stretched curve is heard over its new length.
 #[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
@@ -319,6 +321,8 @@
 
 // v2960: a clip's time stretch is saved, copied and per placement.
 #[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
+// v3710: Alt-drag on a clip edge stretches the clip.
+#[path = "v3710_alt_stretch_tests.rs"] mod v3710_alt_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
 

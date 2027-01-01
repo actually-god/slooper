@@ -415,6 +415,7 @@ under modifiers.
 |---------|----------|---------|--------|
 | Arrangement timeline | Ctrl/Cmd | wheel | time zoom |
 | Arrangement timeline | Shift | wheel | horizontal pan |
+| Clip edge | Alt | drag | stretch the clip — column-resize cursor |
 | Arrangement lane | Shift | drag | paint copies of the selected asset — pencil cell cursor |
 | Arrangement lane | Shift + right button | click or drag | delete clips — delete (not-allowed) cursor |
 | Piano roll canvas | Ctrl/Cmd | wheel | time zoom |
@@ -610,6 +611,12 @@ end):
 - Edges snap to the **asset's own boundaries** regardless of the grid-snap
   setting; the minimum span is one snap unit. With the grid-toolbar **snap**
   checkbox off, edges land on any single sample.
+- **Hold Alt and drag an edge to stretch** the clip: all of its content plays
+  over the new length, and the other edge stays put. Audio keeps its pitch,
+  MIDI notes and automation curves play slower or faster. Hold **Alt** before
+  you press. Only that clip changes, not its asset or other clips of it. The
+  status line shows the new length while you drag, and you hear it once you let
+  go. The edge snaps to the grid, and `Ctrl+Z` takes the stretch back.
 
 ## Recording takes
 
@@ -729,8 +736,9 @@ its key to the tracks it started on, even if you change the selection first:
   what you hear.
 - **crossfades and loops** — where key zones or velocity layers overlap, the
   map blends them along an **xf curve** (linear, sine, cosine, exp in, exp
-  out, or a custom curve you save as a named preset; a live shape preview
-  sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
+  out, or a custom curve you save as a named preset; the picker opens with a
+  search box and a live shape preview sits beside it —
+  [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
   trim controls for one sample live in [Editing samples](#editing-samples).
 - **granular** — plays clouds of short grains from one rack sample, chosen or
   dropped like the sampler's. It has no key map: the key you play picks where in

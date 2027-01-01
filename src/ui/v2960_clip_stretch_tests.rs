@@ -108,3 +108,37 @@ fn v3080_merge_keeps_the_stretched_sound() {
     let worst = data.iter().zip(&heard).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-6, "merge differs from export by {worst}");
 }
+
+/// v3720 (card t_d082e255): a MIDI merge writes what playback plays: each
+/// clip's trim and stretch, for notes and controllers.
+#[test]
+fn v3720_midi_merge_keeps_trims_and_stretch() {
+    use crate::midipat::{Cc, Note};
+    let mut app = headless_app("v3720merge");
+    app.sample_rate = 48_000;
+    app.backend.engine.set_sample_rate(48_000);
+    let mut pat = Pattern::new(120); // a tick is 50 samples
+    pat.len_ticks = 960;
+    for (start, len) in [(0, 240), (240, 240), (720, 120)] {
+        pat.notes.push(Note { ch: 0, note: 60, vel: 100, press: 0, start, len, bend: None });
+    }
+    pat.ccs.push(Cc { ch: 0, num: 1, val: 9, at: 360 });
+    let a = app.assets.len() as u32;
+    app.assets.push(Asset::midi(a, "m".into(), PathBuf::new(), Arc::new(pat), false));
+    let alen = app.asset_len(a);
+    assert_eq!(alen, 48_000);
+    // Without its first 240 ticks: as it is, twice as long, then only 240 long.
+    let cut = Clip { cut: 12_000, ..Clip::new(a, 0) };
+    let clips = [
+        cut,
+        Clip { pos: 48_000, ..cut }.stretch_right_to(48_000 + 72_000, alen),
+        Clip { pos: 144_000, play_len: Some(12_000), ..cut },
+    ];
+    app.arr.tracks[0].lanes[0].clips = clips.to_vec();
+    app.sel_clips = vec![(0, 0, 0), (0, 0, 1), (0, 0, 2)];
+    app.merge_selection();
+    let out = app.assets.last().unwrap().pattern.clone().expect("a MIDI merge");
+    let notes: Vec<_> = out.notes.iter().map(|n| (n.start, n.len)).collect();
+    assert_eq!(notes, [(0, 240), (480, 120), (960, 480), (1920, 240), (2880, 240)], "{}", app.status);
+    assert_eq!(out.ccs.iter().map(|e| e.at).collect::<Vec<_>>(), [120, 1200, 3000]);
+}
