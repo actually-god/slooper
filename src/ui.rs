@@ -40035,6 +40035,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             );
             app.push_project();
         }
+        if sample_header_tools::is_enabled(app, sample_header_tools::CLIP_AUDITION) {
+            app.clip_audition_button(ui);
+        }
         // v1105 (card t_f5effa73): the configurable sample-tool group, audio
         // clips only. Wraps with the strip.
         if let Some(key) = &edit_key {
@@ -75560,7 +75563,7 @@ mod tests {
     /// one of `needles`, then return every painted text galley of that
     /// frame. egui's first tooltip delay is 0.3 s; frames run on the
     /// 1/64 s test clock, so 70 idle frames bounds the wait.
-    fn hover_until_tip(
+    pub(super) fn hover_until_tip(
         app: &mut App,
         ctx: &egui::Context,
         p: egui::Pos2,

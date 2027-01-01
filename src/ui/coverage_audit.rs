@@ -1001,6 +1001,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\tundock_to\tundock_to", n: 1, why: "skip:window-chrome — undock visibly floats the window (v76 R3)" },
     Ex { kind: "hov", site: "kit.rs\tconfirm\tui.checkbox(&mut ask.never_warn, label);", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tauto_inner\tui.selectable_value(&mut ed.len_bars, false, \"sec\");", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tclip_props_strip\tapp.clip_audition_button(ui);", n: 1, why: "skip:helper-owned-hover — clip_audition.rs owns the play, stop and disabled tooltips; the v3480 pins hover all three" },
     Ex { kind: "hov", site: "ui.rs\tdrum_win_body\t.selectable_value(&mut self.drum.sub, *s, format!(\"{label} ({s}/beat)\"))", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tdrum_win_body\tegui::ComboBox::from_id_salt(\"drum_sub\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tdrum_win_body\tegui::ComboBox::from_id_salt(\"drum_track\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },

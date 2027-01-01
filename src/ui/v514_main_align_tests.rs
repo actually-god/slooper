@@ -123,7 +123,7 @@ const TOOLBAR: [&str; 10] = [
 ];
 // The fades' small captions sit on the text baseline (kit::caption), so their
 // cells are read by what the boxes and pickers paint.
-const STRIP: [&str; 6] = ["sine \u{b7} 2.00s", "Edit sample", "gain", " %", "curve: sine", "reset"];
+const STRIP: [&str; 7] = ["sine \u{b7} 2.00s", "Edit sample", "gain", " %", "curve: sine", "reset", "Play from playhead"];
 
 /// Every row group shares ONE centre line (<=1 px) at the default, 853 and
 /// minimum (780) sizes; the top-bar toggle frames share ONE height; nothing
