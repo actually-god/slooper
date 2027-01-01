@@ -96694,10 +96694,10 @@ mod tests {
         };
         let on_roll = crate::kit::contrast_ratio(crate::kit::RULER_NUM, band);
         assert!(on_main >= 3.0 && on_roll >= 3.0, "ruler number contrast main {on_main:.2} roll {on_roll:.2}");
-        // Source: both main ruler painters + the roll read the tokens, no GRAY literal.
+        // Source: every painter of ruler numbers reads the tokens, no GRAY literal.
         let src = crate::ui::ui_src();
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 4, "main x2 + roll x1 + sample editor x1 size sites");
+        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 6, "main x2 + roll x1 + sample editor x1 + drum grid x2 (numbers, band height) size sites");
         assert!(!prod.contains(concat!("COL_ROLL_BAR", "_TXT")), "forked roll ruler tone retired");
         assert!(!prod.contains(concat!("COL_VEL_", "LABEL")), "forked lane caption tone retired");
     }
