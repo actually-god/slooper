@@ -328,6 +328,11 @@ src/            application source (Rust 2021 edition)
                   v2710: the live output plots of each synth window and of the
                   drum machine; audio/synth_output.rs has a tap for every track,
                   open only while its window paints the plots
+  audio/bus_waveform.rs
+                  v2950: what leaves each track (after effects, gain, pan and
+                  mute, before the master) as min/max columns of 256 frames.
+                  `set_bus_waveform_tracks` picks the tracks to record,
+                  `bus_waveform` copies the newest columns
   ui/sampler_windows.rs
                   v2660: what one sampler window owns: selected layer, name
                   boxes, and the notes its keys preview

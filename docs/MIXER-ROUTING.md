@@ -311,6 +311,11 @@ that stood here is revoked. The clauses below are the current law.)*
 * **Track pan/gain/vol/mute:** § 2 table + § 4 laws. Meters keep today's
   law in v1: a strip's meter shows its own signal, not received material
   (documented; a future affordance if ever requested).
+* **Bus waveform (v2950, `audio/bus_waveform.rs`):** unlike the meter, it shows
+  the whole signal that leaves a track, received material and live input
+  included. For a track routed to MASTER that is its processed pair at the
+  master fold. A track kept off MASTER shows what it sends, which is taken
+  before its own chain (§ 4.1), so that chain is not in the picture.
 * **Recording:** the v42 preview-take tap and take capture are unchanged —
   they tap the track bus before the routing sum; routes never alter what a
   take contains. Takes stay raw.
