@@ -103,6 +103,36 @@ impl Asset {
         self
     }
 
+    /// v3460: change the curve in memory. From here on it is the project's own:
+    /// a curve loaded from a library folder lets go of that file, which keeps
+    /// its bytes, and the next project save gives it one in the project folder.
+    pub fn set_curve(&mut self, curve: Arc<Automation>) {
+        if !self.project {
+            self.project = true;
+            self.path = PathBuf::new();
+        }
+        self.automation = Some(curve);
+        self.dirty = true;
+    }
+
+    /// v3460: write a changed curve to the project's own file, if it has one.
+    /// On an error it lets go of that file and waits for the next project save.
+    pub fn keep_curve(&mut self) -> Result<(), String> {
+        let Some(curve) = self.automation.as_ref().filter(|_| self.dirty && !self.path.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        match curve.to_json().and_then(|json| std::fs::write(&self.path, json).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                self.dirty = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.path = PathBuf::new();
+                Err(e)
+            }
+        }
+    }
+
     /// v2120: silent stand-in for a project asset whose file is gone or
     /// unreadable. It keeps the asset id, so the clips keep their target.
     pub fn missing(id: u32, name: String, file: String) -> Asset {

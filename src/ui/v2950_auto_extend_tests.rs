@@ -27,7 +27,7 @@ fn v2950_a_node_in_the_extended_bar_is_saved_and_heard() {
     let (two, wide) = one.extended(&clip, 2 * BAR).expect("extends");
     let path = app.record_dir().join("v2950.slauto");
     std::fs::write(&path, two.to_json().unwrap()).unwrap();
-    app.assets.push(Asset::automation_asset(k as u32, "v2950".into(), path.clone(), Arc::new(two), false));
+    app.assets.push(Asset::automation_asset(k as u32, "v2950".into(), path.clone(), Arc::new(two), false).mark_project());
     let lane = app.arr.add_lane(0);
     app.arr.insert(0, lane, wide);
 

@@ -80,7 +80,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "automation.write",
         description: "Write an automation curve through the manager's own save bodies. With \
                       `asset`: OVERWRITE that automation asset in place (curve + its .slauto \
-                      file; `target` optional, defaults to the asset's own). Without: create a \
+                      file; `target` optional, defaults to the asset's own). A curve from a \
+                      library folder becomes this project's own asset and the library file stays \
+                      as it is; the ack's `file` is null until the project is saved. Without: create a \
                       NEW asset (`name`, `target` and `track` required) and place it as a clip \
                       on `track` at `position` | `seconds` | `bar` (default: the playhead, snapped). \
                       `nodes`: [{t samples, v native unit, c curvature -1..1 optional}] \
@@ -465,13 +467,18 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
         (None, None) => unreachable!("create is Some whenever over is None"),
     };
     // Observed-then-ack: the row from the table + the file read back.
-    let path = app.assets[k].path.clone();
-    let back = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| Automation::from_json(&t).ok())
-        .ok_or_else(|| ToolError::invalid(format!("written but the file does not read back: {}", path.display())))?;
+    // v3460: a curve taken over from a library has no file until the project
+    // is saved.
     let mut row = asset_row(app, k, true).expect("automation asset");
-    row["file"] = json!({"path": path.to_string_lossy(), "nodes": back.nodes.len(), "len_samples": back.len_samples});
+    row["file"] = Value::Null;
+    if !app.assets[k].dirty {
+        let path = app.assets[k].path.clone();
+        let back = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| Automation::from_json(&t).ok())
+            .ok_or_else(|| ToolError::invalid(format!("written but the file does not read back: {}", path.display())))?;
+        row["file"] = json!({"path": path.to_string_lossy(), "nodes": back.nodes.len(), "len_samples": back.len_samples});
+    }
     Ok(json!({"asset": row, "overwrote": over.is_some(), "status": said}))
 }
 
