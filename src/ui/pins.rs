@@ -277,3 +277,5 @@
 #[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
+// v3370: the top bar folds its time controls by measured space.
+#[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;
