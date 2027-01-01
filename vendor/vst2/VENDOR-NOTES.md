@@ -2,7 +2,7 @@
 
 Vendored from **vst-rs 0.4.0** (https://github.com/rustaudio/vst-rs, MIT,
 `LICENSE` ships next to this file). The upstream repo is archived; the crate
-is still the de-facto VST2 host API for Rust, but three things blocked using
+is still the de-facto VST2 host API for Rust, but several things blocked using
 it directly from slooper, so we vendor and patch:
 
 1. **Entry symbol.** Upstream only resolves `VSTPluginMain`. DPF-built
@@ -17,6 +17,9 @@ it directly from slooper, so we vendor and patch:
    is below 2400. Legacy VST 1.0/2.0 plugins (e.g. AudioNerdz Delay Lama,
    2001) report 0/1000 and work fine through the opcodes slooper drives, so
    the gate now accepts any plausible version and only rejects garbage.
+5. **Load diagnostics.** Keep the native loader error (including its Win32
+   source) and distinguish unsupported binaries from other load failures.
+   Report missing entry points only after both symbol lookups fail.
 
 Renamed the crate to `vst2` to avoid any ambiguity with the unrelated
 published `vst` crate. Plugin-authoring machinery (`plugin_main!` etc.) is
@@ -24,4 +27,4 @@ unused by slooper but kept as-is to minimize diff; examples and dev-deps
 were removed.
 
 To re-sync with upstream, diff against the registry copy of vst 0.4.0 and
-re-apply the three patches above (they are all marked `Vendored patch`).
+re-apply the patches above.
