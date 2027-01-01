@@ -236,17 +236,19 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
         }
         let mut open = true;
         let mut picked = false;
-        egui::Popup::new(
-            egui::Id::new("cable_chooser"),
-            ctx.clone(),
-            c.at,
-            ui.layer_id(),
-        )
-        .kind(egui::PopupKind::Menu)
-        .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .open_bool(&mut open)
-        .show(crate::kit::scrolled(|ui| picked = chooser_items(ui, app, c.snd, c.rcv)));
+        crate::kit::own_popup(&ctx, &mut open, |open| {
+            egui::Popup::new(
+                egui::Id::new("cable_chooser"),
+                ctx.clone(),
+                c.at,
+                ui.layer_id(),
+            )
+            .kind(egui::PopupKind::Menu)
+            .layout(egui::Layout::top_down_justified(egui::Align::Min))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .open_bool(open)
+            .show(crate::kit::scrolled(|ui| picked = chooser_items(ui, app, c.snd, c.rcv)));
+        });
         if picked {
             // The seams already echoed their ONE status line; persist like
             // every sidechain/route edit and close.

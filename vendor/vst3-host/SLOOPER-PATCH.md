@@ -110,3 +110,11 @@ offers on `Plugin`; the undo history needs it. `forget_queued_edits` drops an
 editor edit no `process()` has fetched when the host sets the same parameter,
 so undoing a knob of a muted plugin holds after it is unmuted. Pins: `v2270_*`
 in `src/vstedit`.
+
+## v3150 patch (card t_fed145e6): DLLs beside the plugin (Windows)
+
+Patched file: `src/internal/module_loader/windows.rs` (search
+`SLOOPER PATCH (v3150)`). The module loads with
+`LOAD_WITH_ALTERED_SEARCH_PATH`, so a plugin finds the private DLLs in its own
+folder. Scoped to that load; the process search path is unchanged. Pin:
+`v3150_vst3_*` in `src/vsthost/v3150_sibling_dll_tests.rs`.

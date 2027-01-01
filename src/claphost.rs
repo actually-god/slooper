@@ -1907,6 +1907,23 @@ unsafe impl Send for CachedLib {}
 static LIBS: LazyLock<Mutex<HashMap<PathBuf, CachedLib>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// By default Windows looks for a plugin's own DLLs beside the host exe, never
+/// beside the plugin. This flag swaps in the plugin's folder for this one load;
+/// system folders and PATH still apply. It needs a full path.
+#[cfg(windows)]
+unsafe fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
+    match std::path::absolute(path) {
+        Ok(full) => Library::load_with_flags(full, LOAD_WITH_ALTERED_SEARCH_PATH).map(Into::into),
+        Err(_) => libloading::Library::new(path),
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    libloading::Library::new(path)
+}
+
 /// Fetch (and lazily dlopen+init) the CLAP entry of `path`. Caller holds
 /// `vst_loader_lock()` — dlopen + entry init touch process-global state.
 fn entry_for(path: &Path) -> Result<&'static ffi::ClapEntry, String> {
@@ -1914,7 +1931,7 @@ fn entry_for(path: &Path) -> Result<&'static ffi::ClapEntry, String> {
     let key = path.to_path_buf();
     if !libs.contains_key(&key) {
         // SAFETY: dlopen of a plugin file; the Library is never dropped.
-        let lib = unsafe { libloading::Library::new(path) }
+        let lib = unsafe { open_library(path) }
             .map_err(|e| format!("cannot open '{}' as CLAP: {e}", path.display()))?;
         let entry: libloading::Symbol<*const ffi::ClapEntry> = unsafe { lib.get(b"clap_entry\0") }
             .map_err(|_| {

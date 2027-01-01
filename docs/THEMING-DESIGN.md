@@ -430,7 +430,7 @@ honesty laws: warnings are never silent).
 
 | Surface key | Real anchor | `false` / value means | Still reachable via |
 | --- | --- | --- | --- |
-| `topbar.tier` (`"auto"\|"fold"\|"compact"`) | `top_bar` `let fold` / `let compact` (`src/ui.rs:25732-25733`; consts `TOPBAR_FOLD_AVAIL`/`COMPACT_AVAIL` `:25635-6`) | force the existing fold/compact tier at any width | the More… hub (same render fns) |
+| `topbar.tier` (`"auto"\|"fold"\|"compact"`) | `top_bar` `let fold` / `let compact` (`src/ui.rs:25732-25733`; `topbar_fit` measures the fold, const `TOPBAR_COMPACT_AVAIL` the compact tier) | force the existing fold/compact tier at any width | the More… hub (same render fns) |
 | `topbar.version_row` | `top_bar` `format!("v{}", env!(..))` `:25708` | hide the small version line under the title | Settings footer `version: v…` `:40993` |
 | `topbar.applied_label` | `top_bar` `applied: {} in / {} out` `:25800` | hide the informational suffix | status strip idle summary |
 | **PROTECTED** `topbar.xruns`, `topbar.status`, `topbar.transport`, `mixer.*` rows (v218 "none tooltip-only" law), `topbar.auto_miss` | `:25804`, status echo, play button, `mixer_strip` `:34161`, `:25812` | `false` → warning "protected surface" | — |
@@ -691,8 +691,8 @@ themes, that is T4: a separate, operator-confirmed design card.
 | `src/ui.rs` | `theme: if self.light_theme` (snapshot) | 8346 |
 | `src/ui.rs` | `"theme" => self.light_theme` | 8751 |
 | `src/ui.rs` | `fn ui_root` / `theme_was_light != Some` | 24731 / 24816 |
-| `src/ui.rs` | `fn top_bar` / `let fold = avail` / `let compact = avail` | 25648 / 25732 / 25733 |
-| `src/ui.rs` | `const TOPBAR_FOLD_AVAIL` / `COMPACT_AVAIL` | 25635 / 25636 |
+| `src/ui.rs` | `fn top_bar` / `let fold` / `let compact` | 25648 / 25732 / 25733 |
+| `src/ui.rs` | `const TOPBAR_COMPACT_AVAIL` | 25636 |
 | `src/ui.rs` | `format!("v{}", env!` / `applied: {} in` / `xruns: {}` | 25708 / 25800 / 25804 |
 | `src/ui.rs` | `fn palette_pass` / `Act::Theme` | 29119 / 29177, 29298 |
 | `src/ui.rs` | `fn settings_panel` / `selected_text(if app.light_theme` | 39952 / 40132 |

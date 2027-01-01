@@ -43,8 +43,9 @@
 //! Units: positions are engine SAMPLES (`position`), plus `seconds` and
 //! 1-based `bar` convenience inputs (transport.set's trio). Trim edges are
 //! absolute timeline samples. Overlap law: manual placement may overlap
-//! freely (the grid's own rule) — same-lane overlaps crossfade (CLIP-XF
-//! v219); the move ack reports the crossfades the moved clip now sits in.
+//! freely (the grid's own rule) — same-lane overlaps crossfade (v3290:
+//! unless `auto_xf` is off); the move ack reports the crossfades the moved
+//! clip now sits in.
 //!
 //! Track add / remove / rename: NO GUI seam exists — the track count is the
 //! Settings `n_tracks` (already `settings.set`) and tracks carry no names
@@ -396,18 +397,25 @@ fn lane_rows(app: &App, t: usize, k: usize) -> Vec<Value> {
         .collect()
 }
 
-/// The same-lane crossfade pairs (CLIP-XF v219) the clip at `id` sits in.
+/// The automatic crossfades the clip at `id` sits in; none while they are off.
 fn crossfades(app: &App, id: (usize, usize, usize)) -> Vec<Value> {
-    let alen = |a: u32| app.asset_len(a);
-    crate::arrange::lane_xf_pairs(&app.arr.tracks[id.0].lanes[id.1], &alen)
+    if !app.auto_xf {
+        return Vec::new();
+    }
+    let alen = |a: u32| app.assets.get(a as usize).map_or(0, |a| a.samples());
+    let me = (id.1, id.2);
+    app.arr
+        .auto_pairs(id.0, &alen, &|_, _| true)
         .into_iter()
-        .filter(|(i, j, _, _)| *i == id.2 || *j == id.2)
-        .map(|(i, j, s, e)| {
+        .filter(|p| p.from == me || p.to == me)
+        .map(|p| {
+            let (other, fades) = if p.from == me { (p.to, "out") } else { (p.from, "in") };
             json!({
-                "with_index": if i == id.2 { j } else { i },
-                "start": s,
-                "end": e,
-                "fades": if i == id.2 { "out" } else { "in" },
+                "with_lane": other.0,
+                "with_index": other.1,
+                "start": p.start,
+                "end": p.end,
+                "fades": fades,
             })
         })
         .collect()
@@ -499,7 +507,7 @@ fn clips_move(app: &mut App, args: &Value) -> ToolResult {
     }
     let mut at = (a.t, a.k, a.i);
     if dest_t != a.t || dest_k != a.k {
-        let Some((nl, ni)) = app.arr.move_clip_to(a.t, a.k, a.i, dest_t, Some(dest_k)) else {
+        let Some((nl, ni)) = app.arr.move_clip_to(a.t, a.k, a.i, dest_t, to_lane) else {
             return Err(ToolError::not_found("the clip vanished before the move (re-run clips.list)"));
         };
         at = (dest_t, nl, ni);

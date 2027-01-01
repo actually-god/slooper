@@ -270,7 +270,8 @@ fn v1200_mcp_pump_dispatches_late_window_open() {
         socket_reply_with(&mut app, sock, |app| {
             after_drain_calls += 1;
             // Floating windows join the live roster when a frame draws them.
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_root(ui));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.ui_root(ui));
+            out.textures_delta.clear(); // nothing paints here; egui asserts on a dropped delta
         })
     });
     let v: Value = serde_json::from_str(reply.as_deref().expect("JSON body")).unwrap();

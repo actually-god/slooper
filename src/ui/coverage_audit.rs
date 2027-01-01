@@ -921,6 +921,7 @@ const EXEMPTIONS: &[Ex] = &[
     // classes follow v72/v76/v80/v86 skip rules. A `gap:` row (none today)
     // is OPEN work: the owning lane fixes the surface AND deletes the row in
     // the same PR (the pin goes RED on a stale row).
+    Ex { kind: "fn", site: "ui.rs\tset_auto_xf\tset_auto_xf", n: 1, why: "skip:helper-owned — v3290 (card t_79199012) writes the setting and hands it to the engine; its caller, the settings apply path, echoes the value (settings.set status line)" },
     Ex { kind: "fn", site: "ui.rs\tset_bpm_box\tset_bpm_box", n: 1, why: "skip:helper-owned — its callers echo the tempo they commit; the bpm box shows it" },
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },

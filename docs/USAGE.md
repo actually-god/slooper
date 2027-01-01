@@ -515,10 +515,14 @@ on the clip). Three buttons then act on the selected asset:
   point you grabbed. Drag it **over the lane lines** to move it to another
   lane; straight up or down keeps its time. Clips on a track in
   different lanes **add together**, and child lanes always stack additively.
-  Two clips that overlap on the same lane **crossfade** across the overlap
-  instead of hard-summing: right-click the track head → **Clip crossfade**
-  picks the curve (linear, sine — the default — cosine, exp in, exp out,
-  log, or one of your sampler crossfade presets). Nothing is ever replaced.
+  Two audio clips that overlap on the same lane **crossfade** instead: the
+  earlier one fades out and the later one fades in over exactly the part they
+  share, in playback and in exports. A clip that paste, place or a file drop
+  had to move to a child lane because its own was busy crossfades too. The
+  curve is **root** (equal power) unless you change the global setting
+  (`auto_xf_curve`; `auto_xf` turns automatic crossfades off). Right-click the
+  track head → **Clip crossfade** to give one track a curve of its own. A fade
+  you set by hand stays and plays on top of the automatic one.
 - **Paint copies**: right-click the arranger toolbar, enable **Paint** in the
   checklist, select a rack asset and click the brush icon. Press on a lane
   and drag: copies land back to back along that lane, spaced by the asset
@@ -778,7 +782,7 @@ nothing is modified.
 
 Click exactly **one clip** and a property row appears under the grid
 toolbar: **gain** (dB; scales the clip — audio samples and MIDI note
-velocities alike), **fade in** / **fade out** (ms), plus clip length.
+velocities alike), **fade in** / **fade out**, plus clip length.
 **reset** returns the clip to unity gain and no clip fades.
 The row appears, changes or goes when you let go of the mouse button, so the
 grid stays put while you click or drag in it.
@@ -812,8 +816,13 @@ The audition button is next to the sample information at the top. In a
 short window, scroll the body to reach the loop and save-as controls.
 
 Every number has a slider and a box. Drag the slider for a quick change, or
-click the box and type. The fade, skip and cut sliders end at the length of
-the sample; the box accepts up to 60000 ms.
+click the box and type. The skip and cut sliders end at the length of the
+sample; their boxes accept up to 60000 ms.
+
+**Fade in** and **fade out** are percentages of the sample as it plays after
+pitch and stretch: 0 % is no fade, 100 % fades over all of it, however long it
+is. Projects store the length in time, so changing the pitch or stretch later
+keeps the fade's duration and changes its percentage.
 
 A fade's **curve** menu has seven presets. For any shape in between, drag the
 dot on the curve in the waveform up or down: the curve follows the pointer, you
@@ -1074,16 +1083,21 @@ the note body, no separate lane to discover:
 - **Draw**: hold **Z** and drag across the note, or turn on **Pitch curve**
   on the roll's toolbar and drag without the key. The stroke becomes the
   curve — along the note's length in time, cents off the note's row in
-  height. Release the stroke over **another note** and the slide lands
+  height. It starts where you press and ends where you release, in either
+  direction. Release the stroke over **another note** and the slide lands
   exactly on that note's pitch: an 808-style note-to-note slide in one
   gesture.
+- **Redraw a part**: zoom in and draw over the part you want to change.
+  Only the curve between press and release changes; the rest keeps its
+  shape. Press within 4 pixels of the curve to start exactly on it. Moving
+  back takes the end of the stroke off again.
 - **Draw mode** (the roll's top config row): **continuous** (the default)
   commits the stroke as a *smart fit* — the fewest points that stay within
   4 cents of what you drew, each with its own curvature; **simple** commits
   exactly ONE segment carrying the best-fit curvature. The choice is
   remembered, and a note with a curve draws its bar bent along it.
 - **Edit**: select the note and its **control points** appear as dots
-  (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
+  (±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
 - **Add a point**: **double-click** the note. The point lands on the curve
@@ -1172,8 +1186,10 @@ notices in every release artifact.
 
 **✎ Automation** on the grid toolbar opens the automation manager — a
 curve editor driving any automatable control (track volume, pan, sends,
-plugin/effect parameters, grid tempo, …). Look for **Select value…** and
-**draw mode** alongside the target search. If the window is too short,
+plugin/effect parameters, grid tempo, …). Pick what it drives in the
+**target** dropdown: it opens with a search box, so type part of the name and
+click the match; `Esc` closes it and changes nothing. **Select value…** and
+**draw mode** are in the row above it. If the window is too short,
 scroll the body to reach the controls below the curve. Use the title-bar
 **X** to close the window. When choosing a track's volume as the target,
 click its volume fader in the picker.
@@ -1611,8 +1627,10 @@ Track templates, Export, Rename, New folder and Set value boxes and the drum "co
 notice: Space, Home and End don't reach the transport until you close them. A button
 you reached with Tab uses `Space` / `Enter` for itself and does not also start playback.
 
-**Escape dismisses one menu or dialog at a time.** It closes a right-click
-value or window menu before dismissing the dialog underneath. It also closes
+**Escape dismisses one menu or dialog at a time.** With a dropdown or menu open
+it closes only that: the selection, the windows and the learn mode behind it stay.
+It closes a right-click value or window menu before dismissing the dialog
+underneath. It also closes
 Save, Load, Load-options, Export, Track templates, the drum-commit notice and
 the automation target picker. Key learn and the command palette keep their
 own Escape behavior. The reserved `F9` shortcut and a separate mixer-layout
@@ -1771,8 +1789,9 @@ Routes are saved with the project
 
 **Plugin notes** heads the same popup on tracks whose VST3 instrument
 generates notes (a sequencer such as Stochas, or an arpeggiator). Pick the
-track whose instrument should play them. The entry stays visible while a
-choice is set, so you can turn it **Off** after removing the plugin.
+track whose instrument should play them, typing part of its name to shorten
+the list. The entry stays visible while a choice is set, so you can turn it
+**Off** after removing the plugin.
 
 - Notes and their velocities are sent, not pitch bend or controllers.
 - Nothing is sent while the source track is muted.

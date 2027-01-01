@@ -11,6 +11,9 @@
 // v2230: test apps do not scan the installed plugin folders.
 #[path = "v2230_scan_dirs_tests.rs"] mod v2230_scan_dirs_pins;
 
+// v3380: a roll preview starts wherever the two playback bars are.
+#[path = "v3380_roll_preview_app_tests.rs"] mod v3380_roll_preview_app_pins;
+
 // v500: script-FX automation / value-bind native-range pins (private App fields).
 #[path = "v500_fx_native_range_tests.rs"] mod v500_fx_native_range_pins;
 
@@ -102,9 +105,13 @@
 #[path = "v1160_zero_fade_tests.rs"] mod v1160_zero_fade_pins;
 #[path = "v1161_sample_grip_hover_tests.rs"] mod v1161_sample_grip_hover_pins;
 #[path = "v1164_sample_duration_tests.rs"] mod v1164_sample_duration_pins;
+// v3270: the sample bend curve dropdown has a search box.
+#[path = "v3270_bend_curve_search_tests.rs"] mod v3270_bend_curve_search_pins;
 #[path = "v1162_stretch_pending_tests.rs"] mod v1162_stretch_pending_pins;
 #[path = "v1165_clip_property_units_tests.rs"] mod v1165_clip_property_units_pins;
 #[path = "v1166_envelope_curve_tests.rs"] mod v1166_envelope_curve_pins;
+// v3260: that dropdown has a search box.
+#[path = "v3260_env_curve_search_tests.rs"] mod v3260_env_curve_search_pins;
 #[path = "v1176_master_anchor_tests.rs"] mod v1176_master_anchor_pins;
 #[path = "v1175_ui1_comment_tests.rs"] mod v1175_ui1_comment_pins;
 #[path = "v1177_ui3_comments_tests.rs"] mod v1177_ui3_comments_pins;
@@ -124,9 +131,13 @@
 #[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
 #[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
+// v3250: the snap dropdown of the roll has a search box.
+#[path = "v3250_roll_snap_search_tests.rs"] mod v3250_roll_snap_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
+// v3240: the roll's preview list has a search box.
+#[path = "v3240_roll_route_search_tests.rs"] mod v3240_roll_route_search_pins;
 #[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
 #[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
 #[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
@@ -182,6 +193,8 @@
 #[path = "v1570_vst3_suite_tests.rs"] mod v1570_vst3_suite_pins;
 #[path = "v1390_rack_filter_tests.rs"] mod v1390_rack_filter_pins;
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
+// v3230: the target dropdown of the automation manager has a search box.
+#[path = "v3230_auto_target_search_tests.rs"] mod v3230_auto_target_search_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
 #[path = "v1990_playhead_start_tests.rs"] mod v1990_playhead_start_pins;
@@ -204,6 +217,8 @@
 
 // v1740: the track head menu has no record-group entries.
 #[path = "v1740_no_rec_group_menu_tests.rs"] mod v1740_no_rec_group_menu_pins;
+// v3340: an Escape that closes a dropdown or menu does only that.
+#[path = "v3340_escape_popup_tests.rs"] mod v3340_escape_popup_pins;
 
 // v1680: two hovers that described retired playback behaviour.
 #[path = "v1680_stale_tooltip_tests.rs"] mod v1680_stale_tooltip_pins;
@@ -214,6 +229,8 @@
 
 // v2110: the other effect settings with a few choices are dropdowns too.
 #[path = "v2110_fx_choice_pickers_tests.rs"] mod v2110_fx_choice_pickers_pins;
+// v3140: that dropdown has a search box, in every window that draws it.
+#[path = "v3140_param_choice_search_tests.rs"] mod v3140_param_choice_search_pins;
 // v2130: the convolver lists its impulse files by name.
 #[path = "v2130_convolver_picker_tests.rs"] mod v2130_convolver_picker_pins;
 // v2170: adding, removing, moving and muting an effect slot undoes.
@@ -228,6 +245,8 @@
 #[path = "v2460_ninth_slot_tests.rs"] mod v2460_ninth_slot_pins;
 // v2520: editors of built-in effects stay open side by side.
 #[path = "v2520_many_fx_editors_tests.rs"] mod v2520_many_fx_editors_pins;
+// v3170: the preset dropdown of those editors has a search box.
+#[path = "v3170_fx_preset_search_tests.rs"] mod v3170_fx_preset_search_pins;
 // v2630: windows of built-in synths stay open side by side.
 #[path = "v2630_many_synth_windows_tests.rs"] mod v2630_many_synth_windows_pins;
 // v2710: every synth window plots the output of its own track.
@@ -236,12 +255,18 @@
 #[path = "v2660_sampler_state_tests.rs"] mod v2660_sampler_state_pins;
 // v2670: PARAMETERS windows of hosted plugins stay open side by side.
 #[path = "v2670_many_params_windows_tests.rs"] mod v2670_many_params_windows_pins;
+// v3180: their program, bend range and preset dropdowns have a search box.
+#[path = "v3180_preset_picker_search_tests.rs"] mod v3180_preset_picker_search_pins;
 // v2620: they stay open through chain edits.
 #[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
 // v2500: windows of hosted plugins stay open side by side.
 #[path = "v2500_hosted_editors_tests.rs"] mod v2500_hosted_editors_pins;
+// v3410: a docked plugin editor gets a frame of the plugin's size.
+#[path = "v3410_embed_live_size_tests.rs"] mod v3410_embed_live_size_pins;
 // v2120: a project with missing asset files still saves.
 #[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
+// v3190: the load dropdown of every preset bar has a search box.
+#[path = "v3190_preset_load_search_tests.rs"] mod v3190_preset_load_search_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
 // v2450: tempo and time signature edits undo.
@@ -252,6 +277,10 @@
 #[path = "v2270_real_editor_tests.rs"] mod v2270_real_editor_pins;
 // v2480: an export does not depend on the playhead.
 #[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
+// v3280: the sample loop seam curve dropdown has a search box.
+#[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
+// v3090: a stretched curve is heard over its new length.
+#[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
 #[path = "v2510_export_mixer_curves_tests.rs"] mod v2510_export_mixer_curves_pins;
 // v2540: instrument and effect parameter curves in an export.
@@ -260,15 +289,28 @@
 #[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+// v3060: which overlaps crossfade, through paste, drag, trim, undo and reload.
+#[path = "v3060_paired_fades_tests.rs"] mod v3060_paired_fades_pins;
 // v2610: a dragged clip stays under the grab point.
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 // v2950: a curve extended by a bar is edited and heard there.
 #[path = "v2950_auto_extend_tests.rs"] mod v2950_auto_extend_pins;
+// v3210: the snap dropdown of the automation dock has a search box.
+#[path = "v3210_auto_snap_search_tests.rs"] mod v3210_auto_snap_search_pins;
+// v3200: the editor's length unit dropdown has a search box.
+#[path = "v3200_auto_len_search_tests.rs"] mod v3200_auto_len_search_pins;
 
 // v3020: the global auto-crossfade preferences persist.
 #[path = "v3020_auto_xf_tests.rs"] mod v3020_auto_xf_pins;
 // v2100: named synth settings are a dropdown in the instrument window.
 #[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
 
+// v2960: a clip's time stretch is saved, copied and per placement.
+#[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
+
+// v3290: overlaps crossfade by the global setting in playback and exports.
+#[path = "v3290_auto_xfade_tests.rs"] mod v3290_auto_xfade_pins;
+// v3370: the top bar folds its time controls by measured space.
+#[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;

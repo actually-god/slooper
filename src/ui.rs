@@ -95,6 +95,7 @@ mod auto_history;
 mod auto_inner;
 mod param_history;
 mod plugin_keys;
+mod pitch_stroke;
 mod roll_body;
 mod roll_commands;
 mod roll_history;
@@ -124,6 +125,7 @@ mod fm_view;
 mod additive_view;
 mod grain_view;
 mod tri_view;
+mod topbar_fit;
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -618,7 +620,7 @@ fn roll_resize_delta(notes: &[(usize, crate::midipat::Note)], tail: bool, d: i64
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
 /// the pitch the curve has there. A note without a curve gets a flat one.
 /// `same` = how close in `t` counts as the time of an existing point; never
-/// less than the 1/1000 step the file stores. Returns the new point's index,
+/// less than 1/1000 of the note. Returns the new point's index,
 /// or why nothing was added.
 fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, same: f32) -> Result<usize, String> {
     let bend = pat.notes.get(idx).ok_or("the note is gone")?.bend.map(|c| c as usize);
@@ -789,6 +791,13 @@ impl PianoRoll {
     fn selected_glide(&self) -> Option<usize> {
         self.sel_bend.filter(|i| *i < self.pat.bend_segs.len())
     }
+}
+
+/// v3380: the tick a pattern preview starts at. A start marker with no note
+/// left to play after it must not silence the preview: play from the start.
+fn roll_preview_from(pat: &Pattern, marker: u32) -> u32 {
+    let left = pat.notes.is_empty() || pat.notes.iter().any(|n| n.start.saturating_add(n.len) > marker);
+    if left { marker } else { 0 }
 }
 
 /// Wheel intent belongs to the pointer, not to notes scrolling beneath it.
@@ -1316,10 +1325,12 @@ fn snap_popup_h() -> f32 {
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
 /// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
 /// runs `App::delete_snap_custom` (every selector falls back together).
+/// v3210: `find` hides the rows a search does not match, never the entry row.
 /// Returns true when anything persistable changed (caller saves config).
 #[allow(clippy::too_many_arguments)]
 fn snap_selector_body(
     ui: &mut egui::Ui,
+    find: &crate::kit::MenuFilter,
     sub: &mut usize,
     custom: &mut Option<u32>,
     presets: &mut Vec<u32>,
@@ -1330,7 +1341,12 @@ fn snap_selector_body(
     deleted: &mut Option<u32>,
 ) -> bool {
     let mut changed = false;
+    let mut built_in = false;
     for (n, s) in SUBDIVISIONS.iter().enumerate() {
+        if !find.shows(s.1) {
+            continue;
+        }
+        built_in = true;
         let on = custom.is_none() && *sub == n;
         if ui.selectable_label(on, s.1).clicked() {
             ui.close();
@@ -1344,7 +1360,9 @@ fn snap_selector_body(
             }
         }
     }
-    if !presets.is_empty() {
+    let mut saved = presets.clone();
+    saved.retain(|n| find.shows(&format!("1/{n}")));
+    if built_in && !saved.is_empty() {
         ui.separator();
     }
     // The saved list scrolls inside its own capped band so the entry row
@@ -1353,7 +1371,7 @@ fn snap_selector_body(
         .id_salt("snap_saved_fractions")
         .max_height(SNAP_SAVED_BAND_H)
         .auto_shrink([true, true]), |ui| {
-            for n in presets.clone() {
+            for n in saved {
                 let on = *custom == Some(n);
                 ui.horizontal(|ui| {
                     if ui.selectable_label(on, format!("1/{n}")).clicked() {
@@ -1657,6 +1675,8 @@ struct ClipDrag {
     /// whole group up/down the flattened (track, lane) grid of lane rows
     /// in whole-row steps, preserving each member's relative row.
     lane0: Option<usize>,
+    /// v3060: each item's `Clip::spill` at drag start.
+    spill0: Vec<bool>,
 }
 
 /// One clip in the copy buffer: its offset from the copied group's
@@ -1665,6 +1685,9 @@ struct ClipDrag {
 #[derive(Clone, Copy)]
 struct ClipboardItem {
     t_off: usize,
+    /// v3060: copied off a child lane somebody chose, so the copy is a layer
+    /// too and never joins the base lane's crossfades (`Clip::spill`).
+    layer: bool,
     asset: u32,
     cut: u64,
     pre_pad: u64,
@@ -1679,6 +1702,8 @@ struct ClipboardItem {
     /// Rhythm clip stays Rhythm). `None` = a rack-asset copy: no source
     /// clip, so the paste inherits the project default like any new clip.
     follow: Option<crate::tempo::Follow>,
+    /// v2960: time stretch travels with copy/paste/duplicate.
+    stretch: crate::arrange::Stretch,
 }
 
 /// The clipboard: one copied group (pasted at the playhead on the target
@@ -2290,7 +2315,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.unsolo_all();
         ui.close();
     }
-    // v219 (CLIP-XF): the curve for SAME-LANE clip overlaps on this track.
+    // v219 (CLIP-XF): the curve this track's clip overlaps crossfade with.
+    // v3290: by default the global one; a pick here is the track's own.
     // Built-ins are the ONE xfcurve arm table; the "custom" entries are the
     // track's existing crossfade presets (the sampler-map window's store —
     // this menu PICKS; drawing/saving lives there, so one store, one
@@ -2298,7 +2324,9 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // are auto-assigned by placement (ephemeral), so a per-lane pick would
     // reshuffle under the user and has no widget home.
     let (cur_id, cur_name) =
-        app.track_xf.get(t).cloned().unwrap_or((1, String::new()));
+        app.track_xf.get(t).cloned().unwrap_or((crate::xfcurve::XF_GLOBAL_ID, String::new()));
+    let global = if app.auto_xf { app.auto_xf_curve.label() } else { "off" };
+    let global = format!("global setting ({global})");
     let xf_lib: Vec<String> = app
         .sampler_maps
         .get(t)
@@ -2308,6 +2336,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let mut xf_pick: Option<(u8, String, String)> = None; // (id, name, echo)
     ui.menu_button("Clip crossfade", crate::kit::scrolled(|ui| {
         for (id, label) in [
+            (crate::xfcurve::XF_GLOBAL_ID, global.as_str()),
+            (6, "root (equal power)"),
             (0u8, "linear (equal gain)"),
             (1, "sine (equal power)"),
             (2, "cosine (S-curve)"),
@@ -2318,8 +2348,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             if ui
                 .selectable_label(cur_id == id && cur_name.is_empty(), label)
                 .on_hover_text(
-                    "crossfade clips that overlap on the SAME lane \
-                     (child tracks stack additively as before)",
+                    "how audio clips that overlap on this track crossfade \
+                     (a clip you put on a child lane is a layer: it adds)",
                 )
                 .clicked()
             {
@@ -2475,14 +2505,19 @@ fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> Stri
 
 /// Filter used by every list that enumerates automation targets. Plugins
 /// can publish THOUSANDS of parameters (Surge XT: ~2.9 k), so a raw list
-/// is both slow to lay out and impossible to read; a shared search string
-/// (and a 400-row cap) keeps any target reachable in a keystroke or two.
+/// is both slow to lay out and impossible to read; a search (`hit` is its
+/// label test) and a 400-row cap keep any target reachable in a keystroke or two.
+fn target_rows(
+    targets: &[(String, String)],
+    hit: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &(String, String)> {
+    targets.iter().filter(move |(_, label)| hit(label)).take(400)
+}
+
+/// [`target_rows`] for a search box that is not part of the list.
 pub fn filtered_targets(targets: &[(String, String)], q: &str) -> Vec<(String, String)> {
     let ql = q.trim().to_lowercase();
-    targets
-        .iter()
-        .filter(|(_, label)| ql.is_empty() || label.to_lowercase().contains(&ql))
-        .take(400)
+    target_rows(targets, |label| ql.is_empty() || label.to_lowercase().contains(&ql))
         .cloned()
         .collect()
 }
@@ -2497,11 +2532,11 @@ pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
 
 /// v584 (card t_5c35b3de): the search box's row-LESS body - the same
 /// widgets `target_search_box` wraps in its own `ui.horizontal`, so a
-/// caller can share ONE header row (the automation manager's search +
-/// Select value + draw mode row) instead of stacking a row per control.
+/// caller can share ONE header row (the MIDI bindings' search + target +
+/// bind row) instead of stacking a row per control.
 pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
-    // Include the placeholder in the temp-data key so the manager, rack,
-    // and parameter picker can keep independent search text.
+    // Include the placeholder in the temp-data key so each caller keeps its
+    // own search text.
     let id = egui::Id::new(("slooper_target_search", placeholder));
     let q: String = ui
         .ctx()
@@ -3123,6 +3158,8 @@ pub struct App {
     /// merely renders it).
     win_menu: Option<(usize, [f32; 2])>,
     win_menu_armed: bool,
+    /// v3340: the Escape now held down closed a dropdown or menu.
+    escape_spent: bool,
     /// v47 R1: tab rects painted by `docked_head` THIS frame as
     /// `(window idx, rect)`. The carry/tap/double-click passes map a
     /// pointer over a tab strip onto the exact member (dragging a tab
@@ -3833,7 +3870,8 @@ pub struct App {
     /// piano-roll map (slots = (asset path, root note) + mode).
     sampler_maps: Vec<Option<crate::config::SamplerMapSave>>,
     /// v219 (CLIP-XF): per-track (curve id, custom preset name) for
-    /// same-lane clip-overlap crossfading — project-level mixer state
+    /// clip-overlap crossfading (v3290: `XF_GLOBAL_ID` follows
+    /// `auto_xf_curve`) — project-level mixer state
     /// (the `ProjTrack.clip_xf*` twins; a `custom` name resolves against
     /// the track's crossfade preset store at publish).
     track_xf: Vec<(u8, String)>,
@@ -4443,6 +4481,7 @@ impl App {
             backend.engine.set_loop_pan(t, pan01(trk_pan[t]));
             backend.engine.set_sc_send(t, sc_send[t]);
         }
+        backend.engine.set_auto_xf(cfg.auto_xf, cfg.auto_xf_curve);
         // v97 (sc-4): per-route sidechain receive levels → App mirror +
         // engine atomics. Absent routes stay at the unity table default.
         // v260 (SC-LISTEN) MIGRATION: v99-era SELF-PAIR entries (t == s)
@@ -4577,6 +4616,7 @@ impl App {
             dbl_dock_lock: 0.0,
             win_menu: None,
             win_menu_armed: false,
+            escape_spent: false,
             sett_filter: String::new(),
             show_midi: cfg.show_midi,
             light_theme: cfg.light_theme(),
@@ -4859,12 +4899,10 @@ impl App {
                 m
             },
             // v219: project-level state — the engine's own default table
-            // (sine everywhere) is the boot truth until a project loads;
-            // the app mirror starts identical so a save before any load
-            // round-trips the same values.
-            track_xf: (0..MAX_LOOPS)
-                .map(|_| (crate::xfcurve::XfCurve::Sine.id(), String::new()))
-                .collect(),
+            // (all tracks on the global curve) is the boot truth until a
+            // project loads; the app mirror starts identical so a save
+            // before any load round-trips the same values.
+            track_xf: vec![(crate::xfcurve::XF_GLOBAL_ID, String::new()); MAX_LOOPS],
 
             smap_holds: Vec::new(),
             drum_probe: Vec::new(),
@@ -5309,6 +5347,7 @@ impl App {
             ctx.request_repaint_after(crate::vstedit::knobs::NOTCH_REST);
         }
         self.plugin_window_keys();
+        self.escape_popup(ctx);
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -5359,15 +5398,15 @@ impl App {
 
         // v760: dismiss one surface before the text/modal guard or the
         // v670 selection fallback. Leave Escape to any active learner
-        // or egui popup instead. Consume it after closing so a later UI
-        // pass can't also dismiss a second surface on the same press.
+        // instead (`escape_popup` took it for an egui popup). Consume it
+        // after closing so a later UI pass can't also dismiss a second
+        // surface on the same press.
         let escape_press = |event: &egui::Event| matches!(event,
             egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
         if self.learning_slot.is_none()
             && self.midi_learning_slot.is_none()
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
-            && !ctx.any_popup_open()
             && ctx.input(|i| i.events.iter().any(escape_press))
             && self.escape_close_topmost()
         {
@@ -5468,10 +5507,9 @@ impl App {
             // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
             // HERE (not in the roll window body) so the confirm-dialog /
             // learn-mode swallows above decide who owns the key BEFORE the
-            // dialog consumes its own Escape later in the frame. A popup /
+            // dialog consumes its own Escape later in the frame. A
             // palette / mid-flight gesture keeps its Escape.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                && !ctx.any_popup_open()
                 && !ctx.input(|i| i.pointer.any_down())
                 && self.learning_slot.is_none()
                 && self.midi_learning_slot.is_none()
@@ -5974,6 +6012,24 @@ impl App {
             self.save_config();
             format!("bound key {name} > {action}")
         };
+    }
+
+    /// v3340: an Escape that closes an open dropdown or menu does only that.
+    /// Selections, dialogs and learn modes read the key in the same frame, so
+    /// close the popup here and take the key out of the input, along with its
+    /// repeats while it stays down.
+    fn escape_popup(&mut self, ctx: &egui::Context) {
+        let press = |e: &egui::Event| match e {
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } => Some(*repeat),
+            _ => None,
+        };
+        let Some(repeat) = ctx.input(|i| i.events.iter().find_map(press)) else {
+            return;
+        };
+        self.escape_spent = (repeat && self.escape_spent) || crate::kit::close_popup(ctx);
+        if self.escape_spent {
+            ctx.input_mut(|i| i.events.retain(|e| press(e).is_none()));
+        }
     }
 
     /// Close one v760 surface, giving context menus priority over dialogs.
@@ -8240,6 +8296,7 @@ impl App {
                         display: p.chars().take(40).collect::<String>(),
                         hover: p.clone(),
                         clip_dir: None,
+                        full: Some(p.clone()),
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -8286,6 +8343,7 @@ impl App {
                             },
                             hover: format!("wheel goes {n} semitones up AND down"),
                             clip_dir: None,
+                            full: None,
                         })
                         .collect();
                     ui.horizontal(|ui| {
@@ -8352,9 +8410,12 @@ impl App {
                     .iter()
                     .map(|l| {
                         let mut disp = l.name.chars().take(40).collect::<String>();
+                        let mut full = l.name.clone();
                         if let Some(k) = l.location.as_deref() {
                             if let Some(b) = std::path::Path::new(k).file_name() {
-                                disp.push_str(&format!(" \u{b7} {}", b.to_string_lossy()));
+                                let file = format!(" \u{b7} {}", b.to_string_lossy());
+                                disp.push_str(&file);
+                                full.push_str(&file);
                             }
                         }
                         let hover = if l.factory {
@@ -8363,7 +8424,7 @@ impl App {
                             "preset file the plugin discovered \u{b7} loading changes the sound immediately"
                         }
                         .to_string();
-                        crate::presetbar::PickerItem { display: disp, hover, clip_dir: None }
+                        crate::presetbar::PickerItem { display: disp, hover, clip_dir: None, full: Some(full) }
                     })
                     .collect();
                 ui.horizontal(|ui| {
@@ -9638,6 +9699,20 @@ impl App {
         (t, self.arr.tracks[t].lanes.len().saturating_sub(1))
     }
 
+    /// v3060: a dragged clip keeps its `spill` mark only on the row it
+    /// started from; any other row was picked by the user. Runs on every
+    /// drag frame, so passing over other rows and coming back loses nothing.
+    fn drag_keeps_spill(&mut self) {
+        let Some(d) = self.drag_clip.as_ref() else { return };
+        for (&(t, k, c, _, row0), &was) in d.items.iter().zip(&d.spill0) {
+            let same_row = self.clip_row(t, k) == row0;
+            let lane = self.arr.tracks.get_mut(t).and_then(|tr| tr.lanes.get_mut(k));
+            if let Some(cl) = lane.and_then(|l| l.clips.get_mut(c)) {
+                cl.spill = was && same_row;
+            }
+        }
+    }
+
     /// v83: vertical GROUP drag. Shifts every member of the armed group
     /// by `dr` rows of the flattened lane grid: each member's target row
     /// is its DRAG-START row + dr, clamped to the grid. Recomputing from
@@ -9877,10 +9952,9 @@ impl App {
     /// order mirrors Delete's: the surface the pointer rests on first (rack
     /// asset / sampler lane / mixer tracks), then the grid's clip selection.
     fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
-        // Something else owns this Escape: an open popup/menu/dialog
+        // Something else owns this Escape: an open menu/dialog
         // dismisses itself later in the frame; a held button = a gesture.
-        if ctx.any_popup_open()
-            || self.value_menu.is_some()
+        if self.value_menu.is_some()
             || self.win_menu.is_some()
             || self.palette.is_some()
             || self.rack_rename.is_some()
@@ -10556,22 +10630,36 @@ impl App {
         } else {
             // Audio: sum the laid-out slices, clip gain + fades baked in
             // (exact same windows/fade law the mix render uses).
+            // v3080: of the audio playback uses, so a stretch is kept.
+            let (table, arr) = self.backend.engine.stretched_project(
+                Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
+                Arc::new(self.arr.clone()),
+            );
+            // v3290: the selected clips crossfade as they do in playback.
+            let chosen: HashSet<ClipId> = resolved.iter().map(|x| (x.0, x.1, x.2)).collect();
+            let cfg = self.backend.engine.clip_xf_cfg();
+            let mut xfs = std::collections::HashMap::new();
             let mut buf = vec![0.0f32; len as usize];
-            for (.., cl) in &resolved {
-                let data = match self.assets.get(cl.asset as usize) {
-                    Some(a) if !a.data.is_empty() => a.data.clone(),
-                    _ => continue,
+            for (t, k, c, _) in &resolved {
+                let cl = &arr.tracks[*t].lanes[*k].clips[*c];
+                let Some(data) = table.get(cl.asset as usize).filter(|d| !d.is_empty()) else {
+                    continue;
                 };
                 let alen = data.len() as u64;
                 let dstart = cl.data_start();
-                let dend = cl.data_end(alen).min(cl.end(alen)).max(dstart);
+                let dend = cl.read_end(alen).max(dstart);
+                let track = xfs.entry(*t).or_insert_with(|| {
+                    cfg.track(&arr, *t, &table, &|k, c| chosen.contains(&(*t, k, c)))
+                });
+                let mut xf = track.gain(*k, *c);
                 for j in dstart..dend {
                     let k = j.saturating_sub(base);
                     if k >= len {
                         continue;
                     }
                     let s = data[(cl.cut + (j - dstart)) as usize];
-                    buf[k as usize] += s * cl.gain * cl.fade_at(j, alen);
+                    let xf = xf.as_mut().map_or(1.0, |gain| gain(j));
+                    buf[k as usize] += s * cl.gain * cl.fade_at(j, alen) * xf;
                 }
             }
             let id = self.assets.len() as u32;
@@ -10590,13 +10678,15 @@ impl App {
         // v440: the merged clip is DERIVED from the selection, so it keeps
         // the earliest clip's tempo-follow (a merge of Rhythm clips stays
         // Rhythm); a brand-new clip would fall back to the project default.
-        let head_follow = resolved
+        // v3060: and its place in the track's crossfade line.
+        let (head_follow, spill) = resolved
             .iter()
             .min_by_key(|x| (x.3.pos, x.0, x.1))
-            .map(|x| x.3.follow)
-            .unwrap_or(self.follow_default);
+            .map(|x| (x.3.follow, x.3.spill))
+            .unwrap_or((self.follow_default, false));
         let merged = crate::arrange::Clip {
             follow: head_follow,
+            spill,
             ..self.new_clip(new_id, base)
         };
         // Replace the selection with the one merged clip.
@@ -10647,6 +10737,7 @@ impl App {
                     self.clipboard = Some(Clipboard {
                         items: vec![ClipboardItem {
                             t_off: 0,
+                            layer: false,
                             asset: k as u32,
                             cut: 0,
                             pre_pad: 0,
@@ -10657,6 +10748,7 @@ impl App {
                             fade_out: 0,
                             color: None,
                             follow: None,
+                            stretch: Default::default(),
                         }],
                     });
                     let nm = a.name.clone();
@@ -10684,6 +10776,7 @@ impl App {
                 let cl = self.arr.tracks[*t].lanes[*k].clips.get(*c)?;
                 Some(ClipboardItem {
                     t_off: *t - t0,
+                    layer: *k != 0 && !cl.spill,
                     asset: cl.asset,
                     cut: cl.cut,
                     pre_pad: cl.pre_pad,
@@ -10694,6 +10787,7 @@ impl App {
                     fade_out: cl.fade_out,
                     color: cl.color,
                     follow: Some(cl.follow),
+                    stretch: cl.stretch,
                 })
             })
             .collect();
@@ -10727,10 +10821,10 @@ impl App {
                 .get(it.asset as usize)
                 .map(|a| a.samples())
                 .unwrap_or(0);
-            let span = it.pre_pad + it.play_len.unwrap_or(alen.saturating_sub(it.cut)).max(1);
             let clip = Clip {
                 asset: it.asset,
                 pos: pos + it.pos_off,
+                spill: !it.layer,
                 cut: it.cut,
                 pre_pad: it.pre_pad,
                 play_len: it.play_len,
@@ -10739,8 +10833,9 @@ impl App {
                 fade_out: it.fade_out,
                 color: it.color,
                 follow: it.follow.unwrap_or(self.follow_default),
+                stretch: it.stretch,
             };
-            sel.push(self.insert_on_free_lane(t, clip, span));
+            sel.push(self.insert_on_free_lane(t, clip, clip.span(alen)));
         }
         if sel.is_empty() {
             self.status = "paste: nothing to paste (assets were deleted)".into();
@@ -10788,7 +10883,8 @@ impl App {
         let name = asset.name.clone();
         let t = self.playhead_target_track();
         let pos = self.backend.engine.pos();
-        let placed = self.insert_on_free_lane(t, self.new_clip(id, pos), span);
+        let clip = Clip { spill: true, ..self.new_clip(id, pos) };
+        let placed = self.insert_on_free_lane(t, clip, span);
         self.select_one(placed);
         self.push_project();
         self.scroll_view_to(pos);
@@ -11964,8 +12060,8 @@ impl App {
             "count_in_bars" => {
                 self.count_in_bars = crate::config::sanitize_count_in(cfg.count_in_bars)
             }
-            "auto_xf" => self.auto_xf = cfg.auto_xf,
-            "auto_xf_curve" => self.auto_xf_curve = cfg.auto_xf_curve,
+            "auto_xf" => self.set_auto_xf(cfg.auto_xf, self.auto_xf_curve),
+            "auto_xf_curve" => self.set_auto_xf(self.auto_xf, cfg.auto_xf_curve),
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
             "mcp_port" => {
@@ -12456,17 +12552,20 @@ impl App {
                 }
                 // The sliders set tenths; whole times stay whole.
                 let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
+                // v3050: a fade reads as in its box, then how long that is.
+                let len_ms = self.se_len_ms(self.assets[asset_idx].data.len());
+                let fade = |ms: f32| format!("{} % ({} ms)", sample_header_tools::fade_percent_shown(ms, len_ms), tenths(ms));
                 if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in_shape() != cur.fade_in_shape() {
                     v.push(format!(
-                        "fade in {} ms \u{b7} {}",
-                        tenths(ed.fade_in_ms),
+                        "fade in {} \u{b7} {}",
+                        fade(ed.fade_in_ms),
                         ed.fade_in_shape().label()
                     ));
                 }
                 if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out_shape() != cur.fade_out_shape() {
                     v.push(format!(
-                        "fade out {} ms \u{b7} {}",
-                        tenths(ed.fade_out_ms),
+                        "fade out {} \u{b7} {}",
+                        fade(ed.fade_out_ms),
                         ed.fade_out_shape().label()
                     ));
                 }
@@ -14289,6 +14388,28 @@ impl App {
         (healed, missing)
     }
 
+    /// v3290: change the global crossfade setting, here and in the engine.
+    fn set_auto_xf(&mut self, on: bool, curve: crate::xfcurve::XfCurve) {
+        (self.auto_xf, self.auto_xf_curve) = (on, curve);
+        self.backend.engine.set_auto_xf(on, curve);
+    }
+
+    /// v3290: does a loaded track follow the global crossfade curve? Older
+    /// files say sine even if nobody picked it. Such a track keeps sine only
+    /// if it has same-lane overlaps, which already crossfaded with it, so it
+    /// sounds as it did. A missing file counts as endless: it may overlap.
+    fn loaded_xf_is_global(&self, t: usize, pt: &ProjTrack) -> bool {
+        pt.clip_xf_global.unwrap_or_else(|| {
+            let alen = |id: u32| match self.assets.get(id as usize) {
+                Some(a) if a.missing.is_some() => u64::MAX,
+                a => a.map_or(0, |a| a.samples()),
+            };
+            let pairs = self.arr.auto_pairs(t, &alen, &|_, _| true);
+            pt.clip_xf == crate::xfcurve::XfCurve::Sine.id()
+                && !pairs.iter().any(|p| p.from.0 == p.to.0)
+        })
+    }
+
     /// Publish the track's clip-join crossfade to the engine (v219).
     /// Custom curves resolve in `SamplerMapSave.xf_curves`; built-in
     /// modes and unresolved names publish an empty node table.
@@ -14299,7 +14420,7 @@ impl App {
             .track_xf
             .get(t)
             .cloned()
-            .unwrap_or((crate::xfcurve::XfCurve::Sine.id(), String::new()));
+            .unwrap_or((crate::xfcurve::XF_GLOBAL_ID, String::new()));
         let nodes: std::sync::Arc<[crate::xfcurve::XfNode]> =
             if id == crate::xfcurve::XF_CUSTOM_ID {
                 let v: Vec<crate::xfcurve::XfNode> = self
@@ -17596,7 +17717,8 @@ impl App {
     /// preview from `from_tick` — the one body behind the preview button,
     /// SPACE, and the start-marker re-seek (v38 R1/v96/v46 semantics
     /// unchanged; only the origin moved off tick 0).
-    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32, meter: RollMeter) {
+    fn roll_start_preview(&mut self, pat: &Pattern, marker: u32, meter: RollMeter) {
+        let from_tick = roll_preview_from(pat, marker);
         // v38 R6: an empty pattern previews to silence — say so
         // instead of pretending a transport started.
         if pat.notes.is_empty() && pat.ccs.is_empty() && pat.press.is_empty() {
@@ -17608,11 +17730,7 @@ impl App {
             if !route.is_empty() {
                 let mut ev = self.pattern_events_from(pat, from_tick);
                 if ev.is_empty() {
-                    self.status = if from_tick > 0 {
-                        "preview: nothing to play after the start marker \u{b7} drag it earlier".into()
-                    } else {
-                        "preview: pattern has no notes yet \u{b7} draw one first".into()
-                    };
+                    self.status = "preview: pattern has no notes yet \u{b7} draw one first".into();
                 } else {
                     ev.sort_unstable();
                     // v46: starting a pattern preview ends any
@@ -17654,6 +17772,8 @@ impl App {
         if from_tick > 0 && self.preview_playing.is_some() {
             let at = meter.pos_label(from_tick);
             self.status = format!("{} \u{b7} from {at}", self.status);
+        } else if marker > 0 && self.preview_playing.is_some() {
+            self.status = format!("{} \u{b7} from the start, no notes after the marker", self.status);
         }
     }
 
@@ -17753,7 +17873,7 @@ impl App {
         let roll_meter = roll_axis.map(|(_, meter)| meter);
         roll.pat.bpm = match roll_axis {
             Some((bpm, _)) => bpm.clamp(20, 999) as u16,
-            None => self.bpm().clamp(20, 999) as u16,
+            None => self.bpm_by_hand().clamp(20, 999) as u16,
         };
         // v2240: an arrow-key nudge landed earlier in this same frame; record
         // it now so the toolbar's Undo and Redo read right.
@@ -17770,10 +17890,11 @@ impl App {
         // At rest the bar is at the start marker; during preview it adds the
         // voice’s elapsed samples. A held key does not advance the bar
         // (`v296_preview_starts_at_marker_reseeks_midplay_and_stop_returns`).
-        let marker_samples = roll
-            .pat
-            .ticks_to_samples(roll.start_tick.min(roll.pat.len_ticks), sr);
-        let playhead = marker_samples
+        let mut from = roll.start_tick.min(roll.pat.len_ticks);
+        if self.preview_running() && !self.key_held() {
+            from = roll_preview_from(&roll.pat, from);
+        }
+        let playhead = roll.pat.ticks_to_samples(from, sr)
             + if self.backend.engine.audition_active() && !self.key_held() {
                 // v38 R4: a LIVE audition moves the bar with the voice's
                 // own RT cursor; otherwise the offline preview voice.
@@ -18654,7 +18775,8 @@ impl App {
     /// (`v1177_roll_uses_start_meter_past_the_next_section_boundary`).
     fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, RollMeter)> {
         let asset = asset?;
-        let cm = self.tempo_compiled()?;
+        // v3380: not the tempo a curve set where the playhead is.
+        let cm = self.compiled_with_bpm(self.bpm_by_hand())?;
         let sel = (self.sel_clips.len() == 1).then(|| self.sel_clips[0]);
         let selected = sel.and_then(|(t, k, c)| {
             let cl = self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c)?;
@@ -21679,17 +21801,21 @@ impl App {
             .collapsible(false)
             .constrain(false)
             .fade_in(false);
-        if self.dyn_rect(idx).is_none() {
-            // No remembered float rect yet: open just big enough to hold
-            // the plugin's own area (chrome borders included). W12c: the
-            // plugin's area is physical px, the chrome speaks points —
-            // convert through the live scale (borders stay points).
-            let (sw, sh) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
-            w = w.default_size(egui::vec2(sw + 16.0, sh + 30.0));
-        }
         // v348: remembered rect + carry follow through the shared scaffold
         // half; NO forced-rect adoption (the plugin owns this size, v305).
-        let (w, _) = self.dyn_float_prep(idx, w, false);
+        (w, _) = self.dyn_float_prep(idx, w, false);
+        if size.0 > 0 && size.1 > 0 {
+            // v3410: on every frame, because a default size only counts on
+            // the first one, before a VST2 plugin has told its size, and
+            // the plugin may change it later. W12c: physical px -> points at
+            // the live scale, borders stay points. The height is the room
+            // the body may use; the frame wraps what the body draws.
+            let (sw, _) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
+            let room = ctx.content_rect().size();
+            let borders = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
+            let width = (sw + borders).max(win_min_size(self, idx)[0]).min(room.x);
+            w = w.fixed_size(egui::vec2(width, room.y));
+        }
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
@@ -21745,8 +21871,14 @@ impl App {
             );
             return;
         }
-        if !painted {
+        let sized = size.0 > 0 && size.1 > 0;
+        if !painted || !sized {
             ui.label("waiting for the plugin to draw\u{2026}");
+        }
+        if !sized {
+            // v3410: a VST2 plugin tells its size only once it is open. No
+            // slot until then: the container waits out of sight.
+            return;
         }
         let offered = ui.available_rect_before_wrap().intersect(ui.max_rect());
         // W12c: the plugin's size is PHYSICAL px (its effEditRect) and
@@ -21851,13 +21983,20 @@ impl App {
                 // W8b p2-c: a top-level manages its own visibility (the
                 // user minimizes it; the hide policy would fight that).
                 // Drop the geometry-diff entry too: after a re-dock the
-                // window is parked at the parent origin and the slot rect
+                // window is parked out of sight and the slot rect
                 // MUST re-land even if it equals the pre-detach value.
                 self.embed_vis.remove(&xid);
                 self.embed_sync.remove(&xid);
+                self.embed_scroll.remove(&xid); // detaching scrolled it back
                 continue;
             }
-            let want = !busy && self.embed_slot.contains_key(&xid);
+            let slotted = self.embed_slot.contains_key(&xid);
+            if !slotted && !self.embed_vis.contains_key(&xid) {
+                // v3410: still parked, so nothing shows. Hiding it would
+                // fail the live-child check, which needs it visible.
+                continue;
+            }
+            let want = !busy && slotted;
             if self.embed_vis.get(&xid) != Some(&want) {
                 self.embed_vis.insert(xid, want);
                 crate::vsthost::post(move || {
@@ -22905,8 +23044,14 @@ impl App {
                 chain_on: self.backend.engine.chain_enabled(t), // v402
                 // v219: the per-track clip-xf mirror rides the save
                 // (custom name travels; resolution happens at publish).
-                clip_xf: self.track_xf[t].0,
+                // v3290: on the global curve it stores what an older build
+                // played by default, sine.
+                clip_xf: match self.track_xf[t].0 {
+                    crate::xfcurve::XF_GLOBAL_ID => crate::xfcurve::XfCurve::Sine.id(),
+                    own => own,
+                },
                 clip_xf_name: self.track_xf[t].1.clone(),
+                clip_xf_global: Some(self.track_xf[t].0 == crate::xfcurve::XF_GLOBAL_ID),
                 fx: self.fx_rows[t]
                     .iter()
                     .filter_map(|r| match r {
@@ -22927,6 +23072,7 @@ impl App {
                             .map(|c| ProjClip {
                                 asset: c.asset,
                                 pos: c.pos,
+                                spill: c.spill,
                                 cut: c.cut,
                                 pre_pad: c.pre_pad,
                                 play_len: c.play_len,
@@ -22935,6 +23081,7 @@ impl App {
                                 fade_out: c.fade_out,
                                 color: c.color,
                                 follow: c.follow,
+                                stretch: c.stretch,
                             })
                             .collect()
                     })
@@ -23313,6 +23460,7 @@ impl App {
                         Clip {
                             asset: c.asset,
                             pos: c.pos,
+                            spill: c.spill,
                             cut: c.cut,
                             pre_pad: c.pre_pad,
                             play_len: c.play_len,
@@ -23321,6 +23469,7 @@ impl App {
                             fade_out: c.fade_out,
                             color: c.color,
                             follow: c.follow,
+                            stretch: c.stretch,
                         },
                     );
                 }
@@ -23430,6 +23579,11 @@ impl App {
         // now that the sampler-map preset store has been loaded — a
         // `custom` name resolves here, a dangling one publishes empty and
         // degrades to linear (the § 4 law lives in `weights`).
+        for (t, pt) in pr.tracks.iter().enumerate().take(MAX_LOOPS) {
+            if sel.mixer && self.loaded_xf_is_global(t, pt) {
+                self.track_xf[t] = (crate::xfcurve::XF_GLOBAL_ID, String::new());
+            }
+        }
         for t in 0..MAX_LOOPS {
             self.publish_clip_xf(t);
         }
@@ -24977,7 +25131,11 @@ impl eframe::App for App {
                 eng.stop_preview();
             }
             self.preview_playing = None;
-        } else if eng.transport_on() && !eng.preview_active() && self.preview_playing.is_some() {
+        } else if eng.transport_on()
+            && !eng.preview_active()
+            && !eng.audition_active()
+            && self.preview_playing.is_some()
+        {
             // Transport start kills previews engine-side (manager drain) —
             // keep the rack highlight honest with it.
             self.preview_playing = None;
@@ -26867,15 +27025,14 @@ impl App {
 }
 
 /// Top-bar layout budgets. Automatic tiers fold skips, follow, record, position and
-/// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
-/// Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the actual gap between
-/// the inline controls and the right-anchored file actions.
+/// grid controls into More… when the row no longer fits (`topbar_fit`), then
+/// fold Export, Load and Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the
+/// actual gap between the inline controls and the right-anchored file actions.
 const TOPBAR_TITLE_W: f32 = 140.0;
 /// Heading line height + the row gap under it (probe-measured 25.75/2.0).
 const TOPBAR_TITLE_H: f32 = 25.75;
 const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
-const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
 /// pins can FREEZE the contract (v182_echo_lifetime): fresh = full until
@@ -26970,19 +27127,20 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // The status strip reads one field, so within a frame the
                 // last write wins. `status_seen` tracks changes to the text.
                 let avail = ui.available_width();
+                let row_left = ui.cursor().left();
                 // THEME-3 (v304, card t_fdd2a34f): the `topbar.tier` surface
                 // hook forces an EXISTING tier at any width (design § 3.2 —
                 // "auto" keeps the width-derived math). Paint/visibility only:
                 // the fold/compact tiers and the More… hub are the same render
                 // fns either way (law 1).
                 let tier = crate::theme::surface_str("topbar.tier");
-                let fold = match tier.as_deref() {
-                    Some("fold") | Some("compact") => true,
-                    _ => avail < TOPBAR_FOLD_AVAIL,
-                };
                 let compact = match tier.as_deref() {
                     Some("compact") => true,
                     _ => avail < TOPBAR_COMPACT_AVAIL,
+                };
+                let fold = match tier.as_deref() {
+                    Some("fold") | Some("compact") => true,
+                    _ => compact || topbar_fit::folds(ui, avail),
                 };
                 let age_s = app.status_at.elapsed().as_secs_f64();
                 let xruns = app.backend.xruns.load(Ordering::Relaxed);
@@ -27207,6 +27365,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
                 let end = files.response.rect.left() - ui.spacing().item_spacing.x;
+                if !fold {
+                    let used = gap.left() - row_left + files.response.rect.width() + ui.spacing().item_spacing.x;
+                    topbar_fit::record(ui, avail, used, play, &pos_label(app));
+                }
                 if end > gap.left() {
                     let rect = egui::Rect::from_min_max(gap.min, egui::pos2(end, gap.bottom()));
                     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("topbar_diagnostics")
@@ -33464,12 +33626,10 @@ struct RackDirGroup {
     /// v1390: has sub-folders on disk, filtered out or not — picks the
     /// collapse key, so a filter never loses a collapsed parent.
     nested: bool,
-    /// Unfiltered subtree file count — the parent header's `(n)` was
-    /// `files.iter().filter(in_top).count()` (NOT kind-filtered; same here).
-    total: usize,
-    /// Header-skip flags matching the old `files.iter().any(in_top &&
-    /// filter)`: slot 0 = every kind, 1..=3 = kind 0..=2 (audio/midi/auto).
-    any: [bool; 4],
+    /// v3360: subtree file count per view slot, the header's `(n)`. Slot 0 =
+    /// every kind (folder view), 1..=3 = kind 0..=2 (audio/midi/auto), so a
+    /// type section counts only its own files. 0 = no header in that slot.
+    totals: [usize; 4],
     /// `(file index, kind)` rows for `dir == top`, in file scan order —
     /// the exact order the old `files.iter().filter(…)` produced.
     direct: Vec<(u32, u8)>,
@@ -33480,8 +33640,9 @@ struct RackDirGroup {
 /// One child group: the old per-kid `mine` collection + `kc` count.
 struct RackKidView {
     dir: String,
-    /// Unfiltered subtree count (`dir == kd || dir.starts_with(kd + "/")`).
-    total: usize,
+    /// Subtree count (`dir == kd || dir.starts_with(kd + "/")`) per view
+    /// slot, like `RackDirGroup::totals`.
+    totals: [usize; 4],
     /// `(file index, kind)` rows for `dir == kd`, in file scan order.
     rows: Vec<(u32, u8)>,
 }
@@ -33506,7 +33667,7 @@ fn rack_tree_model(
                 .iter()
                 .map(|dir| RackKidView {
                     dir: dir.clone(),
-                    total: 0,
+                    totals: [0; 4],
                     rows: Vec::new(),
                 })
                 .collect();
@@ -33514,8 +33675,7 @@ fn rack_tree_model(
                 top,
                 nested: !kids.is_empty(),
                 kids,
-                total: 0,
-                any: [false; 4],
+                totals: [0; 4],
                 direct: Vec::new(),
                 kid,
             }
@@ -33539,16 +33699,18 @@ fn rack_tree_model(
             continue;
         };
         let kind = rack_kind_of(f);
+        let count = |totals: &mut [usize; 4]| {
+            totals[0] += 1;
+            totals[1 + kind as usize] += 1;
+        };
         let g = &mut groups[gi];
-        g.total += 1;
-        g.any[0] = true;
-        g.any[1 + kind as usize] = true;
+        count(&mut g.totals);
         if !f.dir.contains('/') {
             g.direct.push((ix as u32, kind));
             continue;
         }
         if let Some(&(_, ki)) = kid_at.get(f.dir.as_str()) {
-            g.kid[ki].total += 1;
+            count(&mut g.kid[ki].totals);
             g.kid[ki].rows.push((ix as u32, kind));
         }
         // Child header counts (the old `kc`): this file also lands in every
@@ -33562,7 +33724,7 @@ fn rack_tree_model(
             }
         }
         for ki in anc.iter() {
-            g.kid[*ki].total += 1;
+            count(&mut g.kid[*ki].totals);
         }
     }
     RackDirCache {
@@ -34614,7 +34776,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // Shared tree renderer for both grouping modes.
                         // v237: `slot` picks which files of a group get rows
                         // — 0 = every kind (folder view), 1..=3 = kind
-                        // 0..=2 (type view) — exactly the cached `any[]`
+                        // 0..=2 (type view) — exactly the cached `totals`
                         // slots; replaces the pre-v237 filter closure that
                         // made every group re-scan `files` per frame.
                         let mut render_tree = |ui: &mut egui::Ui,
@@ -34862,9 +35024,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 open
                             };
                             for g in cache.groups.iter() {
-                                // Use the cached membership flags and row
-                                // indices; `files` supplies the row data.
-                                if !g.any[slot as usize] {
+                                // Use the cached counts and row indices;
+                                // `files` supplies the row data.
+                                if g.totals[slot as usize] == 0 {
                                     continue;
                                 }
                                 let open = header(
@@ -34876,7 +35038,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         g.top.clone()
                                     },
                                     g.top.clone(),
-                                    g.total,
+                                    g.totals[slot as usize],
                                     is_rec(&g.top),
                                     false,
                                     g.top.clone(),
@@ -34916,7 +35078,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         app,
                                         kid.dir.clone(),
                                         kid.dir.clone(),
-                                        kid.total,
+                                        kid.totals[slot as usize],
                                         is_rec(&kid.dir),
                                         true,
                                         kid.dir.clone(),
@@ -39161,6 +39323,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .show_ui(ui, |ui| {
                     s_changed = snap_selector_body(
                         ui,
+                        &Default::default(),
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39271,6 +39434,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             .show_ui(ui, |ui| {
                 q_changed = snap_selector_body(
                     ui,
+                    &Default::default(),
                     &mut app.q_sub,
                     &mut app.q_custom,
                     &mut app.snap_custom_presets,
@@ -41346,7 +41510,7 @@ fn lane_row(
                         continue;
                     };
                     let id = ai as u32;
-                    let nc = app.new_clip(id, pos);
+                    let nc = Clip { spill: true, ..app.new_clip(id, pos) };
                     let lane = app.arr.place_auto(
                         t,
                         nc,
@@ -41603,8 +41767,13 @@ fn lane_row(
                                     } else {
                                         None
                                     };
+                                    let spill0 = items
+                                        .iter()
+                                        .map(|x| app.arr.tracks[x.0].lanes[x.1].clips[x.2].spill)
+                                        .collect();
                                     app.drag_clip = Some(ClipDrag {
                                         items,
+                                        spill0,
                                         base0,
                                         grab: base0 as i64 - s_at_signed(x0, pt.x, sr, px),
                                         grab_y: pt.y,
@@ -41811,6 +41980,7 @@ fn lane_row(
                     let dr = ((pt.y - d.grab_y) / unit).round() as i64;
                     app.group_shift_rows(dr);
                 }
+                app.drag_keeps_spill();
             }
         }
     }
@@ -42102,7 +42272,7 @@ fn fit_pitch_stroke(pts: &[(f32, f32)], eps: f32) -> (Vec<crate::midipat::NBPt>,
             0.0,
         );
     }
-    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_MAX_PTS);
+    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_FIT_PTS);
     let nb = crate::midipat::NoteBend { pts: nodes.clone() };
     let err = pts
         .iter()
@@ -48515,6 +48685,7 @@ mod tests {
         let mk = |pos: u64, len: u64| Clip {
             asset: a,
             pos,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: Some(len),
@@ -48523,6 +48694,7 @@ mod tests {
             fade_out: 0,
             color: None,
             follow: crate::tempo::Follow::Time,
+            stretch: Default::default(),
         };
         app.arr.insert(0, 0, mk(0, 192_000));
         app.arr.insert(1, 0, mk(0, 48_000));
@@ -49033,6 +49205,7 @@ mod tests {
             Clip {
                 asset: 0,
                 pos: 9_600,
+                spill: false,
                 cut: 480,
                 pre_pad: 0,
                 play_len: Some(2_400),
@@ -49041,6 +49214,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         app.sel_clips = vec![(0, 0, 0), (2, 0, 0)];
@@ -50315,6 +50489,7 @@ mod tests {
             crate::arrange::Clip {
                 asset: k1 as u32,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: None,
@@ -50323,6 +50498,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
             app.assets[k1].samples(),
             &arr_alen(&app.assets, app.sample_rate),
@@ -53115,6 +53291,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 60_000,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(40_000),
@@ -53123,6 +53300,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         app.arr.insert(
@@ -53131,6 +53309,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 130_000,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(40_000),
@@ -53139,6 +53318,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         app.arr.insert(
@@ -53147,6 +53327,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 200_000,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(40_000),
@@ -53155,6 +53336,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         frame(&mut app, &ctx, vec![]);
@@ -64843,7 +65025,7 @@ mod tests {
         app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 9600));
         let pr = app.build_project("v422".into());
         assert_eq!(pr.follow_default(), Follow::Rhythm);
-        assert_eq!(pr.file_version(), project::VERSION);
+        assert_eq!(pr.file_version(), project::TEMPO_VERSION);
         let json = serde_json::to_string(&pr).unwrap();
         let pr2: Project = serde_json::from_str(&json).unwrap();
         let mut app2 = headless_app("v422follow2");
@@ -66959,11 +67141,12 @@ mod tests {
         app.rack_group_by_dir = false;
         let p3 = {
             frame(&mut app, &ctx, vec![]);
-            let g = galley_centers(&mut app, &ctx, "- kringel (5)", false);
-            // Two sections (AUDIO and MIDI) each carry the tree — the v28
-            // header-count semantics (all kinds) carried over deliberately.
-            assert_eq!(g.len(), 2, "type view nests too (audio + midi)");
-            g[0]
+            // Two sections (AUDIO and MIDI) each carry the tree, and v3360:
+            // each counts only its own files (four wavs, one .mid).
+            let audio = galley_centers(&mut app, &ctx, "- kringel (4)", false);
+            let midi = galley_centers(&mut app, &ctx, "- kringel (1)", false);
+            assert_eq!((audio.len(), midi.len()), (1, 1), "type view nests too (audio + midi)");
+            audio[0]
         };
         click_pt(&mut app, &ctx, p3);
         // v2910: collapsing the audio tree leaves the MIDI copy open.
@@ -71352,6 +71535,7 @@ mod tests {
             Clip {
                 asset: a,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(alen * 2),
@@ -71360,6 +71544,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -71430,6 +71615,7 @@ mod tests {
             Clip {
                 asset: id,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(alen * 2),
@@ -71438,6 +71624,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -71494,6 +71681,7 @@ mod tests {
             Clip {
                 asset: id,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(96_000), // double extension
@@ -71502,6 +71690,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -72461,13 +72650,13 @@ mod tests {
             let ci = n0.bend.expect("source note carries the curve handle");
             let nb = &r.pat.note_bends[ci as usize];
             assert!(nb.active(), "curve is audible");
-            assert_eq!(nb.pts.len(), 2, "2-pt straight slide: {:?}", nb.pts);
-            assert_eq!((nb.pts[0].t, nb.pts[0].cents), (0.0, 0.0), "starts in tune");
-            assert!(
-                (nb.pts[1].cents - 300.0).abs() < 1.0,
-                "ends at target pitch +300 cents, got {}",
-                nb.pts[1].cents
-            );
+            // v3010: pressed halfway, so the first half stays in tune and
+            // the straight slide starts there.
+            assert_eq!(nb.pts.len(), 3, "in tune, then a straight slide: {:?}", nb.pts);
+            assert_eq!((nb.pts[0].t, nb.cents_at(0.49)), (0.0, 0.0), "starts in tune");
+            assert!((nb.pts[1].t - 0.5).abs() < 0.01, "slides from the press: {:?}", nb.pts);
+            assert_eq!((nb.pts[2].t, nb.pts[2].cents), (1.0, 300.0), "ends at the target pitch");
+            assert!((nb.cents_at(0.75) - 150.0).abs() < 2.0, "straight: {:?}", nb.pts);
             assert!(r.nb_live.is_empty(), "stroke buffer cleared on commit");
             // v167 (pbc-1): the curve is NOT baked to the audible lane —
             // it plays as sample-accurate kind-7 events, and owns its
@@ -72596,7 +72785,7 @@ mod tests {
         frame(
             &mut app,
             &ctx,
-            vec![z(true), moved(egui::pos2(grid_x0 + 50.0, row60)), btn(egui::pos2(grid_x0 + 50.0, row60), egui::PointerButton::Primary, true)],
+            vec![z(true), moved(egui::pos2(grid_x0 + 1.0, row60)), btn(egui::pos2(grid_x0 + 1.0, row60), egui::PointerButton::Primary, true)],
         );
         // 3 drag steps ON the line c = 300*t (dy = −c·row_h/100 px: one
         // row = 100 ¢ — v267 law): exact collinearity in t — RDP must
@@ -73050,9 +73239,8 @@ mod tests {
 
     #[test]
     fn v268_fit_node_cap_on_noise() {
-        // Pathological dense zigzag: the fit must respect the engine's
-        // NB_MAX_PTS cap so sanitize NEVER decimates a fitted curve
-        // (decimation would drop the curvature nodes it just chose).
+        // Pathological dense zigzag: one stroke gets at most NB_FIT_PTS
+        // points, so the curve stays editable by hand.
         let pts: Vec<(f32, f32)> = (0..=200)
             .map(|k| {
                 let t = k as f32 / 200.0;
@@ -73062,10 +73250,10 @@ mod tests {
             .collect();
         let (nodes, _) = fit_pitch_stroke(&pts, NB_FIT_EPS);
         assert!(
-            nodes.len() <= crate::midipat::NB_MAX_PTS,
+            nodes.len() <= crate::midipat::NB_FIT_PTS,
             "node cap: {} > {}",
             nodes.len(),
-            crate::midipat::NB_MAX_PTS
+            crate::midipat::NB_FIT_PTS
         );
     }
 
@@ -73154,7 +73342,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let press = egui::pos2(grid_x0 + 50.0, row60);
+        let press = egui::pos2(grid_x0 + 1.0, row60); // the note head: a stroke over the whole note
         frame(
             &mut app,
             &ctx,
@@ -73237,7 +73425,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let press = egui::pos2(grid_x0 + 50.0, row60);
+        let press = egui::pos2(grid_x0 + 1.0, row60); // the note head: a stroke over the whole note
         frame(
             &mut app,
             &ctx,
@@ -73615,6 +73803,7 @@ mod tests {
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
+    include!("ui/v3010_draw_anchor_tests.rs");
     include!("ui/v1690_roll_add_node_tests.rs");
     include!("ui/v1710_roll_remove_node_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
@@ -76752,6 +76941,7 @@ mod tests {
             Clip {
                 asset: id,
                 pos: 0,
+                spill: false,
                 cut: 0,
                 pre_pad: 0,
                 play_len: Some(96_000),
@@ -76760,6 +76950,7 @@ mod tests {
                 fade_out: 0,
                 color: None,
                 follow: crate::tempo::Follow::Time,
+                stretch: Default::default(),
             },
         );
         let ctx = egui::Context::default();
@@ -77806,7 +77997,7 @@ mod tests {
         let ms = app.sample_edits[&key].fade_out_ms;
         assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
         assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
-        assert!(app.status.contains(&format!("fade out {ms:.1} ms")), "fade echo: {}", app.status);
+        assert!(app.status.contains("fade out ") && app.status.contains(&format!(" % ({ms:.1} ms)")), "fade echo: {}", app.status);
         assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
     }
 
@@ -81573,8 +81764,8 @@ mod tests {
     /// one Hz-unit param (CLAP-style plain range), one plugin-declared
     /// enum, one program-change param that must NEVER render as a knob.
     pub(in crate::ui) struct V74Host {
-        descs: Vec<crate::vsthost::VstParamDesc>,
-        params: std::sync::Arc<crate::vsthost::VstParams>,
+        pub(in crate::ui) descs: Vec<crate::vsthost::VstParamDesc>,
+        pub(in crate::ui) params: std::sync::Arc<crate::vsthost::VstParams>,
     }
     impl crate::vsthost::StageEntry for V74Host {
         fn name(&self) -> &str {
@@ -84264,12 +84455,12 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         assert_eq!(
-            bar_nospace.matches("picker_rows(ui,items,current)").count(),
+            bar_nospace.matches("picker_rows(ui,items,current,Some(find))").count(),
             1,
             "picker_row paints through the shared row painter"
         );
         assert_eq!(
-            bar_nospace.matches("picker_rows(ui,&items,None)").count(),
+            bar_nospace.matches("picker_rows(ui,&items,None,None)").count(),
             1,
             "the Load picker paints through the shared row painter"
         );
@@ -98005,10 +98196,11 @@ mod tests {
     }
 
     /// v584: the manager's header ROWS (everything above the curve canvas
-    /// inside the window body) are three, not four: row 1 = search +
-    /// Select value + draw mode, row 2 = target + snap + length, row 3 =
-    /// name + gesture hint. Row count = distinct galley centre-y bands;
-    /// height = search galley top -> canvas top. Every control stays
+    /// inside the window body) are three, not four: row 1 = Select value +
+    /// draw mode, row 2 = target + snap + length, row 3 = name + gesture
+    /// hint. Row count = distinct galley centre-y bands; height = Select
+    /// value galley top -> canvas top. v3230: the target search left row 1
+    /// for the target dropdown. Every control stays
     /// painted at the default size; at the fold/min sizes no header galley
     /// paints into the canvas.
     #[test]
@@ -98027,14 +98219,14 @@ mod tests {
                 (texts, cv) = v584_auto_texts(&mut app, &ctx, sz);
             }
             let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).next_back();
-            let search = find("search").unwrap_or_else(|| panic!("{label}: search paints"));
+            let sel = find("Select value\u{2026}").unwrap_or_else(|| panic!("{label}: Select value paints"));
             // header controls = the manager's own captions (the docked mixer
             // and other windows paint their own galleys beside it).
             let mut bands: Vec<f32> = Vec::new();
-            for cap in ["search", "target", "snap", "length", "name", "Select value\u{2026}", "draw mode:"] {
+            for cap in ["target", "snap", "length", "name", "Select value\u{2026}", "draw mode:"] {
                 if let Some(r) = texts
                     .iter()
-                    .filter(|(t, r)| t == cap && r.min.x >= search.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
+                    .filter(|(t, r)| t == cap && r.min.x >= sel.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
                     .map(|(_, r)| *r)
                     .next_back()
                 {
@@ -98043,17 +98235,15 @@ mod tests {
                     }
                 }
             }
-            let h = cv.min.y - search.min.y;
+            let h = cv.min.y - sel.min.y;
             eprintln!("v584 {label}: header rows {} height {h:.1} bands {bands:?}", bands.len());
             if label == "default" {
                 assert_eq!(bands.len(), 3, "default: exactly 3 stacked header rows, got {bands:?}");
-                let sel = find("Select value\u{2026}").expect("default: Select value paints");
-                assert!((sel.center().y - search.center().y).abs() < 4.0, "Select value rides the search row");
                 for n in ["target", "name", "draw mode:", "continuous", "simple", "snap", "length"] {
                     assert!(find(n).is_some(), "default: {n:?} stays reachable");
                 }
                 assert!(
-                    (find("draw mode:").unwrap().center().y - search.center().y).abs() < 4.0,
+                    (find("draw mode:").unwrap().center().y - sel.center().y).abs() < 4.0,
                     "draw mode rides row 1"
                 );
                 assert!(h <= 100.0, "default header height {h} regrew past 3 rows");
@@ -98062,20 +98252,19 @@ mod tests {
             // rows) ends above the canvas; other panels' galleys are not ours.
             let last_band = bands.iter().cloned().fold(f32::MIN, f32::max);
             for (t, r) in &texts {
-                if r.center().y >= search.min.y - 6.0
+                if r.center().y >= sel.min.y - 6.0
                     && r.center().y <= last_band + 4.0
-                    && r.min.x >= search.min.x - 6.0
+                    && r.min.x >= sel.min.x - 6.0
                     && r.max.x <= cv.max.x + 4.0
                 {
                     assert!(r.max.y <= cv.min.y + 1.0, "{label}: header galley {t:?} {r:?} overlaps canvas {cv:?}");
                 }
             }
         }
-        // source needles (concat-split): the lone Select-value + draw-mode row is gone.
+        // source needles (concat-split): no search row of its own (v3230).
         let prod = v178_prod();
         let inner = v86_fn_region(prod, "fn auto_inner(");
-        assert_eq!(inner.matches(concat!("target_search_", "inline(")).count(), 1, "search rides the shared row");
-        assert!(!inner.contains(concat!("target_search_", "box(")), "no own search row");
+        assert!(!inner.contains(concat!("target_", "search_")), "the search is in the target dropdown");
     }
 
     // ===== v585 (card t_b954d1be, UI sweep automation-overlap) =====
@@ -98343,8 +98532,8 @@ mod tests {
     /// row (<=1 px measured) at the default (seconds + bars), 853-fold and
     /// minimum window sizes. Row groups (default 685x700 window, before ->
     /// after; x = left edge of the row's first control galley, y = baseline):
-    ///  * header (search / Select value / draw mode): "search" baseline 173.0
-    ///    vs 175.0 for every control (2.0 px drift) -> 175.0 on all
+    ///  * header (Select value / draw mode): one baseline (v3230: its search
+    ///    caption is gone)
     ///  * target / name / node / presets / save rows: captions all start at
     ///    x 17.0 but the first control started at x 54.0 / 51.4 / 56.7 / 60.9
     ///    / 48.9 (spread 11.5 px, the caption's own text width) -> the
@@ -98374,8 +98563,7 @@ mod tests {
             };
             // (caption, first control of its row)
             type Pred<'a> = Box<dyn Fn(&str) -> bool + 'a>;
-            let first_ctl: [(&str, Pred); 7] = [
-                ("search", Box::new(|t| t == "filter automation target")),
+            let first_ctl: [(&str, Pred); 6] = [
                 ("target", Box::new(|t| t.starts_with("track volume"))),
                 ("name", Box::new(|t| t == name_txt)),
                 ("node 1", Box::new(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.len() <= 5)),
@@ -98384,7 +98572,7 @@ mod tests {
                 ("draw mode:", Box::new(|t| t == "continuous")),
             ];
             // (a) every leading caption shares ONE left edge...
-            let lead = ["search", "target", "name", "node 1", "presets:", "save:"];
+            let lead = ["target", "name", "node 1", "presets:", "save:"];
             let xs: Vec<f32> = lead.iter().map(|c| find(&|t| t == *c).1).collect();
             let mn = xs.iter().cloned().fold(f32::MAX, f32::min);
             let mx = xs.iter().cloned().fold(f32::MIN, f32::max);
@@ -98400,10 +98588,9 @@ mod tests {
                 );
             }
             // (c) the first control of every caption row starts at ONE x
-            // (search box / target combo / name box / node cell / first preset
+            // (target combo / name box / node cell / first preset
             // / preset-name box).
             let cx: Vec<f32> = [
-                "filter automation target",
                 "ease down",
                 "new preset name",
             ]
@@ -98421,7 +98608,7 @@ mod tests {
             assert!(cmx - cmn <= 2.5, "{label}: first controls start at {cx:?}");
             // (d) consistent row pitch inside each block (<=1 px spread).
             let by = |c: &str| find(&|t| t == c).3;
-            for blk in [["search", "target", "name"], ["node 1", "presets:", "save:"]] {
+            for blk in [["Select value\u{2026}", "target", "name"], ["node 1", "presets:", "save:"]] {
                 let p1 = by(blk[1]) - by(blk[0]);
                 let p2 = by(blk[2]) - by(blk[1]);
                 assert!((p1 - p2).abs() <= 1.0, "{label}: row pitch {p1} vs {p2} in {blk:?}");
@@ -101106,16 +101293,15 @@ mod tests {
 
     /// v198: the two trim DragValues' VALUE galleys, left-to-right
     /// (attack, tail). egui 0.36 paints DragValue value and suffix as
-    /// SEPARATE galleys ("12" + " ms") — and the editor carries four
-    /// " ms" suffixes (fade-in, fade-out, attack, tail), so the TRIM
-    /// pair is the BOTTOM TWO rows. Anchor on the suffix galleys and
+    /// SEPARATE galleys ("12" + " ms"). The fades above read in percent,
+    /// so the TRIM pair is the BOTTOM TWO " ms" rows. Anchor on the suffix galleys and
     /// scan shapes for the numeric galley just left of each: the
     /// loop-section echoes can contain "attack skip N ms", which would
     /// hijack any needle probe (the v196 echo-hijack lesson).
     fn v198_trim_values(app: &mut App, ctx: &egui::Context) -> [egui::Pos2; 2] {
         let mut ms = galley_centers(app, ctx, " ms", true);
         ms.sort_by(|a, b| a.y.total_cmp(&b.y));
-        assert!(ms.len() >= 4, "four ms-suffixed DragValues expected");
+        assert!(ms.len() >= 2, "two ms-suffixed DragValues expected");
         let rows = [ms[ms.len() - 2], ms[ms.len() - 1]];
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -105536,8 +105722,8 @@ mod tests {
     }
 
     /// v219 (CLIP-XF, card t_9fa8e8ad AC2/AC4): the track-head menu's
-    /// *Clip crossfade* submenu lists the six built-in arms (equal power
-    /// = the sine default marked selected); picking one mirrors it into
+    /// *Clip crossfade* submenu lists the built-in arms under the global
+    /// setting, which is the default; picking one mirrors it into
     /// `App::track_xf`, publishes it to the engine, and echoes in the
     /// status line. Menu clicked through the real mixer head (rmb).
     #[test]
@@ -105562,7 +105748,7 @@ mod tests {
             ],
         );
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.backend.engine.clip_xf_at(1).id, 1, "sine default");
+        assert_eq!(app.backend.engine.clip_xf_at(1).id, 254, "follows the global curve");
         let h = app.mix_geom.head[1];
         assert!(h.height() > 0.0, "column 2 visible");
         rmb(&mut app, &ctx, h.center());
@@ -108243,9 +108429,8 @@ mod tests {
     }
 
     /// AC1: the cached model equals the pre-v237 per-frame scans EXACTLY —
-    /// dirs order, tree, per-group totals (UNFILTERED like the old
-    /// `total`/`kc`), per-slot skip flags, and direct/kid row lists in
-    /// file scan order, for all four view slots (all/audio/midi/auto).
+    /// dirs order, tree, per-group subtree totals, and direct/kid row lists
+    /// in file scan order, for all four view slots (all/audio/midi/auto).
     #[test]
     fn v237_tree_model_matches_direct_scan() {
         let (app, _ctx, base) = v237_rig("v237oracle");
@@ -108268,17 +108453,12 @@ mod tests {
             assert_eq!(g.kids, *kids);
             let prefix = format!("{top}/");
             let in_top = |r: &RackFile| r.dir == top || r.dir.starts_with(&prefix);
-            assert_eq!(
-                g.total,
-                files.iter().filter(|r| in_top(r)).count(),
-                "parent header count (unfiltered) group {top}"
-            );
             for slot in 0..4usize {
                 let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
                 assert_eq!(
-                    g.any[slot],
-                    files.iter().any(|r| in_top(r) && filt(r)),
-                    "skip flag group {top} slot {slot}"
+                    g.totals[slot],
+                    files.iter().filter(|r| in_top(r) && filt(r)).count(),
+                    "parent header count group {top} slot {slot}"
                 );
                 let want: Vec<(u32, u8)> = files
                     .iter()
@@ -108298,15 +108478,16 @@ mod tests {
             for (kd, kid) in kids.iter().zip(g.kid.iter()) {
                 assert_eq!(kid.dir, *kd);
                 let kprefix = format!("{kd}/");
-                assert_eq!(
-                    kid.total,
-                    files
-                        .iter()
-                        .filter(|r| r.dir == *kd || r.dir.starts_with(&kprefix))
-                        .count(),
-                    "kid subtree count (unfiltered) {kd}"
-                );
                 for slot in 0..4usize {
+                    let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
+                    assert_eq!(
+                        kid.totals[slot],
+                        files
+                            .iter()
+                            .filter(|r| (r.dir == *kd || r.dir.starts_with(&kprefix)) && filt(r))
+                            .count(),
+                        "kid subtree count {kd} slot {slot}"
+                    );
                     let want: Vec<(u32, u8)> = files
                         .iter()
                         .enumerate()
@@ -108763,6 +108944,7 @@ mod tests {
         let mk = |pos: u64| Clip {
             asset: a,
             pos,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: Some(alen),
@@ -108771,6 +108953,7 @@ mod tests {
             fade_out: 0,
             color: None,
             follow: crate::tempo::Follow::Time,
+            stretch: Default::default(),
         };
         app.arr.insert(0, 0, mk(0));
         app.arr.insert(0, 0, mk(alen));
@@ -121509,6 +121692,17 @@ mod tests {
         }
         assert!(app.cable_choose.is_none(), "Esc closes the chooser");
         assert_eq!(snap(&app), s0, "still nothing moved");
+        // v3340: and only the chooser, with the app's own key handling.
+        frame(&mut app, &ctx, vec![key_up(egui::Key::Escape, Default::default())]);
+        drag(&mut app, &ctx, out_a, in_b, true);
+        assert!(app.cable_choose.is_some());
+        app.select_one((0, 0, 0));
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Escape));
+        frame_keys(&mut app, &ctx, vec![]);
+        assert!(app.cable_choose.is_none(), "Esc closes the chooser");
+        assert_eq!(app.sel_clips, [(0, 0, 0)], "and keeps the clip selection: {}", app.status);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Escape));
+        assert!(app.sel_clips.is_empty(), "the next Esc clears it");
         done();
     }
 
@@ -123077,6 +123271,9 @@ mod tests {
             galley_centers(&mut app, &ctx, "1/7", true).len() >= 2,
             "header AND roll closed combos both read 1/7"
         );
+        // v3250: the list is still open and its search box has the keyboard;
+        // Escape closes it and leaves the note selected.
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE), key_up(egui::Key::Escape, egui::Modifiers::NONE)]);
         // step/nudge use the main GUI's unit for that fraction
         app.piano_roll.as_mut().unwrap().focused = true;
         frame(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
@@ -124554,7 +124751,7 @@ mod tests {
     fn v422_tempo_map_round_trips_and_boxes_edit_section_zero() {
         let (mut app, _ctx) = v422_two_section_app("v422persist");
         let pr = app.build_project("t".into());
-        assert_eq!(pr.version, project::VERSION, "multi-section stamps v4");
+        assert_eq!(pr.version, project::TEMPO_VERSION, "multi-section stamps v4");
         assert_eq!(pr.tempo_map().len(), 2);
         let back: Project = serde_json::from_str(&serde_json::to_string(&pr).unwrap()).unwrap();
         let dir = std::env::temp_dir().join("sp-uity-v422persist");
@@ -126381,6 +126578,9 @@ mod tests {
 
     // v2010: sliders next to the sample editor's number boxes (card t_9458ec46).
     include!("ui/v2010_sample_slider_tests.rs");
+
+    // v3050: sample fades in percent of the sample (card t_8cf95895).
+    include!("ui/v3050_fade_percent_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");

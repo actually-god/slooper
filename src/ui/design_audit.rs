@@ -573,7 +573,6 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const STATUS_FADE_START_S: f64 = 6.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const STATUS_TTL_S: f64 = 12.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const TOPBAR_COMPACT_AVAIL: f32 = 700.0;", 1), // v182 ts-026: topbar fold-tier single home (v182_topbar_narrow_floor)
-    ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1228.0;", 1), // v182 ts-026: topbar fold-tier single home; v444: 1138->1168 = TAIL_FULL 1072 + the 96 status floor, so the grown full row (COUNT-IN toggle + bars picker) never squeezes the status strip below its floor; the 1440 default pin tier stays full; v1025 (card t_29d2b1d7): 1168->1228 = +the go-to-start/end pair (2x22 px + 2 gaps) that left the grid toolbar for the top bar beside PLAY — the v444 invariant (TAIL_FULL + the 96 status floor) holds
     ("ui.rs", "const TOPBAR_STATUS_MAX_W: f32 = 300.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOOLBAR_NATURAL_W: f32 = 1256.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - natural row width (pinned >= measured content by v512), below it the row scrolls on kit::floating_scroll
@@ -585,6 +584,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const WIN_MENU_CHROME_H: f32 = 48.0;", 1), // v1036 t_433f7af3: window-menu single home - title bar + frame subtracted from the viewport for the scroll max-height
     // v1233: diagnostics now use the measured gap between the fixed
     // controls; the three estimated TOPBAR_TAIL_* budgets are retired.
+    // v3370 (t_059fc76a): TOPBAR_FOLD_AVAIL is retired too; `topbar_fit`
+    // measures the row.
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
@@ -696,11 +697,14 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "pub const MAX_LOOPS: usize = 128;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("synth.rs", "pub const MAX_MAP_SLOTS: usize = 64;", 1), // non-UI file synth.rs: ABI/plumbing const
     ("audio/mod.rs", "pub const MAX_SLOTS: usize = 16;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
-    ("midipat.rs", "const NB_MIN_DT: f32 = 1.001e-3;", 1), // v1810 (t_4a9e8844): time step the file stores for a note curve point, not geometry
+    ("midipat.rs", "const NB_MIN_DT: f32 = 1.2e-6;", 1), // v1810 (t_4a9e8844): time step the file stores for a note curve point, not geometry
     ("midipat.rs", "pub const NB_MAX_C: f32 = 2.0;", 1), // non-UI file midipat.rs: curvature range of a note curve (v1681), not a layout size
     ("midipat.rs", "pub const NB_MAX_CENTS: f32 = 2400.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("midipat.rs", "pub const MAX_NOTE_TICKS: u32 = 1024 * 4 * PPQ as u32;", 1), // v2000 (t_421b9efa): cap in ticks on the note length saved in the config, not geometry
-    ("midipat.rs", "pub const NB_MAX_PTS: usize = 16;", 1), // non-UI file midipat.rs: ABI/plumbing const
+    ("midipat.rs", "pub const NB_MAX_PTS: usize = 1001;", 1), // non-UI file midipat.rs: ABI/plumbing const; v3010 (card t_a97f1f6f) raised it from 16 to one point per file step
+    ("midipat.rs", "const NB_JOIN_DT: f32 = 1e-3;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) time of the jump at a pitch stroke's edge, as a fraction of the note; not a layout size
+    ("midipat.rs", "const NB_KEEP_EPS: f32 = 1.0;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) cents a redraw may move the curve outside the stroke; not a layout size
+    ("midipat.rs", "pub const NB_FIT_PTS: usize = 16;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) point budget of one fitted stroke, the value NB_MAX_PTS had
     ("vsthost.rs", "pub const PRESET_KIND_FILE: u32 = 0;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_PLUGIN: u32 = 1;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const RETRY_BUDGET: u32 = 2;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
@@ -712,12 +716,12 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/export_curves.rs", "pub(super) const CURVE_STEP: usize = 256;", 1), // v2510 (card t_b3ffa7af): samples between two readings of an automation curve in an export (audio plumbing, zero geometry), single home read by Level::ride and, v2540, by the script instrument and effect passes; card comment on t_2076e182
     ("ui/v2540_export_plugin_curves_tests.rs", "const HAND: f32 = 0.4;", 1), // v2540 (card t_9ad74c84): test-only parameter value set by hand before the first curve (zero geometry); card comment on t_2076e182
     ("ui/v2550_export_tempo_curve_tests.rs", "const RATE: f64 = 4.0;", 1), // v2550 (card t_2a9d072e): test-only gate cycles per beat of the bundled gater (zero geometry); card comment on t_2076e182
-    ("audio/mod.rs", "const MAX_XF_R: usize = 4;", 1), // non-UI file audio/mod.rs: v219 per-entry inline overlap-ramp slots cap (RT plumbing const, read only by collect_clips attach / ClipEntry / clip_xf_gain; pinned by v219_rt_ramp_gain_matches_the_offline_law; card comment on t_2076e182)
     ("midiin.rs", "pub const STALL_SKIP: u32 = 256;", 1), // non-UI file midiin.rs: ABI/plumbing const
     ("quantize.rs", "pub const TRIM_FLOOR_DB: f32 = -60.0;", 1), // non-UI file quantize.rs: ABI/plumbing const
     ("quantize.rs", "pub const BEATS_PER_WHOLE: u32 = 4;", 1), // v389 (t_fff2e221): non-UI grid math const, 1/N whole-note denominators
     ("quantize.rs", "pub const MAX_DENOMINATOR: u32 = 1024;", 1), // v389 (t_fff2e221): non-UI parse bound for custom 1/N
-    ("project.rs", "pub const VERSION: u32 = 4;", 1), // non-UI file project.rs: ABI/plumbing const
+    ("project.rs", "pub const VERSION: u32 = 5;", 1), // non-UI file project.rs: ABI/plumbing const
+    ("project.rs", "pub const TEMPO_VERSION: u32 = 4;", 1), // v2960 (t_52ce4b11): format stamp of a multi-section tempo project, split from VERSION (zero geometry)
     ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version and every single-section writer (Project::save, ui.rs build_project)
     ("vsthost.rs", "pub const VST_BLOCK: usize = 512;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const VST_MAX_PARAMS: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
@@ -734,6 +738,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_HEAD_CHIPS_MIN_W: f32 = 400.0;", 1), // v455 (card t_aeba5266): minimum docked-mixer header width before the column view's scroll toggle rides the header (x/float/- + link chip 110 + scroll chip 118 + title sliver) — below it the toggle keeps its body row (v30 horizontal trap: a chip clipped out of a header is unreachable); single home read only by mix_scroll_in_head; pinned by v455_narrow_and_float_keep_toggle_reachable; card comment on t_aeba5266
     ("ui.rs", "const AUTO_FIT_SCALE: f32 = 100.0;", 1), // v406 (card t_cc79bf38): automation freehand stroke -> fit_pitch_stroke unit lift (canvas y fraction x100 = percent of range) — fit-law const (zero geometry), read only by auto_commit_stroke; mirrors the NB_FIT_EPS row
     ("ui.rs", "const AUTO_FIT_EPS: f32 = 1.0;", 1), // v406 (card t_cc79bf38): automation freehand fit tolerance = 1 % of the target range — fit-law const (zero geometry), single home in auto_commit_stroke; pinned by v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step
+    ("ui/pitch_stroke.rs", "pub(super) const NB_GRAB_PX: f32 = 4.0;", 1), // v3010 (card t_a97f1f6f): how near a pitch stroke counts as on the note's end or its curve — input tolerance (paints nothing), single home read by the stroke's press, drag and release
+    ("ui/pitch_stroke.rs", "const NB_SAMPLE_DT: f32 = 2.1e-3;", 1), // v3010 (card t_a97f1f6f): smallest gap between fitted stroke samples in note lengths — file-resolution const (zero geometry), single home in redraw
     ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by the CONTINUOUS commit branch of roll_inner (its fit_pitch_stroke call; the SIMPLE branch uses fit_best_segment and never reads eps); tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
     ("meter.rs", "pub const SPEC_BAR_PITCH_PX: f32 = 3.0;", 1), // v274 (card t_eeed80df): THE bar-width law home — fixed pixel pitch (2 px bar + 1 px gap) of the master spectrum's equal-width bars; single home, mirrored by the parametric EQ analyser const (pinned equal by v274_eq_bars_mirror_width_law), tiling law pinned by v274_bar_geometry_equal_width; card comment on t_2076e182
     ("assets.rs", "pub const RACK_SCAN_BATCH: usize = 256;", 1), // v286 (card t_8fc836c2): files per streamed rack-index batch — throughput const (zero geometry), single home read only by scan_into's flush; progressive-count contract pinned by v286_rack_folder_import_never_blocks_the_frame_loop (the cfg(test) permit gate is one-permit-per-batch); card comment on t_2076e182

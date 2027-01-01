@@ -77,9 +77,21 @@ src/            application source (Rust 2021 edition)
                   the vowel
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
-                  — `play_len > avail` renders a silent extension);
+                  — `play_len > avail` renders a silent extension;
+                  v2960 `stretch` — an exact timeline:source ratio per
+                  clip. `cut` counts source samples, every other length
+                  timeline samples; convert with `Stretch::to_source` /
+                  `to_timeline`, and bound a 1:1 read with `read_end`.
+                  MIDI events get their time from `TickCtx::place` /
+                  `place_note` in tempo.rs, never from ticks directly);
                   insert/move/remove, snap, edge-trim math, auto child-lane
-                  on overlap, lane removal rules
+                  on overlap, lane removal rules. v3060: `auto_fades`
+                  derives the automatic crossfades of a track on demand,
+                  a stored `fade_in` / `fade_out` multiplies them; `Clip::spill`
+                  marks a clip that only sits on a child lane because
+                  `place_auto` found the base lane busy. v3290: playback
+                  (`xf_table`), exports and merge (`ClipXfTable::track` in
+                  audio/mod.rs) all take their crossfades from `auto_pairs`
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
                   into the primary folder, name resolution
   midipat.rs      SMF format-0 MIDI pattern model (PPQ 480; notes with
@@ -117,9 +129,16 @@ src/            application source (Rust 2021 edition)
   automation.rs   automation sources (LFO / step / curve) bound to any
                   plugin param, synth param, mixer or FX control;
                   v2950: `Automation::extended` gives a curve more time
-                  (a clip longer than its curve repeats it instead)
+                  (a clip longer than its curve repeats it instead).
+                  `Automation::in_clip` is the one clip-time rule (playback +
+                  export): v3090 reads a stretched clip's curve slower or
+                  faster; it never edits the shared nodes or length
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
+                  v3080 `stretch_to` bakes one stretched CLIP. The audio
+                  mixers never see a clip stretch: `derive_stretch` in
+                  audio/mod.rs swaps those clips for plain buffers on
+                  project publish and export prepare, off the RT thread
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
                   (feeds the MASTER OUT window)
   wake.rs         v251: the ONE seam background threads use to wake the egui
@@ -308,6 +327,9 @@ src/            application source (Rust 2021 edition)
                   v2750: the piano roll's body (`App::roll_body`): toolbar,
                   keys, note grid, lanes and their gestures; the window, focus
                   and saving stay in ui.rs (`roll_pass`, `roll_inner`)
+  ui/pitch_stroke.rs
+                  v3010: one freehand pitch stroke on a note, from the pen's
+                  samples to the note's new curve (only its range changes)
   ui/sample_edit_window.rs
                   v2760: the "Edit sample" window (`App::sample_edit_window`):
                   canvas, trim and fade handles, controls; opening, commits
@@ -801,7 +823,10 @@ so concurrent additions survive. Do not add new registrations or pin
   with fork). Helper exe resolves via `SLOOPER_PROBE_EXE` (tests) then
   the build.rs-baked `SLOOPER_EXE_PATH`; `SLOOPER_SCAN_INLINE` still
   forces in-process probes on both OSes. OS-split semantics: `w6_*` /
-  `w7_*` pins.
+  `w7_*` pins. `run_probes` (v3000) keeps up to four of these children
+  going at once, Wine bridges one at a time; forks and the scan cache stay
+  on the scan thread. Keep starting VST3s that declare their type: the
+  start is what greys out a plugin that crashes on load.
 - Loop region math: `loop_wrap`/`region_end` (`src/audio/mod.rs`); handles +
   modes in the grid toolbar (`src/ui.rs`, `LoopMode`)
 - Project format + migration: `src/project.rs`, `midi::migrate_shortcuts`

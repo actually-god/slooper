@@ -58,7 +58,7 @@ use windows::core::PCWSTR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -359,6 +359,16 @@ pub fn detach_to_toplevel(handle: u64) -> bool {
         }
         let mut rc = RECT::default();
         let _ = GetWindowRect(win, &mut rc);
+        // Still parked (its chrome never drew a slot): as a top-level it
+        // would open beside the main window, possibly off the screen.
+        // Start at the main window's corner instead.
+        if let Some(p) = parent_of(win) {
+            let mut o = POINT { x: 0, y: 0 };
+            if ClientToScreen(p, &mut o).as_bool() && rc.right <= o.x && rc.bottom <= o.y {
+                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+                rc = RECT { left: o.x, top: o.y, right: o.x + w, bottom: o.y + h };
+            }
+        }
         SetWindowLongW(
             win,
             GWL_STYLE,
@@ -367,15 +377,17 @@ pub fn detach_to_toplevel(handle: u64) -> bool {
         if SetParent(win, None).is_err() {
             return false;
         }
-        let _ = SetWindowPos(
-            win,
-            None,
-            rc.left,
-            rc.top,
-            (rc.right - rc.left).max(8),
-            (rc.bottom - rc.top).max(8),
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        let (mut w, mut h) = ((rc.right - rc.left).max(8), (rc.bottom - rc.top).max(8));
+        // v3410: all of the plugin, also when its slot showed only a part.
+        if let Some((k, kw, kh, _)) = first_sized_child(win) {
+            let _ = SetWindowPos(k, None, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut r = RECT { left: 0, top: 0, right: w.max(kw as i32), bottom: h.max(kh as i32) };
+            if AdjustWindowRect(&mut r, frame_style(), false).is_ok() {
+                (w, h) = (r.right - r.left, r.bottom - r.top);
+            }
+        }
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        let _ = SetWindowPos(win, None, rc.left, rc.top, w, h, flags);
         true
     }
 }
@@ -404,13 +416,16 @@ pub fn redock_to_embed(handle: u64) -> bool {
         if SetParent(win, Some(parent)).is_err() {
             return false;
         }
-        // Park at the parent's client origin keeping the size: the chrome
-        // sync pass lands the slot rect on the next UI frame.
+        // Park keeping the size: the chrome sync pass lands the slot rect
+        // on the next UI frame.
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(win, &mut rc);
+        let (x, y) = parked(rc.right - rc.left, rc.bottom - rc.top);
         let _ = SetWindowPos(
             win,
             None,
-            0,
-            0,
+            x,
+            y,
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
@@ -496,11 +511,14 @@ fn pinned_of(win: HWND) -> Option<(i32, i32)> {
         .and_then(|t| t.pinned.get(&(win.0 as isize)).copied())
 }
 
+/// The size the user dragged the window to, for the plugin to follow.
+///
+/// Never for a docked container (v3410): it only ever takes the slot the
+/// chrome drew, and the plugin owns its size. Passed on, a slot drawn before
+/// the plugin's size was known shrank the plugin to it, for good.
 fn take_resize(win: HWND) -> Option<(u32, u32)> {
-    tables()
-        .lock()
-        .ok()
-        .and_then(|mut t| t.resizes.remove(&(win.0 as isize)))
+    let size = tables().lock().ok()?.resizes.remove(&(win.0 as isize));
+    size.filter(|_| container_is_detached(win.0 as u64))
 }
 
 fn forget_window(win: HWND) {
@@ -577,6 +595,15 @@ fn container_style(embedded: bool, probe: bool) -> WINDOW_STYLE {
     style
 }
 
+/// Where an embedded container waits for its first chrome slot: just past
+/// the top left of the parent's client area, where Windows clips all of it.
+/// At (0, 0) the editor flashed over the main window's corner until the slot
+/// landed (v3160). Hiding it instead would fail the live-child check, which
+/// needs the plugin's window to be visible.
+fn parked(w: i32, h: i32) -> (i32, i32) {
+    (-w.max(8), -h.max(8))
+}
+
 /// Same, but the embed parent is EXPLICIT. v270 (card t_36d000e8): the
 /// production open paths capture `embed_parent()` ON the GUI lane at
 /// open time — the caller's `set_embed_parent` wrap is strictly ordered
@@ -594,14 +621,18 @@ unsafe fn create_container_at(
     let tname = utf16(&format!("slooper \u{2014} {title}"));
     let style = container_style(embedded.is_some(), probe_mode());
     let (w, h) = (size.0.max(8), size.1.max(8));
+    let (x, y) = match embedded {
+        Some(_) => parked(w, h),
+        None => (CW_USEDEFAULT, CW_USEDEFAULT),
+    };
     unsafe {
         let win = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name(),
             PCWSTR(tname.as_ptr()),
             style,
-            if embedded.is_some() { 0 } else { CW_USEDEFAULT },
-            if embedded.is_some() { 0 } else { CW_USEDEFAULT },
+            x,
+            y,
             w,
             h,
             embedded,
@@ -1329,6 +1360,9 @@ struct Editor {
     /// (plugin refused `effEditCanSizeWindow`). Same contract as the X11
     /// twin.
     fixed: Option<(i32, i32)>,
+    /// v3410: the plugin cannot resize itself, so its window was resized for
+    /// it. Undone when the editor docks.
+    stretched: bool,
     /// v22: live readback plumbing (see the X twin's `sync_cells` note).
     cells: Arc<crate::vsthost::VstParams>,
     ncell: usize,
@@ -1398,6 +1432,7 @@ unsafe fn make_editor(
     Some(Editor {
         handle,
         fixed: None,
+        stretched: false,
         watch: super::knobs::KnobWatch::new(cells.clone(), true),
         cells,
         ncell,
@@ -1411,6 +1446,18 @@ unsafe fn make_editor(
         house: Instant::now(),
         dead_ticks: 0,
         _keys: KeyHook::new(),
+    })
+}
+
+/// The size of the plugin in `win`. A docked plugin that tells none has the
+/// size of its window: the chrome waits for one (v3410).
+unsafe fn plugin_size(handle: &Vst2Handle, win: HWND) -> Option<(i32, i32)> {
+    edit_rect_locked(handle).or_else(|| {
+        if container_is_detached(win.0 as u64) {
+            return None;
+        }
+        let (_, w, h, _) = unsafe { first_sized_child(win) }?;
+        Some((w as i32, h as i32))
     })
 }
 
@@ -1431,6 +1478,15 @@ impl Editor {
                     }
                     self.handle
                         .dispatch(EFF_EDIT_IDLE, 0, 0, ptr::null_mut(), 0.0);
+                    // v3410: docked, the chrome gives no slot before it knows
+                    // the size, and an editor that paints on the container
+                    // itself cannot prove itself without one.
+                    if self.shared.width.load(Ordering::SeqCst) == 0 && !container_is_detached(self.win.0 as u64) {
+                        if let Some((w, h)) = plugin_size(&self.handle, self.win) {
+                            self.shared.height.store(h, Ordering::SeqCst);
+                            self.shared.width.store(w, Ordering::SeqCst);
+                        }
+                    }
                     // A child counts as a live editor only when VISIBLE
                     // with real geometry (the mapped+geometry rule of the
                     // X twin translated to `WS_VISIBLE` + client rect —
@@ -1541,6 +1597,7 @@ impl Editor {
                                 // the child; Windows itself sends it the
                                 // WM_SIZE its layout code listens for.
                                 if let Some((k, _, _, _)) = first_sized_child(self.win) {
+                                    self.stretched = true;
                                     let _ = SetWindowPos(
                                         k,
                                         None,
@@ -1552,6 +1609,12 @@ impl Editor {
                                     );
                                 }
                             }
+                        }
+                    }
+                    if self.stretched && !container_is_detached(self.win.0 as u64) {
+                        self.stretched = false;
+                        if let (Some((w, h)), Some((k, ..))) = (plugin_size(&self.handle, self.win), first_sized_child(self.win)) {
+                            let _ = SetWindowPos(k, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                         }
                     }
                     // Window-system housekeeping on a timer (v16 parity).
@@ -1569,7 +1632,7 @@ impl Editor {
                             return;
                         }
                         // Rect + size handling; the plugin owns its size.
-                        if let Some((w, h)) = edit_rect_locked(&self.handle) {
+                        if let Some((w, h)) = plugin_size(&self.handle, self.win) {
                             self.shared.width.store(w, Ordering::SeqCst);
                             self.shared.height.store(h, Ordering::SeqCst);
                             if (w, h) != *last_size && w > 0 && h > 0 {
@@ -2762,7 +2825,6 @@ pub fn probe_child(spec: &str) -> i32 {
 #[cfg(all(test, windows))]
 mod embed_tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, IsChild, SendMessageW, WM_DPICHANGED,
     };
@@ -2906,9 +2968,9 @@ mod embed_tests {
         let mut r = RECT::default();
         unsafe { GetWindowRect(win, &mut r) }.expect("child rect");
         assert_eq!(
-            (r.left, r.top),
+            (r.right, r.bottom),
             (ox, oy),
-            "born at the parent's client origin"
+            "born parked, just outside the parent's client area"
         );
     }
 
@@ -3050,6 +3112,148 @@ mod embed_tests {
         );
     }
 
+    /// A VST2 plugin 480x256 large whose window fills its container, run by
+    /// the real editor. Docked, it keeps its size whatever slot the chrome
+    /// draws, and tells it before it has proven itself. In its own window it
+    /// follows the frame the user drags.
+    #[test]
+    fn v3410_docked_plugin_keeps_its_size() {
+        use vst2::api::AEffect;
+        extern "C" fn dispatch(fx: *mut AEffect, op: i32, _: i32, _: isize, p: *mut c_void, _: f32) -> isize {
+            static NO_RECT: [i16; 4] = [0; 4];
+            static RECT: [i16; 4] = [0, 0, 256, 480]; // top, left, bottom, right
+            match op {
+                EFF_EDIT_OPEN => unsafe {
+                    let (class, name) = (utf16("STATIC"), utf16("v3410"));
+                    let style = WS_CHILD | WS_VISIBLE;
+                    let (c, n) = (PCWSTR(class.as_ptr()), PCWSTR(name.as_ptr()));
+                    CreateWindowExW(WINDOW_EX_STYLE(0), c, n, style, 0, 0, 480, 256, Some(HWND(p)), None, None, None)
+                        .expect("plugin window");
+                    1
+                },
+                13 => unsafe {
+                    let rect = if (*fx).version == 0 { &NO_RECT } else { &RECT };
+                    *(p as *mut *const i16) = rect.as_ptr();
+                    1
+                },
+                _ => 0,
+            }
+        }
+        extern "C" fn process(_: *mut AEffect, _: *const *const f32, _: *mut *mut f32, _: i32) {}
+        extern "C" fn process64(_: *mut AEffect, _: *const *const f64, _: *mut *mut f64, _: i32) {}
+        extern "C" fn set(_: *mut AEffect, _: i32, _: f32) {}
+        extern "C" fn get(_: *mut AEffect, _: i32) -> f32 {
+            0.0
+        }
+        for tells_its_size in [1, 0] {
+            let mut fx = AEffect {
+                magic: 0,
+                dispatcher: dispatch,
+                _process: process,
+                setParameter: set,
+                getParameter: get,
+                numPrograms: 0,
+                numParams: 0,
+                numInputs: 0,
+                numOutputs: 0,
+                flags: 1,
+                reserved1: 0,
+                reserved2: 0,
+                initialDelay: 0,
+                _realQualities: 0,
+                _offQualities: 0,
+                _ioRatio: 0.0,
+                object: ptr::null_mut(),
+                user: ptr::null_mut(),
+                uniqueId: 0,
+                version: tells_its_size,
+                processReplacing: process,
+                processReplacingF64: process64,
+                future: [0; 56],
+            };
+            let handle = Vst2Handle::from_addr(&mut fx as *mut AEffect as usize);
+            let p = make_parent();
+            let _ = unsafe { ShowWindow(p.0, SW_SHOWNA) };
+            let shared = Shared::new();
+            let cells = crate::vsthost::VstParams::new(&[]);
+            let parent = Some(p.0 .0 as usize);
+            let mut e = unsafe { make_editor(handle, "V3410", shared.clone(), cells, 0, parent) }.expect("editor");
+            let told = || (shared.width.load(Ordering::SeqCst), shared.height.load(Ordering::SeqCst));
+            let plugin = |e: &Editor| unsafe { first_sized_child(e.win) }.map(|(_, w, h, _)| (w, h)).expect("its window");
+            let pump = |e: &mut Editor| {
+                for _ in 0..2 {
+                    e.house = Instant::now().checked_sub(HOUSEKEEPING).expect("uptime");
+                    pump_messages();
+                    e.step();
+                }
+            };
+            assert_eq!(told(), (0, 0));
+            e.step();
+            assert_eq!(told(), (480, 256), "told on the first step");
+            pump(&mut e);
+            assert!(matches!(e.phase, Phase::Live { .. }), "proven");
+
+            let id = e.win.0 as u64;
+            for (w, h) in [(72, 64), (300, 160), (700, 500)] {
+                assert!(set_container_rect(id, 20, 30, w, h));
+                pump(&mut e);
+                assert_eq!((plugin(&e), told()), ((480, 256), (480, 256)), "slot {w}x{h}");
+            }
+            // Scrolled in a slot that shows a part of it, then given its own
+            // window: that one shows all of it.
+            assert!(set_container_rect(id, 20, 30, 300, 160) && set_container_scroll(id, 100, 50));
+            assert!(detach_to_toplevel(id));
+            pump(&mut e);
+            let mut client = RECT::default();
+            unsafe { GetClientRect(e.win, &mut client) }.expect("client rect");
+            assert_eq!((client.right, client.bottom), (480, 256), "detached");
+            assert_eq!(plugin(&e), (480, 256), "detached");
+            let (k, ..) = unsafe { first_sized_child(e.win) }.expect("its window");
+            assert_eq!((placed(k).0, placed(k).1), client_origin(e.win), "detached: from its first row");
+            unsafe { set_client_size(e.win, 600, 400) };
+            pump(&mut e);
+            assert_eq!(plugin(&e), (600, 400), "its own window: follows the frame");
+            // Docked again: the plugin and what it tells the chrome agree.
+            assert!(redock_to_embed(id));
+            pump(&mut e);
+            let size = if tells_its_size == 1 { (480, 256) } else { (600, 400) };
+            assert_eq!((plugin(&e), told()), ((size.0 as u32, size.1 as u32), size), "docked again");
+            e.teardown(false);
+        }
+    }
+
+    /// Until the chrome lands a slot, no pixel of an embedded container may
+    /// fall inside the main window, while Windows still calls it visible
+    /// (the live-child check needs that). Same after a re-dock.
+    #[test]
+    fn v3160_embedded_container_waits_out_of_sight() {
+        let p = make_parent();
+        set_embed_parent(p.0 .0 as u64);
+        let win = unsafe { create_container("V3160", (480, 256)) }.expect("embedded container");
+        set_embed_parent(0);
+        let _c = Ctx(win);
+        let (ox, oy) = client_origin(p.0);
+        let unseen = |what: &str| {
+            let (x, y, w, h) = placed(win);
+            assert_eq!((w, h), (480, 256), "{what}: keeps the plugin's size");
+            assert!(x + w <= ox && y + h <= oy, "{what}: at {x},{y}, client origin {ox},{oy}");
+        };
+        assert_ne!(container_style(true, false).0 & WS_VISIBLE.0, 0, "not hidden");
+        unseen("created");
+        unsafe { set_client_size(win, 920, 345) };
+        unseen("resized by the plugin");
+
+        // Detached before any slot landed: it must come up on the main
+        // window, not beside it.
+        assert!(detach_to_toplevel(win.0 as u64), "detach accepted");
+        assert_eq!((placed(win).0, placed(win).1), (ox, oy), "detached in view");
+        assert!(redock_to_embed(win.0 as u64), "redock accepted");
+        unseen("re-docked");
+
+        assert!(set_container_rect(win.0 as u64, 120, 57, 480, 256));
+        assert_eq!(placed(win), (ox + 120, oy + 57, 480, 256), "the slot brings it in");
+    }
+
     /// A top-level editor (detached by the user, or never embedded) follows
     /// the plugin's size and stays where it is on screen.
     #[test]
@@ -3147,6 +3351,8 @@ mod embed_tests {
         set_embed_parent(0);
         let _c = Ctx(win);
         assert!(!container_is_detached(win.0 as u64), "born embedded");
+        // In its slot, as the user sees it (v3160 covers detach before one).
+        assert!(set_container_rect(win.0 as u64, 40, 30, 320, 200));
 
         // Detach: leaves the parent, gets the W8a frame back, and keeps
         // its screen position (window rects are screen space for children).
@@ -3341,5 +3547,12 @@ impl EditorWindow {
             params: shared.params,
         };
         (window, closed)
+    }
+    /// v3410: what the plugin's thread reports: the container's handle and
+    /// the plugin's size.
+    pub(crate) fn stand_in_reports(&self, handle: u64, (w, h): (i32, i32)) {
+        self.hwnd.store(handle as usize, Ordering::SeqCst);
+        self.width.store(w, Ordering::SeqCst);
+        self.height.store(h, Ordering::SeqCst);
     }
 }

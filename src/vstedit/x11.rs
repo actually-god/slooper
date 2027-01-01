@@ -2969,6 +2969,13 @@ impl EditorWindow {
         };
         (window, closed)
     }
+    /// v3410: what the plugin's thread reports: the container's handle and
+    /// the plugin's size.
+    pub(crate) fn stand_in_reports(&self, handle: u64, (w, h): (i32, i32)) {
+        self.xid.store(handle as usize, Ordering::SeqCst);
+        self.width.store(w, Ordering::SeqCst);
+        self.height.store(h, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]

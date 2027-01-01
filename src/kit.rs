@@ -198,6 +198,8 @@ pub(crate) const MENU_SEARCH_W: f32 = 96.0;
 
 /// v2970: what the user typed into an open dropdown's search box. The rows
 /// closure of [`searchable`] skips each row whose label this does not show.
+/// The default shows every row, for a list without a search box.
+#[derive(Default)]
 pub(crate) struct MenuFilter {
     needle: String,
     shown: std::cell::Cell<bool>,
@@ -206,7 +208,6 @@ pub(crate) struct MenuFilter {
 impl MenuFilter {
     /// Whether the row with this full label belongs in the list. The case of
     /// letters does not matter.
-    #[allow(dead_code)] // as `searchable`
     pub(crate) fn shows(&self, label: &str) -> bool {
         let hit = self.needle.is_empty() || label.to_lowercase().contains(&self.needle);
         self.shown.set(self.shown.get() || hit);
@@ -231,7 +232,6 @@ struct MenuSearch {
 ///
 /// `combo.show_ui(ui, kit::searchable(|ui, find| ..))`
 /// `ui.menu_button(name, kit::scrolled(kit::searchable(|ui, find| ..)))`
-#[allow(dead_code)] // the dropdowns adopt it one card at a time (t_cba2e12f)
 pub(crate) fn searchable<R>(
     rows: impl FnOnce(&mut Ui, &MenuFilter) -> R,
 ) -> impl FnOnce(&mut Ui) -> R {
@@ -296,6 +296,48 @@ pub(crate) fn searchable<R>(
         }
         list.inner
     }
+}
+
+/// The last frames in which a popup with its own open flag was drawn, and in
+/// which Escape closed one. egui's popup memory has neither.
+#[derive(Clone, Copy, Default)]
+struct OwnPopup {
+    drawn: Option<u64>,
+    closed: Option<u64>,
+}
+
+fn own_popup_id() -> egui::Id {
+    egui::Id::new("kit_own_popup")
+}
+
+/// v3340: every `Popup::open_bool` goes through here, so Escape finds it:
+/// `show` draws the popup and clears the flag when the popup closes.
+pub(crate) fn own_popup<R>(ctx: &egui::Context, open: &mut bool, show: impl FnOnce(&mut bool) -> R) -> R {
+    let (id, now) = (own_popup_id(), ctx.cumulative_frame_nr());
+    *open &= ctx.data(|d| d.get_temp::<OwnPopup>(id)).is_none_or(|p| p.closed != Some(now));
+    let out = show(open);
+    if *open {
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<OwnPopup>(id).drawn = Some(now));
+    }
+    out
+}
+
+/// v3340: close the open dropdown or menu, before this frame draws any. One
+/// that egui tracks goes first: it can be a dropdown inside an [`own_popup`].
+pub(crate) fn close_popup(ctx: &egui::Context) -> bool {
+    if egui::Popup::is_any_open(ctx) {
+        egui::Popup::close_all(ctx);
+        return true;
+    }
+    let now = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let own = d.get_temp_mut_or_default::<OwnPopup>(own_popup_id());
+        let open = own.drawn.is_some_and(|last| now.saturating_sub(last) <= 1);
+        if open {
+            *own = OwnPopup { drawn: None, closed: Some(now) };
+        }
+        open
+    })
 }
 
 /// egui's close-on-click menus treat a scrollbar click like a row pick. A

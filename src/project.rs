@@ -28,10 +28,14 @@ pub const FORMAT: &str = "slooper-project";
 /// (`cut`/`play_len`, defaulted when absent) and the configured track count.
 ///
 /// v407 (card t_f9fc30c5, docs/TEMPO-MAP-DESIGN.md § 5): `VERSION` is the
-/// newest format this build can READ (4 = a multi-section tempo map);
+/// newest format this build can READ (5 = a stretched clip, v2960);
+/// [`TEMPO_VERSION`] marks a multi-section tempo map;
 /// [`BASE_VERSION`] is what a single-section project WRITES — byte-identical
 /// to every pre-v407 save. [`Project::file_version`] picks between them.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+/// Version stamped on a project with a multi-section tempo map or a
+/// rhythm-following clip, and no stretched clip.
+pub const TEMPO_VERSION: u32 = 4;
 /// Version stamped on a project whose tempo map has ONE section (today's
 /// format, unchanged).
 pub const BASE_VERSION: u32 = 3;
@@ -65,6 +69,10 @@ pub struct ProjClip {
     pub asset: u32,
     /// Timeline start in samples at the engine rate.
     pub pos: u64,
+    /// v3060: belongs to the base lane's line, see `Clip::spill` (absent =
+    /// false, and false is never written).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spill: bool,
     /// Source samples skipped at the start (left trim; v3, default 0).
     #[serde(default)]
     pub cut: u64,
@@ -90,6 +98,10 @@ pub struct ProjClip {
     /// written, so legacy files re-save byte-identical).
     #[serde(default, skip_serializing_if = "crate::tempo::Follow::is_time")]
     pub follow: crate::tempo::Follow,
+    /// v2960: time stretch `[timeline samples, source samples]` (absent =
+    /// not stretched, and never written then).
+    #[serde(default, skip_serializing_if = "crate::arrange::Stretch::is_identity")]
+    pub stretch: crate::arrange::Stretch,
 }
 
 fn unity_gain() -> f32 {
@@ -157,6 +169,11 @@ pub struct ProjTrack {
     /// name degrades to linear — the SAMPLER-XFADE § 4 law).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clip_xf_name: String,
+    /// v3290: the track follows the global crossfade curve (`clip_xf` is then
+    /// only what an older build plays). `None`: saved before this existed,
+    /// when `clip_xf` said sine whether or not anyone had picked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_xf_global: Option<bool>,
 }
 
 /// v219: the pre-v219-file default — equal power (sine), id 1.
@@ -373,6 +390,8 @@ impl Project {
 
     /// v407: the version a save must stamp — 4 iff sections are saved (or,
     /// v422, any non-default follow mode), else the unchanged [`BASE_VERSION`].
+    /// v2960: 5 as soon as one clip is stretched. Builds before 5 would drop
+    /// the stretch on their next save, so they have to refuse the file.
     pub fn file_version(&self) -> u32 {
         // v422: a non-default follow mode (project default or any clip) is
         // new state an older build would silently drop on re-save, so it
@@ -383,8 +402,11 @@ impl Project {
                 .tracks
                 .iter()
                 .any(|t| t.lanes.iter().flatten().any(|c| !c.follow.is_time()));
-        if sections || follows {
+        let mut clips = self.tracks.iter().flat_map(|t| t.lanes.iter().flatten());
+        if clips.any(|c| !c.stretch.is_identity()) {
             VERSION
+        } else if sections || follows {
+            TEMPO_VERSION
         } else {
             BASE_VERSION
         }
@@ -587,6 +609,7 @@ mod tests {
                 read_only: false,
                 clip_xf: 1,          // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
+                clip_xf_global: None,
                 fx: vec![TrackFxSave {
                     stem: "template".into(),
                     params: vec![1.0],
@@ -596,6 +619,7 @@ mod tests {
                     vec![ProjClip {
                         asset: 0,
                         pos: 0,
+                        spill: false,
                         cut: 0,
                         pre_pad: 0,
                         play_len: None,
@@ -604,6 +628,7 @@ mod tests {
                         fade_out: 0,
                         color: None,
                         follow: crate::tempo::Follow::Time,
+                        stretch: Default::default(),
                     }],
                     vec![],
                 ],
@@ -856,6 +881,7 @@ mod tests {
         let clip = ProjClip {
             asset: 0,
             pos: 0,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -864,6 +890,7 @@ mod tests {
             fade_out: 0,
             color: Some(7),
             follow: crate::tempo::Follow::Time,
+            stretch: Default::default(),
         };
         let pr = Project {
             format: FORMAT.into(),
@@ -902,6 +929,7 @@ mod tests {
                 read_only: false,
                 clip_xf: 1, // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
+                clip_xf_global: None,
             }],
             assets: vec![ProjAsset {
                 name: "kick".into(),
@@ -1338,6 +1366,7 @@ mod tests {
         pr.tracks[0].lanes = vec![vec![ProjClip {
             asset: 0,
             pos: 10,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -1346,6 +1375,7 @@ mod tests {
             fade_out: 0,
             color: None,
             follow: Follow::Time,
+            stretch: Default::default(),
         }]];
         save(&pth, &pr).unwrap();
         let before = std::fs::read_to_string(&pth).unwrap();
@@ -1374,6 +1404,7 @@ mod tests {
         let clip = |f| ProjClip {
             asset: 0,
             pos: 10,
+            spill: false,
             cut: 0,
             pre_pad: 0,
             play_len: None,
@@ -1382,17 +1413,18 @@ mod tests {
             fade_out: 0,
             color: None,
             follow: f,
+            stretch: Default::default(),
         };
         // (a) project default only, single section.
         let mut pr = sample();
         let v3 = serde_json::to_string_pretty(&pr).unwrap();
         pr.set_follow_default(Follow::Rhythm);
-        assert_eq!(pr.file_version(), VERSION);
+        assert_eq!(pr.file_version(), TEMPO_VERSION);
         pr.version = pr.file_version();
         save(&pth, &pr).unwrap();
         let back = load(&pth).unwrap();
         assert_eq!(back.follow_default(), Follow::Rhythm);
-        assert_eq!(back.version, VERSION);
+        assert_eq!(back.version, TEMPO_VERSION);
         assert_eq!(back.tempo_map().len(), 1, "no sections invented");
         assert_eq!(back.tempo_map().sections()[0].bpm, 96, "section 0 still from metro");
         // (b) back to Time: the exact legacy bytes.
@@ -1404,7 +1436,7 @@ mod tests {
         // (c) one Rhythm clip, default Time.
         let mut pc = sample();
         pc.tracks[0].lanes = vec![vec![clip(Follow::Time), clip(Follow::Rhythm)]];
-        assert_eq!(pc.file_version(), VERSION);
+        assert_eq!(pc.file_version(), TEMPO_VERSION);
         pc.version = pc.file_version();
         save(&pth, &pc).unwrap();
         let back = load(&pth).unwrap();
@@ -1426,7 +1458,7 @@ mod tests {
         let s0 = TempoSection { start_bar: 0, bpm: 90, num: 4, den: 4, sub: 1 };
         p1.set_tempo_map(&TempoMap::from_sections(vec![s0], s0));
         assert_eq!(p1.follow_default(), Follow::Rhythm);
-        assert_eq!(p1.version, VERSION);
+        assert_eq!(p1.version, TEMPO_VERSION);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

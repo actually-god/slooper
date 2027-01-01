@@ -123,7 +123,7 @@ const TOOLBAR: [&str; 10] = [
 ];
 // The fades' small captions sit on the text baseline (kit::caption), so their
 // cells are read by what the boxes and pickers paint.
-const STRIP: [&str; 6] = ["sine \u{b7} 2.00s", "Edit sample", "gain", " ms", "curve: sine", "reset"];
+const STRIP: [&str; 6] = ["sine \u{b7} 2.00s", "Edit sample", "gain", " %", "curve: sine", "reset"];
 
 /// Every row group shares ONE centre line (<=1 px) at the default, 853 and
 /// minimum (780) sizes; the top-bar toggle frames share ONE height; nothing
@@ -152,7 +152,7 @@ fn v514_main_rows_share_one_centre_line() {
             let st_sp = line[line.len() - 1] - line[0];
             assert!(st_sp <= 1.0, "{label}: clip strip spread {st_sp}");
         }
-        if let (Some(g), Some(f)) = (cy(&s, "gain"), cy(&s, " ms")) {
+        if let (Some(g), Some(f)) = (cy(&s, "gain"), cy(&s, " %")) {
             let rails: Vec<egui::Rect> = s
                 .rects
                 .iter()

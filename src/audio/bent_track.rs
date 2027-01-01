@@ -109,9 +109,10 @@ impl<'a> BentTrack<'a> {
         let (key, residual) = crate::tune::residual(edo, root, on.3);
         let tuning = residual + crate::tune::ref_offset_st() as f32;
         let bend = match self.drawn(at) {
-            Some(nb) => (0..=len)
-                .map(|i| tuning + nb.cents_at((i as f64 / len as f64) as f32) * 0.01)
-                .collect(),
+            Some(nb) => {
+                let shaped = nb.shaped();
+                (0..=len).map(|i| tuning + nb.cents_with((i as f64 / len as f64) as f32, shaped) * 0.01).collect()
+            }
             // The release holds the value just before the note-off: a glide that
             // starts there belongs to the next note.
             None => {
@@ -219,9 +220,7 @@ fn glide_line(clips: &[(&Pattern, Clip)], controls: &[MidiEv], ch: u8, sr: u32, 
             // The same trim and place as staging: outside the clip nothing plays.
             let points: Vec<(u64, f32)> = baked
                 .iter()
-                .map(|b| (tc.at(pat, cl, b.at, sr), bend_to_st(b.val)))
-                .filter(|p| p.0 >= cl.cut && p.0 - cl.cut < span)
-                .map(|(s, st)| (cl.pos.saturating_sub(cl.cut) + s, st))
+                .filter_map(|b| Some((tc.place(pat, cl, b.at, span, sr)?, bend_to_st(b.val))))
                 .collect();
             if let Some(first) = points.first() {
                 glides.push((first.0, seg.t0, points));
