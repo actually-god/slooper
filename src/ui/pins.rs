@@ -288,6 +288,8 @@
 #[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+// v3430: a track can be dragged down to one pixel.
+#[path = "v3430_track_min_tests.rs"] mod v3430_track_min_pins;
 // v3060: which overlaps crossfade, through paste, drag, trim, undo and reload.
 #[path = "v3060_paired_fades_tests.rs"] mod v3060_paired_fades_pins;
 // v2610: a dragged clip stays under the grab point.

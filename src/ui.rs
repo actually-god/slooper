@@ -1664,10 +1664,6 @@ struct ClipDrag {
     /// not jump when the drag begins. Negative when the grab point is right
     /// of the start, as it is inside a single clip.
     grab: i64,
-    /// v83: pointer Y at press. Group drags convert the pointer's travel
-    /// from here (in units of the grabbed lane's row height) into whole
-    /// row shifts.
-    grab_y: f32,
     /// Some(lane) for a SINGLE-clip drag: the pointer may then also move
     /// the clip vertically between the track's lanes (v18/v29/v34).
     /// Multi-clip groups (any group, including several clips on one
@@ -2414,12 +2410,16 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
 
 /// Nominal lane-strip height in the grid. A track's block is
 /// `lanes × LANE_H`, never shorter than `TRACK_MIN_H` (the height its
-/// mixer strip needs), so clips get tall waveforms and the mixer stays
+/// mixer strip needs) until the user resizes it, so clips get tall waveforms and the mixer stays
 /// aligned strip-to-track.
 const LANE_H: f32 = 48.0;
 const TRACK_MIN_H: f32 = 96.0;
-/// Smallest height a lane may be squeezed to when the user resizes a track.
-const LANE_MIN_H: f32 = 36.0;
+/// v3430: shortest height a track can be dragged to, whatever its lane count.
+/// The separator below it is not part of it and keeps its size.
+const TRACK_FLOOR_H: f32 = 1.0;
+/// v3430: shortest clip body that shows automation points and the "original"
+/// mark; they need this much room.
+const LANE_DETAIL_MIN_H: f32 = 22.0;
 /// Separation bar painted between adjacent tracks (the only gap left).
 /// v280 (card t_804a3ae8): back to 3.0 px — v275's 3 -> 5 px thickening
 /// targeted the wrong element (the BETWEEN-tracks bar instead of the
@@ -9615,12 +9615,15 @@ impl App {
     /// keep-the-slot rule picked.
     fn track_block_at(&self, from: usize, from_rect: &egui::Rect, y: f32) -> (usize, f32) {
         let sep = TRACK_SEP_HIT;
+        // v3430: each half of a separator counts as the track it touches, so
+        // a sideways drag on a 1 px track does not slip to its neighbour.
+        let half = sep * 0.5;
         let mut t = from;
-        if y > from_rect.max.y {
+        if y > from_rect.max.y + half {
             let mut top = from_rect.max.y + sep;
             while t + 1 < self.n_tracks {
                 let bottom = top + self.track_h(t + 1);
-                if y <= bottom {
+                if y <= bottom + half {
                     return (t + 1, top);
                 }
                 t += 1;
@@ -9628,11 +9631,11 @@ impl App {
             }
             let t = self.n_tracks.saturating_sub(1);
             (t, self.block_top(t, from, from_rect))
-        } else if y < from_rect.min.y {
+        } else if y < from_rect.min.y - half {
             let mut bottom = from_rect.min.y - sep;
             while t > 0 {
                 let top = bottom - self.track_h(t - 1);
-                if y >= top {
+                if y >= top - half {
                     return (t - 1, top);
                 }
                 t -= 1;
@@ -9663,7 +9666,7 @@ impl App {
     /// Lane index inside track `t` at pointer y (clamped to real lanes).
     fn lane_at(&self, t: usize, top: f32, y: f32) -> usize {
         let nl = self.arr.tracks[t].lanes.len().max(1);
-        let lh = (self.track_h(t) / nl as f32).max(1.0);
+        let lh = self.track_h(t) / nl as f32;
         (((y - top) / lh).floor().max(0.0) as usize).min(nl - 1)
     }
 
@@ -9801,14 +9804,14 @@ impl App {
     fn track_h(&self, t: usize) -> f32 {
         let lanes = self.arr.tracks[t].lanes.len().max(1) as f32;
         let auto = (lanes * LANE_H).max(TRACK_MIN_H);
-        let floor = (lanes * LANE_MIN_H).max(TRACK_MIN_H);
         match self.trk_height.get(t).copied().unwrap_or(0.0) {
             0.0 => auto,
-            h => h.max(floor),
+            h => h.max(TRACK_FLOOR_H),
         }
     }
 
-    /// User height for track `t` (clamped to the lane floor and a sane max).
+    /// User height for track `t`, the separator not included (clamped to
+    /// `TRACK_FLOOR_H` and a sane max).
     ///
     /// AUDIT (v208) — t_f660f6bc: production keeps exactly ONE call site —
     /// the arrangement separator-resize drag, the only EXPLICIT user
@@ -9816,15 +9819,12 @@ impl App {
     /// inflated the row when recording/fan-out added child lanes) and
     /// `do_remove_lane`'s symmetric shrink — a lane-count change now
     /// NEVER moves the user's height; the lanes divide the fixed row
-    /// (`lh = track_h(t) / nl` at paint time). The floor clamp below
-    /// (mirrored inside `track_h`) is the ONE sanctioned growth: a
-    /// pathological lane pile-up raises the row to exactly
-    /// `lanes × LANE_MIN_H` so every lane stays clickable. Law pinned by
-    /// ui::tests::v208_set_track_h_caller_audit.
+    /// (`lh = track_h(t) / nl` at paint time). v3430 retired the last
+    /// exception, the 36 px per lane floor: the lanes of a 1 px track share
+    /// that pixel. Law pinned by ui::tests::v208_set_track_h_caller_audit.
     fn set_track_h(&mut self, t: usize, h: f32) {
-        let floor = (self.arr.tracks[t].lanes.len().max(1) as f32 * LANE_MIN_H).max(TRACK_MIN_H);
         if let Some(s) = self.trk_height.get_mut(t) {
-            *s = h.clamp(floor, 1600.0);
+            *s = h.clamp(TRACK_FLOOR_H, 1600.0);
         }
     }
 
@@ -37425,7 +37425,9 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             let jack_grow = (th / TRACK_MIN_H).clamp(1.0, MIX_JACK_GROW_MAX);
             app.mix_geom.strip_jack.push(egui::Rect::from_center_size(
                 egui::pos2(jx + MIX_JACK_PLATE_W * 0.5, y + th * 0.5),
-                egui::vec2(MIX_JACK_PLATE_W, MIX_JACK_PLATE_H * jack_grow),
+                // v3430: never taller than its strip, so the plate and its
+                // drag zone stay off the neighbours (2 px keeps a cable end).
+                egui::vec2(MIX_JACK_PLATE_W, (MIX_JACK_PLATE_H * jack_grow).min(th.max(2.0))),
             ));
         }
         if y + th >= base.min.y && y <= base.max.y {
@@ -38240,7 +38242,13 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if app.mix_sb_rect.is_positive() {
         hit.max.x = hit.max.x.min(app.mix_sb_rect.left());
     }
-    let blank = mixer_head_blank(ui, app.mix_geom.mixer_view, hit);
+    let mut view = app.mix_geom.mixer_view;
+    if strip_rect.height() < MIX_STRIP_ROW_MIN_H {
+        // v3430: no divider runs along the top (the mixer's own header is
+        // there), and stepping aside from it would hide a 1 px first strip.
+        view.min.y -= ui.style().interaction.interact_radius;
+    }
+    let blank = mixer_head_blank(ui, view, hit);
     let sel = app.is_track_sel(t);
     let on = app.backend.engine.track_on(t);
     // v94 (sc-1): member of the multi-selection paints selectable; the
@@ -38273,6 +38281,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         ((sh_h - rows * MIX_STRIP_ROW_MIN_H) / (rows - 1.0)).clamp(0.0, MIX_STRIP_GAP_MIN)
     };
     let used = rows * row_h + (rows - 1.0) * gap;
+    // v3430: a strip shorter than the stack (its gap is 0 by then) keeps the
+    // rows that fit whole. A cut or hidden control must not take clicks.
+    let fit = (sh_h / row_h) as usize;
     // v327: the blank sits BELOW the stack — the rows are top-anchored
     // (pad = 0; `pad` is allocated BEFORE the rows, so anything positive
     // would push the stack DOWN toward the clip edge — the v50
@@ -38338,6 +38349,26 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
 
     let footprints = app.mix_geom.protected.begin(ui);
+    // v59: right-click opens the SAME Track color submenu the grid
+    // menu carries (shared helper — the two menus cannot drift).
+    // v61: the strip menu is also the entry point for track templates.
+    // v68: the menu body moved into the shared track_head_menu —
+    // the mix-page columns show the IDENTICAL menu.
+    let head_menu = |app: &mut App, head: &egui::Response| {
+        head.context_menu(crate::kit::scrolled(|ui| track_head_menu(ui, app, t)));
+    };
+    let head_click = |app: &mut App, m: egui::Modifiers| app.select_track_click(t, m.command, m.shift);
+    if fit == 0 {
+        // No room for the name button: the strip itself is the header.
+        if let Some(head) = blank {
+            let head = head.on_hover_text(app.arr.track_label(t, crate::arrange::LabelForm::Full));
+            if head.clicked() {
+                head_click(app, ui.input(|i| i.modifiers));
+            }
+            head_menu(app, &head);
+        }
+        return;
+    }
     // --- R1: identity + record + monitoring ---
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
@@ -38391,15 +38422,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             None => head,
         };
         if head.clicked() {
-            let m = ui.input(|i| i.modifiers);
-            app.select_track_click(t, m.command, m.shift);
+            head_click(app, ui.input(|i| i.modifiers));
         }
-        // v59: right-click opens the SAME Track color submenu the grid
-        // menu carries (shared helper — the two menus cannot drift).
-        // v61: the strip menu is also the entry point for track templates.
-        // v68: the menu body moved into the shared track_head_menu —
-        // the mix-page columns show the IDENTICAL menu.
-        head.context_menu(crate::kit::scrolled(|ui| track_head_menu(ui, app, t)));
+        head_menu(app, &head);
         // REC arms the selected recording sources on this track; STOP
         // bounces those takes together.
         let any_rec = app.rec_scope_active(t);
@@ -38601,18 +38626,30 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // into a 375/444 natural width precisely because of this).
     });
     // --- R2..R4: levels (single renderer with the mix columns) ---
-    level_row(ui, app, t, KIND_VOL, row_h);
-    level_row(ui, app, t, KIND_GAIN, row_h);
-    level_row(ui, app, t, KIND_PAN, row_h);
+    if fit > 1 {
+        level_row(ui, app, t, KIND_VOL, row_h);
+    }
+    if fit > 2 {
+        level_row(ui, app, t, KIND_GAIN, row_h);
+    }
+    if fit > 3 {
+        level_row(ui, app, t, KIND_PAN, row_h);
+    }
     // --- R5: the chain row — FX window entry (ALWAYS present: it is the
     // entry for the FIRST slot too) + one chip per loaded slot. Slots
     // are a LIST: they flow while they fit and a "+N" chip (opens the
     // chain window, hover names the hidden slots) replaces the tail, so
     // the row can never hit the v30 silent-drop.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
-        strip_fx_row(ui, app, t, row_h);
-    });
+    if fit > 4 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
+            strip_fx_row(ui, app, t, row_h);
+        });
+    }
+    if fit < 6 {
+        app.mix_geom.protected.record(ui, footprints);
+        return;
+    }
     // --- R6: the tail row — synth entry + routing + SC + lane ops +
     // readout. Worst-case width is the MIX_STRIP_CONTENT_W proof.
     ui.horizontal(|ui| {
@@ -39958,6 +39995,9 @@ fn auto_node_center(
         .as_ref()
         .map(|a| crate::automation::target_range(&a.target))
         .unwrap_or((0.0, 1.0));
+    if rect.height() < LANE_DETAIL_MIN_H {
+        return None;
+    }
     let x = x_of(x0, c.pos.saturating_add(n.t.max(0) as u64), sr, px);
     let f = ((n.v - mn) / (mx - mn).max(1e-9)).clamp(0.0, 1.0);
     let y = rect.max.y - 3.0 - f * (rect.height() - 6.0).max(1.0);
@@ -40761,7 +40801,10 @@ fn track_block(
     // the lane content near the boundary, where it must read) and BEFORE
     // the stack-wide playhead (central_panels paints it last over lanes
     // AND separation bars), so playhead continuity is untouched.
-    for k in 1..nl {
+    // v3430: lanes shorter than two dividers go without, or the dividers
+    // would hide the clips and reach past the track.
+    let dividers = if lane_h < 2.0 * TRACK_SEP { 1 } else { nl };
+    for k in 1..dividers {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
                 egui::pos2(block_top.x, block_top.y + k as f32 * lane_h - TRACK_SEP / 2.0),
@@ -40845,10 +40888,18 @@ pub(crate) static LANE_BODIES: std::sync::Mutex<Vec<(usize, usize)>> = const {
 /// elision budget subtracts it so the two never share pixels.
 const LANE_X_HINT_SLOT: f32 = 12.0;
 
+/// v3430: the body of a clip spanning `x0..x1` in lane strip `lane`: 1 px of
+/// lane shows above and below it, less on a strip under 4 px and none at 2 px,
+/// so the body never turns inside out. Paint and hit-tests share it.
+fn lane_clip_rect(lane: egui::Rect, x0: f32, x1: f32) -> egui::Rect {
+    let inset = (lane.height() * 0.5 - 1.0).clamp(0.0, 1.0);
+    egui::Rect::from_min_max(egui::pos2(x0, lane.min.y + inset), egui::pos2(x1, lane.max.y - inset))
+}
+
 /// v492: lane-strip text YIELD rule. `tag` is the lane tag's rect; an item
 /// painted at `[x, x + w]` from `base_y` that would share columns with the
-/// tag AND start above its bottom drops to just under the tag (strips are
-/// at least `LANE_MIN_H` = 36 px, so the 10-13 px item still fits). Pure
+/// tag AND start above its bottom drops to just under the tag (v3430: the
+/// caller leaves it out when the strip is too short for that). Pure
 /// geometry: the pin drives the real frame, this keeps the rule in one home.
 fn lane_yield_y(tag: egui::Rect, x: f32, w: f32, base_y: f32) -> f32 {
     let cols = x < tag.max.x && x + w > tag.min.x;
@@ -40995,7 +41046,8 @@ fn lane_row(
         .get(t)
         .copied()
         .flatten()
-        .and_then(|i| CLIP_PALETTE.get(i as usize).copied());
+        .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
+        .filter(|_| rect.height() >= 12.0);
     if let Some(sw) = chip {
         ui.painter().rect_filled(
             egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::vec2(7.0, 7.0)),
@@ -41013,7 +41065,10 @@ fn lane_row(
     );
     let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
     let tag_rect = egui::Rect::from_min_size(tag_pos, tag_g.size());
-    ui.painter().galley(tag_pos, tag_g, crate::kit::active_palette().muted);
+    // v3430: text that a short lane would cut is left out.
+    if tag_rect.max.y <= rect.max.y {
+        ui.painter().galley(tag_pos, tag_g, crate::kit::active_palette().muted);
+    }
     for (ci, (c, name)) in clips.iter().enumerate() {
         let alen = app.asset_len(c.asset);
         let cx0 = x_of(x0, c.pos, sr, px);
@@ -41022,10 +41077,7 @@ fn lane_row(
             continue;
         }
         let sel = app.sel_clips_set.contains(&(t, k, ci));
-        let cres = egui::Rect::from_min_max(
-            egui::pos2(cx0, rect.min.y + 1.0),
-            egui::pos2(cx1, rect.max.y - 1.0),
-        );
+        let cres = lane_clip_rect(rect, cx0, cx1);
         // Paint window = the VISIBLE slice of the source (span ∩ data),
         // never the full `avail`: passing avail made the whole remaining
         // asset scale into the trimmed rect, i.e. the content STRETCHED
@@ -41050,7 +41102,7 @@ fn lane_row(
         // v34 R13: automation clips show their curve in-line (faintly
         // always, brighter on hover) and paint NODE DOTS on hover —
         // grabbable right here, no manager round-trip.
-        if is_auto {
+        if is_auto && cres.height() >= LANE_DETAIL_MIN_H {
             if let Some(auto) = app
                 .assets
                 .get(c.asset as usize)
@@ -41198,7 +41250,9 @@ fn lane_row(
                 let ny = lane_yield_y(tag_rect, nx, g.size().x, rect.min.y + 2.0);
                 // The galley carries its own color (job format); the
                 // fallback is never consulted.
-                ui.painter().galley(egui::pos2(nx, ny), g, Color32::PLACEHOLDER);
+                if ny + g.size().y <= rect.max.y {
+                    ui.painter().galley(egui::pos2(nx, ny), g, Color32::PLACEHOLDER);
+                }
             }
         }
         // Trimmed state: mark where the asset's ORIGINAL data boundary
@@ -41224,13 +41278,15 @@ fn lane_row(
                     egui::Stroke::new(1.0, COL_ORIG_LEN),
                 );
             }
-            ui.painter().text(
-                egui::pos2(dend - 3.0, cres.max.y - 11.0),
-                egui::Align2::RIGHT_BOTTOM,
-                "original",
-                egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
-                COL_ORIG_LEN,
-            );
+            if cres.height() >= LANE_DETAIL_MIN_H {
+                ui.painter().text(
+                    egui::pos2(dend - 3.0, cres.max.y - 11.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    "original",
+                    egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
+                    COL_ORIG_LEN,
+                );
+            }
         }
         if sel {
             // Yellow end caps = the resize handles (same language as the
@@ -41253,7 +41309,9 @@ fn lane_row(
             );
             let xx = cx1 - 3.0 - xg.size().x;
             let xy = lane_yield_y(tag_rect, xx, xg.size().x, rect.min.y + 1.0);
-            ui.painter().galley(egui::pos2(xx, xy), xg, COL_DEL_HINT);
+            if xy + xg.size().y <= rect.max.y {
+                ui.painter().galley(egui::pos2(xx, xy), xg, COL_DEL_HINT);
+            }
         }
     }
     // Rack drag: ghost preview while a native egui drag hovers this strip
@@ -41269,10 +41327,7 @@ fn lane_row(
         let gx0 = x_of(x0, ns, sr, px).clamp(rect.min.x, rect.max.x);
         let gx1 = x_of(x0, ns + len, sr, px).clamp(rect.min.x + 2.0, rect.max.x);
         ui.painter().rect_stroke(
-            egui::Rect::from_min_max(
-                egui::pos2(gx0, rect.min.y + 1.0),
-                egui::pos2(gx1, rect.max.y - 1.0),
-            ),
+            lane_clip_rect(rect, gx0, gx1),
             2.0,
             egui::Stroke::new(2.0, COL_GHOST),
             egui::StrokeKind::Inside,
@@ -41286,10 +41341,7 @@ fn lane_row(
             let lx0 = x_of(x0, live.at, sr, px);
             let lx1 = x_of(x0, live.at + live.frames.len() as u64, sr, px);
             if lx1 > rect.min.x && lx0 < rect.max.x {
-                let gres = egui::Rect::from_min_max(
-                    egui::pos2(lx0.max(rect.min.x), rect.min.y + 1.0),
-                    egui::pos2(lx1.min(rect.max.x), rect.max.y - 1.0),
-                );
+                let gres = lane_clip_rect(rect, lx0.max(rect.min.x), lx1.min(rect.max.x));
                 ui.painter().rect_filled(
                     gres,
                     2.0,
@@ -41328,13 +41380,15 @@ fn lane_row(
                         );
                     }
                     let secs = live.frames.len() as f64 / sr.max(1.0);
-                    ui.painter().text(
-                        gres.min + egui::vec2(3.0, 1.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("REC {secs:.1}s"),
-                        egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
-                        COL_LIVE_TAKE_TXT,
-                    );
+                    if gres.height() >= 12.0 {
+                        ui.painter().text(
+                            gres.min + egui::vec2(3.0, 1.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("REC {secs:.1}s"),
+                            egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
+                            COL_LIVE_TAKE_TXT,
+                        );
+                    }
                 }
             }
         }
@@ -41372,7 +41426,7 @@ fn lane_row(
                 };
                 ui.painter().vline(
                     ex,
-                    rect.min.y + 1.0..=rect.max.y - 1.0,
+                    lane_clip_rect(rect, ex, ex).y_range(),
                     egui::Stroke::new(2.0, COL_CLIP_EDGE_HOT),
                 );
             } else if clips.iter().any(|(c, _)| {
@@ -41390,7 +41444,7 @@ fn lane_row(
         !app.os_drops.is_empty() || egui::DragAndDrop::payload::<usize>(ui.ctx()).is_some();
     if drop_in_flight && hover_pt.is_some_and(|p| rect.contains(p)) {
         ui.painter().rect_stroke(
-            rect.shrink(1.0),
+            lane_clip_rect(rect, rect.min.x + 1.0, rect.max.x - 1.0),
             2.0,
             egui::Stroke::new(1.5, crate::kit::active_palette().accent),
             egui::StrokeKind::Inside,
@@ -41625,9 +41679,10 @@ fn lane_row(
                     })
                     .find_map(|(ci, (c, _))| {
                         let alen0 = app.asset_len(c.asset);
-                        let cres0 = egui::Rect::from_min_max(
-                            egui::pos2(x_of(x0, c.pos, sr, px), rect.min.y + 1.0),
-                            egui::pos2(x_of(x0, c.end(alen0), sr, px), rect.max.y - 1.0),
+                        let cres0 = lane_clip_rect(
+                            rect,
+                            x_of(x0, c.pos, sr, px),
+                            x_of(x0, c.end(alen0), sr, px),
                         );
                         auto_node_hit(app, c, pt, 8.0, (x0, sr, px), cres0).map(|idx| (ci, idx))
                     });
@@ -41709,7 +41764,6 @@ fn lane_row(
                                         spill0,
                                         base0,
                                         grab: base0 as i64 - s_at_signed(x0, pt.x, sr, px),
-                                        grab_y: pt.y,
                                         lane0,
                                     });
                                 }
@@ -41812,9 +41866,10 @@ fn lane_row(
                     if let Some(pp) = resp.interact_pointer_pos() {
                         let c0 = clips[cc].0;
                         let alen0 = app.asset_len(c0.asset);
-                        let cres0 = egui::Rect::from_min_max(
-                            egui::pos2(x_of(x0, c0.pos, sr, px), rect.min.y + 1.0),
-                            egui::pos2(x_of(x0, c0.end(alen0), sr, px), rect.max.y - 1.0),
+                        let cres0 = lane_clip_rect(
+                            rect,
+                            x_of(x0, c0.pos, sr, px),
+                            x_of(x0, c0.end(alen0), sr, px),
                         );
                         let nt = s_at(x0, pp.x, sr, px)
                             .saturating_sub(c0.pos)
@@ -41844,16 +41899,16 @@ fn lane_row(
                 // between its track's lanes (groups row-shift instead —
                 // v83, see the else branch below).
                 // v29: past the track's rows it moves to the NEXT TRACK.
-                if let Some(l0) = d.lane0 {
+                // `rect` is THIS LANE's row; the cross-track walk
+                // needs the owning track's whole vertical span.
+                let lanes = app.arr.tracks[t].lanes.len();
+                let lh = rect.height();
+                let track_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, rect.min.y - (k as f32) * lh),
+                    egui::pos2(rect.max.x, rect.max.y + ((lanes - 1 - k) as f32) * lh),
+                );
+                if d.lane0.is_some() {
                     let (tt, cur, cc, _, _) = d.items[0];
-                    // `rect` is THIS LANE's row; the cross-track walk
-                    // needs the owning track's whole vertical span.
-                    let lanes = app.arr.tracks[t].lanes.len();
-                    let lh = rect.height();
-                    let track_rect = egui::Rect::from_min_max(
-                        egui::pos2(rect.min.x, rect.min.y - (k as f32) * lh),
-                        egui::pos2(rect.max.x, rect.max.y + ((lanes - 1 - k) as f32) * lh),
-                    );
                     let target_t = app.track_at_y(t, &track_rect, pt.y);
                     let moved = if target_t != tt {
                         // v34 R17: inside the TARGET track the pointer's Y
@@ -41871,9 +41926,7 @@ fn lane_row(
                         // Lane slot only while the drag still lives on this
                         // block's track; once the clip lives elsewhere this
                         // block just watches for the pointer coming back.
-                        let dl = ((pt.y - rect.center().y) / rect.height().max(1.0)).round() as i64;
-                        let nl = app.arr.tracks[tt].lanes.len() as i64;
-                        let target = (l0 as i64 + dl).clamp(0, nl - 1) as usize;
+                        let target = app.lane_at(t, track_rect.min.y, pt.y);
                         if target != cur {
                             app.arr.move_clip_lane(tt, cur, target, cc)
                                 .map(|index| (tt, target, index))
@@ -41905,12 +41958,15 @@ fn lane_row(
                     // travel moves the WHOLE group in whole LANE ROWS
                     // of the flattened (track, lane) grid: each
                     // member's target row is its drag-start row + the
-                    // rounded pointer-row delta, clamped to the grid
+                    // rows between the grabbed lane and the one under the
+                    // pointer (v3430: rows differ in height, so pixels
+                    // are not divided by one of them), clamped to the grid
                     // (recomputed from drag-start every frame, so a
                     // clamp never drifts). Selection ids, which ARE
                     // table indices, are remapped inside.
-                    let unit = rect.height().max(1.0);
-                    let dr = ((pt.y - d.grab_y) / unit).round() as i64;
+                    let (tt, top) = app.track_block_at(t, &track_rect, pt.y);
+                    let row = app.clip_row(tt, app.lane_at(tt, top, pt.y));
+                    let dr = row as i64 - app.clip_row(t, k) as i64;
                     app.group_shift_rows(dr);
                 }
                 app.drag_keeps_spill();
@@ -41946,11 +42002,10 @@ fn lane_row(
                 {
                     continue;
                 }
-                let cres = egui::Rect::from_min_max(
-                    egui::pos2(x_of(x0, c.pos, sr, px), rect.min.y + 1.0),
-                    egui::pos2(x_of(x0, c.end(alen), sr, px), rect.max.y - 1.0),
-                );
-                if !cres.contains(hp) {
+                let cres = lane_clip_rect(rect, x_of(x0, c.pos, sr, px), x_of(x0, c.end(alen), sr, px));
+                // v3430: a click on a clip too short to show its points
+                // would add one at the top or bottom of the range.
+                if !cres.contains(hp) || cres.height() < LANE_DETAIL_MIN_H {
                     continue;
                 }
                 let hit = auto_node_hit(app, c, hp, 8.0, (x0, sr, px), cres);
@@ -42875,6 +42930,8 @@ fn draw_asset_clip(
     sel: bool,
 ) {
     let p = ui.painter();
+    // v3430: a body too short for notes, curve or waveform is fill and outline.
+    let detail = body.width() >= 4.0 && rect.height() >= 6.0;
     p.rect_filled(rect, 2.0, fill.linear_multiply(0.45));
     // MIDI clips preview as an approximate piano roll: every
     // note is a small bar; pitch maps to the clip's vertical extent.
@@ -42883,13 +42940,13 @@ fn draw_asset_clip(
         .get(asset as usize)
         .and_then(|a| a.pattern.clone())
     {
-        if body.width() >= 4.0 {
+        if detail {
             let (cut, wlen) = win;
             let wlen = wlen.max(1);
             let alen = app.asset_len(asset).max(1);
             let lt = (pat.len_ticks.max(1)) as f64;
             let (lo_n, hi_n) = (24i32, 108i32);
-            let h = rect.height().max(6.0);
+            let h = rect.height();
             let col = if sel {
                 COL_CLIP_NOTES_SEL
             } else {
@@ -42938,7 +42995,7 @@ fn draw_asset_clip(
         .get(asset as usize)
         .and_then(|a| a.automation.clone())
     {
-        if body.width() >= 4.0 {
+        if detail {
             let (cut, wlen) = win;
             let wlen = wlen.max(1);
             let (mut lo, mut hi) = (f32::MAX, f32::MIN);
@@ -42956,7 +43013,7 @@ fn draw_asset_clip(
                 COL_AUTO_CURVE
             };
             let steps = (body.width() / 2.0).max(2.0) as i64;
-            let h = rect.height().max(6.0);
+            let h = rect.height();
             let mut prev: Option<egui::Pos2> = None;
             for i in 0..=steps {
                 let frac = i as f64 / steps as f64;
@@ -42979,7 +43036,7 @@ fn draw_asset_clip(
         p.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
         return;
     }
-    if body.width() >= 4.0 {
+    if detail {
         let alen = app.asset_len(asset).max(1);
         let (cut, wlen) = win;
         let wlen = wlen.min(alen.saturating_sub(cut)).max(1);
@@ -47945,7 +48002,9 @@ mod tests {
             "a sibling keeps its own height"
         );
         app.set_track_h(0, 10.0);
-        assert_eq!(app.track_h(0), TRACK_MIN_H, "clamped to the lane floor");
+        assert_eq!(app.track_h(0), 10.0, "below the automatic height (v3430)");
+        app.set_track_h(0, -5.0);
+        assert_eq!(app.track_h(0), 1.0, "clamped to one pixel");
     }
 
     #[test]
@@ -47953,8 +48012,7 @@ mod tests {
         // v208 re-target of `new_lane_duplicates_a_lanes_height`: the old
         // grow law ("a child lane grows the track by one old-lane height")
         // is RETIRED — recording must not override the user's size. The
-        // lanes share whatever the user set; an explicit resize still
-        // clamps to the (lane-count-aware) floor.
+        // lanes share whatever the user set, down to one pixel (v3430).
         let mut app = headless_app("grow");
         app.set_track_h(0, 200.0);
         app.arr.tracks[0].add_lane();
@@ -47963,10 +48021,11 @@ mod tests {
         // One number for the family: the lanes share whatever the user sets.
         app.set_track_h(0, 120.0);
         assert_eq!(app.track_h(0), 120.0);
-        // ... and never below the floor of the lane count in play (3
-        // squeeze-able lanes floor at 3 × LANE_MIN_H).
+        // v3430: the floor does not depend on the lane count.
         app.set_track_h(0, 40.0);
-        assert_eq!(app.track_h(0), 3.0 * LANE_MIN_H, "clamped to the 3-lane floor");
+        assert_eq!(app.track_h(0), 40.0);
+        app.set_track_h(0, 0.0);
+        assert_eq!(app.track_h(0), 1.0, "three lanes share one pixel");
     }
 
     // ---- regression pins: zoom range, sensitivity & centred default ----
@@ -103390,8 +103449,8 @@ mod tests {
     // ---- v208 (t_f660f6bc): the track height belongs to the user ----
     // LAW: a lane-count change NEVER changes a track's user-set height;
     // the lanes divide the fixed row (lh = track_h / nl). Only the
-    // separator-resize drag may call set_track_h, and the LANE_MIN_H
-    // floor valve inside track_h is the sole sanctioned growth.
+    // separator-resize drag may call set_track_h. v3430 retired the 36 px
+    // per lane floor, the one growth this law used to allow.
 
     #[test]
     fn v208_fanout_takes_keep_user_height() {
@@ -103417,8 +103476,6 @@ mod tests {
         let per_lane: Vec<usize> =
             app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).collect();
         assert!(per_lane.iter().all(|&n| n == 1), "one clip per lane: {per_lane:?}");
-        let lh = app.track_h(0) / 3.0;
-        assert!(lh >= LANE_MIN_H, "three lanes still clear the floor: {lh}");
     }
 
     #[test]
@@ -103435,19 +103492,15 @@ mod tests {
     }
 
     #[test]
-    fn v208_floor_valve_is_the_only_growth() {
-        // AC2: a pathological lane pile-up may raise the row ONLY to the
-        // LANE_MIN_H floor — exactly, no more (grow_for_lanes amplified
-        // growth is retired).
+    fn v208_many_lanes_keep_user_height() {
+        // v3430 re-target of `v208_floor_valve_is_the_only_growth`: a lane
+        // pile-up used to raise the row to 36 px per lane.
         let mut app = headless_app("v208valve");
         app.set_track_h(0, 100.0);
         for _ in 0..4 {
             app.arr.tracks[0].add_lane();
         }
-        let want = (5.0 * LANE_MIN_H).max(TRACK_MIN_H);
-        assert_eq!(app.track_h(0), want, "the floor valve reports the FLOOR, nothing else");
-        let lh = app.track_h(0) / 5.0;
-        assert!(lh >= LANE_MIN_H, "lanes clear the floor by construction: {lh}");
+        assert_eq!(app.track_h(0), 100.0, "five lanes share the user's 100");
     }
 
     #[test]

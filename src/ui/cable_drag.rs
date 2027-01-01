@@ -82,11 +82,18 @@ fn target_at(ui: &egui::Ui, app: &App, p: egui::Pos2, from: usize, columns: bool
     } else {
         (&app.mix_geom.strip_jack, &app.mix_geom.strip)
     };
-    (0..app.n_tracks.min(MAX_LOOPS)).find(|&t| {
-        t != from
-            && (plates.get(t).is_some_and(|r| r.expand(6.0).contains(p))
-                || bodies.get(t).is_some_and(|r| r.contains(p)))
-    })
+    // v3430: on short tracks the generous plates overlap; the nearest wins.
+    let near = |t: usize| {
+        let away = |r: Option<&egui::Rect>| r.map_or(f32::INFINITY, |r| r.distance_to_pos(p));
+        away(plates.get(t)).min(away(bodies.get(t)))
+    };
+    (0..app.n_tracks.min(MAX_LOOPS))
+        .filter(|&t| {
+            plates.get(t).is_some_and(|r| r.expand(6.0).contains(p))
+                || bodies.get(t).is_some_and(|r| r.contains(p))
+        })
+        .min_by(|&a, &b| near(a).total_cmp(&near(b)))
+        .filter(|&t| t != from)
 }
 
 /// (sender, receiver) of a cable pressed on `from`'s OUT or IN half and
