@@ -376,7 +376,7 @@ pub fn render(
             }
         }
         ui.add(
-            egui::TextEdit::singleline(name)
+            crate::kit::text_box(name)
                 .hint_text(spec.hint)
                 .desired_width(spec.name_width)
                 // The sanitizer caps at 48 — the box caps at the same

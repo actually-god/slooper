@@ -247,7 +247,7 @@ fn v1081_chain_labels_and_controls_align() {
             // ---- the right_to_left ACTION cluster: the × right edge is one x --
             let xs: Vec<egui::Rect> = v
                 .iter()
-                .filter(|(s, px, _, _)| s == "\u{d7}" && *px == 13.0)
+                .filter(|(s, px, _, _)| s == "\u{d7}" && *px == crate::kit::TEXT_BODY_PX)
                 .map(|x| x.3)
                 .collect();
             assert!(

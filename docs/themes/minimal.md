@@ -80,10 +80,16 @@ numbers drift).
 
 | surface | built-in (controls / separators) | minimal (controls / separators) |
 |---|---|---|
-| arrangement + topbar | 25 / 7 | 15 / 5 |
+| arrangement + topbar | 25 / 7 | 14 / 5 |
 | mixer | 98 / 18 | 95 / 18 |
-| plugin editor | 28 / 3 | 22 / 3 |
-| piano roll (config rows) | 31 / 155 | 29 / 155 |
+| plugin editor | 28 / 3 | 24 / 3 |
+| piano roll (config rows) | 30 / 155 | 29 / 155 |
+
+_v3450 (card t_75971089): with the larger type, the scrollable grid row's
+`auto-quantize new recordings` label now falls outside the measurement band
+in Minimal (15/5 → 14/5), and outside the built-in viewport behind the roll
+(31/155 → 30/155). Tighter gaps between effect controls and readouts bring
+two more texts into view in Minimal (22/3 → 24/3). Window sizes are unchanged._
 
 _v1800 (card t_2ed0aec5): the piano roll's icon row adds the Select, Erase and Pitch curve buttons (vector strokes only); piano-roll built-in 31/127→31/155, minimal 29/127→29/155._
 
