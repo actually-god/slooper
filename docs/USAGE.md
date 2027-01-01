@@ -549,6 +549,11 @@ on the clip). Three buttons then act on the selected asset:
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Ctrl + A** selects every clip. A group drags sideways as one unit. **Delete**
   removes all selected placements; the assets stay in the rack.
+- **Audition from the playhead**: give *audition clip from playhead* a key or a
+  MIDI button under Settings ▸ editing. With one audio clip selected it plays
+  only that clip, from the playhead to the clip's end, with its trim, stretch,
+  gain and fades but without effects. Press again to stop. If the project is
+  playing or recording it goes on, but you hear only the clip until it ends.
 - **Child lanes**: **+** adds a lane to a track; **−** removes the last one
   (its clips go with it — base lane only ever survives). Recording or
   dropping onto an occupied base lane **opens a child lane
@@ -1679,7 +1684,8 @@ next/prev (clamped), **play all**, **stop all**, **save**, **save as**, **export
 **metronome**, **go to start**, **go to end** (the skip buttons' keys), **rack
 search**, **interface zoom** in / out / 100 %, and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
-**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**.
+**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**,
+**audition clip from playhead** (no default key).
 Each runs only from the key in its row, and one key serves clips, piano-roll
 notes and automation nodes. Two fixed keys stay as well: `Backspace` always
 deletes and `F9` always flips the mixer layout. The keys of the command palette,

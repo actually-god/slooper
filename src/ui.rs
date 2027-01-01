@@ -80,6 +80,7 @@ mod sample_header_tools;
 mod sample_edit_window;
 mod sample_envelope_controls;
 mod clip_row;
+mod clip_audition;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -24442,6 +24443,7 @@ impl App {
             MidiAction::ZoomIn => self.set_gui_zoom(self.gui_scale + 0.1),
             MidiAction::ZoomOut => self.set_gui_zoom(self.gui_scale - 0.1),
             MidiAction::ZoomReset => self.set_gui_zoom(1.0),
+            MidiAction::AuditionClip => self.toggle_clip_audition(),
             MidiAction::Reserved => {}
         }
     }
@@ -46413,7 +46415,8 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 18] = [
 /// here, app-global like the rest of this menu. The mix page's row
 /// adds a second key to the fixed F9, and Backspace deletes whatever the
 /// delete row holds; every other row holds the only key.
-const SETTINGS_EDITING_ROWS: [MidiAction; 18] = [
+const SETTINGS_EDITING_ROWS: [MidiAction; 19] = [
+    MidiAction::AuditionClip,
     MidiAction::SplitSelection,
     MidiAction::DuplicateSelection,
     MidiAction::MergeSelection,
@@ -47091,7 +47094,7 @@ mod tests {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
         // Persisted bindings index MidiAction::ALL. Check the current width
         // here; Config's migration translates the older table widths.
-        assert_eq!(N_ACTIONS, 116);
+        assert_eq!(N_ACTIONS, 117);
         // Space is the default global transport toggle.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -120308,7 +120311,7 @@ mod tests {
 
     #[test]
     fn v377_undo_slots_appended_with_combo_defaults() {
-        assert_eq!(N_ACTIONS, 116);
+        assert_eq!(N_ACTIONS, 117);
         // the v363 nudge quartet keeps 104..=107; the history pair APPENDS after it
         assert_eq!(MidiAction::ALL[107], MidiAction::NudgeDown, "nothing moved");
         assert_eq!(MidiAction::ALL[108], MidiAction::Undo);
