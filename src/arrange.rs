@@ -346,8 +346,8 @@ impl Clip {
 pub(crate) struct ClipFades {
     pub start: u64,
     pub end: u64,
-    in_end: u64,
-    out_start: u64,
+    pub in_end: u64,
+    pub out_start: u64,
     in_step: f32,
     out_step: f32,
 }
