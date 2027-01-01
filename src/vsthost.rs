@@ -1317,7 +1317,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 // Windows, where `.dll` names are the plugins themselves).
                 if cfg!(unix)
                     && skip_bridged
-                    && (name.contains(".dll.") || dir.to_string_lossy().contains("/yabridge/"))
+                    && (name.contains(".dll.") || is_yabridge_output(&dir))
                 {
                     continue;
                 }
@@ -8039,6 +8039,26 @@ mod tests {
         std::fs::copy(w6_fixture("w6-vst2.so"), dir.join("w6-live.so")).unwrap();
         let entries = scan_with(std::slice::from_ref(&dir), false);
         w6_assert_clean_effect(&entries, "w6-live.so");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v2980: `SLOOPER_SKIP_BRIDGED=1` also covers wrappers sitting
+    /// directly in `<scan dir>/yabridge`, yabridge's default output folder.
+    #[cfg(unix)] // loads the Linux .so fixture through the fork probe
+    #[test]
+    fn v2980_skip_bridged_covers_the_default_yabridge_folder() {
+        let dir = w6_temp_dir("v2980");
+        std::fs::create_dir_all(dir.join("yabridge")).unwrap();
+        std::fs::copy(w6_fixture("w6-vst2.so"), dir.join("yabridge/v2980.so")).unwrap();
+        std::env::set_var("SLOOPER_BRIDGE_PROBE", "0");
+        let skipped = scan_with(std::slice::from_ref(&dir), true);
+        let scanned = scan_with(std::slice::from_ref(&dir), false);
+        std::env::remove_var("SLOOPER_BRIDGE_PROBE");
+        assert!(
+            skipped.is_empty(),
+            "skip on must not probe the wrapper: {skipped:?}"
+        );
+        w6_assert_clean_effect(&scanned, "v2980.so");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
