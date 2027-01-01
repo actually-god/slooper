@@ -8,7 +8,7 @@
 >   instead (v2380, [PITCH-BEND-DESIGN.md](PITCH-BEND-DESIGN.md)).
 > - The curve-type selector sits in the piano-roll toolbar, not at the bottom of the canvas.
 > - The right-click menu offers **Clear curve**; the numeric controls apply to legacy glide segments.
-> - The curve fit aims for 4 ¢ but can exceed it at the 16-point cap.
+> - The curve fit aims for 4 ¢ but can exceed it at 16 points per stroke.
 
 Status: IMPLEMENTED — engine + curve data model (v101, derived-lane
 delivery), in-roll editor UI (v102), scripted-instrument delivery
@@ -122,9 +122,14 @@ Keep our Z gesture (already the glide-lane language — and coincidentally
 septabee's). The glide lane strip is REPLACED by on-note curves.
 
 - **Draw**: hover/hold a note → `Z + drag` outward from the note body.
-  The stroke starts at (note start, 0 ¢) and follows the pointer:
-  x maps to time within the note (clamped to note length), y maps to
-  cents (note's row = 0 ¢). Release commits through the deterministic
+  The stroke starts where the button goes down and follows the pointer
+  in either direction (v3010): x maps to time within the note (clamped to
+  note length), y maps to cents (note's row = 0 ¢). Within 4 px of the
+  existing curve (0 ¢ on a note without one) it starts on that curve, and
+  within 4 px of a note end it reaches that end. Only the span from press
+  to release is replaced (`NoteBend::splice`); the rest of the curve stays
+  within 1 ¢, steep segments included. Release
+  commits through the deterministic
   SMART FIT (v268, card t_91a42416): the FEWEST nodes such that the
   curve reconstructed WITH per-node curvature stays within ε = 4 ¢ of
   the drawn stroke, each node carrying the best curvature from the fit
@@ -133,15 +138,17 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   engine's shaped `cents_at` law, not a straight-line proxy, so the fit
   optimizes the curve the synth actually plays. A node whose best
   curvature is ≈0 stays UNSHAPED (straight strokes keep the v264
-  zero-extra-bytes wire), and the node count never exceeds
-  `NB_MAX_PTS` (16), so the engine's decimation never fires on a fitted
-  curve.
+  zero-extra-bytes wire), and one stroke gets at most `NB_FIT_PTS` (16)
+  nodes. A curve redrawn in parts can hold more, up to `NB_MAX_PTS`.
+  Point times are stored in 1/1000 of the note, and where a point needs
+  finer, also in 1/1,000,000 in the additive `slooper-nbt` meta (v3010),
+  which older readers ignore.
 - **Draw modes** (v268; MOVED to the roll's TOP config row by v273, card
   t_001da578 — the bottom band overlapped the velocity lane): toggles how
   a stroke commits — **continuous** = the smart-fit
   multi-point curve above (the default; the pre-v268 commit behaviour
   modulo the fit); **simple** = exactly ONE curve point: the stroke
-  becomes a single segment (start → one bend endpoint) carrying the
+  becomes a single segment (press → one bend endpoint) carrying the
   best-fit curvature, regardless of tolerance. The mode persists in the
   app config (`nb_draw_mode`; old configs load continuous) and
   switching modes NEVER touches stored curves.
@@ -229,7 +236,7 @@ pub struct NoteBend {
     /// Control points, sorted by t, strictly increasing t.
     /// t = fraction of the NOTE LENGTH [0..=1]; cents = semitone x100
     /// offset from the note's own row, clamped ±2400.
-    pub pts: Vec<(f32, f32)>,   // 2..=16 points, UI enforces cap
+    pub pts: Vec<(f32, f32)>,   // 2..=NB_MAX_PTS points
 }
 // Pattern gains:
 pub note_bends: Vec<NoteBend>,        // table; handles below index it

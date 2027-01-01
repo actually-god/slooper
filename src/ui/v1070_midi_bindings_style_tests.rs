@@ -12,7 +12,7 @@
 // stays that way:
 //   * window title bar + body scroll: the shared side-window chrome (v594 /
 //     v1028) - one renderer for all four windows.
-//   * search row: target_search_inline - the automation manager's own renderer
+//   * search row: target_search_inline - the shared search box renderer
 //     (v584/v597), so the two surfaces cannot drift.
 //   * target combo: default ComboBox chrome (the v1064 SETTINGS contract).
 //   * "bind knob…": 13 px STRONG primary-action label on the default 18 px /

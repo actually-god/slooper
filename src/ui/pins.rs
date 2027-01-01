@@ -121,9 +121,13 @@
 #[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
 #[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
+// v3250: the snap dropdown of the roll has a search box.
+#[path = "v3250_roll_snap_search_tests.rs"] mod v3250_roll_snap_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
+// v3240: the roll's preview list has a search box.
+#[path = "v3240_roll_route_search_tests.rs"] mod v3240_roll_route_search_pins;
 #[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
 #[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
 #[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
@@ -179,6 +183,8 @@
 #[path = "v1570_vst3_suite_tests.rs"] mod v1570_vst3_suite_pins;
 #[path = "v1390_rack_filter_tests.rs"] mod v1390_rack_filter_pins;
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
+// v3230: the target dropdown of the automation manager has a search box.
+#[path = "v3230_auto_target_search_tests.rs"] mod v3230_auto_target_search_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
 #[path = "v1990_playhead_start_tests.rs"] mod v1990_playhead_start_pins;
@@ -237,12 +243,16 @@
 #[path = "v2660_sampler_state_tests.rs"] mod v2660_sampler_state_pins;
 // v2670: PARAMETERS windows of hosted plugins stay open side by side.
 #[path = "v2670_many_params_windows_tests.rs"] mod v2670_many_params_windows_pins;
+// v3180: their program, bend range and preset dropdowns have a search box.
+#[path = "v3180_preset_picker_search_tests.rs"] mod v3180_preset_picker_search_pins;
 // v2620: they stay open through chain edits.
 #[path = "v2620_editors_survive_tests.rs"] mod v2620_editors_survive_pins;
 // v2500: windows of hosted plugins stay open side by side.
 #[path = "v2500_hosted_editors_tests.rs"] mod v2500_hosted_editors_pins;
 // v2120: a project with missing asset files still saves.
 #[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
+// v3190: the load dropdown of every preset bar has a search box.
+#[path = "v3190_preset_load_search_tests.rs"] mod v3190_preset_load_search_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
 // v2450: tempo and time signature edits undo.
@@ -265,10 +275,16 @@
 #[path = "v2550_export_tempo_curve_tests.rs"] mod v2550_export_tempo_curve_pins;
 // v2340: the grid stays still under a held press.
 #[path = "v2340_drag_keeps_track_tests.rs"] mod v2340_drag_keeps_track_pins;
+// v3060: which overlaps crossfade, through paste, drag, trim, undo and reload.
+#[path = "v3060_paired_fades_tests.rs"] mod v3060_paired_fades_pins;
 // v2610: a dragged clip stays under the grab point.
 #[path = "v2610_drag_grab_point_tests.rs"] mod v2610_drag_grab_point_pins;
 // v2950: a curve extended by a bar is edited and heard there.
 #[path = "v2950_auto_extend_tests.rs"] mod v2950_auto_extend_pins;
+// v3210: the snap dropdown of the automation dock has a search box.
+#[path = "v3210_auto_snap_search_tests.rs"] mod v3210_auto_snap_search_pins;
+// v3200: the editor's length unit dropdown has a search box.
+#[path = "v3200_auto_len_search_tests.rs"] mod v3200_auto_len_search_pins;
 
 // v3020: the global auto-crossfade preferences persist.
 #[path = "v3020_auto_xf_tests.rs"] mod v3020_auto_xf_pins;
