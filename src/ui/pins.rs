@@ -322,6 +322,8 @@
 
 // v3290: overlaps crossfade by the global setting in playback and exports.
 #[path = "v3290_auto_xfade_tests.rs"] mod v3290_auto_xfade_pins;
+// v3600: the automatic crossfades are drawn on the clips.
+#[path = "v3600_show_fades_tests.rs"] mod v3600_show_fades_pins;
 // v3370: the top bar folds its time controls by measured space.
 #[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;
 // v3450: default text sizes.
