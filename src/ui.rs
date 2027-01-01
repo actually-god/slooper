@@ -21799,10 +21799,6 @@ impl App {
             return;
         }
         let ppp = ctx.pixels_per_point();
-        let hwnd = self.embed_hwnd.unwrap_or(0);
-        // egui's logical screen points -> PHYSICAL, minus the parent's
-        // client origin (SetWindowPos on a child is parent-CLIENT space).
-        let (ox, oy) = crate::vstedit::embed_parent_origin(hwnd);
         let rects: Vec<(u64, (i32, i32, i32, i32))> = self
             .embed_slot
             .iter()
@@ -21810,17 +21806,7 @@ impl App {
             // its slot must not receive parent-client coordinate syncs —
             // it is a top-level now and owns its geometry.
             .filter(|&(xid, _)| !crate::vstedit::container_is_detached(*xid))
-            .map(|(xid, r)| {
-                (
-                    *xid,
-                    (
-                        (r[0] * ppp).round() as i32 - ox,
-                        (r[1] * ppp).round() as i32 - oy,
-                        (r[2] * ppp).round().max(8.0) as i32,
-                        (r[3] * ppp).round().max(8.0) as i32,
-                    ),
-                )
-            })
+            .map(|(xid, r)| (*xid, crate::vstedit::embed_container_px(*r, ppp)))
             .collect();
         for (xid, geo) in rects {
             if self.embed_sync.get(&xid) != Some(&geo) {
