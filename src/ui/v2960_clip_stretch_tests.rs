@@ -71,7 +71,8 @@ fn v2960_copies_keep_the_stretch() {
     app.clipboard_paste();
     let clips = app.arr.tracks[0].lanes.iter().flat_map(|l| &l.clips);
     let pasted: Vec<_> = clips.filter(|c| c.asset == a && c.pos == 0).collect();
-    assert_eq!(pasted, [&Clip { pos: 0, ..want }]);
+    // v3060: the base lane was busy, so the copy carries the spill mark.
+    assert_eq!(pasted, [&Clip { pos: 0, spill: true, ..want }]);
 }
 
 /// v3080: an engine fed straight from the arrangement plays the whole

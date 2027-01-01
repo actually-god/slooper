@@ -83,7 +83,11 @@ src/            application source (Rust 2021 edition)
                   timeline samples; convert with `Stretch::to_source` /
                   `to_timeline`, and bound a 1:1 read with `read_end`);
                   insert/move/remove, snap, edge-trim math, auto child-lane
-                  on overlap, lane removal rules
+                  on overlap, lane removal rules. v3060: `auto_fades`
+                  derives the automatic crossfades of a track on demand,
+                  a stored `fade_in` / `fade_out` overrides them; `Clip::spill`
+                  marks a clip that only sits on a child lane because
+                  `place_auto` found the base lane busy
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
                   into the primary folder, name resolution
   midipat.rs      SMF format-0 MIDI pattern model (PPQ 480; notes with
