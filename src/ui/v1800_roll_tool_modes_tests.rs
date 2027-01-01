@@ -249,7 +249,7 @@ fn v1800_curve(app: &mut App, ctx: &egui::Context, by_key: bool) -> (Pattern, St
         v1770_click(app, ctx, "Pitch curve");
     }
     let undo = v1800_undo_len(app);
-    let pts = [(60.0, 60), (240.0, 62), (480.0, 61), (720.0, 63), (900.0, 62)].map(|(t, row)| v1800_at(app, t, row));
+    let pts = [(1.0, 60), (240.0, 62), (480.0, 61), (720.0, 63), (959.0, 62)].map(|(t, row)| v1800_at(app, t, row));
     if by_key {
         frame(app, ctx, vec![key_ev(egui::Key::Z, Default::default())]);
     }

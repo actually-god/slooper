@@ -1078,16 +1078,21 @@ the note body, no separate lane to discover:
 - **Draw**: hold **Z** and drag across the note, or turn on **Pitch curve**
   on the roll's toolbar and drag without the key. The stroke becomes the
   curve — along the note's length in time, cents off the note's row in
-  height. Release the stroke over **another note** and the slide lands
+  height. It starts where you press and ends where you release, in either
+  direction. Release the stroke over **another note** and the slide lands
   exactly on that note's pitch: an 808-style note-to-note slide in one
   gesture.
+- **Redraw a part**: zoom in and draw over the part you want to change.
+  Only the curve between press and release changes; the rest keeps its
+  shape. Press within 4 pixels of the curve to start exactly on it. Moving
+  back takes the end of the stroke off again.
 - **Draw mode** (the roll's top config row): **continuous** (the default)
   commits the stroke as a *smart fit* — the fewest points that stay within
   4 cents of what you drew, each with its own curvature; **simple** commits
   exactly ONE segment carrying the best-fit curvature. The choice is
   remembered, and a note with a curve draws its bar bent along it.
 - **Edit**: select the note and its **control points** appear as dots
-  (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
+  (±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
 - **Add a point**: **double-click** the note. The point lands on the curve
@@ -1777,8 +1782,9 @@ Routes are saved with the project
 
 **Plugin notes** heads the same popup on tracks whose VST3 instrument
 generates notes (a sequencer such as Stochas, or an arpeggiator). Pick the
-track whose instrument should play them. The entry stays visible while a
-choice is set, so you can turn it **Off** after removing the plugin.
+track whose instrument should play them, typing part of its name to shorten
+the list. The entry stays visible while a choice is set, so you can turn it
+**Off** after removing the plugin.
 
 - Notes and their velocities are sent, not pitch bend or controllers.
 - Nothing is sent while the source track is muted.
