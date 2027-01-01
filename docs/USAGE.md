@@ -522,7 +522,9 @@ on the clip). Three buttons then act on the selected asset:
   yet" line beneath it; hover the header for what belongs here. Folder scans
   never remove an entry. The toolbar **Remove** drops an asset from the project (its clips go
   with it) and leaves the file on disk; deleting the file is a separate action
-  that asks first. Both lists drag. (`src/assets.rs:50` `Asset.project`, set
+  that asks first. To move a file into a library folder, right-click it, open
+  **move to**, type part of the folder's name and click the folder; `Esc` closes
+  the list and moves nothing. Both lists drag. (`src/assets.rs:50` `Asset.project`, set
   by `mark_project`; filter at `src/ui.rs:34492`; PR #182 (v200) pinned the
   section, PR #337 (v339) made membership a permanent flag.)
 
