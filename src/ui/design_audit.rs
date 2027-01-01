@@ -696,11 +696,14 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "pub const MAX_LOOPS: usize = 128;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("synth.rs", "pub const MAX_MAP_SLOTS: usize = 64;", 1), // non-UI file synth.rs: ABI/plumbing const
     ("audio/mod.rs", "pub const MAX_SLOTS: usize = 16;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
-    ("midipat.rs", "const NB_MIN_DT: f32 = 1.001e-3;", 1), // v1810 (t_4a9e8844): time step the file stores for a note curve point, not geometry
+    ("midipat.rs", "const NB_MIN_DT: f32 = 1.2e-6;", 1), // v1810 (t_4a9e8844): time step the file stores for a note curve point, not geometry
     ("midipat.rs", "pub const NB_MAX_C: f32 = 2.0;", 1), // non-UI file midipat.rs: curvature range of a note curve (v1681), not a layout size
     ("midipat.rs", "pub const NB_MAX_CENTS: f32 = 2400.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("midipat.rs", "pub const MAX_NOTE_TICKS: u32 = 1024 * 4 * PPQ as u32;", 1), // v2000 (t_421b9efa): cap in ticks on the note length saved in the config, not geometry
-    ("midipat.rs", "pub const NB_MAX_PTS: usize = 16;", 1), // non-UI file midipat.rs: ABI/plumbing const
+    ("midipat.rs", "pub const NB_MAX_PTS: usize = 1001;", 1), // non-UI file midipat.rs: ABI/plumbing const; v3010 (card t_a97f1f6f) raised it from 16 to one point per file step
+    ("midipat.rs", "const NB_JOIN_DT: f32 = 1e-3;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) time of the jump at a pitch stroke's edge, as a fraction of the note; not a layout size
+    ("midipat.rs", "const NB_KEEP_EPS: f32 = 1.0;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) cents a redraw may move the curve outside the stroke; not a layout size
+    ("midipat.rs", "pub const NB_FIT_PTS: usize = 16;", 1), // non-UI file midipat.rs: v3010 (card t_a97f1f6f) point budget of one fitted stroke, the value NB_MAX_PTS had
     ("vsthost.rs", "pub const PRESET_KIND_FILE: u32 = 0;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_PLUGIN: u32 = 1;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const RETRY_BUDGET: u32 = 2;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
@@ -735,6 +738,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_HEAD_CHIPS_MIN_W: f32 = 400.0;", 1), // v455 (card t_aeba5266): minimum docked-mixer header width before the column view's scroll toggle rides the header (x/float/- + link chip 110 + scroll chip 118 + title sliver) — below it the toggle keeps its body row (v30 horizontal trap: a chip clipped out of a header is unreachable); single home read only by mix_scroll_in_head; pinned by v455_narrow_and_float_keep_toggle_reachable; card comment on t_aeba5266
     ("ui.rs", "const AUTO_FIT_SCALE: f32 = 100.0;", 1), // v406 (card t_cc79bf38): automation freehand stroke -> fit_pitch_stroke unit lift (canvas y fraction x100 = percent of range) — fit-law const (zero geometry), read only by auto_commit_stroke; mirrors the NB_FIT_EPS row
     ("ui.rs", "const AUTO_FIT_EPS: f32 = 1.0;", 1), // v406 (card t_cc79bf38): automation freehand fit tolerance = 1 % of the target range — fit-law const (zero geometry), single home in auto_commit_stroke; pinned by v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step
+    ("ui/pitch_stroke.rs", "pub(super) const NB_GRAB_PX: f32 = 4.0;", 1), // v3010 (card t_a97f1f6f): how near a pitch stroke counts as on the note's end or its curve — input tolerance (paints nothing), single home read by the stroke's press, drag and release
+    ("ui/pitch_stroke.rs", "const NB_SAMPLE_DT: f32 = 2.1e-3;", 1), // v3010 (card t_a97f1f6f): smallest gap between fitted stroke samples in note lengths — file-resolution const (zero geometry), single home in redraw
     ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by the CONTINUOUS commit branch of roll_inner (its fit_pitch_stroke call; the SIMPLE branch uses fit_best_segment and never reads eps); tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
     ("meter.rs", "pub const SPEC_BAR_PITCH_PX: f32 = 3.0;", 1), // v274 (card t_eeed80df): THE bar-width law home — fixed pixel pitch (2 px bar + 1 px gap) of the master spectrum's equal-width bars; single home, mirrored by the parametric EQ analyser const (pinned equal by v274_eq_bars_mirror_width_law), tiling law pinned by v274_bar_geometry_equal_width; card comment on t_2076e182
     ("assets.rs", "pub const RACK_SCAN_BATCH: usize = 256;", 1), // v286 (card t_8fc836c2): files per streamed rack-index batch — throughput const (zero geometry), single home read only by scan_into's flush; progressive-count contract pinned by v286_rack_folder_import_never_blocks_the_frame_loop (the cfg(test) permit gate is one-permit-per-batch); card comment on t_2076e182
