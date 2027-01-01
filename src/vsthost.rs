@@ -8092,6 +8092,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// v3030 (card t_8f1f280b): a VST2 DLL may import a private DLL shipped in
+    /// its own folder. Windows does not search there by default (error 126).
+    /// The lookup must cover this one load only, not the whole process.
+    #[cfg(windows)]
+    #[test]
+    fn v3030_vst2_loads_private_dll_beside_plugin() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v3030");
+        let dir = w6_temp_dir("sibling");
+        let file = "v3030-sibling-vst2.dll";
+        for (from, to) in [
+            (file, file),
+            ("v3030-dep.dll", "v3030-dep.dll"),
+            ("v3030-dep.dll", "v3030-unused.dll"),
+        ] {
+            std::fs::copy(fixtures.join(from), dir.join(to)).unwrap();
+        }
+        // SAFETY: the fixture DLL has no initialisation of its own.
+        let found_by_name = || unsafe { libloading::Library::new("v3030-unused.dll") }.is_ok();
+        assert!(!found_by_name(), "the plugin folder must start outside the search path");
+
+        // Isolated child process, then the live open in this process.
+        let rows = scan_with(std::slice::from_ref(&dir), false);
+        w6_assert_clean_effect(&rows, file);
+        let load = open(&dir.join(file), VstKind::V2, 48_000, None).expect("live open");
+        let mut out = [0.0f32; 512];
+        for _ in 0..4 {
+            load.entry.process(&[0.25; 512], &mut out);
+        }
+        assert!(out.iter().all(|s| (s - 0.25).abs() < 1e-4), "no audio: {:?}", &out[..4]);
+
+        assert!(!found_by_name(), "the plugin folder leaked into the process search path");
+        drop(load);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// THE live proof of the whole W6 dispatch chain on Linux: the committed
     /// fixture `.so` is scanned, fork-probed, and reads back its name.
     #[cfg(unix)] // loads the Linux .so fixture through the fork probe
