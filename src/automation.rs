@@ -189,6 +189,24 @@ impl Automation {
         clip_source_pos(self.len_samples, clip.cut, clip.play_len, pos - clip.pos as i64).map(|t| self.eval(t))
     }
 
+    /// v2950: make `clip` play `window` samples by giving the CURVE more time,
+    /// instead of repeating it. Returns the longer curve, with every node where
+    /// it was and the last value held until a node is added, and the clip open
+    /// to the curve's new end. `None` = nothing to extend: the window fits the
+    /// curve as it is, or the clip already plays past its end, which is a loop.
+    ///
+    /// Other clips of the same asset see the longer curve too. One with no
+    /// `play_len` keeps its old window with `Some(avail)`; one that loops would
+    /// change its period, so it needs the curve in an asset of its own.
+    pub fn extended(&self, clip: &crate::arrange::Clip, window: u64) -> Option<(Automation, crate::arrange::Clip)> {
+        let avail = clip.avail(u64::try_from(self.len_samples).ok()?);
+        if avail == 0 || window <= avail || clip.play_len.is_some_and(|l| l > avail) {
+            return None;
+        }
+        let len_samples = i64::try_from(clip.cut.checked_add(window)?).ok()?;
+        Some((Automation { len_samples, ..self.clone() }, crate::arrange::Clip { play_len: None, ..*clip }))
+    }
+
     /// Value the target would hold at timeline position `pos` for a clip at
     /// `clip_pos` covering `play_len` source samples from `cut`, looping
     /// the curve with period `len_samples` (R4 semantics: the clip window
@@ -820,6 +838,70 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    const BAR: i64 = 96_000;
+
+    /// One bar at 120 bpm with a bend in the middle.
+    fn v2950_bar() -> Automation {
+        let n = |t, v, c| Node { t, v, c };
+        auto(vec![n(0, 0.2, 0.0), n(BAR / 4, 1.0, 0.5), n(BAR, 0.6, -0.75)])
+    }
+
+    /// v2950 (card t_cb80425a): a one-bar curve extended to two gains a real
+    /// second bar: held at first, and a node put there plays.
+    #[test]
+    fn v2950_extended_curve_holds_then_takes_a_node() {
+        let (one, clip) = (v2950_bar(), crate::arrange::Clip::new(0, 1_000));
+        let at = |a: &Automation, c: &crate::arrange::Clip, t: i64| a.in_clip(c, 1_000 + t).unwrap();
+        let (mut two, wide) = one.extended(&clip, 2 * BAR as u64).expect("extends");
+        assert_eq!((two.len_samples, wide.span(two.len_samples as u64)), (2 * BAR, 2 * BAR as u64));
+        assert_eq!((&two.nodes, &two.target), (&one.nodes, &one.target), "the nodes stay where they were");
+        for t in (0..BAR).step_by(997) {
+            assert_eq!(at(&two, &wide, t), at(&one, &clip, t), "first bar at {t}");
+        }
+        for t in (BAR..3 * BAR).step_by(997) {
+            assert_eq!(at(&two, &wide, t), 0.6, "held at {t}");
+        }
+        two.nodes.push(Node { t: BAR * 3 / 2, v: 1.4, c: 0.0 });
+        two.normalize(0, f32::INFINITY);
+        assert_eq!(two.nodes[..3], one.nodes[..], "saving moves no node");
+        assert_eq!(two.nodes.len(), 4);
+        assert!((at(&two, &wide, BAR * 5 / 4) - 1.0).abs() < 1e-4, "halfway to the new node");
+        for t in [BAR * 3 / 2, BAR * 2 - 1, BAR * 3] {
+            assert_eq!(at(&two, &wide, t), 1.4, "the new node's value at {t}");
+        }
+    }
+
+    /// v2950: a trimmed clip is extended from its own start, and a loop or a
+    /// window the curve already fills is left alone.
+    #[test]
+    fn v2950_extend_respects_trims_and_leaves_loops_alone() {
+        use crate::arrange::Clip;
+        let one = v2950_bar();
+        let (bar, cut) = (BAR as u64, 24_000);
+        for play_len in [None, Some(10_000), Some(bar - cut)] {
+            let clip = Clip { cut, play_len, gain: 0.5, color: Some(3), ..Clip::new(7, 500) };
+            let (two, wide) = one.extended(&clip, 2 * bar).expect("extends");
+            assert_eq!(two.len_samples as u64, cut + 2 * bar, "{play_len:?}");
+            assert_eq!(wide, Clip { play_len: None, ..clip }, "{play_len:?}");
+            assert_eq!(wide.span(two.len_samples as u64), 2 * bar, "{play_len:?}");
+        }
+        let open = Clip::new(7, 500);
+        let looped = Clip { play_len: Some(2 * bar), ..open };
+        for (clip, window) in [
+            (open, bar),                         // fits
+            (open, 1),                           // a trim
+            (looped, 3 * bar),                   // a loop, made longer
+            (Clip { cut: bar, ..open }, 2 * bar), // nothing of the curve left
+            (Clip { cut, ..open }, u64::MAX),    // no such length
+        ] {
+            assert_eq!(one.extended(&clip, window), None, "{clip:?} to {window}");
+        }
+        // The loop still starts over, and holds after its window.
+        assert_eq!(one.in_clip(&looped, 500 + BAR), Some(0.2));
+        assert_eq!(one.in_clip(&looped, 500 + BAR * 5 / 4), Some(1.0));
+        assert_eq!(one.in_clip(&looped, 500 + BAR * 9), Some(one.eval(BAR - 1)));
     }
 
     /// v345 (card t_096e194e) dead-pub-surface pin: `is_plugin_target` is

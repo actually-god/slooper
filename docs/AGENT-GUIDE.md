@@ -115,7 +115,9 @@ src/            application source (Rust 2021 edition)
                   vendored headers in vendor/clap-headers; same never-dlclose
                   + shared-GUI-thread rules as the VST hosts
   automation.rs   automation sources (LFO / step / curve) bound to any
-                  plugin param, synth param, mixer or FX control
+                  plugin param, synth param, mixer or FX control;
+                  v2950: `Automation::extended` gives a curve more time
+                  (a clip longer than its curve repeats it instead)
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
