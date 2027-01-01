@@ -371,7 +371,7 @@ fn list(app: &mut App, _args: &Value) -> ToolResult {
 }
 
 const OPEN_DESC: &str = "Open a window by id. Primaries (rack/binds/monitor/\
-                         mixer) and drums/master/chain:<track>/synths:<track> \
+                         mixer) and drums/master/settings/chain:<track>/synths:<track> \
                          always; synth:<track> opens the slider window ONLY for \
                          a bound script synth (unbound = not_found naming the \
                          ♪ picker — instruments bind outside chain.*; \
@@ -446,6 +446,10 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         DynKind::Master => {
             app.show_master = true;
             commit(app, "MASTER OUT opened");
+        }
+        DynKind::Settings => {
+            app.open_settings();
+            commit(app, "SETTINGS opened");
         }
         DynKind::Chain(t) => {
             app.open_chain_window(t);
@@ -1118,7 +1122,7 @@ mod tests {
     fn v111_mcp_windows_open_close_roundtrip() {
         let mut app = headless_app("v111oc");
         let ctx = egui::Context::default();
-        for (id, check) in [("drums", "show_drums"), ("master", "show_master")] {
+        for (id, check) in [("drums", "show_drums"), ("master", "show_master"), ("settings", "show_settings")] {
             let ack = sc(&mut app, "windows.open", json!({"id": id}));
             assert_eq!(ack["window"]["open"], true, "{id} open-ack");
             tick(&mut app, &ctx);
@@ -1126,7 +1130,7 @@ mod tests {
             assert_eq!(find(&l, id)["open"], true, "{id} observed open");
             let _ = check;
         }
-        assert!(app.show_drums && app.show_master);
+        assert!(app.show_drums && app.show_master && app.show_settings);
         // close round-trip + idempotence refusal
         let ack = sc(&mut app, "windows.close", json!({"id": "drums"}));
         assert_eq!(ack["window"]["open"], false, "ack echoes the CLOSED state");

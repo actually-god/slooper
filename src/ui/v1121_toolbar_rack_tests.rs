@@ -88,7 +88,7 @@ fn v1121_toolbar_rack_toggles_and_agrees_with_the_windows_checkbox() {
     assert!(tips.iter().any(|s| s.contains("Hide the asset rack")), "hover names the next state: {tips:?}");
 
     // The Windows-popup / settings checkbox flips the SAME flag; the icon follows.
-    app.show_settings = true;
+    super::tests::dock_settings(&mut app);
     let p = label_center(&mut app, &ctx, "asset rack").expect("rack checkbox");
     click_pt(&mut app, &ctx, p);
     frame(&mut app, &ctx, vec![]);
@@ -132,7 +132,7 @@ fn v1121_toolbar_rack_icon_visibility_is_independent_of_the_rack() {
     // Checkbox + palette route still reach the rack with the icon hidden.
     set_visible(&mut app, 0, false);
     assert!(!win_visible(&app, 0));
-    app.show_settings = true;
+    super::tests::dock_settings(&mut app);
     let p = label_center(&mut app, &ctx, "asset rack").expect("rack checkbox");
     click_pt(&mut app, &ctx, p);
     assert!(app.show_rack, "checkbox works with the icon hidden");

@@ -3041,6 +3041,11 @@ pub struct App {
     /// GUI zoom factor (Settings → GUI); 1.0 = default UI size.
     gui_scale: f32,
     show_settings: bool,
+    /// v3490: a trigger asked for Settings; the next paint brings it forward.
+    settings_raise: bool,
+    /// v3490: a text field had the keyboard when SETTINGS last painted. egui
+    /// takes its focus away on Escape before the shortcuts run.
+    settings_typing: bool,
     /// v25: Settings ▸ GUI panel-visibility toggles (persisted). Hidden
     /// docks occupy no space and paint no heading.
     show_rack: bool,
@@ -4573,6 +4578,8 @@ impl App {
             master_midi: cfg.master_vol.min(127),
             gui_scale: cfg.gui_scale.clamp(0.7, 1.6),
             show_settings: false,
+            settings_raise: false,
+            settings_typing: false,
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
             main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
@@ -5719,7 +5726,7 @@ impl App {
         // frame), a held button means a gesture is mid-flight, and the roll's
         // own block clears ITS notes while it owns the keyboard.
         if pressed_keys.contains(&egui::Key::Escape)
-            && self.escape_clear_selection(ctx)
+            && (self.escape_clear_selection(ctx) || self.escape_settings(ctx))
         {
             return; // swallow the key
         }
@@ -15582,6 +15589,54 @@ impl App {
             |app, ui| app.master_win_scrolled(ui),
         );
         self.show_master = open;
+    }
+
+    /// v3490: every Settings trigger opens the one window, or brings it
+    /// forward when it is already open.
+    fn open_settings(&mut self) {
+        self.show_settings = true;
+        self.settings_raise = true;
+    }
+
+    /// v3490: SETTINGS is a dockable window like the others. It opens
+    /// floating under the top bar, so the arranger keeps its size.
+    fn settings_window(&mut self, ui: &mut egui::Ui) {
+        let idx = self.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
+        let id = egui::Id::new(SETTINGS_WIN_ID);
+        if std::mem::take(&mut self.settings_raise) {
+            self.reveal_window(ui.ctx(), idx, id);
+        }
+        let top = TOPBAR_H + 2.0;
+        let room = ui.ctx().content_rect().height() - top;
+        let (open, _) = self.dyn_window(
+            ui.ctx(),
+            idx,
+            true,
+            RichText::new(SETTINGS_TITLE).strong(),
+            id,
+            // Right of the docked rack, below the top bar in a short window too.
+            |w| w.default_pos([360.0, top]).default_size([SETTINGS_W, def_h(idx).min(room)]),
+            true,
+            |app, ui| settings_panel(ui, app),
+        );
+        self.show_settings = open;
+        self.settings_typing = ui.ctx().text_edit_focused();
+    }
+
+    /// v3490: Escape closes a floating SETTINGS whose title bar is in view.
+    /// Menus, text fields, tools and selections take the key before this.
+    fn escape_settings(&mut self, ctx: &egui::Context) -> bool {
+        let floating = |&i: &usize| self.show_settings && !self.settings_typing && !is_docked(self, i);
+        let Some(idx) = win_slot(self, "settings").filter(floating) else {
+            return false;
+        };
+        let chip = win_dock_btn_rect(&win_rect(self, idx));
+        if ctx.input(|i| i.pointer.any_down()) || win_chip_occluded(ctx, self, idx, chip) {
+            return false;
+        }
+        self.show_settings = false;
+        self.status = "settings closed".into();
+        true
     }
 
     /// v123: the ONE clip-LED clear seam — "reset I", the small clip LED
@@ -26335,12 +26390,6 @@ impl App {
         }
 
         top_bar(ui, self);
-        // Left panels stack outward in add order, so rendering SETTINGS
-        // before the rack pops it up to the rack's LEFT; the rack and the
-        // timeline simply shift right while it is open.
-        if self.show_settings {
-            settings_panel(ui, self);
-        }
         // v30-batch-2: rack / bindings / monitor / MIXER all draw through
         // ONE docking pass: docked windows claim their edge slots (outer
         // order first), floats ride on top. Must precede central_panels
@@ -26415,6 +26464,9 @@ impl App {
         }
         if self.show_master {
             self.master_out_window(ui);
+        }
+        if self.show_settings {
+            self.settings_window(ui);
         }
         let open: Vec<_> = self.synth_wins.iter().map(|w| w.track).collect();
         for t in open {
@@ -27114,7 +27166,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
                 if resp.on_hover_text("Settings").clicked() {
-                    app.show_settings = !app.show_settings;
+                    app.open_settings();
                 }
 
                 ui.separator();
@@ -28921,6 +28973,8 @@ pub(crate) enum DynKind {
     Drums,
     /// v39: MASTER OUT — master volume + stereo meters + LUFS + spectrum.
     Master,
+    /// v3490: SETTINGS.
+    Settings,
     Roll,
     Auto,
     Synths(usize),
@@ -28945,7 +28999,7 @@ pub(crate) struct DynWin {
 
 impl DynKind {
     /// Stable config key (v35 persistence): "params:synth:<track>"
-    /// | "params:chain:<track>:<row>" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
+    /// | "params:chain:<track>:<row>" | "settings" | "drums" | "roll" | "auto" | "chain:<track>" | "synth:<track>" | "synths:<track>".
     fn key(self) -> String {
         match self {
             DynKind::Params(None) => "params".into(),
@@ -28955,6 +29009,7 @@ impl DynKind {
             DynKind::Fx(t, r) => format!("fx:{t}:{r}"),
             DynKind::Drums => "drums".into(),
             DynKind::Master => "master".into(),
+            DynKind::Settings => "settings".into(),
             DynKind::Roll => "roll".into(),
             DynKind::Auto => "auto".into(),
             DynKind::Synths(t) => format!("synths:{t}"),
@@ -28989,6 +29044,7 @@ impl DynKind {
             ("params", _) => DynKind::Params(None),
             ("drums", _) => DynKind::Drums,
             ("master", _) => DynKind::Master,
+            ("settings", _) => DynKind::Settings,
             ("roll", _) => DynKind::Roll,
             ("auto", _) => DynKind::Auto,
             ("chain", Some(t)) => DynKind::Chain(t),
@@ -29031,6 +29087,7 @@ fn dyn_open(app: &App, k: DynKind) -> bool {
         DynKind::Fx(t, r) => app.fx_editor(t, r).is_some(),
         DynKind::Drums => app.show_drums,
         DynKind::Master => app.show_master,
+        DynKind::Settings => app.show_settings,
         DynKind::Roll => app.piano_roll.is_some(),
         DynKind::Auto => app.auto_edit.is_some(),
         DynKind::Synths(t) => app.synth_pick == Some(t),
@@ -29079,6 +29136,8 @@ fn dyn_set(app: &mut App, k: DynKind, v: bool) {
         }
         DynKind::Drums => app.show_drums = v,
         DynKind::Master => app.show_master = v,
+        DynKind::Settings if v => app.open_settings(),
+        DynKind::Settings => app.show_settings = false,
         DynKind::Roll => app.piano_roll = if v { app.piano_roll.take() } else { None },
         DynKind::Auto => app.auto_edit = if v { app.auto_edit.take() } else { None },
         DynKind::Synths(_) => app.synth_pick = if v { app.synth_pick } else { None },
@@ -29604,6 +29663,10 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 /// Piano-roll window ID shared by the floating builder and the local and
 /// global wheel routers. See `v385_wheel_gate_single_home`.
 const ROLL_WIN_ID: &str = "piano_roll_win";
+const SETTINGS_WIN_ID: &str = "settings_window";
+const SETTINGS_TITLE: &str = "SETTINGS";
+/// Opening width of SETTINGS: its longest key-binding row fits.
+const SETTINGS_W: f32 = 620.0;
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 const AUTO_SCROLL_EXTENT: &str = "auto_scroll_extent";
@@ -29617,8 +29680,7 @@ const TOOLBAR_ROW_H: f32 = 19.0;
 const SE_SCROLL_EXTENT: &str = "se_scroll_extent";
 /// v1028 (card t_940aba7f, UI sweep settings-scroll): ctx temp-data keys of
 /// the MIDI BINDINGS / MIDI MONITOR body scroll extents (content, viewport),
-/// read by the v1028 pins. (SETTINGS keeps its pre-existing plain area —
-/// no extent to publish there; see `settings_panel`.)
+/// read by the v1028 pins.
 const VB_SCROLL_EXTENT: &str = "vb_scroll_extent";
 const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
@@ -29751,6 +29813,7 @@ fn docked_dyn_win_at(app: &App, p: egui::Pos2) -> bool {
             app.dyn_wins[i - 4].kind,
             DynKind::Roll
                 | DynKind::Drums
+                | DynKind::Settings
                 | DynKind::Params(_)
                 | DynKind::Synth(_)
                 | DynKind::Vst(_)
@@ -30630,7 +30693,8 @@ fn dock_all_windows(app: &mut App) {
         .dyn_wins
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.dock[0] != 1)
+        // v3490: a closed SETTINGS keeps opening over the arranger.
+        .filter(|(_, w)| w.dock[0] != 1 && (w.kind != DynKind::Settings || app.show_settings))
         .map(|(n, _)| n)
         .collect();
     let dyn_n = dyn_floats.len();
@@ -30715,7 +30779,8 @@ fn reset_window_layout(app: &mut App) {
         // Re-dock every dynamic window onto the RIGHT edge (its stock
         // home, next to the MIXER); float rects survive for later.
         // v47: distinct orders + cleared tab flags dissolve every group.
-        w.dock = [1, 1, 1 + n as i16];
+        // v3490: SETTINGS floats in the stock arrangement.
+        w.dock = [(w.kind != DynKind::Settings) as i16, 1, 1 + n as i16];
         w.tab_act = false;
     }
     for c in app.dock_collapsed.iter_mut() {
@@ -30829,6 +30894,7 @@ fn reopen_dyn(app: &mut App, k: DynKind, on: bool) {
     match k {
         DynKind::Drums => app.show_drums = on,
         DynKind::Master => app.show_master = on,
+        DynKind::Settings => app.show_settings = on,
         DynKind::Chain(t) => app.restore_chain_window(t, on),
         DynKind::Synth(t) => app.restore_synth_window(t, on),
         DynKind::Synths(t) => app.synth_pick = if on { Some(t) } else { None },
@@ -31317,6 +31383,7 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         DynKind::Auto => app.auto_pass(ui, idx, true),
         DynKind::Drums => app.drum_win_scrolled(ui),
         DynKind::Master => app.master_win_scrolled(ui),
+        DynKind::Settings => settings_panel(ui, app),
         DynKind::Synth(t) => app.synth_sliders_scrolled(ui, t),
         DynKind::Fx(t, r) => app.fx_editor_body(ui, t, r),
         // W8b p2-b: native (embedded Win32) editor chrome — the SAME body
@@ -31846,9 +31913,15 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     };
     // ---- command list (rebuilt every frame — the window inventory moves) ----
     let mut cmds: Vec<(String, &'static str, Act)> = Vec::new();
+    let mut hide_settings = None;
     for i in 0..win_count(app) {
         let vis = win_visible(app, i);
         let t = win_title(app, i);
+        // v3490: "open settings" below stays the first match for "settings".
+        if i >= 4 && app.dyn_wins[i - 4].kind == DynKind::Settings {
+            hide_settings = vis.then(|| (format!("hide window {t}"), "window", Act::ToggleWin(i)));
+            continue;
+        }
         // The Windows popup and the palette both hide closed plugin
         // windows that cannot be reopened without a live instance (v1083).
         if win_unreachable(app, i) {
@@ -31871,6 +31944,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ));
     }
     cmds.push(("open settings".into(), "settings", Act::Settings(None)));
+    cmds.extend(hide_settings);
     for (name, q) in SETTINGS_CHIPS {
         cmds.push((
             format!("settings \u{b7} {name}"),
@@ -32044,7 +32118,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 apply_win_layout(app, &name);
             }
             Act::Settings(q) => {
-                app.show_settings = true;
+                app.open_settings();
                 app.sett_filter = q.clone().unwrap_or_default();
             }
             Act::Theme => {
@@ -45213,12 +45287,15 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
 }
 
 fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
-    egui::Panel::left("settings").resizable(true).default_size(410.0).min_size(330.0).show(ui, |ui| {
-        // Keep horizontal layout while scrolling Settings vertically:
-        // the binding rows use their natural width. See
-        // v1028_settings_footer_reaches_wheel for footer reachability.
-        crate::kit::floating_scroll(ui, |a| a.hscroll(false), |ui| {
-
+    // Text wraps to the window. The binding rows keep their natural width and
+    // scroll sideways when it is narrower. See v1028_settings_footer_reaches_wheel
+    // for footer reachability.
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    crate::kit::floating_scroll(
+        ui,
+        |a| a.id_salt("settings_body_scroll").auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(ui.max_rect().width().min(w));
             // ---- v43 R5: navigation -----------------------------------------
             // The panel is one long scroll otherwise; finding (say) the MPE
             // switch means hunting every section. A query — typed or from a
@@ -45228,19 +45305,14 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // "clear" button that rode this row is RETIRED - a duplicate of
             // the always-visible "all" chip below, which clears the SAME
             // `sett_filter` field (one verb, one home).
-            // v594 (card t_957d44de, UI sweep settings-header): the title and
-            // the search box share ONE row (the heading used to sit alone on
-            // its own row above the search row); the chip row is unchanged.
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(crate::kit::dialog_title("SETTINGS"));
-                crate::kit::dialog_field(
-                    ui,
-                    &mut app.sett_filter,
-                    190.0,
-                    false,
-                    Some("search settings\u{2026}"),
-                );
-            });
+            // v3490: the title is in the window's own title bar or dock header.
+            crate::kit::dialog_field(
+                ui,
+                &mut app.sett_filter,
+                190.0,
+                false,
+                Some("search settings\u{2026}"),
+            );
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(app.sett_filter.is_empty(), "all")
@@ -46472,8 +46544,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                  metadata). The public version also shows under the \
                  project name at the top of the window.",
             );
-        });
-    });
+        },
+    );
 }
 
 /// v43 R5: one SETTINGS section gate. A section shows when the filter is
@@ -47449,6 +47521,17 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    /// v3490: SETTINGS docked alone on the left edge: one full-height column
+    /// whatever the viewport, painted from the first frame. For the tests of
+    /// what is IN it; `v3490_settings_window_tests` has the window itself.
+    pub(in crate::ui) fn dock_settings(app: &mut App) {
+        app.side_wins.dock[0] = [1, 1, 9];
+        let i = app.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
+        app.dyn_wins[i - 4].dock = [1, 0, 0];
+        app.dyn_wins[i - 4].rect = [0.0, TOPBAR_H, SETTINGS_W, 0.0];
+        app.show_settings = true;
+    }
+
     pub(super) fn moved(p: egui::Pos2) -> egui::Event {
         egui::Event::PointerMoved(p)
     }
@@ -47675,55 +47758,6 @@ mod tests {
         );
     }
 
-    /// SETTINGS must dock to the LEFT of the asset rack (add-order test:
-    /// both panels are left panels; whichever is added first sits outermost,
-    /// so its heading text renders further left).
-    #[test]
-    fn settings_panel_pops_up_left_of_the_rack() {
-        // SETTINGS docks to the LEFT of the asset rack. v30-batch-2: with
-        // the rack DOCKED (the default), opening SETTINGS stacks left and
-        // shifts the docked rack right; a FLOATING rack never moves.
-        let mut app = headless_app("settings");
-        let ctx = egui::Context::default();
-        app.show_binds = false;
-        app.show_midi = false;
-        app.show_settings = false;
-        frame(&mut app, &ctx, vec![]); // windows paint their content from frame 2
-        let rack0 = galley_centers(&mut app, &ctx, "ASSET RACK", true);
-        assert!(!rack0.is_empty(), "rack heading painted");
-        app.show_settings = true;
-        let rack = galley_centers(&mut app, &ctx, "ASSET RACK", true);
-        let settings = galley_centers(&mut app, &ctx, "SETTINGS", true);
-        assert!(!settings.is_empty(), "settings heading painted");
-        assert!(!rack.is_empty(), "rack still painted with settings open");
-        assert!(
-            settings[0].x < rack[0].x,
-            "SETTINGS must sit left of the rack: {} vs {}",
-            settings[0].x,
-            rack[0].x
-        );
-        assert!(
-            rack[0].x > rack0[0].x + 50.0,
-            "dock-stacking must shift the docked rack right: {} -> {}",
-            rack0[0].x,
-            rack[0].x
-        );
-        // ... and the FREE window ignores panel stacking entirely.
-        app.side_wins.dock[0][0] = 0;
-        app.side_wins.rack = [700.0, 300.0, 340.0, 400.0];
-        frame(&mut app, &ctx, vec![]);
-        let f0 = galley_centers(&mut app, &ctx, "ASSET RACK", false);
-        assert_eq!(f0.len(), 1, "floating rack title painted alone");
-        app.show_settings = false;
-        let f1 = galley_centers(&mut app, &ctx, "ASSET RACK", false);
-        assert!(
-            (f1[0].x - f0[0].x).abs() < 0.5,
-            "opening/closing settings moved the FREE rack window: {} -> {}",
-            f0[0].x,
-            f1[0].x
-        );
-    }
-
     /// W9: `Evt::MidiInputs` (Windows-only in practice) must land in the
     /// picker's available-device list. The handler itself is OS-neutral,
     /// so this half of the seam is pinned on every OS.
@@ -47800,7 +47834,7 @@ mod tests {
         app.show_binds = false;
         app.show_midi = false;
         frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
+        dock_settings(&mut app);
         app.avail_midi = vec!["MIDI Keyboard".into()];
         let mut painted = || galley_centers(&mut app, &ctx, "MIDI INPUTS", true);
         if cfg!(windows) {
@@ -47854,7 +47888,7 @@ mod tests {
         app.show_binds = false;
         app.show_midi = false;
         frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
+        dock_settings(&mut app);
         app.win_backend = "jack".into();
         let mut painted = || galley_centers(&mut app, &ctx, "AUDIO BACKEND", true);
         if cfg!(windows) {
@@ -49237,7 +49271,7 @@ mod tests {
             app.monitor_enabled,
             "monitoring defaults on (current behavior)"
         );
-        app.show_settings = true;
+        dock_settings(&mut app);
         let p = label_center(&mut app, &ctx, "live input monitoring")
             .expect("monitoring checkbox is painted in settings");
         frame(
@@ -59240,7 +59274,7 @@ mod tests {
             dark
         };
         assert!(dark_now(&mut app, &ctx), "dark by default");
-        app.show_settings = true;
+        dock_settings(&mut app);
         // The theme control is a combo showing the current value; open it
         // and pick "light".
         let p = galley_at(&mut app, &ctx, "dark")
@@ -59314,7 +59348,7 @@ mod tests {
         let mut app = headless_app("v302comboA");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        app.show_settings = true;
+        dock_settings(&mut app);
         // The picker shows the built-in choice; open it and pick the theme.
         let p = galley_at(&mut app, &ctx, "built-in")
             .map(|r| r.center())
@@ -59348,7 +59382,7 @@ mod tests {
         let mut app = headless_app("v302row");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        app.show_settings = true;
+        dock_settings(&mut app);
         for _ in 0..2 {
             theme_frame(&mut app, &ctx);
         }
@@ -61624,7 +61658,7 @@ mod tests {
         // never paint in ANY theme state, and the primary footer row (the
         // sole version row) always stays. The footer sits BELOW the 853 px
         // fold — probe with the tall-viewport galley_centers.
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         assert!(
@@ -61678,7 +61712,7 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
-        app.show_settings = true;
+        dock_settings(&mut app);
         // 1) version_row folded -> the Settings footer carries the version.
         app.ui_theme = "version".to_string();
         frame(&mut app, &ctx, vec![]);
@@ -62425,7 +62459,7 @@ mod tests {
             !v25_hits(&mut app, &ctx, "MIXER").is_empty(),
             "mixer default on"
         );
-        app.show_settings = true;
+        dock_settings(&mut app);
         let p = label_center(&mut app, &ctx, "asset rack").expect("rack checkbox");
         click_pt(&mut app, &ctx, p);
         let p = label_center(&mut app, &ctx, "mixer dock").expect("mixer checkbox");
@@ -62500,7 +62534,7 @@ mod tests {
         app.status_at = std::time::Instant::now();
         frame(&mut app, &ctx, vec![]);
         assert_eq!(v25_hits(&mut app, &ctx, "applied: 1 in / 2 out").len(), 1);
-        app.show_settings = true;
+        dock_settings(&mut app);
         // Audio Ports is below the standard viewport fold. Use the same
         // tall viewport for locating the control and for the click itself.
         let big = egui::RawInput {
@@ -68061,7 +68095,7 @@ mod tests {
     fn v32_settings_binding_menu_globals_only() {
         let mut app = headless_app("v32bindmenu");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         // The settings panel is a ScrollArea; its lower rows (the whole
         // MIDI-bindings section lives below the fold) are laid out but not
@@ -69426,7 +69460,7 @@ mod tests {
     fn v43_settings_search_filters_sections() {
         let mut app = headless_app("v43sfilter");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         assert!(
             !galley_centers(&mut app, &ctx, "MONITORING", false).is_empty(),
@@ -85581,7 +85615,7 @@ mod tests {
                 "{gone:?} must not paint while settings is closed"
             );
         }
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         let want = format!(
             "version: v{} \u{00b7} build {}",
@@ -85665,7 +85699,7 @@ mod tests {
         assert!(stamp.len() >= 4, "realistic stamp: {stamp:?}");
         let mut app = headless_app("v217stamp");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         let want = format!(
             "version: v{} \u{00b7} build {}",
@@ -85806,7 +85840,7 @@ mod tests {
             "footer row must not paint while settings is closed"
         );
         // Settings open (tall scan: the footer sits below the 853 px fold).
-        app.show_settings = true;
+        dock_settings(&mut app);
         let hits = v91_scan(&mut app, &ctx, 3600.0);
         let band: Vec<(String, egui::Rect)> = hits
             .into_iter()
@@ -99206,9 +99240,8 @@ mod tests {
             hi: 99,
         });
         frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
-        // The panel takes its final width on its second frame. The narrower
-        // first one wraps more text, which can push the button out of view.
+        dock_settings(&mut app);
+        // Let the layout settle before reading where the button is.
         frame(&mut app, &ctx, vec![]);
         let p = label_center(&mut app, &ctx, "Reset to Defaults").expect("reset button");
         click_pt(&mut app, &ctx, p);
@@ -103742,7 +103775,7 @@ mod tests {
     fn v210_settings_lists_goto_and_editing_rows() {
         let mut app = headless_app("v210rows");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
         let wheel = egui::Event::MouseWheel {
@@ -103800,7 +103833,7 @@ mod tests {
     fn v210_keybind_roundtrip_goto_start() {
         let mut app = headless_app("v210rt");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
         let wheel = egui::Event::MouseWheel {
@@ -110510,7 +110543,7 @@ mod tests {
     fn v255_retired_knob_rows_never_paint() {
         let mut app = headless_app("v255knobrows");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        dock_settings(&mut app);
         app.show_binds = true;
         // Float the BIND window into the viewport: by default it is a docked
         // tab and a non-active tab's body NEVER PAINTS (v47 tab law) — a
@@ -114371,7 +114404,7 @@ mod tests {
         // explicit "jack" survives a missing DLL => the Live view on EVERY
         // OS (Windows CI has no JACK DLL, auto would degrade).
         app.win_backend = "jack".into();
-        app.show_settings = true;
+        dock_settings(&mut app);
         v301_tall(&mut app, &ctx, vec![]);
         (app, ctx)
     }
@@ -116215,7 +116248,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "MIDI BINDINGS").is_some(), "the bindings window paints");
         app.show_binds = false;
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
         let wheel = egui::Event::MouseWheel {
@@ -127052,7 +127085,7 @@ mod tests {
         let mut app = headless_app("v1050lat");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        app.show_settings = true;
+        dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         // (a) the row sits below the 853-px fold: tall scan, panel band.
         let hits = v91_scan(&mut app, &ctx, 3600.0);

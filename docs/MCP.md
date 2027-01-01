@@ -114,7 +114,7 @@ On Windows the same works with `curl.exe` in PowerShell.
   plugin params in their declared `min..max` (presets' own numbers), MIDI
   notes `0..=127`, `start`/`len` in pattern ticks, every id 0-based.
 - **Addresses** are stable keys, never slot positions: windows by id
-  (`rack`, `binds`, `monitor`, `mixer`, `drums`, `master`,
+  (`rack`, `binds`, `monitor`, `mixer`, `drums`, `master`, `settings`,
   `chain:<track>`, `synth:<track>`, `roll:<asset>`, … — `windows.list` is
   the live truth); everything else by flat indices (`track`, `row`, `slot`,
   `pad`, `lane`, `param`).
@@ -181,7 +181,7 @@ No arguments.
 No arguments.
 
 #### `windows.open`
-*write.* Open a window by id. Primaries (rack/binds/monitor/mixer) and drums/master/chain:<track>/synths:<track> always; synth:<track> opens the slider window ONLY for a bound script synth (unbound = not_found naming the ♪ picker — instruments bind outside chain.*; hosted-plugin = wrong_kind — its own editor is the surface); roll with optional {asset} (MIDI asset id — absent = fresh pattern); auto with optional {asset} (automation asset); params ONLY by target id (params:synth:<track> or params:chain:<track>:<row>, needs a live plugin instance); fx:<track>:<row> needs a script FX on that row (in chain: and fx: ids track 128 = MASTER). Native plugin EDITOR windows (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI action) — an already-open editor id returns its state. Ack echoes the window through the windows.list getter.
+*write.* Open a window by id. Primaries (rack/binds/monitor/mixer) and drums/master/settings/chain:<track>/synths:<track> always; synth:<track> opens the slider window ONLY for a bound script synth (unbound = not_found naming the ♪ picker — instruments bind outside chain.*; hosted-plugin = wrong_kind — its own editor is the surface); roll with optional {asset} (MIDI asset id — absent = fresh pattern); auto with optional {asset} (automation asset); params ONLY by target id (params:synth:<track> or params:chain:<track>:<row>, needs a live plugin instance); fx:<track>:<row> needs a script FX on that row (in chain: and fx: ids track 128 = MASTER). Native plugin EDITOR windows (vst:*, vstfx:*) are NOT opened here (crash-guarded GUI action) — an already-open editor id returns its state. Ack echoes the window through the windows.list getter.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |

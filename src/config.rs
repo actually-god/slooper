@@ -572,7 +572,7 @@ pub struct SideWins {
 
 /// v35: dock/rect state for ONE dynamic window class instance — the
 /// plugin-class windows that join the dock system. `kind` is the DynKind
-/// key: "params" | "drums" | "roll" | "auto" | "chain:<track>" |
+/// key: "params" | "settings" | "drums" | "roll" | "auto" | "chain:<track>" |
 /// "synth:<track>" | "synths:<track>". `dock` uses the same encoding as
 /// SideWins: [docked (0/1), edge (0 left / 1 right / 2 bottom / 3 top),
 /// order along the edge].
@@ -603,7 +603,7 @@ impl Default for DynDock {
 /// dynamic window's geometry, and the list of dynamic-window KINDS that
 /// were open at capture time. Applying restores geometry for everything
 /// and visibility only for windows that can be re-opened generically
-/// (drums, master, chain/synth pickers); plugin-specific windows
+/// (drums, master, settings, chain/synth pickers); plugin-specific windows
 /// (params, roll, automation, FX editor) need a live target and open only
 /// through their own command — but land in their saved slot when they do.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -618,7 +618,7 @@ pub struct WinLayout {
 impl WinLayout {
     /// Kind keys that applying may open/close generically.
     pub fn reopenable(kind_head: &str) -> bool {
-        matches!(kind_head, "drums" | "master" | "chain" | "synth" | "synths")
+        matches!(kind_head, "drums" | "master" | "settings" | "chain" | "synth" | "synths")
     }
 }
 

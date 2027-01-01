@@ -641,7 +641,7 @@ fn v2820_fewer_tracks_in_settings_close_every_window_of_the_hidden_ones() {
         phase: egui::TouchPhase::Move,
         modifiers: egui::Modifiers::NONE,
     };
-    rig.app.show_settings = true;
+    super::tests::dock_settings(&mut rig.app);
     // The number next to "tracks:".
     let field = |rig: &mut Rig| {
         for _ in 0..200 {

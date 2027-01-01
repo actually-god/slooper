@@ -134,15 +134,15 @@ fn v598_report(tag: &str, owned: Vec<&(String, egui::Rect, egui::Rect)>) -> (usi
 }
 
 /// SETTINGS ownership: every content galley shares the ScrollArea clip, which
-/// equals the "SETTINGS" title's clip. Panel width is content/remembering
-/// dependent (~515 px, NOT the 410 default_size), so key off the title clip.
+/// the "all" chip has too (v3490: the title left the body for the window
+/// header), so key off that one.
 /// The clip is captured ONCE (top scroll) and reused for the bottom report —
-/// after scrolling, the title galley itself leaves the shape list.
-fn v598_settings_title_clip(t: &[(String, egui::Rect, egui::Rect)]) -> egui::Rect {
+/// after scrolling, the chip itself leaves the shape list.
+fn v598_settings_body_clip(t: &[(String, egui::Rect, egui::Rect)]) -> egui::Rect {
     t.iter()
-        .find(|(s, _, _)| s == "SETTINGS")
+        .find(|(s, _, _)| s == "all")
         .map(|(_, _, c)| *c)
-        .expect("SETTINGS title galley")
+        .expect("the all chip")
 }
 
 fn v598_owned_clip(
@@ -235,15 +235,15 @@ fn v598_overlap_sweep_clean() {
     for (label, sz, floor) in SIZES {
         let mut app = headless_app("v598set");
         let ctx = egui::Context::default();
-        app.show_settings = true;
+        super::tests::dock_settings(&mut app);
         app.show_rack = false;
         app.show_binds = false;
         app.show_midi = false;
         app.show_mixer = false;
         let t = v598_settle(&mut app, &ctx, sz);
-        let title_clip = v598_settings_title_clip(&t);
+        let body_clip = v598_settings_body_clip(&t);
         let (n, pairs, _) =
-            v598_report(&format!("settings-{label}-top"), v598_owned_clip(&t, title_clip));
+            v598_report(&format!("settings-{label}-top"), v598_owned_clip(&t, body_clip));
         assert!(n >= floor, "settings-{label}: ownership floor {floor}, got {n}");
         assert_eq!(pairs, 0, "settings-{label}-top: overlapping painted glyphs");
         let mid = egui::pos2(200.0, sz.y * 0.5);
@@ -253,7 +253,7 @@ fn v598_overlap_sweep_clean() {
         }
         let t = v598_settle(&mut app, &ctx, sz);
         let (n, pairs, _) =
-            v598_report(&format!("settings-{label}-bottom"), v598_owned_clip(&t, title_clip));
+            v598_report(&format!("settings-{label}-bottom"), v598_owned_clip(&t, body_clip));
         assert!(n >= floor, "settings-{label}-bottom: floor {floor}, got {n}");
         assert_eq!(pairs, 0, "settings-{label}-bottom: overlapping painted glyphs");
     }
