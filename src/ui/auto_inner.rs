@@ -975,7 +975,7 @@ impl App {
             if ui.button("Save as new asset + clip").on_hover_text("render the edits into a NEW sample and drop a clip").clicked() {
                 *action = 1;
             }
-            if ed.asset.is_some() && ui.button("Save (overwrite asset)").on_hover_text("bake the edits into the sample file behind this asset").clicked() {
+            if ed.asset.is_some() && ui.button("Save (overwrite asset)").on_hover_text("save the edits in this project\u{2019}s asset \u{b7} a library file stays as it is").clicked() {
                 *action = 2;
             }
             // v583: the manager's own Close button is retired — the window's
