@@ -81,7 +81,7 @@ fn v594_settings_search_then_chips() {
             all.min.y - search.min.y
         );
         for n in ["all", "GUI", "monitoring", "preview", "projects", "MPE", "MIDI keys", "ports", "automation", "tuning"] {
-            assert!(v594_find(&t, n, 0.0, 450.0).is_some(), "{label}: chip {n:?} stays reachable");
+            assert!(v594_find(&t, n, 0.0, SETTINGS_W).is_some(), "{label}: chip {n:?} stays reachable");
         }
     }
 }

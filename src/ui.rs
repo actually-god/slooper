@@ -47441,7 +47441,7 @@ mod tests {
         app.side_wins.dock[0] = [1, 1, 9];
         let i = app.dyn_reg(DynKind::Settings, SETTINGS_TITLE.into());
         app.dyn_wins[i - 4].dock = [1, 0, 0];
-        app.dyn_wins[i - 4].rect = [0.0, TOPBAR_H, 520.0, 0.0];
+        app.dyn_wins[i - 4].rect = [0.0, TOPBAR_H, SETTINGS_W, 0.0];
         app.show_settings = true;
     }
 
