@@ -342,6 +342,7 @@ pub enum PresetBarAction {
 /// `name` is bound directly to the caller's field (the box commits live);
 /// `presets` is the caller's cached list (it refreshes after Save/Delete).
 /// `after_reset` adds surface-specific controls to the same flow row.
+/// v3190: the open load list has a search box; it leaves `name` alone.
 pub fn render(
     ui: &mut egui::Ui,
     salt: egui::Id,
@@ -389,7 +390,7 @@ pub fn render(
         let pick = egui::ComboBox::from_id_salt(salt)
             .selected_text(caption)
             .width(spec.load_width)
-            .show_ui(ui, |ui| {
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
                 if presets.is_empty() {
                     if let Some(e) = spec.empty_text {
                         ui.label(egui::RichText::new(e).weak().small());
@@ -401,6 +402,7 @@ pub fn render(
                 // PickerItem::clip_dir.
                 let items: Vec<PickerItem> = presets
                     .iter()
+                    .filter(|p| find.shows(p))
                     .map(|p| PickerItem {
                         display: p.clone(),
                         hover: spec.row_hover.to_string(),
@@ -411,7 +413,8 @@ pub fn render(
                     act = Some(PresetBarAction::Load(items[i].display.clone()));
                 }
                 if let Some(dt) = spec.delete_text {
-                    if !presets.is_empty() {
+                    // v3190: a search without a match shows only that.
+                    if !items.is_empty() {
                         ui.separator();
                         // v181 (TS-025 R6): the destructive slot wears the
                         // kit DESTROY identity (same token the rack's
@@ -425,7 +428,7 @@ pub fn render(
                         }
                     }
                 }
-            });
+            }));
         if let Some(h) = spec.load_hover {
             pick.response.on_hover_text(h);
         }

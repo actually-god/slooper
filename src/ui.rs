@@ -5359,13 +5359,15 @@ impl App {
         // v670 selection fallback. Leave Escape to any active learner
         // or egui popup instead. Consume it after closing so a later UI
         // pass can't also dismiss a second surface on the same press.
+        // v3190: `any_popup_open` only knows popups drawn earlier in this
+        // pass, so it is always false here. `is_any_open` remembers them.
         let escape_press = |event: &egui::Event| matches!(event,
             egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
         if self.learning_slot.is_none()
             && self.midi_learning_slot.is_none()
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
-            && !ctx.any_popup_open()
+            && !egui::Popup::is_any_open(ctx)
             && ctx.input(|i| i.events.iter().any(escape_press))
             && self.escape_close_topmost()
         {
@@ -5469,7 +5471,7 @@ impl App {
             // dialog consumes its own Escape later in the frame. A popup /
             // palette / mid-flight gesture keeps its Escape.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                && !ctx.any_popup_open()
+                && !egui::Popup::is_any_open(ctx)
                 && !ctx.input(|i| i.pointer.any_down())
                 && self.learning_slot.is_none()
                 && self.midi_learning_slot.is_none()
@@ -9877,7 +9879,7 @@ impl App {
     fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
         // Something else owns this Escape: an open popup/menu/dialog
         // dismisses itself later in the frame; a held button = a gesture.
-        if ctx.any_popup_open()
+        if egui::Popup::is_any_open(ctx)
             || self.value_menu.is_some()
             || self.win_menu.is_some()
             || self.palette.is_some()
