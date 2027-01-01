@@ -2,10 +2,12 @@
 // an accidental write to the clip cannot look like a shared asset edit.
 #[test]
 fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
-    let (mut app, ctx, _, key) = v1105_selected_sample("v1140-fades");
+    let (mut app, ctx, asset, key) = v1105_selected_sample("v1140-fades");
     // The clip sliders quantize to 5 ms; seed exactly representable values
     // at a real sample rate so idle rendering cannot round the fixture.
     app.sample_rate = 48_000;
+    // One second, so 1 % is 10 ms.
+    app.assets[asset as usize].data = vec![0.5; 48_000].into();
     let clip = &mut app.arr.tracks[0].lanes[0].clips[0];
     (clip.fade_in, clip.fade_out) = (480, 720);
 
@@ -31,18 +33,18 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
         assert!(app.status.starts_with("sample edit: ") && app.status.contains(echo), "{}", app.status);
     };
     let mut want = SampleEdit::default();
-    v1140_type_ms(&mut app, &ctx, "fade in", "0 ms", "18");
-    want.fade_in_ms = 18.0;
-    assert_edit(&app, &want, "fade in 18 ms");
+    v1140_type_percent(&mut app, &ctx, "fade in", "0 %", "18");
+    want.fade_in_ms = 180.0;
+    assert_edit(&app, &want, "fade in 18 % (180 ms)");
     v1140_pick_curve(&mut app, &ctx, "fade in", "sine", "log");
     want.fade_in = SeCurve::Log;
-    assert_edit(&app, &want, "fade in 18 ms \u{b7} log");
-    v1140_type_ms(&mut app, &ctx, "fade out", "0 ms", "26");
-    want.fade_out_ms = 26.0;
-    assert_edit(&app, &want, "fade out 26 ms");
+    assert_edit(&app, &want, "fade in 18 % (180 ms) \u{b7} log");
+    v1140_type_percent(&mut app, &ctx, "fade out", "0 %", "26");
+    want.fade_out_ms = 260.0;
+    assert_edit(&app, &want, "fade out 26 % (260 ms)");
     v1140_pick_curve(&mut app, &ctx, "fade out", "sine", "flat");
     want.fade_out = SeCurve::Flat;
-    assert_edit(&app, &want, "fade out 26 ms \u{b7} flat");
+    assert_edit(&app, &want, "fade out 26 % (260 ms) \u{b7} flat");
 
     let edit = v1140_text(&mut app, &ctx, "Edit sample").center();
     click_pt(&mut app, &ctx, edit);
@@ -51,25 +53,25 @@ fn v1140_sample_fades_share_time_and_curve_without_touching_clip_fades() {
     }
     assert_eq!(app.sample_edit_win.as_deref(), Some(key.as_str()));
     // Probe then change the time and curve read from the editor's actual row.
-    v1140_type_ms(&mut app, &ctx, "fade in", "18 ms", "22");
-    want.fade_in_ms = 22.0;
-    assert_edit(&app, &want, "fade in 22 ms \u{b7} log");
+    v1140_type_percent(&mut app, &ctx, "fade in", "18 %", "22");
+    want.fade_in_ms = 220.0;
+    assert_edit(&app, &want, "fade in 22 % (220 ms) \u{b7} log");
     v1140_pick_curve(&mut app, &ctx, "fade in", "log", "linear");
     want.fade_in = SeCurve::Linear;
-    assert_edit(&app, &want, "fade in 22 ms \u{b7} linear");
-    v1140_type_ms(&mut app, &ctx, "fade out", "26 ms", "31");
-    want.fade_out_ms = 31.0;
-    assert_edit(&app, &want, "fade out 31 ms \u{b7} flat");
+    assert_edit(&app, &want, "fade in 22 % (220 ms) \u{b7} linear");
+    v1140_type_percent(&mut app, &ctx, "fade out", "26 %", "31");
+    want.fade_out_ms = 310.0;
+    assert_edit(&app, &want, "fade out 31 % (310 ms) \u{b7} flat");
     v1140_pick_curve(&mut app, &ctx, "fade out", "flat", "exp");
     want.fade_out = SeCurve::Exp;
-    assert_edit(&app, &want, "fade out 31 ms \u{b7} exp");
+    assert_edit(&app, &want, "fade out 31 % (310 ms) \u{b7} exp");
 
     app.sample_edit_win = None;
-    v1140_fade_field(&mut app, &ctx, "fade in", "22 ms");
+    v1140_fade_field(&mut app, &ctx, "fade in", "22 %");
     v1140_fade_field(&mut app, &ctx, "fade in", "curve: linear");
-    let ms = v1140_fade_field(&mut app, &ctx, "fade out", "31 ms");
+    let number = v1140_fade_field(&mut app, &ctx, "fade out", "31 %");
     v1140_fade_field(&mut app, &ctx, "fade out", "curve: exp");
-    v1105_secondary_click(&mut app, &ctx, ms);
+    v1105_secondary_click(&mut app, &ctx, number);
     assert_eq!(app.sample_edits.get(&key), Some(&want), "a right-click does not edit the sample");
     let clip = app.arr.tracks[0].lanes[0].clips[0];
     assert_eq!((clip.fade_in, clip.fade_out), (480, 720));
@@ -90,17 +92,17 @@ fn v1167_closed_fade_curve_labels_fit_both_surfaces_at_minimum_width() {
             let on_row = |r: egui::Rect| {
                 r.min.x >= caption.max.x && (r.center().y - caption.center().y).abs() <= 4.0
             };
-            let ms = text.iter().find(|(s, r)| on_row(*r) && (s.ends_with(" ms") || s.trim() == "ms"))
-                .unwrap_or_else(|| panic!("{label}: missing visible ms field on the fade row")).1;
+            let percent = text.iter().find(|(s, r)| on_row(*r) && (s.ends_with(" %") || s.trim() == "%"))
+                .unwrap_or_else(|| panic!("{label}: missing visible percent field on the fade row")).1;
             // The narrowest header has no room for both: the picker then
             // takes the next line, still in full.
             let below = |r: egui::Rect| r.min.x >= caption.min.x - 1.0
                 && (0.0..=crate::kit::CLIP_ROW_H).contains(&(r.min.y - caption.max.y));
-            assert!(text.iter().any(|(s, r)| s == "curve: linear" && (on_row(*r) && r.min.x > ms.max.x || below(*r))),
-                "{label}: missing fully visible closed curve label with ms; texts: {text:?}");
+            assert!(text.iter().any(|(s, r)| s == "curve: linear" && (on_row(*r) && r.min.x > percent.max.x || below(*r))),
+                "{label}: missing fully visible closed curve label with the percentage; texts: {text:?}");
         }
     };
-    // The longest shape name and widest allowed time exercise the existing
+    // The longest shape name and a fade over the whole sample exercise the existing
     // composite width. No pointer input is sent on either surface.
     app.sample_edits.insert(key.clone(), SampleEdit {
         fade_in: SeCurve::Linear, fade_out: SeCurve::Linear,
@@ -167,20 +169,20 @@ fn v1140_fade_field(app: &mut App, ctx: &egui::Context, label: &str, value: &str
     // Paint order selects the editor caption over the strip's own;
     // row geometry distinguishes fade in/out even when both values are equal.
     // DragValue uses separate galleys for its numeric value and suffix.
-    let numeric = value.strip_suffix(" ms");
+    let numeric = value.strip_suffix(" %");
     let on_row = |r: egui::Rect| r.min.x >= caption.max.x && (r.center().y - caption.center().y).abs() <= 4.0;
     let field = text.iter().filter(|(s, r)| on_row(*r) && (s == value || numeric == Some(s.as_str())))
         .min_by(|(_, a), (_, b)| a.min.x.total_cmp(&b.min.x))
         .unwrap_or_else(|| panic!("{label}: missing {value:?} to the right of {caption:?}; row: {:?}",
             text.iter().filter(|(_, r)| on_row(*r)).collect::<Vec<_>>()));
     if numeric.is_some() && field.0 != value {
-        assert!(text.iter().any(|(s, r)| s.trim() == "ms" && on_row(*r)
-            && (r.min.x - field.1.max.x).abs() <= 2.0), "{label} has millisecond units");
+        assert!(text.iter().any(|(s, r)| s.trim() == "%" && on_row(*r)
+            && (r.min.x - field.1.max.x).abs() <= 2.0), "{label} is in percent");
     }
     field.1.center()
 }
 
-fn v1140_type_ms(app: &mut App, ctx: &egui::Context, label: &str, before: &str, typed: &str) {
+fn v1140_type_percent(app: &mut App, ctx: &egui::Context, label: &str, before: &str, typed: &str) {
     let target = v1140_fade_field(app, ctx, label, before);
     click_pt(app, ctx, target);
     frame(app, ctx, vec![]);

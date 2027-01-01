@@ -79,6 +79,19 @@ pub(crate) fn runs_on_arm64_windows() -> bool {
     }
 }
 
+/// SLOOPER PATCH (v3150): by default Windows looks for a plugin's own DLLs beside the host exe,
+/// never beside the plugin. This flag swaps in the plugin's folder for this one load; system
+/// folders and PATH still apply. It needs a full path.
+unsafe fn open_library(path: &Path) -> std::result::Result<Library, libloading::Error> {
+    use libloading::os::windows::{Library as WinLibrary, LOAD_WITH_ALTERED_SEARCH_PATH};
+    match std::path::absolute(path) {
+        Ok(full) => {
+            WinLibrary::load_with_flags(full, LOAD_WITH_ALTERED_SEARCH_PATH).map(Into::into)
+        }
+        Err(_) => Library::new(path),
+    }
+}
+
 impl WindowsModule {
     /// Load a VST3 DLL using the correct Windows sequence
     fn load_internal(path: &Path) -> Result<Self> {
@@ -98,7 +111,7 @@ impl WindowsModule {
 
             // Step 1: Load the library
             log::debug!("Step 1: Loading DLL: {}", binary.display());
-            let library = Library::new(&binary).map_err(|e| {
+            let library = open_library(&binary).map_err(|e| {
                 // A common failure on the wrong host arch (e.g. an x86_64-only plugin on an
                 // arm64 host). Diagnose it from the PE header so the error is actionable.
                 let detail = arch_mismatch_detail(&binary)
