@@ -41525,6 +41525,9 @@ fn lane_row(
         let cx0 = x_of(x0, c.pos, sr, px);
         let cx1 = x_of(x0, c.end(alen), sr, px);
         if cx1 < rect.min.x || cx0 > rect.max.x {
+            if let Some(auto) = auto_fades.as_ref().filter(|_| !locked) {
+                auto.paint(ui.painter(), ci, lane_clip_rect(rect, cx0, cx1), &|s| x_of(x0, s, sr, px));
+            }
             continue;
         }
         let sel = app.sel_clips_set.contains(&(t, k, ci));

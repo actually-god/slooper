@@ -213,6 +213,65 @@ fn v3600_a_stretched_clip_shows_its_stretched_overlap() {
     assert_eq!(matches_audio(&mut app, &ctx, XfCurve::Root), want);
 }
 
+/// Clips that follow the tempo sound longer or shorter than they are drawn
+/// once they cross a tempo change. The curves are where the sound fades: past
+/// the end of the body at a slower tempo, and nowhere if a faster one parts
+/// the clips.
+#[test]
+fn v3600_clips_that_follow_the_tempo_fade_where_they_sound() {
+    use crate::tempo::{Follow, TempoMap};
+    let (mut app, ctx, len) = rig("v3600rhythm");
+    app.px_per_sec = 80.0;
+    app.sample_rate = 48_000;
+    app.backend.engine.set_sample_rate(48_000);
+    // Bar 2 starts at 96 000.
+    let tempo_from_bar_2 = |app: &mut App, bpm| {
+        let mut m = TempoMap::single(120, 4, 1);
+        let i = m.insert(1).unwrap();
+        m.set(i, bpm, 4, 4, 1).unwrap();
+        app.set_tempo_map(m);
+        settle(app, &ctx);
+    };
+    let base = Clip { follow: Follow::Rhythm, ..app.arr.tracks[0].lanes[0].clips[0] };
+    let late = Clip { pos: 120_000, follow: Follow::Time, ..base };
+    let pair = |s: u64, e: u64| [vec![(s, e)], vec![(s, e)]];
+    for (lane, spill) in [(0, false), (1, true)] {
+        app.arr.tracks[0].lanes[0].clips = vec![base];
+        app.arr.tracks[0].lanes.truncate(1);
+        app.arr.insert(0, lane, Clip { spill, ..late });
+        // The last 48 000 of its 144 000 samples take twice as long.
+        tempo_from_bar_2(&mut app, 60);
+        assert_eq!(matches_audio(&mut app, &ctx, XfCurve::Root), pair(120_000, len + 48_000), "lane {lane}");
+        // ... and half as long: it is over when the next one starts.
+        tempo_from_bar_2(&mut app, 240);
+        assert_eq!(matches_audio(&mut app, &ctx, XfCurve::Root), [vec![], vec![]], "lane {lane}");
+        // A stretch comes on top: 192 000 samples, half of them twice as long.
+        tempo_from_bar_2(&mut app, 60);
+        app.arr.tracks[0].lanes[0].clips[0] = base.stretch_right_to(len + 48_000, len);
+        app.px_per_sec = 60.0;
+        settle(&mut app, &ctx);
+        assert_eq!(matches_audio(&mut app, &ctx, XfCurve::Root), pair(120_000, 264_000), "lane {lane}");
+        app.px_per_sec = 80.0;
+    }
+
+    // The clip that follows the tempo is the one a paste moved to a child lane.
+    app.arr.tracks[0].lanes.truncate(1);
+    app.arr.tracks[0].lanes[0].clips = vec![late];
+    app.arr.insert(0, 1, Clip { spill: true, ..base });
+    settle(&mut app, &ctx);
+    assert_eq!(matches_audio(&mut app, &ctx, XfCurve::Root), pair(120_000, len + 48_000));
+
+    // Scrolled past the drawn end of the first clip, its fade is still there.
+    app.arr.tracks[0].lanes.truncate(1);
+    app.arr.tracks[0].lanes[0].clips = vec![base];
+    app.arr.insert(0, 1, Clip { spill: true, ..late });
+    app.px_per_sec = 400.0;
+    app.hscroll = len as f32 / 48_000.0 * 400.0 + 50.0;
+    settle(&mut app, &ctx);
+    assert!(app.hscroll > len as f32 / 48_000.0 * 400.0, "scrolled to {}", app.hscroll);
+    assert_eq!(paint(&mut app, &ctx).curves.len(), 2);
+}
+
 /// A lane too flat for a waveform shows no curve, and the line reads on every
 /// clip color.
 #[test]

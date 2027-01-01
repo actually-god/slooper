@@ -92,7 +92,8 @@ src/            application source (Rust 2021 edition)
                   `place_auto` found the base lane busy. v3290: playback
                   (`xf_table`), exports and merge (`ClipXfTable::track` in
                   audio/mod.rs) all take their crossfades from `auto_pairs`;
-                  v3600: so do the lines on the clips (ui/xfade_view.rs)
+                  v3600: so do the lines on the clips (ui/xfade_view.rs),
+                  through `Engine::played_pairs`, which adds the tempo warp
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
                   into the primary folder, name resolution
   midipat.rs      SMF format-0 MIDI pattern model (PPQ 480; notes with

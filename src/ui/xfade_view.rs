@@ -17,27 +17,34 @@ pub(super) struct LaneFades {
 /// What playback does on lane `k` of track `t`: the same pairs, switch and
 /// curve. `None` = automatic fades are off.
 pub(super) fn of_lane(app: &App, t: usize, k: usize) -> Option<LaneFades> {
-    let cfg = app.backend.engine.clip_xf_cfg();
+    let engine = &app.backend.engine;
+    let cfg = engine.clip_xf_cfg();
     let (curve, nodes) = cfg.curve(t)?;
     let samples = |id: u32| app.assets.get(id as usize).map_or(0, |a| a.samples());
-    let mut pairs = app.arr.auto_pairs(t, &samples, &|_, _| true);
+    let mut pairs = engine.played_pairs(&app.arr, t, &samples);
     pairs.retain(|p| p.from.0 == k || p.to.0 == k);
     Some(LaneFades { lane: k, pairs, curve, nodes: nodes.clone() })
 }
 
 impl LaneFades {
-    /// Call for each clip of the lane, in order, once its body is painted.
-    /// Two clips of one lane get both lines with the second body, which would
-    /// cover them; a further body on top gets its part of them again. `x_of`
-    /// maps timeline samples to x.
+    /// Call for each clip of the lane, in order, once its body is painted;
+    /// also for one out of view, since a clip that follows the tempo can sound
+    /// past its drawn end. Two clips of one lane get both lines with the second
+    /// body, which would cover them; a further body on top gets its part of
+    /// them again. `x_of` maps timeline samples to x.
     pub(super) fn paint(&self, p: &egui::Painter, clip: usize, body: egui::Rect, x_of: &dyn Fn(u64) -> f32) {
         // As in `draw_asset_clip`: a flatter body is fill and outline only.
         if body.height() < 6.0 {
             return;
         }
         let here = |id: (usize, usize)| (id.0 == self.lane).then_some(id.1);
-        let view = p.clip_rect().x_range().expand(2.0).intersection(body.x_range());
-        for pair in self.pairs.iter().filter(|q| here(q.from).max(here(q.to)) <= Some(clip)) {
+        let in_view = p.clip_rect().x_range().expand(2.0);
+        for pair in &self.pairs {
+            let view = match here(pair.from).max(here(pair.to)).cmp(&Some(clip)) {
+                std::cmp::Ordering::Less => in_view.intersection(body.x_range()),
+                std::cmp::Ordering::Equal => in_view,
+                std::cmp::Ordering::Greater => continue,
+            };
             let (start, end) = (x_of(pair.start), x_of(pair.end));
             let (from, to) = (start.max(view.min), end.min(view.max));
             if end - start <= 1.0 || to <= from {
