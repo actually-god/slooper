@@ -320,3 +320,5 @@
 #[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;
 // v3450: default text sizes.
 #[path = "v3450_default_text_size_tests.rs"] mod v3450_default_text_size_pins;
+// v3470: the selected audio clip plays alone from the playhead.
+#[path = "v3470_clip_audition_tests.rs"] mod v3470_clip_audition_pins;
