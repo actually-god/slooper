@@ -146,13 +146,18 @@ fn v2010_type(app: &mut App, ctx: &egui::Context, n: &V2010Number, typed: &str) 
 
 type V2010Get = fn(&SampleEdit) -> Option<f32>;
 
-/// (editor caption, strip caption, stored value, a value to type)
+/// v3050: a stored fade as its box reads on a one-second sample, in percent.
+fn v2010_percent(ms: f32) -> Option<f32> {
+    Some((ms * 1e3).round() / 1e4)
+}
+
+/// (editor caption, strip caption, value on a one-second sample, a value to type)
 const V2010_NUMBERS: [(&str, Option<&str>, V2010Get, f32); 11] = [
     ("pitch", Some("pitch"), |e| Some(e.pitch_cents), -350.0),
     ("start", None, |e| Some(e.bend_start_cents), 700.0),
     ("end", None, |e| Some(e.bend_end_cents), -1200.0),
-    ("fade in", Some("fade in"), |e| Some(e.fade_in_ms), 12.0),
-    ("fade out", Some("fade out"), |e| Some(e.fade_out_ms), 34.0),
+    ("fade in", Some("fade in"), |e| v2010_percent(e.fade_in_ms), 12.0),
+    ("fade out", Some("fade out"), |e| v2010_percent(e.fade_out_ms), 5.0),
     ("attack skip", Some("attack skip"), |e| Some(e.attack_offset_ms), 7.0),
     ("tail cut", Some("tail cut"), |e| Some(e.tail_cut_ms), 9.0),
     ("attack", None, |e| e.env_attack_ms, 3.0),
@@ -187,6 +192,8 @@ fn v2010_every_number_has_a_slider_and_a_box_that_agree() {
         }
         for (caption, strip, get, typed) in V2010_NUMBERS {
             let Some(label) = (if editor { Some(caption) } else { strip }) else { continue };
+            // An earlier pitch would change the length the fades are a share of.
+            app.se_commit(&key, SampleEdit::default(), false);
             let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
             let before = app.sample_edits.get(&key).cloned();
             v2010_drag_rail(&mut app, &ctx, &n, 0.9, egui::PointerButton::Secondary);
@@ -213,12 +220,20 @@ fn v2010_short_times_are_easy_on_short_and_long_samples() {
     for (secs, len_ms) in [(0.2f64, 200.0f32), (60.0, 60_000.0)] {
         let (mut app, ctx, key) = v2010_rig("v2010-times", (secs * 48_000.0) as usize);
         v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
-        for (label, _, get, _) in &V2010_NUMBERS[3..7] {
+        let fades: [(&str, V2010Get); 2] = [("fade in", |e| Some(e.fade_in_ms)), ("fade out", |e| Some(e.fade_out_ms))];
+        let trims = V2010_NUMBERS[5..7].iter().map(|n| (n.0, n.2));
+        for (label, get) in fades.into_iter().chain(trims) {
             let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
             let mut set = |t| {
                 v2010_drag_rail(&mut app, &ctx, &n, t, egui::PointerButton::Primary);
                 let ms = get(&app.sample_edits.get(&key).cloned().unwrap_or_default()).unwrap();
-                assert!(app.status.contains(&format!("{label} {ms} ms")), "{label} {ms}: the status names it: {}", app.status);
+                let named = if label.starts_with("fade") {
+                    let shown = v2010_number(&mut app, &ctx, V2010_SCREEN, label).value;
+                    format!("{label} {shown} % ({} ms)", (ms * 10.0).round() / 10.0)
+                } else {
+                    format!("{label} {ms} ms")
+                };
+                assert!(app.status.contains(&named), "{label} {ms}: the status names it: {}", app.status);
                 ms
             };
             let quarter = set(0.25);
@@ -238,7 +253,7 @@ fn v2010_times_can_be_typed_past_the_end_of_a_short_sample() {
             app.sample_edits.clear();
             v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
         }
-        for (caption, strip, get, _) in &V2010_NUMBERS[3..7] {
+        for (caption, strip, get, _) in &V2010_NUMBERS[5..7] {
             let label = if editor { *caption } else { strip.unwrap() };
             for (typed, kept) in [("6000", 6000.0), ("60000", 60_000.0), ("70000", 60_000.0)] {
                 let n = v2010_number(&mut app, &ctx, V2010_SCREEN, label);
@@ -278,9 +293,9 @@ fn v2010_showing_the_controls_never_changes_a_value() {
     v2010_open(&mut app, &ctx, &key, V2010_SCREEN);
     assert_eq!(app.sample_edits[&key], edit, "so does the editor, with attack, sustain and release still on auto");
     let fade = v2010_number(&mut app, &ctx, V2010_SCREEN, "fade in");
-    assert_eq!(fade.value, 5000.0, "the box shows the real value");
-    v2010_type(&mut app, &ctx, &fade, "6000");
-    assert_eq!(app.sample_edits[&key], SampleEdit { fade_in_ms: 6000.0, ..edit }, "typing past the slider still works");
+    assert_eq!(fade.value, 100.0, "a fade longer than the sample covers all of it");
+    v2010_type(&mut app, &ctx, &fade, "60");
+    assert_eq!(app.sample_edits[&key], SampleEdit { fade_in_ms: 60.0, ..edit }, "typing changes that fade alone");
 }
 
 #[test]

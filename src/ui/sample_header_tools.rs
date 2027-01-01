@@ -371,6 +371,18 @@ impl Number {
         }
     }
 
+    /// v3050: percent of a sample `len_ms` long. Logarithmic like the times,
+    /// so the shortest fades stay within reach on a long sample.
+    fn percent_of_sample(len_ms: f32) -> Self {
+        Self {
+            rail: 0.0..=100.0,
+            typed: 0.0..=100.0,
+            finest: Some((100.0 / len_ms.max(1.0)).clamp(0.001, 1.0)),
+            decimals: percent_decimals(len_ms),
+            widest: NUMBER_WIDEST,
+        }
+    }
+
     fn box_w(&self, ui: &Ui) -> f32 {
         let sp = ui.spacing();
         (text_width(ui, self.widest, egui::TextStyle::Button) + 2.0 * sp.button_padding.x).ceil().max(sp.interact_size.x)
@@ -550,7 +562,28 @@ pub(super) fn echo_fade_curves(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-const FADE_HELP: &str = "Sample fade length \u{b7} affects every clip that uses this sample \u{b7} \
+/// Enough decimals for steps of about a millisecond, up to three.
+fn percent_decimals(len_ms: f32) -> usize {
+    (len_ms / 100.0).log10().ceil().clamp(1.0, 3.0) as usize
+}
+
+/// v3050: a fade of `ms` as a share of a sample `len_ms` long. A longer fade
+/// plays over the whole sample, so it reads 100. Rounded just enough that a
+/// percentage survives being stored in milliseconds.
+fn fade_percent(ms: f32, len_ms: f32) -> f32 {
+    if ms > 0.0 && len_ms > 0.0 {
+        egui::emath::round_to_decimals((f64::from(ms) / f64::from(len_ms) * 100.0).min(100.0), 4) as f32
+    } else {
+        0.0
+    }
+}
+
+/// The percentage as its box shows it.
+pub(super) fn fade_percent_shown(ms: f32, len_ms: f32) -> f32 {
+    egui::emath::round_to_decimals(f64::from(fade_percent(ms, len_ms)), percent_decimals(len_ms)) as f32
+}
+
+const FADE_HELP: &str = "Sample fade length, in percent of the sample \u{b7} affects every clip that uses this sample \u{b7} \
     the ring in the sample editor is the same fade";
 const FADE_CURVE_HELP: &str = "fade curve shape: how the gain ramps \u{b7} affects every clip that uses this sample \u{b7} \
     drag the dot on the curve in the sample editor for a custom shape, then save it here by name";
@@ -577,14 +610,22 @@ fn store(shape: FadeShape, preset: &mut Curve, curvature: &mut Option<f32>) {
 /// curve picker share a line whenever the row has room for both.
 /// `pick` stores the shape chosen in the menu.
 fn fade(ui: &mut Ui, label: &str, is_in: bool, len_ms: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(FadeShape)) -> Response {
-    let number = Number::within_sample(len_ms);
+    let number = Number::percent_of_sample(len_ms);
+    let before = fade_percent(*ms, len_ms);
+    let mut percent = before;
     let caption_w = text_width(ui, label, egui::TextStyle::Small).max(crate::kit::SE_CAPTION_COL_W);
     let width = number.width(ui, caption_w) + ui.spacing().item_spacing.x + picker_width(ui);
-    if width <= row_width(ui) {
-        cell(ui, width, |ui| fade_parts(ui, label, is_in, &number, caption_w, ms, shape, pick))
+    let response = if width <= row_width(ui) {
+        cell(ui, width, |ui| fade_parts(ui, label, is_in, &number, caption_w, &mut percent, shape, pick))
     } else {
-        fade_parts(ui, label, is_in, &number, caption_w, ms, shape, pick)
+        fade_parts(ui, label, is_in, &number, caption_w, &mut percent, shape, pick)
+    };
+    // Projects keep milliseconds. Leaving the box without typing hands back
+    // its rounded text, which is not an edit.
+    if percent != before && percent != fade_percent_shown(*ms, len_ms) {
+        *ms = (f64::from(percent) / 100.0 * f64::from(len_ms)) as f32;
     }
+    response
 }
 
 /// The picture of a fade's curve beside its picker.
@@ -605,12 +646,12 @@ fn fade_picture(ui: &mut Ui, shape: FadeShape, is_in: bool) -> Response {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w: f32, ms: &mut f32, shape: FadeShape, pick: impl FnOnce(FadeShape)) -> Response {
-    let time = number.cell(ui, caption_w, |ui| {
+fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w: f32, percent: &mut f32, shape: FadeShape, pick: impl FnOnce(FadeShape)) -> Response {
+    let length = number.cell(ui, caption_w, |ui| {
         let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
             .interact(egui::Sense::click())
             .on_hover_text(FADE_HELP);
-        caption | number.show(ui, ms, FADE_HELP, |b| b.speed(1.0).suffix(" ms")).0
+        caption | number.show(ui, percent, FADE_HELP, |b| b.speed(1.0).max_decimals(number.decimals).suffix(" %")).0
     });
     let mut picked = None;
     let picker_w = picker_width(ui);
@@ -634,7 +675,7 @@ fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w:
         })
         .response | fade_picture(ui, shape, is_in))
         .on_hover_text(format!("{} \u{b7} {FADE_CURVE_HELP}", shape.label()));
-    let mut response = time | picker;
+    let mut response = length | picker;
     // ComboBox does not mark its button changed for a menu selection.
     if let Some(k) = picked.filter(|k| shape != *k) {
         pick(k);

@@ -12456,17 +12456,20 @@ impl App {
                 }
                 // The sliders set tenths; whole times stay whole.
                 let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
+                // v3050: a fade reads as in its box, then how long that is.
+                let len_ms = self.se_len_ms(self.assets[asset_idx].data.len());
+                let fade = |ms: f32| format!("{} % ({} ms)", sample_header_tools::fade_percent_shown(ms, len_ms), tenths(ms));
                 if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in_shape() != cur.fade_in_shape() {
                     v.push(format!(
-                        "fade in {} ms \u{b7} {}",
-                        tenths(ed.fade_in_ms),
+                        "fade in {} \u{b7} {}",
+                        fade(ed.fade_in_ms),
                         ed.fade_in_shape().label()
                     ));
                 }
                 if (ed.fade_out_ms - cur.fade_out_ms).abs() > 0.01 || ed.fade_out_shape() != cur.fade_out_shape() {
                     v.push(format!(
-                        "fade out {} ms \u{b7} {}",
-                        tenths(ed.fade_out_ms),
+                        "fade out {} \u{b7} {}",
+                        fade(ed.fade_out_ms),
                         ed.fade_out_shape().label()
                     ));
                 }
@@ -77748,7 +77751,7 @@ mod tests {
         let ms = app.sample_edits[&key].fade_out_ms;
         assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
         assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
-        assert!(app.status.contains(&format!("fade out {ms:.1} ms")), "fade echo: {}", app.status);
+        assert!(app.status.contains("fade out ") && app.status.contains(&format!(" % ({ms:.1} ms)")), "fade echo: {}", app.status);
         assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
     }
 
@@ -101048,16 +101051,15 @@ mod tests {
 
     /// v198: the two trim DragValues' VALUE galleys, left-to-right
     /// (attack, tail). egui 0.36 paints DragValue value and suffix as
-    /// SEPARATE galleys ("12" + " ms") — and the editor carries four
-    /// " ms" suffixes (fade-in, fade-out, attack, tail), so the TRIM
-    /// pair is the BOTTOM TWO rows. Anchor on the suffix galleys and
+    /// SEPARATE galleys ("12" + " ms"). The fades above read in percent,
+    /// so the TRIM pair is the BOTTOM TWO " ms" rows. Anchor on the suffix galleys and
     /// scan shapes for the numeric galley just left of each: the
     /// loop-section echoes can contain "attack skip N ms", which would
     /// hijack any needle probe (the v196 echo-hijack lesson).
     fn v198_trim_values(app: &mut App, ctx: &egui::Context) -> [egui::Pos2; 2] {
         let mut ms = galley_centers(app, ctx, " ms", true);
         ms.sort_by(|a, b| a.y.total_cmp(&b.y));
-        assert!(ms.len() >= 4, "four ms-suffixed DragValues expected");
+        assert!(ms.len() >= 2, "two ms-suffixed DragValues expected");
         let rows = [ms[ms.len() - 2], ms[ms.len() - 1]];
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -126324,6 +126326,9 @@ mod tests {
 
     // v2010: sliders next to the sample editor's number boxes (card t_9458ec46).
     include!("ui/v2010_sample_slider_tests.rs");
+
+    // v3050: sample fades in percent of the sample (card t_8cf95895).
+    include!("ui/v3050_fade_percent_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");
