@@ -185,8 +185,32 @@ impl Automation {
     /// The value this curve gives its target at timeline position `pos` when it
     /// plays in `clip`; `None` before the clip. The one rule for playback and
     /// export ([`clip_source_pos`]: window, repeat, hold after the end).
+    /// v3090: a stretched clip plays the same part of the curve, slower or
+    /// faster. Only the time read here scales; the nodes and the curve's
+    /// length are shared with its other clips and stay as they are.
     pub fn in_clip(&self, clip: &crate::arrange::Clip, pos: i64) -> Option<f32> {
-        clip_source_pos(self.len_samples, clip.cut, clip.play_len, pos - clip.pos as i64).map(|t| self.eval(t))
+        let (mut win, mut off) = (clip.play_len, pos - clip.pos as i64);
+        if !clip.stretch.is_identity() && off >= 0 && self.len_samples > 0 {
+            off = i64::try_from(clip.stretch.to_source(off as u64)).unwrap_or(i64::MAX);
+            win = win.map(|w| self.stretched_window(clip, w));
+        }
+        clip_source_pos(self.len_samples, clip.cut, win, off).map(|t| self.eval(t))
+    }
+
+    /// v3090: the source samples that `play_len` timeline samples of a stretched
+    /// clip cover. Splits round the cut, so a window that should stop at the
+    /// curve's end can come out a few samples longer; it would start over and
+    /// hold the FIRST value after the clip. Such a sliver is no repeat: drop it.
+    fn stretched_window(&self, clip: &crate::arrange::Clip, play_len: u64) -> u64 {
+        const SLIVER: u64 = 16;
+        let (len, win) = (self.len_samples as u64, clip.stretch.to_source(play_len));
+        let end = clip.cut.saturating_add(win);
+        let over = end % len;
+        if end > len && over < win && over <= SLIVER.max(clip.stretch.to_source(1)) {
+            win - over
+        } else {
+            win
+        }
     }
 
     /// Value the target would hold at timeline position `pos` for a clip at
@@ -413,6 +437,8 @@ pub fn curve_bpm(v: f32) -> u32 {
 /// Inside the clip window the source wraps (the R4 clip-window repeat);
 /// past the window the LAST played source sample is held, so the target
 /// keeps the value the curve ended on instead of snapping back.
+/// All lengths are SOURCE samples; [`Automation::in_clip`] converts for a
+/// stretched clip.
 pub fn clip_source_pos(len_samples: i64, cut: u64, play_len: Option<u64>, off: i64) -> Option<i64> {
     if off < 0 || len_samples <= 0 {
         return None;
@@ -819,6 +845,107 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// v3090 (card t_ad95ad32): a stretched clip plays its curve over the new
+    /// length: the midpoint moves along, both end values stay, nothing repeats.
+    #[test]
+    fn v3090_stretch_moves_the_midpoint_and_keeps_both_ends() {
+        use crate::arrange::Clip;
+        const LEN: u64 = 1_000;
+        let n = |t, v, c| Node { t, v, c };
+        let a = auto(vec![n(0, 0.2, 0.0), n(500, 1.0, 0.5), n(1_000, 0.6, -0.75)]);
+        let a = Automation { len_samples: LEN as i64, ..a };
+        let before = a.clone();
+        // The whole curve, and the trimmed 200..800 of it.
+        for clip in [Clip::new(0, 5_000), Clip { cut: 200, play_len: Some(600), ..Clip::new(0, 5_000) }] {
+            let at = |c: &Clip, t: u64| a.in_clip(c, (c.pos + t) as i64).unwrap();
+            let old = clip.span(LEN);
+            let (first, last) = (at(&clip, 0), at(&clip, old - 1));
+            for new in [1, 7, old / 2, old - 1, old, old + 1, 2 * old, 3 * old + 1, 1_000 * old] {
+                let c = clip.stretch_right_to(clip.pos + new, LEN);
+                assert_eq!(c.span(LEN), new);
+                assert_eq!(a.in_clip(&c, c.pos as i64 - 1), None, "{new}: silent before the clip");
+                assert_eq!(at(&c, 0), first, "{new}: first value");
+                for t in [new, new + 1, 50 * new] {
+                    assert_eq!(at(&c, t), last, "{new}: last value, held at {t}");
+                }
+                for k in 0..=100 {
+                    let t = (new - 1) * k / 100;
+                    let source = (t as f64 * old as f64 / new as f64).round().min(old as f64 - 1.0);
+                    assert_eq!(at(&c, t), at(&clip, source as u64), "{new}: sample {t}");
+                }
+                if new % 2 == 0 {
+                    assert_eq!(at(&c, new / 2), 1.0, "{new}: the bend is in the middle");
+                }
+            }
+            // The left edge: the same curve, ending where it did.
+            let c = clip.stretch_left_to(clip.pos - old, LEN);
+            assert_eq!((at(&c, 0), at(&c, old), at(&c, 2 * old - 1)), (first, 1.0, last));
+        }
+        assert_eq!(a, before, "the source nodes do not change");
+    }
+
+    /// v3090: stretching never turns a window into a loop, whatever the trims
+    /// and the rounding, and a clip that loops keeps its number of repeats.
+    #[test]
+    fn v3090_stretch_adds_no_loop_and_keeps_one() {
+        use crate::arrange::Clip;
+        let mut seed = 11u64;
+        let mut rnd = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for i in 0..5_000 {
+            let len = 2 + rnd(5_000);
+            // Rising, so a repeat shows up as a fall.
+            let ramp = auto(vec![Node { t: 0, v: 0.0, c: 0.0 }, Node { t: len as i64, v: 1.0, c: 0.0 }]);
+            let ramp = Automation { len_samples: len as i64, ..ramp };
+            let open = Clip { cut: rnd(len), ..Clip::new(0, 100) };
+            let c = open.stretch_right_to(100 + 1 + rnd(20_000), len);
+            // Any trim of the stretched clip, its full length included.
+            let full = c.data_len(len).max(1);
+            let c = match rnd(3) {
+                0 => c,
+                1 => Clip { play_len: Some(full), ..c },
+                _ => Clip { play_len: Some(1 + rnd(full)), ..c },
+            };
+            let mut prev = 0.0;
+            for k in 0..=66 {
+                let v = ramp.in_clip(&c, (100 + c.span(len) * k / 64) as i64).unwrap();
+                assert!(v >= prev, "{i}: {v} after {prev} at {k}/64 of {c:?}, curve {len}");
+                prev = v;
+            }
+        }
+        // Split again and again, down to single samples: the last piece still
+        // ends on the last value, for one turn and for three.
+        for i in 0..4_000 {
+            let len = 500 + rnd(5_000);
+            let ramp = auto(vec![Node { t: 0, v: 0.0, c: 0.0 }, Node { t: len as i64, v: 1.0, c: 0.0 }]);
+            let ramp = Automation { len_samples: len as i64, ..ramp };
+            let clip = Clip { play_len: [None, Some(len), Some(3 * len)][rnd(3) as usize], ..Clip::new(0, 100) };
+            let longest = [2_000, 40_000, 9_000_000][rnd(3) as usize];
+            let whole = clip.stretch_right_to(300 + rnd(longest), len);
+            let end = whole.end(len);
+            // Within the rounding of the cuts: a few samples of either side.
+            let slack = (12.0 + 4.0 * whole.stretch.to_source(1) as f32) / len as f32;
+            let mut piece = whole;
+            while piece.span(len) > 1 {
+                let room = piece.span(len) - 1;
+                let at = piece.pos + 1 + rnd(room).max(rnd(room));
+                piece = piece.split_at(at, len).unwrap().1;
+                assert_eq!(piece.end(len), end);
+                let held = ramp.in_clip(&piece, end as i64 + 10).unwrap();
+                assert!(held >= 1.0 - slack, "{i}: holds {held} after {piece:?}, curve {len}");
+            }
+        }
+        // Two and a half turns stay two and a half turns.
+        let ramp = auto(vec![Node { t: 0, v: 0.0, c: 0.0 }, Node { t: 1_000, v: 1.0, c: 0.0 }]);
+        let ramp = Automation { len_samples: 1_000, ..ramp };
+        let c = Clip { play_len: Some(2_500), ..Clip::new(0, 0) }.stretch_right_to(5_000, 1_000);
+        for (t, v) in [(0, 0.0), (1_000, 0.5), (2_000, 0.0), (3_000, 0.5), (4_000, 0.0), (4_500, 0.25), (9_999, 0.499)] {
+            assert!((ramp.in_clip(&c, t).unwrap() - v).abs() < 1e-6, "{t}");
         }
     }
 
