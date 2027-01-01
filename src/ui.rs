@@ -35734,7 +35734,8 @@ fn rack_project_row(
                 }
                 if !app.rack.is_empty() {
                     let mut mv: Option<std::path::PathBuf> = None;
-                    ui.menu_button("move to", crate::kit::scrolled(|ui| {
+                    // v3770: the list of folders has the shared search box.
+                    ui.menu_button("move to", crate::kit::scrolled(crate::kit::searchable(|ui, find| {
                         let f = &app.rack[0];
                         let pref = app
                             .rack_dir_order
@@ -35742,13 +35743,15 @@ fn rack_project_row(
                             .find(|o| o.folder == f.path)
                             .map(|o| o.dirs.clone())
                             .unwrap_or_default();
-                        if ui.button("(primary root)").on_hover_text("move this file into the library root").clicked() {
+                        if find.shows("(primary root)")
+                            && ui.button("(primary root)").on_hover_text("move this file into the library root").clicked()
+                        {
                             mv = Some(std::path::PathBuf::from(
                                 f.path.trim(),
                             ));
                             ui.close();
                         }
-                        for d in f.dirs_in_order(&pref) {
+                        for d in f.dirs_in_order(&pref).iter().filter(|d| find.shows(d)) {
                             if ui.button(d.as_str()).on_hover_text("move this file into this folder").clicked() {
                                 mv = Some(
                                     std::path::PathBuf::from(f.path.trim())
@@ -35760,7 +35763,7 @@ fn rack_project_row(
                                 ui.close();
                             }
                         }
-                    }))
+                    })))
                     .response
                     .on_hover_text("pick a folder to move this file into");
                     if let Some(dest) = mv {
