@@ -1563,6 +1563,11 @@ pub(crate) enum Confirm {
 /// Render one frame of the standard confirmation (see the section doc
 /// for the law). Returns the verdict; `Open` keeps the dialog up.
 pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
+    confirm_with(ui, ask, |_| {})
+}
+
+/// [`confirm`] with `detail` drawn between the body and the note.
+pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, detail: impl FnOnce(&mut Ui)) -> Confirm {
     let mut verdict = Confirm::Open;
     egui::Window::new(ask.title)
         .id(egui::Id::new(("v170-confirm", ask.kind)))
@@ -1575,6 +1580,7 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
                 return;
             }
             ui.label(&ask.body);
+            detail(ui);
             if let Some(note) = &ask.note {
                 ui.label(egui::RichText::new(note.clone()).weak().small());
             }
