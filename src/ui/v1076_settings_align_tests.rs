@@ -87,7 +87,7 @@ fn v1076_settings_row_groups_share_label_and_control_columns() {
             caps.push(a.label());
         }
         caps.push("Track".to_string());
-        assert_eq!(caps.len(), 18 + 18 + 5 + 1, "the whole bindings group is measured");
+        assert_eq!(caps.len(), 18 + 19 + 5 + 1, "the whole bindings group is measured");
         v1076_group(&run, &format!("{tag}/BINDINGS"), &caps);
         // no new growth: the root-note hint rode the combo's row and made it
         // the widest row (panel 515.06 px; 588 px once the combo moved to the

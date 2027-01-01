@@ -504,6 +504,9 @@ pub enum MidiAction {
     ZoomOut,
     /// v2400: interface zoom back to 100 % (default Ctrl+0).
     ZoomReset,
+    /// v3470 (card t_6aa33f89): play only the selected audio clip, from the
+    /// playhead; again to stop (no default key).
+    AuditionClip,
     /// Catch-all for action names this build no longer knows (see the enum
     /// doc); never bindable, never fired.
     #[serde(other)]
@@ -522,7 +525,7 @@ impl MidiAction {
     ///
     /// v0.2 reshaped this table when overdub/import/dependent/undo/redo were
     /// removed; the old positional tables (widths 25 / 137 / 138 / 140 / 152
-    /// and the later widths 104 / 108 / 110) are remapped on load by
+    /// and the later widths 104 / 108 / 110 / 116) are remapped on load by
     /// [`migrate_shortcuts`] below; any other width (e.g. the first
     /// release's 9-slot table) is unrecognized and the caller starts from
     /// the defaults. New actions must be APPENDED.
@@ -534,9 +537,9 @@ impl MidiAction {
     /// (`migrate_shortcuts` widths 152/140/138/137 → drop 73..=120, shift
     /// ≥121 by −48). The append law holds for everything still in the table:
     /// new actions APPEND at the end; nothing in 0..104 ever moves again.
-    pub const ALL: [MidiAction; 116] = {
+    pub const ALL: [MidiAction; 117] = {
         // const-friendly construction: the layout is fully arithmetic.
-        let mut a = [MidiAction::Reserved; 116];
+        let mut a = [MidiAction::Reserved; 117];
         a[0] = MidiAction::RecSelected;
         a[1] = MidiAction::ClearSelected;
         a[2] = MidiAction::PlaySelected;
@@ -588,6 +591,7 @@ impl MidiAction {
         a[113] = MidiAction::ZoomIn;
         a[114] = MidiAction::ZoomOut;
         a[115] = MidiAction::ZoomReset;
+        a[116] = MidiAction::AuditionClip; // v3470
         a
     };
 
@@ -654,6 +658,7 @@ impl MidiAction {
             MidiAction::ZoomIn => "interface zoom in".into(),
             MidiAction::ZoomOut => "interface zoom out".into(),
             MidiAction::ZoomReset => "interface zoom 100%".into(),
+            MidiAction::AuditionClip => "audition clip from playhead".into(),
             MidiAction::Reserved => String::new(),
         }
     }
@@ -710,9 +715,9 @@ pub fn migrate_axis_slot(slot: usize, shortcuts_len: usize) -> Option<usize> {
 /// keyless).
 /// Width **152** is the v210..v254 layout, **140** the v35..v209 layout,
 /// **137** (v32) and **138** (v34) map forward the same way. Widths
-/// **104** (v255..v362), **108** (v363..v376) and **110** (v377..v2399) are
-/// prefixes of the current table (identical slots, the new tail starts
-/// unbound). Width **25**
+/// **104** (v255..v362), **108** (v363..v376), **110** (v377..v2399) and
+/// **116** (v2400..v3469) are prefixes of the current table (identical slots,
+/// the new tail starts unbound). Width **25**
 /// (early v0.0.x, the 1-4-loop era) predates the knob region entirely — its
 /// few globals all live below 73, so its remap table is unchanged. Any other
 /// width cannot be trusted — the caller starts from the new defaults
@@ -727,7 +732,7 @@ pub fn migrate_shortcuts<T: Clone>(old: &[Option<T>]) -> Vec<Option<T>> {
         // actions only append, and the loader gives their slots the default
         // keys. WITHOUT this arm those tables hit the unknown-width default
         // and every user key silently reset.
-        104 | 108 | 110 => out[..old.len()].clone_from_slice(old),
+        104 | 108 | 110 | 116 => out[..old.len()].clone_from_slice(old),
         137 | 138 | 140 | 152 => {
             // The only difference between these widths is how far the tail
             // reaches; below the knob region every slot is the SAME action
@@ -1024,7 +1029,7 @@ mod tests {
         old[139] = Some(egui::Key::End);
         let m = migrate_shortcuts(&old);
         assert_eq!(m.len(), N_ACTIONS);
-        assert_eq!(m.len(), 116);
+        assert_eq!(m.len(), 117);
         // v255 retarget of this pin: the width-140 trust law (no dead
         // remap; live region byte-identity) survives the shrink ON the new
         // slots — below 73 positions are UNCHANGED, the tail shifts −48.
@@ -1049,13 +1054,13 @@ mod tests {
             .map(|i| if i == 3 { Some(egui::Key::E) } else { None })
             .collect();
         let m = migrate_shortcuts(&w137);
-        assert_eq!(m.len(), 116);
+        assert_eq!(m.len(), 117);
         assert_eq!(m[3], Some(egui::Key::E));
         let w138: Vec<Option<egui::Key>> = (0..138)
             .map(|i| if i == 71 { Some(egui::Key::Space) } else { None })
             .collect();
         let m = migrate_shortcuts(&w138);
-        assert_eq!(m.len(), 116);
+        assert_eq!(m.len(), 117);
         assert_eq!(m[71], Some(egui::Key::Space));
         assert!(m[89..].iter().all(|k| k.is_none()));
         let cur = migrate_shortcuts(&[Some(egui::Key::T); N_ACTIONS]);
@@ -1067,13 +1072,13 @@ mod tests {
         w108[104] = Some(egui::Key::ArrowLeft);
         w108[107] = Some(egui::Key::ArrowDown);
         let m = migrate_shortcuts(&w108);
-        assert_eq!(m.len(), 116);
+        assert_eq!(m.len(), 117);
         assert_eq!(m[0], Some(egui::Key::Q));
         assert_eq!(m[104], Some(egui::Key::ArrowLeft));
         assert_eq!(m[107], Some(egui::Key::ArrowDown));
         assert!(m[108..].iter().all(|k| k.is_none()), "the pair starts unbound");
         let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
-        assert_eq!(junk.len(), 116, "unknown width defaults at the NEW width");
+        assert_eq!(junk.len(), 117, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
     }
 
@@ -1084,7 +1089,7 @@ mod tests {
     /// master-volume knob is the ONLY continuous action left.
     #[test]
     fn v255_knob_slots_retired_from_table() {
-        assert_eq!(MidiAction::ALL.len(), 116);
+        assert_eq!(MidiAction::ALL.len(), 117);
         // Spot positions across every relocated block.
         assert_eq!(MidiAction::ALL[72], MidiAction::StopAll);
         assert_eq!(MidiAction::ALL[73], MidiAction::MidiRec(0));
@@ -1139,7 +1144,7 @@ mod tests {
         old[137] = Some(egui::Key::V); // VolMaster's rebound key
         old[151] = Some(egui::Key::Z); // last
         let m = migrate_shortcuts(&old);
-        assert_eq!(m.len(), 116);
+        assert_eq!(m.len(), 117);
         assert_eq!(&m[..73], &old[..73], "live region byte-identical");
         assert!(m[73..89].iter().all(|k| *k == Some(egui::Key::K) || k.is_none()));
         assert_eq!(m[73], Some(egui::Key::K), "old 121 lands on 73");
