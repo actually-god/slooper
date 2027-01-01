@@ -3122,6 +3122,9 @@ pub struct App {
     /// its slot — carrying a docked window can never accidentally undock
     /// it (that is what the title-bar float/dock buttons are for).
     carry_was_docked: bool,
+    /// v3510: Escape ended the carry of this floating window. Its next frame
+    /// takes this top-left, where the drag picked it up (`put_back`).
+    carry_back: Option<(usize, [f32; 2])>,
     dock_rects: Vec<[f32; 4]>,
     /// v3020: thickness of each dock edge (left, right, bottom, top) and the
     /// windows last drawn on it. See [`live_dock_thickness`].
@@ -4606,6 +4609,7 @@ impl App {
             drag_press_pt: [0.0; 2],
             drag_pending: None,
             carry_was_docked: false,
+            carry_back: None,
             dock_rects: vec![[0.0; 4]; 4],
             dock_thick: Default::default(),
             dock_collapsed: vec![false; 4],
@@ -6030,9 +6034,36 @@ impl App {
         let Some(repeat) = ctx.input(|i| i.events.iter().find_map(press)) else {
             return;
         };
-        self.escape_spent = (repeat && self.escape_spent) || crate::kit::close_popup(ctx);
+        self.escape_spent = (repeat && self.escape_spent)
+            || self.cancel_carry()
+            || crate::kit::close_popup(ctx);
         if self.escape_spent {
             ctx.input_mut(|i| i.events.retain(|e| press(e).is_none()));
+        }
+    }
+
+    /// v3510: Escape during a title-bar drag. A docked window never left its
+    /// slot; a floating one goes back to where it was picked up. The button may
+    /// still be down: only a new press starts another drag.
+    fn cancel_carry(&mut self) -> bool {
+        let pending = self.drag_pending.take().map(|(i, grab, _)| (i, grab));
+        let Some((idx, grab)) = self.free_drag.take().or(pending) else {
+            return false;
+        };
+        if !self.carry_was_docked {
+            let [x, y] = self.drag_press_pt;
+            self.carry_back = Some((idx, [x - grab[0], y - grab[1]]));
+        }
+        self.status = format!("{}: drag cancelled, nothing moved", win_title(self, idx));
+        true
+    }
+
+    /// After an Escape, draw window `idx` where its drag picked it up, once.
+    /// `Off` for that frame: see [`apply_forced_rect`].
+    fn put_back<'a>(&mut self, idx: usize, w: egui::Window<'a>) -> egui::Window<'a> {
+        match self.carry_back.take_if(|(i, _)| *i == idx) {
+            Some((_, at)) => w.current_pos(at).drag_area(egui::WindowDrag::Off),
+            None => w,
         }
     }
 
@@ -26689,6 +26720,8 @@ impl App {
         }
         if dragging {
             w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
+        } else {
+            w = self.put_back(idx, w);
         }
         if !adopt_forced {
             return (w, false);
@@ -30073,6 +30106,37 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
     }
 }
 
+/// v3510: the drop target of `edge`, a strip along it as deep as the top bar.
+/// [`snap_zone`] only says which edge a carried window is near, and so which
+/// strip shows. The side strips own the corners, as they do there.
+fn dock_strip(vp: egui::Rect, edge: i16) -> egui::Rect {
+    let mut r = if edge < 2 { vp } else { vp.shrink2(egui::vec2(SNAP_EDGE, 0.0)) };
+    match edge {
+        0 => r.max.x = vp.min.x + TOPBAR_H,
+        1 => r.min.x = vp.max.x - TOPBAR_H,
+        2 => r.min.y = vp.max.y - TOPBAR_H,
+        _ => r.max.y = vp.min.y + TOPBAR_H,
+    }
+    r
+}
+
+/// v3510: where a carried window lands when it is released.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DropTarget {
+    /// Into the tab group of this docked window.
+    Tab(usize),
+    /// Into a slot of its own on this edge.
+    Edge(i16),
+}
+
+/// v3510: the target under `pt`, for the preview and the release alike. `None`
+/// (near an edge but beside its strip, or outside the app) docks nothing.
+fn drop_target(app: &App, vp: egui::Rect, pt: egui::Pos2, carried: usize) -> Option<DropTarget> {
+    merge_host_hit(app, pt, carried).map(DropTarget::Tab).or_else(|| {
+        snap_zone(vp, pt).filter(|&e| dock_strip(vp, e).contains(pt)).map(DropTarget::Edge)
+    })
+}
+
 /// Per-corner pairs of competing dock edges, used by layout and menu.
 /// Indices refer to `CORNER_EDGE_NAME`.
 const CORNER_MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
@@ -31108,6 +31172,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             }
         } else if dock_carry_armed(travel, now - t0) {
             app.drag_pending = None;
+            app.carry_back = None;
             app.free_drag = Some((idx, grab));
             if let Some(p) = pos {
                 app.drag_pos = [p.x - grab[0], p.y - grab[1]];
@@ -31143,13 +31208,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 }
-            } else if let Some(host) = merge_host_hit(app, pt, idx) {
-                // v47 R1: released over another docked window's header —
-                // TAB into that group (the ghost showed exactly this).
-                dock_tab_into(app, idx, host);
             } else {
-                match snap_zone(vp, pt) {
-                    Some(edge) => dock_at(app, idx, edge, pt),
+                match drop_target(app, vp, pt, idx) {
+                    // v47 R1: released over another docked window's header —
+                    // TAB into that group (the ghost showed exactly this).
+                    Some(DropTarget::Tab(host)) => dock_tab_into(app, idx, host),
+                    Some(DropTarget::Edge(edge)) => dock_at(app, idx, edge, pt),
                     None => {
                         // v44 R3: a window grabbed FROM the dock released
                         // off-band just returns to its slot — moving inside
@@ -32546,6 +32610,7 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         w = w
             .default_pos(egui::pos2(pos[0], pos[1]))
             .default_size(egui::vec2(size[0], size[1]));
+        w = app.put_back(idx, w);
     }
     // v305 (card t_34178526): a geometry writer (windows.move/resize,
     // undock, layout restore) staged a forced rect — default_* is ignored
@@ -32694,8 +32759,9 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // carried window into that group. The ghost is the host rect
             // with a tab notch, so "where it lands AND how it will look"
             // is one overlay, exactly as the band-drop ghost.
-            match merge_host_hit(app, pt, ci) {
-                Some(host) => {
+            let target = drop_target(app, vp, pt, ci);
+            match target {
+                Some(DropTarget::Tab(host)) => {
                     let r = app.dock_rects[host];
                     let g = egui::Rect::from_min_max(
                         egui::pos2(r[0], r[1]),
@@ -32722,9 +32788,14 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                         ghost,
                     );
                 }
-                None => {
+                _ => {
                     if let Some(edge) = snap_zone(vp, pt) {
-                        let g = dock_slot_rect(app, ci, edge, pt, vp);
+                        // v3510: near an edge, the strip to drop on; on that
+                        // strip, the slot itself.
+                        let (g, line) = match target {
+                            Some(_) => (dock_slot_rect(app, ci, edge, pt, vp), 2.0),
+                            None => (dock_strip(vp, edge), 1.0),
+                        };
                         let lid = egui::LayerId::new(
                             egui::Order::Foreground,
                             egui::Id::new("dock-zone-hl"),
@@ -32738,7 +32809,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                         p.rect_stroke(
                             g,
                             3.0,
-                            egui::Stroke::new(2.0, crate::kit::active_palette().accent),
+                            egui::Stroke::new(line, crate::kit::active_palette().accent),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -32755,10 +32826,8 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     egui::Order::Foreground,
                     egui::Id::new("dock-carry"),
                 ));
-                let on_target = merge_host_hit(app, pt, ci).is_some()
-                    || snap_zone(vp, pt).is_some();
                 let dr = app.dock_rects[ci];
-                if !on_target && dr[2] > 8.0 {
+                if target.is_none() && dr[2] > 8.0 {
                     p.rect_stroke(
                         egui::Rect::from_min_max(
                             egui::pos2(dr[0], dr[1]),
@@ -55860,7 +55929,7 @@ mod tests {
         // Mid-air over the right zone: the predicted-slot ghost must paint
         // (v44 R2: it is the ONLY overlay — the full-edge band highlight
         // was removed, so the assertion targets the ghost's color).
-        let dst = egui::pos2(1380.0, 400.0);
+        let dst = egui::pos2(1430.0, 400.0);
         frame(&mut app, &ctx, vec![moved(from + (dst - from) * 0.5)]);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -58515,7 +58584,7 @@ mod tests {
         frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
         assert!(app.free_drag.is_some(), "travel arms the carry");
         // Drag to the right zone and release.
-        let dst = egui::pos2(1380.0, 400.0);
+        let dst = egui::pos2(1430.0, 400.0);
         frame(&mut app, &ctx, vec![moved(title + (dst - title) * 0.5)]);
         frame(&mut app, &ctx, vec![moved(dst)]);
         frame(
@@ -68967,7 +69036,7 @@ mod tests {
         );
         assert!(app.free_drag.is_none(), "v321: bare press = tap");
         assert_eq!(app.drag_pending.map(|(i, _, _)| i), Some(3), "header press pends the mixer");
-        let to = egui::pos2(70.0, 200.0);
+        let to = egui::pos2(20.0, 200.0);
         frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
         frame(&mut app, &ctx, vec![moved(to)]);
         let ghosts = ghost_rects(&mut app, &ctx, to);
@@ -70178,9 +70247,9 @@ mod tests {
         }
         let h = app.dock_rects[0];
         let p = egui::pos2(h[0] + 40.0, h[1] + 12.0);
-        // PRESS: no ghost. TRAVEL 40 px in ONE frame: armed -> ghost (the
-        // left band is a snap zone, so a predicted slot exists).
-        let to = egui::pos2(p.x + 40.0, p.y);
+        // PRESS: no ghost. TRAVEL 30 px in ONE frame: armed -> ghost (the
+        // pointer is on the left edge's strip, so a predicted slot exists).
+        let to = egui::pos2(p.x - 30.0, p.y);
         frame(
             &mut app,
             &ctx,
@@ -70287,7 +70356,7 @@ mod tests {
         let held_pt = app.drag_press_pt;
         frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
         assert!(app.free_drag.is_some(), "travel arms the carry");
-        let to = egui::pos2(60.0, 600.0);
+        let to = egui::pos2(20.0, 600.0);
         frame(&mut app, &ctx, vec![moved(egui::pos2(120.0, 400.0))]);
         frame(&mut app, &ctx, vec![moved(to)]);
         frame(
@@ -105113,7 +105182,7 @@ mod tests {
             &ctx,
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
-        let dst = egui::pos2(1380.0, 300.0); // right snap band
+        let dst = egui::pos2(1430.0, 300.0); // the right edge's strip
         frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
         frame(&mut app, &ctx, vec![moved(dst)]);
         let (thick, _thin, _t) = v213_carry_probe(&mut app, &ctx, dst, "ASSET RACK");
@@ -113491,7 +113560,7 @@ mod tests {
     /// TOP edge, so the TL/TR corners have windows docked on BOTH meeting
     /// edges (the card's precondition). Same drag idiom as
     /// v243_ghost_slot_equals_landing: press the header, move, release in
-    /// the top snap band (y < SNAP_BOTTOM=110, 150 <= x <= 1290).
+    /// the top edge's strip (y < TOPBAR_H=44, 150 <= x <= 1290).
     pub(super) fn v299_dock_bindings_on_top(app: &mut App, ctx: &egui::Context) {
         frame(app, ctx, vec![]);
         let h = app.dock_rects[1];
@@ -113503,7 +113572,7 @@ mod tests {
             ctx,
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
-        let dst = egui::pos2(700.0, 60.0); // top snap band
+        let dst = egui::pos2(700.0, 20.0); // the top edge's strip
         frame(app, ctx, vec![moved(dst)]);
         frame(app, ctx, vec![btn(dst, egui::PointerButton::Primary, false)]);
         for _ in 0..3 {
@@ -113704,7 +113773,7 @@ mod tests {
             &ctx,
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
-        let dst = egui::pos2(700.0, 60.0); // top snap band
+        let dst = egui::pos2(700.0, 60.0); // on BINDINGS' header: a tab drop
         frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 400.0))]);
         frame(&mut app, &ctx, vec![moved(dst)]);
         let (thick, _thin, _t) = v213_carry_probe(&mut app, &ctx, dst, "ASSET RACK");
