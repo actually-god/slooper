@@ -74,17 +74,36 @@ fn v2960_copies_keep_the_stretch() {
     assert_eq!(pasted, [&Clip { pos: 0, ..want }]);
 }
 
-/// Playback and export do not stretch audio yet (card t_f16476a4). Until they
-/// do, a stretched clip plays 1:1 inside its source instead of reading past it.
+/// v3080: an engine fed straight from the arrangement plays the whole
+/// stretched clip (it used to stop where the source ran out).
 #[test]
-fn v2960_mixers_stay_inside_the_source_of_a_stretched_clip() {
-    let (app, _) = rig("v2960mix");
+fn v3080_a_stretched_clip_sounds_to_its_new_end() {
+    let (app, _) = rig("v3080mix");
     let engine = &app.backend.engine;
     let assets = app.assets.iter().map(|a| a.data.clone()).collect::<Vec<_>>();
     engine.set_project(Arc::new(assets), Arc::new(app.arr.clone()), 30_000);
-    let (_, out) = engine.render_selection(&[(0, 0, 0)]).expect("selection renders");
-    assert!(out.iter().any(|x| x.abs() > 0.1));
     let mix = engine.render_project().expect("project renders");
-    assert!(mix[1_000..5_800].iter().any(|x| x.abs() > 0.1));
-    assert!(mix[5_800..20_000].iter().all(|x| *x == 0.0), "nothing past the source");
+    let loud = |r: std::ops::Range<usize>| mix[r].iter().any(|x| x.abs() > 0.1);
+    assert!(loud(1_000..1_100) && loud(5_800..6_000) && loud(7_900..8_001));
+    assert!(!mix[..1_000].iter().chain(&mix[8_001..20_000]).any(|x| *x != 0.0), "silent outside the clip");
+}
+
+/// v3080: merging writes what playback and export sound like, stretch included.
+#[test]
+fn v3080_merge_keeps_the_stretched_sound() {
+    let (mut app, _) = rig("v3080merge");
+    app.backend.engine.set_loop_pan(0, 0.5);
+    // A third clip starts inside the stretched one: merging adds them up.
+    let a = app.arr.tracks[0].lanes[0].clips[0].asset;
+    app.arr.insert(0, 1, Clip { gain: 0.5, ..Clip::new(a, 6_000) });
+    let all = [(0, 0, 0), (0, 0, 1), (0, 1, 0)];
+    let (from, heard) = app.capture_export_snapshot().prepare().render_selection(&all).expect("selection renders");
+    app.sel_clips = all.to_vec();
+    app.merge_selection();
+    let merged = app.arr.tracks[0].lanes[0].clips[0];
+    assert_eq!((merged.pos, from), (1_000, 1_000), "{}", app.status);
+    let data = &app.assets[merged.asset as usize].data;
+    assert_eq!(data.len(), heard.len());
+    let worst = data.iter().zip(&heard).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-6, "merge differs from export by {worst}");
 }

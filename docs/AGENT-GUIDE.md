@@ -81,7 +81,9 @@ src/            application source (Rust 2021 edition)
                   v2960 `stretch` — an exact timeline:source ratio per
                   clip. `cut` counts source samples, every other length
                   timeline samples; convert with `Stretch::to_source` /
-                  `to_timeline`, and bound a 1:1 read with `read_end`);
+                  `to_timeline`. Mixers never see a stretch: v3080
+                  `derive_stretch` in audio/mod.rs bakes those clips into
+                  plain buffers on project publish and export prepare);
                   insert/move/remove, snap, edge-trim math, auto child-lane
                   on overlap, lane removal rules
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
