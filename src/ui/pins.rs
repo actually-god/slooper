@@ -268,6 +268,8 @@
 #[path = "v2270_real_editor_tests.rs"] mod v2270_real_editor_pins;
 // v2480: an export does not depend on the playhead.
 #[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
+// v3280: the sample loop seam curve dropdown has a search box.
+#[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
 // v3090: a stretched curve is heard over its new length.
 #[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
