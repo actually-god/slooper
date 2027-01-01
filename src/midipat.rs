@@ -1415,7 +1415,7 @@ impl Pattern {
                         (p.t * 1000.0).round() as u32,
                         (p.cents * 100.0).round() as i32
                     ));
-                    if nb_step(p.t) % 1000 != 0 {
+                    if !nb_step(p.t).is_multiple_of(1000) {
                         fine.push_str(&format!(" {entry}:{k},{}", nb_step(p.t)));
                     }
                 }
