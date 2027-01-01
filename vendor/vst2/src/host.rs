@@ -245,11 +245,14 @@ pub trait Host {
 /// All possible errors that can occur when loading a VST plugin.
 #[derive(Debug)]
 pub enum PluginLoadError {
-    /// Could not load given path.
-    InvalidPath,
+    /// The OS rejected the file format or architecture.
+    UnsupportedFile(libloading::Error),
 
-    /// Given path is not a VST plugin.
-    NotAPlugin,
+    /// The OS could not open the module or one of its dependencies.
+    LoadFailed(libloading::Error),
+
+    /// Neither VST2 entry point resolved. Keep the primary lookup error.
+    MissingEntry(libloading::Error),
 
     /// Failed to create an instance of this plugin.
     ///
@@ -261,20 +264,84 @@ pub enum PluginLoadError {
     InvalidApiVersion,
 }
 
-impl fmt::Display for PluginLoadError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        use self::PluginLoadError::*;
-        let description = match self {
-            InvalidPath => "Could not open the requested path",
-            NotAPlugin => "The given path does not contain a VST2.4 compatible library",
-            InstanceFailed => "Failed to create a plugin instance",
-            InvalidApiVersion => "The plugin API version is not compatible with this library",
-        };
-        write!(f, "{}", description)
+// Vendored patch: by default Windows looks for a plugin's own DLLs beside the
+// host exe, never beside the plugin. This flag swaps in the plugin's folder for
+// this one load; system folders and PATH still apply. It needs a full path.
+#[cfg(windows)]
+unsafe fn open_library(path: &Path) -> Result<Library, libloading::Error> {
+    use libloading::os::windows::{Library as WinLibrary, LOAD_WITH_ALTERED_SEARCH_PATH};
+    match std::path::absolute(path) {
+        Ok(full) => WinLibrary::load_with_flags(full, LOAD_WITH_ALTERED_SEARCH_PATH).map(Into::into),
+        Err(_) => Library::new(path),
     }
 }
 
-impl Error for PluginLoadError {}
+#[cfg(not(windows))]
+unsafe fn open_library(path: &Path) -> Result<Library, libloading::Error> {
+    Library::new(path)
+}
+
+// Vendored patch: classify only after a failed load. Do not reject plugins
+// by extension or try loading them twice. dlerror text can be localized.
+fn unsupported_file(path: &Path, error: &libloading::Error) -> bool {
+    if cfg!(windows) {
+        // ERROR_BAD_EXE_FORMAT / ERROR_EXE_MACHINE_TYPE_MISMATCH
+        let code = error.source()
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error);
+        return matches!(code, Some(193 | 216));
+    }
+    if cfg!(target_os = "linux") && path.is_file() {
+        use std::io::Read;
+        // A missing dependency can also cause dlopen to fail. Only label the
+        // plugin itself unsupported if its own ELF magic or class is wrong.
+        let class = if cfg!(target_pointer_width = "64") { 2 } else { 1 };
+        let mut ident = [0; 16];
+        return match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut ident)) {
+            Ok(()) => &ident[..4] != b"\x7fELF" || ident[4] != class,
+            Err(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+        };
+    }
+    false
+}
+
+impl fmt::Display for PluginLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        use self::PluginLoadError::*;
+        let error = match self {
+            UnsupportedFile(e) => {
+                write!(f, "Unsupported VST2 file; use a native {}-bit {} plugin: ",
+                    usize::BITS, std::env::consts::DLL_SUFFIX)?;
+                e
+            }
+            LoadFailed(e) => {
+                write!(f, "VST2 load failed; check the file and its dependencies: ")?;
+                e
+            }
+            MissingEntry(e) => {
+                write!(f, "Missing VST2 entry point (VSTPluginMain or legacy main); select the VST2 build: ")?;
+                e
+            }
+            InstanceFailed => return f.write_str("Failed to create a plugin instance"),
+            InvalidApiVersion => return f.write_str("The plugin API version is not compatible with this library"),
+        };
+        write!(f, "{error}")?;
+        // On Windows Display only says which API failed; source holds the OS reason.
+        if let Some(source) = error.source() {
+            write!(f, ": {source}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for PluginLoadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::UnsupportedFile(e) | Self::LoadFailed(e) | Self::MissingEntry(e) => Some(e),
+            Self::InstanceFailed | Self::InvalidApiVersion => None,
+        }
+    }
+}
 
 /// Wrapper for an externally loaded VST plugin.
 ///
@@ -424,19 +491,20 @@ impl<T: Host> PluginLoader<T> {
     pub fn load(path: &Path, host: Arc<Mutex<T>>) -> Result<PluginLoader<T>, PluginLoadError> {
         // Try loading the library at the given path
         unsafe {
-            let lib = match Library::new(path) {
-                Ok(l) => l,
-                Err(_) => return Err(PluginLoadError::InvalidPath),
-            };
+            let lib = open_library(path).map_err(|e| {
+                if unsupported_file(path, &e) {
+                    PluginLoadError::UnsupportedFile(e)
+                } else {
+                    PluginLoadError::LoadFailed(e)
+                }
+            })?;
 
             // Vendored patch: DPF-based plugins (and some older builds) only
             // export the entry point as `main`, not `VSTPluginMain`. Try both.
             let main = match lib.get(b"VSTPluginMain") {
                 Ok(s) => *s,
-                Err(_) => match lib.get(b"main") {
-                    Ok(s) => *s,
-                    Err(_) => return Err(PluginLoadError::NotAPlugin),
-                },
+                Err(primary) => *lib.get(b"main")
+                    .map_err(|_| PluginLoadError::MissingEntry(primary))?,
             };
 
             Ok(PluginLoader {

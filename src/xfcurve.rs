@@ -5,7 +5,8 @@
 //! curve is a warp `f: [0,1] → [0,1]` (HIGH-side weight at blend
 //! position `t`; 0 = fully LOW side, 1 = fully HIGH side) plus the rule
 //! that forms the pair: every built-in is constant-sum (`w_lo = 1 − w_hi`)
-//! EXCEPT `sine`, the one equal-power arm whose complement is `cos`.
+//! EXCEPT the two equal-power arms: `sine` (complement `cos`) and `root`
+//! (complement `sqrt(1 - t)`).
 //!
 //! The sampler SCRIPT carries its own f64 duplicate of this table (script
 //! synths compile standalone and cannot import host modules); both sides
@@ -14,8 +15,9 @@
 //! verbatim, never a re-derived equivalent (§ 6 default law).
 //!
 //! The u8 transport id (§ 3): bits 8..15 of the map-mode word
-//! (`Instance::map_bits`); 0..=5 built-ins (5 = `Log`, added by v219
-//! CLIP-XF), 255 = custom. With
+//! (`Instance::map_bits`); 0..=6 built-ins (5 = `Log`, added by v219
+//! CLIP-XF; 6 = `Root`, v2930), 255 = custom. The sampler script has no
+//! arm for 5 or 6 and blends linearly there. With
 //! SAMP-XF-3 (`load_xf` transport + the node tables below) the custom
 //! arm evaluates a user curve through THIS module's `eval_custom` — the
 //! same `automation::warp` law the automation manager uses, so host and
@@ -43,7 +45,7 @@ pub enum XfCurve {
     /// 0 — default everywhere; bit-exact identity with the pre-series
     /// engine (§ 6).
     Linear,
-    /// 1 — sin/cos equal-power pair (the ONLY non-constant-sum arm).
+    /// 1 — sin/cos equal-power pair (constant power, not constant sum).
     Sine,
     /// 2 — smoothstep law `(1 − cos πt) / 2`.
     Cosine,
@@ -57,11 +59,25 @@ pub enum XfCurve {
     /// divides a value by itself and lands on exactly 1.0 (`exp_in_den`
     /// family, endpoint law).
     Log,
+    /// v2930 id 6: `sqrt(1 - t)` out, `sqrt(t)` in. Equal power like
+    /// `Sine`, but the incoming side rises faster at the start.
+    Root,
     /// 255 — user node curve (eval lands with SAMP-XF-3; linear until then).
     Custom,
 }
 
 impl XfCurve {
+    /// Every arm that is complete without a node table, in id order.
+    pub const BUILTINS: [XfCurve; 7] = [
+        XfCurve::Linear,
+        XfCurve::Sine,
+        XfCurve::Cosine,
+        XfCurve::ExpIn,
+        XfCurve::ExpOut,
+        XfCurve::Log,
+        XfCurve::Root,
+    ];
+
     /// Map a transport id (map bits 8..15) to an arm; unknown ids degrade
     /// to `Linear` (§ 4 degradation law).
     pub fn from_id(id: u8) -> XfCurve {
@@ -72,12 +88,13 @@ impl XfCurve {
             3 => XfCurve::ExpIn,
             4 => XfCurve::ExpOut,
             5 => XfCurve::Log,
+            6 => XfCurve::Root,
             XF_CUSTOM_ID => XfCurve::Custom,
             _ => XfCurve::Linear,
         }
     }
 
-    /// The transport id (inverse of `from_id` on the 0..=4 + 255 space).
+    /// The transport id (inverse of `from_id` on the 0..=6 + 255 space).
     pub fn id(self) -> u8 {
         match self {
             XfCurve::Linear => 0,
@@ -86,6 +103,7 @@ impl XfCurve {
             XfCurve::ExpIn => 3,
             XfCurve::ExpOut => 4,
             XfCurve::Log => 5,
+            XfCurve::Root => 6,
             XfCurve::Custom => XF_CUSTOM_ID,
         }
     }
@@ -99,6 +117,7 @@ impl XfCurve {
             XfCurve::ExpIn => "exp in",
             XfCurve::ExpOut => "exp out",
             XfCurve::Log => "log",
+            XfCurve::Root => "root",
             XfCurve::Custom => "custom",
         }
     }
@@ -348,6 +367,7 @@ pub fn weights(curve: XfCurve, nodes: &[XfNode], t: f32) -> (f32, f32) {
             let h = log_in(t) / log_in(1.0);
             (1.0 - h, h)
         }
+        XfCurve::Root => ((1.0 - t).sqrt(), t.sqrt()),
     }
 }
 
@@ -361,7 +381,7 @@ mod tests {
         // degrade to linear (255 stays custom).
         let ids = [(XfCurve::Linear, 0u8), (XfCurve::Sine, 1), (XfCurve::Cosine, 2),
             (XfCurve::ExpIn, 3), (XfCurve::ExpOut, 4), (XfCurve::Log, 5),
-            (XfCurve::Custom, 255)];
+            (XfCurve::Root, 6), (XfCurve::Custom, 255)];
         for (c, id) in ids {
             assert_eq!(c.id(), id, "{c:?} id");
             assert_eq!(XfCurve::from_id(id), c, "id {id} round-trip");
@@ -369,9 +389,9 @@ mod tests {
         }
         assert_eq!(XfCurve::label(XfCurve::ExpIn), "exp in");
         assert_eq!(XfCurve::label(XfCurve::ExpOut), "exp out");
-        // v219 mirror rule: id 5 became the `Log` arm — the bogus roster
-        // loses 5 and keeps testing genuine unknowns (degrade to linear).
-        for bogus in [6u8, 42, 128, 254] {
+        // Ids 5 (`Log`, v219) and 6 (`Root`, v2930) are arms now; the
+        // roster keeps testing genuine unknowns (degrade to linear).
+        for bogus in [7u8, 42, 128, 254] {
             assert_eq!(XfCurve::from_id(bogus), XfCurve::Linear, "id {bogus}");
         }
         // The persisted form is the u8 (serde of the enum itself is the
@@ -386,8 +406,8 @@ mod tests {
         // exact); t=1 gives w_hi exactly 1.0 everywhere, w_lo exactly
         // 0.0 for the constant-sum arms — and for `sine` w_lo is cos of
         // the f32-rounded pi/2 (~-4.4e-8), asserted below a hair.
-        // v219 (CLIP-XF): roster extended to id 5 (`Log`).
-        for id in 0..=5u8 {
+        // v219 added id 5 (`Log`), v2930 id 6 (`Root`).
+        for id in 0..=6u8 {
             let c = XfCurve::from_id(id);
             assert_eq!(weights(c, &[], 0.0), (1.0, 0.0), "{c:?} t=0");
             let (lo, hi) = weights(c, &[], 1.0);
@@ -403,7 +423,7 @@ mod tests {
             let (_, hi1) = weights(c, &[], 1.4);
             assert_eq!(hi1, 1.0, "{c:?} clamp high");
         }
-        // Constant-sum by law for every arm EXCEPT sine (§ 3): the pair
+        // Constant-sum by law for every arm EXCEPT sine and root (§ 3): the pair
         // is literally (1 - h, h), so the complement is bitwise exact.
         for id in [0u8, 2, 3, 4, 5] {
             let c = XfCurve::from_id(id);
@@ -421,7 +441,7 @@ mod tests {
         // never increases (sine's cos arm included — it is sin that is
         // flat near t=1, cos still falls). Equal consecutive values are
         // allowed: fine steps can land inside one f32 ulp.
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let c = XfCurve::from_id(id);
             let mut prev = weights(c, &[], 0.0);
             for i in 1..=256 {
@@ -537,6 +557,56 @@ mod tests {
         assert_eq!(XfCurve::from_id(5), XfCurve::Log);
         assert_eq!(XfCurve::label(XfCurve::Log), "log");
         assert_eq!(serde_json::to_string(&XfCurve::Log).unwrap(), "\"log\"");
+    }
+
+    /// v2930: `Root` is the square-root equal-power pair on its own id.
+    /// Outgoing gain is sqrt(1 - t), incoming is sqrt(t), and their squares
+    /// sum to 1 across the overlap. Every older id still means what saved
+    /// projects stored.
+    #[test]
+    fn v2930_root_is_square_root_equal_power() {
+        let root = XfCurve::from_id(6);
+        assert_eq!(root.id(), 6, "root owns transport id 6");
+        assert_eq!(root.label(), "root");
+        assert_eq!(serde_json::to_string(&root).unwrap(), "\"root\"");
+        assert_eq!(serde_json::from_str::<XfCurve>("\"root\"").unwrap(), root);
+
+        // Endpoints are exact: sqrt is correctly rounded on every platform.
+        assert_eq!(weights(root, &[], 0.0), (1.0, 0.0));
+        assert_eq!(weights(root, &[], 1.0), (0.0, 1.0));
+        // Midpoint: both sides at 1/sqrt(2), about -3 dB.
+        let (out, inc) = weights(root, &[], 0.5);
+        assert_eq!(out, inc, "the pair crosses at the midpoint");
+        assert!((out - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6, "midpoint {out}");
+        // A quarter in, sine gives 0.383 incoming where root gives 0.5, so a
+        // relabelled sine fails here although its power is constant too.
+        let (out, inc) = weights(root, &[], 0.25);
+        assert_eq!(inc, 0.5, "incoming at a quarter");
+        assert!((out - 0.75f32.sqrt()).abs() < 1e-6, "outgoing at a quarter: {out}");
+
+        for i in 0..=1000 {
+            let t = i as f32 / 1000.0;
+            let (out, inc) = weights(root, &[], t);
+            assert!((out as f64 - (1.0 - t as f64).sqrt()).abs() < 1e-6, "outgoing at t={t}: {out}");
+            assert!((inc as f64 - (t as f64).sqrt()).abs() < 1e-6, "incoming at t={t}: {inc}");
+            let power = out * out + inc * inc;
+            assert!((power - 1.0).abs() < 1e-6, "power at t={t}: {power}");
+        }
+
+        // Saved ids and names keep their meaning.
+        for (id, curve, name) in [
+            (0u8, XfCurve::Linear, "linear"),
+            (1, XfCurve::Sine, "sine"),
+            (2, XfCurve::Cosine, "cosine"),
+            (3, XfCurve::ExpIn, "expin"),
+            (4, XfCurve::ExpOut, "expout"),
+            (5, XfCurve::Log, "log"),
+            (255, XfCurve::Custom, "custom"),
+        ] {
+            assert_eq!(XfCurve::from_id(id), curve, "id {id}");
+            assert_eq!(curve.id(), id, "{curve:?}");
+            assert_eq!(serde_json::to_string(&curve).unwrap(), format!("\"{name}\""));
+        }
     }
 
     #[test]

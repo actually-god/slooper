@@ -308,6 +308,21 @@ pub fn editor_slot_points(size_px: (i32, i32), ppp: f32) -> (f32, f32) {
     (size_px.0.max(8) as f32 / ppp, size_px.1.max(8) as f32 / ppp)
 }
 
+/// The physical rect `(x, y, w, h)` of an embedded container for a chrome
+/// slot `[x, y, w, h]` in egui points. egui points are relative to the main
+/// window's client area, and so is `SetWindowPos` on a child: only the scale
+/// converts. Subtracting the window's screen origin here put every embedded
+/// editor one title bar too high (v3070).
+pub fn embed_container_px(slot: [f32; 4], ppp: f32) -> (i32, i32, i32, i32) {
+    let px = |v: f32| (v * ppp).round();
+    (
+        px(slot[0]) as i32,
+        px(slot[1]) as i32,
+        px(slot[2]).max(8.0) as i32,
+        px(slot[3]).max(8.0) as i32,
+    )
+}
+
 /// v710: the VST3 content scale a window DPI maps to — `dpi / 96`, the
 /// Windows convention (96 dpi = 1.0, 144 = 1.5, 192 = 2.0), handed to a
 /// view's `IPlugViewContentScaleSupport`. A degenerate DPI (0 — the
@@ -888,10 +903,8 @@ mod seam_tests {
             "set_embed_parent",
             "set_container_rect",
             "main_thread_hwnd",
-            // W8b p2-b: hide policy + coordinate-origin seam for the v47
-            // dock integration.
+            // W8b p2-b: hide policy for the v47 dock integration.
             "set_container_visible",
-            "embed_parent_origin",
             // W8b p2-c: detach/re-dock toggle (win32 = the SetParent dance,
             // x11 = documented inert; the live window style is the state).
             "detach_to_toplevel",
@@ -1042,7 +1055,6 @@ mod seam_tests {
         // W8b p2-b additions answer inert too (the sync pass that calls
         // them never runs on Linux, and even if it did: no-ops).
         assert!(!crate::vstedit::set_container_visible(0x1234, false));
-        assert_eq!(crate::vstedit::embed_parent_origin(0x1234), (0, 0));
         // W8b p2-c: the detach toggle is equally inert — there is no embed
         // machinery here, so nothing detaches, nothing re-docks, and
         // nothing ever reads as detached.
@@ -1075,7 +1087,6 @@ mod seam_tests {
         assert!(!crate::vstedit::set_container_rect(0, 1, 2, 3, 4));
         // W8b p2-b honest refusals on the null HWND.
         assert!(!crate::vstedit::set_container_visible(0, true));
-        assert_eq!(crate::vstedit::embed_parent_origin(0), (0, 0));
         // W8b p2-c honest refusals on the null HWND (the full round trip
         // lives in the win32 `w8c_*` functional pins).
         assert!(!crate::vstedit::detach_to_toplevel(0));
@@ -1085,6 +1096,16 @@ mod seam_tests {
             Some(v) => std::env::set_var("SLOOPER_WIN_EMBED", v),
             None => std::env::remove_var("SLOOPER_WIN_EMBED"),
         }
+    }
+
+    /// A chrome slot is already relative to the main window: the container
+    /// rect is the slot times the live scale and nothing else.
+    #[test]
+    fn v3070_embed_slot_maps_to_client_pixels() {
+        use crate::vstedit::embed_container_px;
+        assert_eq!(embed_container_px([820.0, 57.0, 480.0, 256.0], 1.0), (820, 57, 480, 256));
+        assert_eq!(embed_container_px([100.0, 40.0, 320.0, 170.0], 1.5), (150, 60, 480, 255));
+        assert_eq!(embed_container_px([0.0, 0.0, 2.0, 0.0], 1.0), (0, 0, 8, 8), "never degenerate");
     }
 
     /// Source pins for the embed wiring:
@@ -1175,8 +1196,8 @@ mod seam_tests {
              (docked bodies record their slot in side_frames)"
         );
         assert!(
-            ui.contains("embed_parent_origin("),
-            "chrome must subtract the parent client origin"
+            ui.contains("vstedit::embed_container_px(*r, ppp)"),
+            "the sync pass must place containers through the one slot mapping"
         );
         let vis = ui
             .find("set_container_visible(")
@@ -1283,10 +1304,10 @@ mod seam_tests {
         for ppp in [1.0f32, 1.25, 1.5, 1.75, 2.0, 0.75] {
             for (w, h) in [(900i32, 480), (913, 487), (8, 8), (1920, 1), (37, 1080)] {
                 let (sw, sh) = crate::vstedit::editor_slot_points((w, h), ppp);
-                // Mirrors embed_sync_pass's exact landing arithmetic.
-                let px = |v: f32| (v * ppp).round().max(8.0) as i32;
+                // The mapping embed_sync_pass lands the slot with.
+                let (_, _, pw, ph) = crate::vstedit::embed_container_px([0.0, 0.0, sw, sh], ppp);
                 assert_eq!(
-                    (px(sw), px(sh)),
+                    (pw, ph),
                     (w.max(8), h.max(8)),
                     "round trip lost px at ppp {ppp} for {w}x{h}"
                 );
@@ -1339,7 +1360,7 @@ mod seam_tests {
         let spw = &ui[sp..(sp + 2600).min(ui.len())];
         assert!(
             spw.contains("let ppp = ctx.pixels_per_point();")
-                && spw.contains("(r[2] * ppp).round().max(8.0) as i32"),
+                && spw.contains("vstedit::embed_container_px(*r, ppp)"),
             "embed_sync_pass must multiply the slot by the live pixels_per_point"
         );
         // Linux inertness gate untouched (the W8b p1 contract).

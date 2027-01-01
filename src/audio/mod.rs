@@ -49,6 +49,7 @@ pub mod note_route;
 pub mod bent_note;
 /// v2380: which notes of a hosted track are bent, and what the plugin still plays.
 mod bent_track;
+mod bus_waveform;
 /// v2510: automation clips read at timeline positions, for exports.
 mod export_clock;
 mod export_curves;
@@ -64,6 +65,7 @@ mod rt_recovery;
 mod synth_output;
 
 use crate::arrange::Arrangement;
+pub use bus_waveform::{BUS_WAVE_COLS, BUS_WAVE_FRAMES};
 use export_clock::Clock;
 use export_curves::{drive, drive_plugin, ExportCurves, Level, ParamCurve, CURVE_STEP};
 
@@ -484,7 +486,7 @@ pub type AssetTable = Vec<Arc<[f32]>>;
 
 /// v219 (CLIP-XF): one track's clip-overlap crossfade setting, published
 /// by the GUI (the arrangement never carries it). `id` is the `xfcurve`
-/// transport id (0..=5 built-ins, 255 = Custom node curve); `nodes` is
+/// transport id (0..=6 built-ins, 255 = Custom node curve); `nodes` is
 /// the RESOLVED node table for id 255 (the GUI resolves the named preset
 /// at publish — a dangling name publishes empty, and the § 4 degradation
 /// law evaluates linear, never a panic, never silence). The DEFAULT is
@@ -1582,6 +1584,8 @@ pub struct Engine {
     synth_output: synth_output::TrackOutputs,
     /// v1279: the drum window's tap on the asset-preview voice.
     preview_output: synth_output::SynthOutput,
+    /// v2950: what leaves each track, for lanes that draw it.
+    bus_waveforms: bus_waveform::BusWaveforms,
 
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
@@ -1973,6 +1977,7 @@ impl Engine {
             sample_rate: AtomicU32::new(0),
             synth_output: synth_output::TrackOutputs::new(),
             preview_output: synth_output::SynthOutput::new(),
+            bus_waveforms: bus_waveform::BusWaveforms::new(),
             count_in_req: AtomicU32::new(0),
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
@@ -3119,6 +3124,23 @@ impl Engine {
         self.synth_output.drain(track, out, max_frames)
     }
 
+    /// Record the output waveform of these tracks (bit t = track t) and of no
+    /// others. A track that stays in the set keeps its waveform; taking it out
+    /// and putting it back starts it empty. GUI thread only.
+    pub fn set_bus_waveform_tracks(&self, tracks: u128) {
+        self.bus_waveforms.listen(tracks);
+    }
+
+    /// Copy the newest `max_cols` columns (at most [`BUS_WAVE_COLS`]) of what
+    /// leaves `track` after its effects, gain, pan and mute, before the
+    /// master. Each column is the [lowest, highest] sample of both channels
+    /// over [`BUS_WAVE_FRAMES`] frames, oldest first. Returns how many columns
+    /// were recorded since the track was put in the set, so the last one in
+    /// `out` has that number less one; 0 for a track that is not in it.
+    pub fn bus_waveform(&self, track: usize, out: &mut Vec<[f32; 2]>, max_cols: usize) -> u64 {
+        self.bus_waveforms.read(track, out, max_cols)
+    }
+
     pub fn assets(&self) -> Arc<AssetTable> {
         self.assets.lock().unwrap().clone()
     }
@@ -3913,21 +3935,10 @@ impl OfflineRender {
                         Some(d) if !d.is_empty() => d,
                         _ => continue, // empty (MIDI) or dangling asset
                     };
-                    let alen = data.len() as u64;
-                    let dstart = cl.data_start() as usize;
-                    let dend = cl
-                        .data_end(alen)
-                        .min(cl.end(alen))
-                        .min(len as u64)
-                        .max(cl.data_start());
-                    // v34 R10: past the playable source is SILENCE — the
-                    // live path indexes with `rem_euclid(alen)`, and an
-                    // export must never read `data[alen]` (the "export
-                    // starts at a random point" report).
-                    let dend = dend.max(dstart as u64) as usize;
-                    for k in dstart..dend {
-                        let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
-                        let mut v = s * scale * cl.gain * cl.fade_at(k as u64, alen);
+                    let fades = cl.fades(data.len() as u64);
+                    for k in fades.start as usize..fades.end.min(len as u64) as usize {
+                        let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
+                        let mut v = s * scale * cl.gain * fades.at(k as u64);
                         let ks = k as u64;
                         if !pairs.is_empty() {
                             v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
@@ -4348,16 +4359,14 @@ impl OfflineRender {
                     Some(d) if !d.is_empty() => d,
                     _ => continue,
                 };
-                let alen_u = data.len() as u64;
-                let dstart = cl.data_start() as usize;
-                let dend = cl.data_end(alen_u).min(cl.end(alen_u)) as usize;
-                for k in dstart..dend {
+                let fades = cl.fades(data.len() as u64);
+                for k in fades.start as usize..fades.end as usize {
                     let o = k - from as usize;
                     if o >= len {
                         break;
                     }
-                    let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
-                    let mut v = s * tamp * cl.gain * cl.fade_at(k as u64, alen_u);
+                    let s = data[(cl.cut + (k as u64 - fades.start)) as usize];
+                    let mut v = s * tamp * cl.gain * fades.at(k as u64);
                     let ks = k as u64;
                     if !pairs.is_empty() {
                         v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
@@ -4873,16 +4882,9 @@ struct ClipEntry {
     ptr: *const f32,
     i0: usize,
     i1: usize,
-    /// Per-clip gain (linear) and a piecewise fade envelope evaluated at
-    /// ABSOLUTE timeline samples. No fade: `fi_end = 0` and
-    /// `fo_start = u64::MAX` so both window tests miss for every sample.
+    /// Per-clip gain and ramps in absolute source timeline samples.
     gain: f32,
-    pos: u64,
-    fi_end: u64,
-    fi_step: f32,
-    fo_start: u64,
-    fo_end: u64,
-    fo_step: f32,
+    fades: crate::arrange::ClipFades,
     /// v219 (CLIP-XF): inline overlap ramps (resolved from the pair table
     /// at collect time via the clip's walk-order serial) — for sample `s`
     /// in `[xf_s[r], xf_e[r])` multiply by w_lo (this clip is the EARLIER
@@ -7175,6 +7177,8 @@ struct Proc {
     meter: Arc<crate::meter::MeterRing>,
     /// v39: scratch buffer holding one block's interleaved tap pairs.
     tap_buf: Vec<f32>,
+    /// v2950: folds the output of the tracks the GUI draws into columns.
+    bus_fold: bus_waveform::BusFold,
     engine: Arc<Engine>,
     // RT-local take-capture state (audio thread only).
     prev_rec: [u8; MAX_LOOPS],
@@ -7563,6 +7567,7 @@ fn new_proc(
         peak: peak.clone(),
         meter,
         tap_buf: Vec::new(),
+        bus_fold: bus_waveform::BusFold::new(),
         engine: engine.clone(),
         prev_rec: [TR_IDLE; MAX_LOOPS],
         rec_full: 0,
@@ -8218,20 +8223,14 @@ impl Proc {
                         _ => continue,
                     };
                     let alen = data.len() as u64;
+                    // Intersect the source-backed window before computing
+                    // ramp steps, so inactive clips cost no divisions.
+                    let dstart = cl.data_start();
+                    let dend = dstart.saturating_add(cl.playable_len(alen));
                     for &(seg_t0, out_off, seg_n) in &segs[..nseg] {
                     let span_end = seg_t0.saturating_add(seg_n as u64);
-                    // Clip window on the timeline vs. this segment.
-                    let c0 = cl.pos;
-                    let c1 = cl.end(alen);
-                    let w0 = c0.max(seg_t0);
-                    let w1 = c1.min(span_end);
-                    // Only the part backed by SOURCE data contributes; a
-                    // trimmed start (`cut`) shifts the read offset, and a
-                    // `play_len` past the data adds nothing (silence).
-                    let dstart = cl.data_start();
-                    let dend = cl.data_end(alen).min(c1);
-                    let wd0 = w0.max(dstart);
-                    let wd1 = w1.min(dend);
+                    let wd0 = seg_t0.max(dstart);
+                    let wd1 = span_end.min(dend);
                     if wd0 < wd1 {
                         // The entry's pointer already includes the offset from
                         // the clip start to the window start, so the sample
@@ -8239,9 +8238,6 @@ impl Proc {
                         let off = (cl.cut + (wd0 - dstart)) as usize;
                         let off = off.min(data.len().saturating_sub(1));
                         let base = unsafe { data.as_ptr().add(off) };
-                        let span = cl.span(alen);
-                        let fi = cl.fade_in.min(span / 2);
-                        let fo = cl.fade_out.min(span / 2);
                         // v219: attach this clip's overlap ramps (empty pair
                         // table — the common case — short-circuits at zero cost).
                         let mut xf_s = [0u64; MAX_XF_R];
@@ -8267,12 +8263,7 @@ impl Proc {
                             i0: out_off + (wd0 - seg_t0) as usize,
                             i1: out_off + (wd1 - seg_t0) as usize,
                             gain: cl.gain,
-                            pos: cl.pos,
-                            fi_end: if fi > 0 { cl.data_start() + fi } else { 0 },
-                            fi_step: if fi > 0 { 1.0 / fi as f32 } else { 0.0 },
-                            fo_start: if fo > 0 { cl.end(alen) - fo } else { u64::MAX },
-                            fo_end: cl.end(alen),
-                            fo_step: if fo > 0 { 1.0 / fo as f32 } else { 0.0 },
+                            fades: cl.fades(alen),
                             xf_s,
                             xf_e,
                             xf_span,
@@ -8355,8 +8346,7 @@ fn derive_rhythm(
                     continue;
                 };
                 let alen = data.len() as u64;
-                let avail = cl.avail(alen);
-                let src_len = avail.min(cl.play_len.unwrap_or(avail));
+                let src_len = cl.playable_len(alen);
                 if src_len == 0 {
                     continue;
                 }
@@ -9071,6 +9061,7 @@ impl Proc {
         });
         let env_held = env_mask != 0;
         let metro_on = self.engine.metro().0;
+        self.bus_fold.begin(&self.engine.bus_waveforms);
         if in_mask == 0
             && (out_mask_l | out_mask_r) == 0
             && !any_rec
@@ -9090,6 +9081,7 @@ impl Proc {
             if let Some(request) = self.engine.preview_output.target() {
                 self.engine.preview_output.publish(request, &[], n);
             }
+            self.bus_fold.finish(&self.engine.bus_waveforms, n);
             return; // nothing connected, nothing playing: idle
         }
 
@@ -10234,11 +10226,7 @@ impl Proc {
                         if i >= e.i0 && i < e.i1 {
                             let mut v = unsafe { *e.ptr.add(i - e.i0) } * e.gain;
                             let s = (p0 as i64 + i as i64 + e.shift) as u64;
-                            if s < e.fi_end {
-                                v *= (s - e.pos) as f32 * e.fi_step;
-                            } else if s >= e.fo_start {
-                                v *= (e.fo_end - s) as f32 * e.fo_step;
-                            }
+                            v *= e.fades.at(s);
                             // v219 (CLIP-XF): same-lane overlap crossfade.
                             // Weights are evaluated ONLY inside an overlap
                             // window (outside, the sample keeps the exact
@@ -10289,6 +10277,10 @@ impl Proc {
                         }
                         for &d in &self.rt_dsts[self.rt_off[si] as usize..self.rt_off[si + 1] as usize] {
                             rt_in[d as usize][i] += v;
+                        }
+                        // v2950: all that leaves a track kept off the master.
+                        if !self.rt_master[si] {
+                            self.bus_fold.add(&self.engine.bus_waveforms, si, i, v * F1S2, v * F1S2);
                         }
                     }
                 }
@@ -10368,6 +10360,7 @@ impl Proc {
                         if self.rt_master[t] {
                             play_l += pl;
                             play_r += pr;
+                            self.bus_fold.add(&self.engine.bus_waveforms, t, i, pl, pr);
                         }
                     }
                 }
@@ -10529,8 +10522,10 @@ impl Proc {
                         }
                     };
                     let fade = m.fade + m.fade_step * i as f32;
-                    mon.0 += m.pre.0 * pgl[t] * fade;
-                    mon.1 += m.pre.1 * pgr[t] * fade;
+                    let (l, r) = (m.pre.0 * pgl[t] * fade, m.pre.1 * pgr[t] * fade);
+                    mon.0 += l;
+                    mon.1 += r;
+                    self.bus_fold.add(&self.engine.bus_waveforms, t, i, l, r);
                 }
             }
             let clickc = click * F1S2;
@@ -10609,6 +10604,7 @@ impl Proc {
                     if rt_fold {
                         mix_l[i] += l;
                         mix_r[i] += r;
+                        self.bus_fold.add(&self.engine.bus_waveforms, t, i, l, r);
                     }
                     if pvt
                         && self.engine.rec_sample(t, (l + r) * F1S2)
@@ -10650,11 +10646,14 @@ impl Proc {
                 }
                 for i in 0..n {
                     let fade = m.fade + m.fade_step * i as f32;
-                    mix_l[i] += buf[i] * pgl[t] * fade;
-                    mix_r[i] += buf2[i] * pgr[t] * fade;
+                    let (l, r) = (buf[i] * pgl[t] * fade, buf2[i] * pgr[t] * fade);
+                    mix_l[i] += l;
+                    mix_r[i] += r;
+                    self.bus_fold.add(&self.engine.bus_waveforms, t, i, l, r);
                 }
             }
         }
+        self.bus_fold.finish(&self.engine.bus_waveforms, n);
 
         // v272 (card t_caf1b643): the MASTER channel stage — the sum of
         // everything routed to MASTER (scripted folds inside the sample
@@ -11950,8 +11949,65 @@ mod tests {
         assert_eq!(e.rec_len_of(0), LOOP_CAP);
     }
 
+    // Probe real playback blocks at several points rather than running the
+    // transport for 20 seconds. The clip starts after the mixer settles.
+    fn v2880_check_fade(cl: Clip, source_len: usize, points: &[(u64, f32)]) {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(48_000);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, cl);
+        let end = cl.end(source_len as u64);
+        e.set_project(Arc::new(vec![Arc::from(vec![0.5; source_len])]), Arc::new(arr), end);
+        let mix = e.render_project().unwrap();
+        let (from, selection) = e.render_selection(&[(0, 0, 0)]).unwrap();
+        e.set_transport(true);
+        let mut p = v117_proc(&e);
+        for &(offset, gain) in points {
+            let at = cl.data_start() + offset;
+            e.seek_to(at - 512);
+            let live = v117_run_blocks(&mut p, 1024, 512);
+            let got = [live[512], mix[at as usize], selection[(at - from) as usize]];
+            assert!(got.iter().all(|v| (v - 0.5 * gain).abs() < 1e-6),
+                "live/mix/selection at {offset}: {got:?}, expected {} for {cl:?}", 0.5 * gain);
+        }
+    }
+
+    #[test]
+    fn v2880_clip_fades_run_for_all_twenty_seconds() {
+        const N: u64 = 20 * 48_000;
+        let cl = Clip { cut: 48_000, play_len: Some(N), ..Clip::new(0, 1024) };
+        let len = 22 * 48_000;
+        v2880_check_fade(Clip { fade_in: N, ..cl }, len, &[
+            (0, 0.0), (N / 4, 0.25), (N / 2, 0.5), (3 * N / 4, 0.75), (19 * 48_000, 0.95),
+        ]);
+        v2880_check_fade(Clip { fade_out: N, ..cl }, len, &[
+            (0, 1.0), (N / 4, 0.75), (N / 2, 0.5), (3 * N / 4, 0.25), (19 * 48_000, 0.05),
+        ]);
+    }
+
+    #[test]
+    fn v2880_overlapping_fades_exclude_silence_on_both_sides() {
+        // 4000 playable samples. Both oversized ramps reach the opposite
+        // audio edge, not the edge of the padding. They multiply in between.
+        let cl = Clip { pre_pad: 800, cut: 1000, play_len: Some(6000),
+            fade_in: 9000, fade_out: 9000, ..Clip::new(0, 1024) };
+        v2880_check_fade(cl, 5000, &[(0, 0.0), (1000, 0.1875), (2000, 0.25),
+            (3000, 0.1875), (3999, 0.99975 * 0.00025), (4000, 0.0)]);
+    }
+
+    #[test]
+    fn v2880_saved_fade_lengths_stay_in_samples() {
+        let saved: crate::project::ProjClip = serde_json::from_str(
+            r#"{"asset":0,"pos":1024,"fade_in":1001,"fade_out":2003}"#).unwrap();
+        let cl = Clip { fade_in: saved.fade_in, fade_out: saved.fade_out,
+            ..Clip::new(saved.asset, saved.pos) };
+        v2880_check_fade(cl, 9600, &[(500, 500.0 / 1001.0), (1001, 1.0), (8600, 1000.0 / 2003.0)]);
+        v2880_check_fade(Clip::new(0, 1024), 9600, &[(0, 1.0), (9599, 1.0)]);
+        v2880_check_fade(Clip { play_len: Some(0), ..cl }, 9600, &[(0, 0.0)]);
+    }
+
     /// v0.9: per-clip gain + fades must be sample-accurate in the mixdown
-    /// (this exercises the export path; the live path shares `fade_at`).
+    /// (this exercises the export path; the live path shares `ClipFades`).
     #[test]
     fn v09_clip_gain_and_fade_shape_render() {
         let a: Arc<[f32]> = Arc::from(vec![1.0f32; 4000]);
@@ -16076,6 +16132,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 
     include!("v1306_monitor_selection_tests.rs");
     include!("v2470_one_chain_pass_tests.rs");
+    include!("v2950_bus_waveform_tests.rs");
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
@@ -17720,6 +17777,16 @@ mod w12g_tests {
         pub(in crate::audio) got: std::sync::Mutex<Vec<Vec<f32>>>,
         /// v2470: the audio each process call received.
         pub(in crate::audio) heard: std::sync::Mutex<Vec<Vec<f32>>>,
+        /// v2950: gain on top of unity (f32 bits).
+        pub(in crate::audio) boost: std::sync::atomic::AtomicU32,
+    }
+    impl V261Probe {
+        fn copy(&self, i: &[f32], o: &mut [f32]) {
+            let gain = 1.0 + f32::from_bits(self.boost.load(std::sync::atomic::Ordering::Relaxed));
+            for (o, i) in o.iter_mut().zip(i) {
+                *o = i * gain;
+            }
+        }
     }
     impl crate::vsthost::StageEntry for V261Probe {
         fn name(&self) -> &str {
@@ -17755,14 +17822,12 @@ mod w12g_tests {
         fn process(&self, i: &[f32], o: &mut [f32]) {
             self.got.lock().unwrap().push(Vec::new());
             self.heard.lock().unwrap().push(i.to_vec());
-            let n = i.len().min(o.len());
-            o[..n].copy_from_slice(&i[..n]);
+            self.copy(i, o);
         }
         fn process_with_sc(&self, i: &[f32], sc: &[f32], o: &mut [f32]) {
             self.got.lock().unwrap().push(sc.to_vec());
             self.heard.lock().unwrap().push(i.to_vec());
-            let n = i.len().min(o.len());
-            o[..n].copy_from_slice(&i[..n]);
+            self.copy(i, o);
         }
         fn process_with_midi(&self, i: &[f32], o: &mut [f32], _e: &[(usize, [u8; 3])]) {
             self.process(i, o);
@@ -18631,7 +18696,7 @@ mod w12g_tests {
     #[test]
     fn v219_overlap_crossfades_per_curve() {
         // AC1/AC3: every built-in arm sums the overlap through weights().
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let e = v219_xf_project(id, vec![]);
             let out = e.render_project().expect("clips exist");
             for s in [1000usize, 1125, 1250, 1500, 1750, 1875, 1999] {
@@ -18689,12 +18754,15 @@ mod w12g_tests {
         // with flat sources the sample-to-sample jump stays under one
         // sample's worth of ramp slope for every arm (a hard cut jumps
         // 1.0: |Δ| ≤ (source step) · max per-sample weight delta ≈ 2e-3).
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let e = v219_xf_project(id, vec![]);
             let out = e.render_project().unwrap();
             for s in [1000usize, 2000] {
                 let jump = (out[s] - out[s - 1]).abs();
-                assert!(jump < 5e-3, "curve {id} boundary jump at {s}: {jump}");
+                // Root is steepest where a side is silent: its last step in an
+                // N-sample overlap is sqrt(1/N) of the outgoing level.
+                let limit = if id == 6 { (1.0f32 / 1000.0).sqrt() } else { 5e-3 };
+                assert!(jump < limit, "curve {id} boundary jump at {s}: {jump}");
             }
         }
     }
@@ -18711,7 +18779,7 @@ mod w12g_tests {
         let e0 = Engine::new();
         e0.set_project(Arc::new(vec![a1.clone(), a2.clone()]), Arc::new(arr.clone()), 4500);
         let base = e0.render_project().unwrap();
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let e = Engine::new();
             e.set_clip_xf(0, id, Arc::from(vec![crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 }, crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 2.0 }]));
             e.set_project(Arc::new(vec![a1.clone(), a2.clone()]), Arc::new(arr.clone()), 4500);
@@ -18814,12 +18882,7 @@ mod w12g_tests {
             i0: 0,
             i1: 0,
             gain: 1.0,
-            pos: 0,
-            fi_end: 0,
-            fi_step: 0.0,
-            fo_start: u64::MAX,
-            fo_end: 0,
-            fo_step: 0.0,
+            fades: crate::arrange::Clip::new(0, 0).fades(0),
             xf_s: [100, 400, 0, 0],
             xf_e: [200, 500, 0, 0],
             xf_span: [100.0, 100.0, 0.0, 0.0],
@@ -18833,7 +18896,7 @@ mod w12g_tests {
         assert!((clip_xf_gain(&cfg, &e, 450) - 0.5).abs() < 1e-6, "lo-slot weight");
         // Cross-check every arm sample-for-sample against pair_xf_gain.
         let pairs = vec![(9usize, 7usize, 100u64, 200u64), (7, 8, 400, 500)];
-        for id in 0..=5u8 {
+        for id in 0..=6u8 {
             let cv = crate::xfcurve::XfCurve::from_id(id);
             for s in [100u64, 133, 200, 402, 499] {
                 let want = pair_xf_gain(&pairs, 7, cv, &[], s);
@@ -19039,12 +19102,7 @@ mod w12g_tests {
             i0: 0,
             i1: 0,
             gain: 1.0,
-            pos: 0,
-            fi_end: 0,
-            fi_step: 0.0,
-            fo_start: u64::MAX,
-            fo_end: 0,
-            fo_step: 0.0,
+            fades: crate::arrange::Clip::new(0, 0).fades(0),
             xf_s: [100, 0, 0, 0],
             xf_e: [200, 0, 0, 0],
             xf_span: [100.0, 0.0, 0.0, 0.0],

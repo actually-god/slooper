@@ -993,3 +993,257 @@ fn v427_scripting_agent_section_pins_the_skeleton_file() {
     let plan = plan(&script, &tools, &BTreeMap::new(), Mode::Write).expect("skeleton validates offline");
     assert_eq!(plan.steps.len(), 2, "plan lists calls only: mixer.set + mixer.get");
 }
+
+// ── v3120 (card t_8c2a8a82): `for` over a live result list ──────────────
+
+const EACH_TRACK: &str = r##"{"slscript":1,"mode":"write","name":"each-track"}
+{"call":"mixer.list","as":"m"}
+{"for":"t","in":"$m.tracks","max":64}
+{"call":"mixer.set","args":{"track":"$t.track","control":"vol","value":"$t.track"},"as":"s","expect":[{"path":"row.track","eq":"$t.track"}]}
+{"assert":[{"ref":"$s.row.vol","eq":"$t.track"}]}
+{"end":true}
+{"call":"mixer.get","args":{"track":0}}
+"##;
+
+/// Answers every call with the same `structuredContent`; records the tools.
+struct Fixed(Value, Vec<String>);
+
+impl Transport for Fixed {
+    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
+        self.1.push(format!("{} {}", req["params"]["name"].as_str().unwrap_or("?"), req["params"]["arguments"]));
+        Ok(json!({"jsonrpc":"2.0","id":req["id"],"result":{"content":[],"structuredContent":self.0}}))
+    }
+}
+
+fn run_fixed(text: &str, reply: Value, max: Mode) -> (Report, Vec<String>) {
+    let mut t = Fixed(reply, Vec::new());
+    let r = run(&parse(text).unwrap(), &crate::mcp::tools::table(), &no_vars(), max, &mut t);
+    (r, t.1)
+}
+
+#[test]
+fn v3120_script_each_applies_a_write_to_every_track_of_a_live_result() {
+    let mut app = five_app("v3120each");
+    let n = app.n_tracks;
+    assert!(n >= 2, "the loop needs several tracks to prove anything");
+    let r = go(&mut app, EACH_TRACK, &no_vars(), Mode::Write);
+    assert_eq!(r.exit, ExitCode::Ok, "{:?}", r.error);
+    // Final state: each strip got ITS OWN row's value.
+    let l = crate::mcp::testkit::structured(&mut app, "mixer.list", json!({}));
+    let vols: Vec<u64> = l["tracks"].as_array().unwrap().iter().map(|t| t["vol"].as_u64().unwrap()).collect();
+    assert_eq!(vols, (0..n as u64).collect::<Vec<_>>());
+    // Call order = list order, body records keep their source line.
+    let mut want = vec![(2, "mixer.list".to_string())];
+    want.extend((0..n).map(|_| (4, "mixer.set".to_string())));
+    want.push((7, "mixer.get".to_string()));
+    assert_eq!(r.calls(), want);
+    assert_eq!(r.steps, 2 + 2 * n, "the loop itself is not a step");
+    // Same script + same project = same bytes.
+    let again = go(&mut five_app("v3120each2"), EACH_TRACK, &no_vars(), Mode::Write);
+    assert_eq!(r.render(LogMode::Full), again.render(LogMode::Full));
+}
+
+#[test]
+fn v3120_script_each_dry_run_is_offline_exact_and_bounded() {
+    let mut nobody = Fixed(json!({}), Vec::new());
+    let args: Vec<String> = ["--run-script", "x.slscript", "--dry-run"].map(String::from).to_vec();
+    let cli = crate::mcp::script_cli::parse_args(&args).unwrap();
+    let tools = crate::mcp::tools::table();
+    let out = crate::mcp::script_cli::execute(&cli, EACH_TRACK, &tools, &mut nobody);
+    assert_eq!((out.exit, out.stderr.as_str()), (0, ""));
+    assert!(nobody.1.is_empty(), "a dry run sends nothing: {:?}", nobody.1);
+    let rows: Vec<Value> = out.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 1 + 3 + 1, "a live list is planned once, not guessed: {}", out.stdout);
+    assert_eq!(
+        rows[2],
+        json!({
+            "seq": 2, "line": 4, "call": "mixer.set", "mode": "write", "idempotent": rows[2]["idempotent"],
+            "args": {"track": "<$t.track>", "control": "vol", "value": "<$t.track>"},
+            "each": [{"for": "t", "in": "<$m.tracks>", "max": 64}],
+        })
+    );
+    assert!(rows[1].get("each").is_none() && rows[3].get("each").is_none(), "only the body is marked");
+    assert_eq!(rows[4]["calls"], json!(3));
+    assert_eq!(rows[4]["max_calls"], json!(66), "1 + 64 + 1");
+    assert_eq!(rows[4]["mode_required"], json!("write"));
+    let again = crate::mcp::script_cli::execute(&cli, EACH_TRACK, &tools, &mut nobody);
+    assert_eq!(out, again);
+
+    // A list the script already holds (header var, `--var`) is planned exactly.
+    let text = r##"{"slscript":1,"mode":"read","vars":{"list":[3,1]}}
+{"for":"t","in":"$list","max":3}
+{"call":"mixer.get","args":{"track":"$t"}}
+{"end":true}
+"##;
+    let tracks = |vars: &BTreeMap<String, Value>| -> Vec<Value> {
+        let p = plan(&parse(text).unwrap(), &tools, vars, Mode::Read).unwrap();
+        assert!(!p.render().contains("max_calls"), "nothing open-ended to report");
+        p.steps.iter().map(|s| s.args["track"].clone()).collect()
+    };
+    assert_eq!(tracks(&no_vars()), [json!(3), json!(1)]);
+    assert_eq!(tracks(&BTreeMap::from([("list".into(), json!([5]))])), [json!(5)]);
+    let long = BTreeMap::from([("list".to_string(), json!([0, 1, 2, 3]))]);
+    let e = plan(&parse(text).unwrap(), &tools, &long, Mode::Read).unwrap_err();
+    assert_eq!((e.exit, e.line), (ExitCode::Invalid, 2), "too long and known: refused before the run");
+}
+
+#[test]
+fn v3120_script_each_limits_hold_before_and_during_the_run() {
+    let hdr = "{\"slscript\":1,\"mode\":\"write\"}\n{\"call\":\"mixer.list\",\"as\":\"m\"}\n";
+    let body = "{\"call\":\"mixer.set\",\"args\":{\"track\":\"$t.track\",\"control\":\"vol\",\"value\":1}}\n";
+    let end = "{\"end\":true}\n";
+    let each = |v: &str, max: usize| format!("{{\"for\":\"{v}\",\"in\":\"$m.tracks\",\"max\":{max}}}\n");
+    for (head, frag) in [
+        (r#"{"for":"t","in":"$m.tracks"}"#.to_string(), "needs \"max\""),
+        (r#"{"for":"t","in":"$m.tracks","max":0}"#.to_string(), "1..=4096"),
+        (r#"{"for":"t","in":"$m.tracks","max":4097}"#.to_string(), "1..=4096"),
+        (r#"{"for":"t","in":"$m.tracks","max":"$n"}"#.to_string(), "1..=4096"),
+        (r#"{"for":"t","in":"x$m.tracks","max":4}"#.to_string(), "exactly one `$name.path` reference"),
+        (r#"{"for":"t","in":"tracks","max":4}"#.to_string(), "exactly one `$name.path` reference"),
+        // v1 literal loops keep their grammar.
+        (r#"{"for":"t","in":[1],"max":4}"#.to_string(), "unknown key `max`"),
+    ] {
+        let e = parse(&format!("{hdr}{head}\n{body}{end}")).expect_err(&head);
+        assert_eq!((e.exit, e.line), (ExitCode::Invalid, 3), "{head}");
+        assert!(e.message.contains(frag), "{head}: {}", e.message);
+    }
+    // The 10 000-step cap charges `max` iterations, alone and nested, in
+    // both nestings with a literal loop. 1 call + max x (bind + 1 step).
+    assert!(parse(&format!("{hdr}{}{body}{end}", each("t", 4096))).is_ok());
+    for (name, text) in [
+        ("two in a row", format!("{hdr}{}{body}{end}{}{body}{end}", each("t", 4096), each("t", 4096))),
+        ("nested", format!("{hdr}{}{}{body}{end}{end}", each("a", 100), each("t", 100))),
+        ("in a literal loop", format!("{hdr}{{\"for\":\"i\",\"range\":[0,100]}}\n{}{body}{end}{end}", each("t", 100))),
+        ("around one", format!("{hdr}{}{{\"for\":\"i\",\"range\":[0,100]}}\n{body}{end}{end}", each("t", 100))),
+    ] {
+        let e = parse(&text).expect_err(name);
+        assert!(e.exit == ExitCode::Invalid && e.message.contains("exceeds 10000 steps"), "{name}: {}", e.message);
+    }
+    // A live list longer than `max`: stop at the loop, no partial pass.
+    let mut app = five_app("v3120long");
+    let n = app.n_tracks;
+    let before = crate::mcp::testkit::structured(&mut app, "mixer.list", json!({}));
+    let r = go(&mut app, &format!("{hdr}{}{body}{end}", each("t", n - 1)), &no_vars(), Mode::Write);
+    let e = r.error.clone().unwrap();
+    assert_eq!((r.exit, e.line), (ExitCode::Expect, 3), "{}", e.message);
+    assert!(e.message.contains(&format!("has {n} items, more than its max={}", n - 1)), "{}", e.message);
+    assert_eq!(r.calls().len(), 1, "no iteration ran");
+    assert_eq!(before, crate::mcp::testkit::structured(&mut app, "mixer.list", json!({})));
+    // `max` itself is allowed; an empty list runs nothing; a non-list fails.
+    let r = go(&mut app, &format!("{hdr}{}{body}{end}", each("t", n)), &no_vars(), Mode::Write);
+    assert_eq!((r.exit, r.calls().len()), (ExitCode::Ok, 1 + n));
+    let text = format!("{hdr}{}{body}{end}", each("t", 4));
+    let (r, sent) = run_fixed(&text, json!({"tracks": []}), Mode::Write);
+    assert_eq!((r.exit, sent.len()), (ExitCode::Ok, 1));
+    for (reply, frag) in [(json!({"tracks": {"a": 1}}), "needs a list, got an object"), (json!({}), "path absent")] {
+        let (r, sent) = run_fixed(&text, reply, Mode::Write);
+        assert_eq!((r.exit, sent.len()), (ExitCode::Expect, 1));
+        assert!(r.error.unwrap().message.contains(frag), "{frag}");
+    }
+}
+
+#[test]
+fn v3120_script_each_keeps_every_permission_layer() {
+    let tracks = json!({"tracks": [{"track": 0}, {"track": 1}]});
+    let script = |mode: &str, tool: &str| {
+        format!(
+            "{{\"slscript\":1,\"mode\":\"{mode}\"}}\n{{\"call\":\"mixer.list\",\"as\":\"m\"}}\n\
+             {{\"for\":\"t\",\"in\":\"$m.tracks\",\"max\":8}}\n{tool}\n{{\"end\":true}}\n"
+        )
+    };
+    let set = r#"{"call":"mixer.set","args":{"track":"$t.track","control":"vol","value":1}}"#;
+    let del = r#"{"call":"clips.delete","args":{"track":"$t.track","lane":0,"index":0}}"#;
+    // Declared mode and the caller's cap: refused before the first call.
+    for (text, max, frag) in [
+        (script("read", set), Mode::Write, "declares mode \"read\""),
+        (script("write", del), Mode::Destructive, "declares mode \"write\""),
+        (script("destructive", del), Mode::Write, "invoker cap"),
+        (script("write", r#"{"call":"nope.tool"}"#), Mode::Write, "unknown tool"),
+        (script("write", r#"{"call":"mixer.set","args":{"track":"$x"}}"#), Mode::Write, "unknown variable `$x`"),
+    ] {
+        let (r, sent) = run_fixed(&text, tracks.clone(), max);
+        let e = r.error.unwrap();
+        assert_eq!((r.exit, e.line, sent.len()), (ExitCode::Invalid, 4, 0), "{frag}: {}", e.message);
+        assert!(e.message.contains(frag), "{}", e.message);
+    }
+    // The MCP settings stay out of reach when the NAME comes from the list.
+    let (r, sent) = run_fixed(
+        &script("write", r#"{"call":"settings.set","args":{"name":"$t","value":false}}"#),
+        json!({"tracks": ["mcp_read_only"]}),
+        Mode::Write,
+    );
+    assert_eq!((r.exit, sent.len()), (ExitCode::Invalid, 1), "only the list call went out: {sent:?}");
+    // The app's read-only latch stops the first iteration.
+    let mut app = five_app("v3120latch");
+    app.mcp_read_only = true;
+    let r = go(&mut app, EACH_TRACK, &no_vars(), Mode::Write);
+    assert_eq!((r.exit, r.calls().len()), (ExitCode::Latched, 2));
+}
+
+#[test]
+fn v3120_script_each_scoping_nesting_and_plain_data_items() {
+    // Nested over a field of the outer item; the list is fixed on entry even
+    // though the body reuses its capture name.
+    let text = r##"{"slscript":1,"mode":"read","vars":{"last":"none"}}
+{"call":"mixer.list","as":"m"}
+{"for":"row","in":"$m.rows","max":4}
+{"for":"n","in":"$row.names","max":4}
+{"call":"core.echo","args":{"text":"$n"},"as":"m"}
+{"set":"last","value":"$n"}
+{"end":true}
+{"end":true}
+{"call":"core.echo","args":{"text":"last ${last}"}}
+"##;
+    let reply = json!({"rows": [{"names": ["a", "$last"]}, {"names": []}, {"names": ["b"]}]});
+    let (r, sent) = run_fixed(text, reply, Mode::Read);
+    assert_eq!(r.exit, ExitCode::Ok, "{:?}", r.error);
+    // `$last` came from the project: it is text, never a reference.
+    let echo = |s: &str| format!("core.echo {}", json!({"text": s}));
+    assert_eq!(sent[1..], [echo("a"), echo("$last"), echo("b"), echo("last b")]);
+    let p = plan(&parse(text).unwrap(), &crate::mcp::tools::table(), &no_vars(), Mode::Read).unwrap().render();
+    assert!(p.contains(r#""each":[{"for":"row","in":"<$m.rows>","max":4},{"for":"n","in":"<$row.names>","max":4}]"#), "{p}");
+    assert!(p.contains("last <$last>"), "the loop may have changed it, so the plan does not claim \"none\": {p}");
+    assert!(p.contains("\"max_calls\":18"), "1 + 4 x 4 + 1: {p}");
+    // The list can be empty, so a name born in the body is unknown after it,
+    // and unknown in the body before its own assignment.
+    for (tail, line) in [
+        ("{\"call\":\"core.echo\",\"args\":{\"text\":\"x\"},\"as\":\"g\"}\n{\"end\":true}\n{\"set\":\"y\",\"value\":\"$g.echo\"}\n", 6),
+        ("{\"set\":\"y\",\"value\":\"$g.echo\"}\n{\"call\":\"core.echo\",\"args\":{\"text\":\"x\"},\"as\":\"g\"}\n{\"end\":true}\n", 4),
+        ("{\"end\":true}\n{\"set\":\"y\",\"value\":\"$t\"}\n", 5),
+    ] {
+        let text = format!(
+            "{{\"slscript\":1,\"mode\":\"read\"}}\n{{\"call\":\"mixer.list\",\"as\":\"m\"}}\n{{\"for\":\"t\",\"in\":\"$m.rows\",\"max\":2}}\n{tail}"
+        );
+        let (r, sent) = run_fixed(&text, json!({"rows": [1]}), Mode::Read);
+        let e = r.error.unwrap();
+        assert_eq!((r.exit, e.line, sent.len()), (ExitCode::Invalid, line, 0), "{tail}: {}", e.message);
+    }
+}
+
+#[test]
+fn v3120_script_v1_plan_and_log_bytes_are_unchanged() {
+    // Captured from the v417 runner: literal loops stay fully expanded and
+    // gain no new key in either output.
+    let text = r##"{"slscript":1,"mode":"read","name":"v1","vars":{"a":1}}
+{"for":"i","in":["$a",0]}
+{"call":"core.echo","args":{"text":"t${i}"},"as":"e"}
+{"end":true}
+{"set":"z","value":"$e.echo"}
+"##;
+    let p = plan(&parse(text).unwrap(), &crate::mcp::tools::table(), &no_vars(), Mode::Read).unwrap();
+    assert_eq!(p.render(), V1_PLAN);
+    let r = go(&mut headless_app("v3120v1"), text, &no_vars(), Mode::Read);
+    assert_eq!(r.render(LogMode::Full), V1_LOG);
+}
+
+const V1_PLAN: &str = r#"{"name":"v1","plan":true,"slscript":1,"vars":{"a":1}}
+{"args":{"text":"t1"},"call":"core.echo","idempotent":true,"line":3,"mode":"read","seq":1}
+{"args":{"text":"t0"},"call":"core.echo","idempotent":true,"line":3,"mode":"read","seq":2}
+{"calls":2,"exit":0,"mode_required":"read","plan_done":true}
+"#;
+const V1_LOG: &str = r#"{"name":"v1","slscript":1,"vars":{"a":1}}
+{"args":{"text":"t1"},"call":"core.echo","line":3,"ok":true,"result":{"echo":"t1","server":"slooper 0.26.0"},"seq":1}
+{"args":{"text":"t0"},"call":"core.echo","line":3,"ok":true,"result":{"echo":"t0","server":"slooper 0.26.0"},"seq":2}
+{"line":5,"seq":3,"set":"z","value":"t0"}
+{"done":true,"exit":0,"steps":3}
+"#;

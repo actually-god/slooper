@@ -141,9 +141,13 @@ pub struct ProjTrack {
     /// an unnamed track writes no key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// v2940: read-only track. Absent = off (every older file); a track
+    /// with the flag off writes no key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// v219 (CLIP-XF): curve applied to SAME-LANE clip overlaps on this
     /// track — the `xfcurve` transport id (0 linear, 1 sine, 2 cosine,
-    /// 3 exp in, 4 exp out, 5 log, 255 = Custom named preset). serde
+    /// 3 exp in, 4 exp out, 5 log, 6 root, 255 = Custom named preset). serde
     /// default = sine: pre-v219 files load with overlap crossfades ON
     /// (equal power is the new normal — card t_9fa8e8ad AC1).
     #[serde(default = "default_clip_xf")]
@@ -580,6 +584,7 @@ mod tests {
                 chain_on: true, // v402 field (fixture default)
                 color: None,
                 name: None,
+                read_only: false,
                 clip_xf: 1,          // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
                 fx: vec![TrackFxSave {
@@ -894,6 +899,7 @@ mod tests {
                 h: 0.0,
                 color: Some(3),
                 name: None,
+                read_only: false,
                 clip_xf: 1, // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
             }],
