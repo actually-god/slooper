@@ -52,6 +52,9 @@ pub enum Place {
     /// editing session, not the asset (a new roll has no asset yet).
     Roll(u64),
     Automation(u64),
+    /// v3500: the clips, in a step that changes them together with something
+    /// outside the snapshot. Alone they are in the snapshot.
+    Clips,
     /// Sample-editor settings of an asset (by table index).
     Sample(usize),
 }
