@@ -666,15 +666,15 @@ fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w:
         .height(2.0 * ui.spacing().combo_height)
         // Typing a name must not close the menu; a pick closes it itself.
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show_ui(ui, |ui| {
-            for k in Curve::ALL.map(FadeShape::Preset) {
+        .show_ui(ui, crate::kit::searchable(|ui, find| {
+            for k in Curve::ALL.map(FadeShape::Preset).into_iter().filter(|k| find.shows(k.name())) {
                 if ui.selectable_label(shape == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
                     picked = Some(k);
                     ui.close();
                 }
             }
-            picked = picked.or(fade_curves::menu(ui, label, shape));
-        })
+            picked = picked.or(fade_curves::menu(ui, find, label, shape));
+        }))
         .response | fade_picture(ui, shape, is_in))
         .on_hover_text(format!("{} \u{b7} {FADE_CURVE_HELP}", shape.label()));
     let mut response = length | picker;
