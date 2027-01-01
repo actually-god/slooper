@@ -8,6 +8,9 @@
 // v2230: test apps do not scan the installed plugin folders.
 #[path = "v2230_scan_dirs_tests.rs"] mod v2230_scan_dirs_pins;
 
+// v3380: a roll preview starts wherever the two playback bars are.
+#[path = "v3380_roll_preview_app_tests.rs"] mod v3380_roll_preview_app_pins;
+
 // v500: script-FX automation / value-bind native-range pins (private App fields).
 #[path = "v500_fx_native_range_tests.rs"] mod v500_fx_native_range_pins;
 

@@ -791,6 +791,13 @@ impl PianoRoll {
     }
 }
 
+/// v3380: the tick a pattern preview starts at. A start marker with no note
+/// left to play after it must not silence the preview: play from the start.
+fn roll_preview_from(pat: &Pattern, marker: u32) -> u32 {
+    let left = pat.notes.is_empty() || pat.notes.iter().any(|n| n.start.saturating_add(n.len) > marker);
+    if left { marker } else { 0 }
+}
+
 /// Wheel intent belongs to the pointer, not to notes scrolling beneath it.
 #[derive(Default)]
 struct RollVelocityWheel {
@@ -17635,7 +17642,8 @@ impl App {
     /// preview from `from_tick` — the one body behind the preview button,
     /// SPACE, and the start-marker re-seek (v38 R1/v96/v46 semantics
     /// unchanged; only the origin moved off tick 0).
-    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32, meter: RollMeter) {
+    fn roll_start_preview(&mut self, pat: &Pattern, marker: u32, meter: RollMeter) {
+        let from_tick = roll_preview_from(pat, marker);
         // v38 R6: an empty pattern previews to silence — say so
         // instead of pretending a transport started.
         if pat.notes.is_empty() && pat.ccs.is_empty() && pat.press.is_empty() {
@@ -17647,11 +17655,7 @@ impl App {
             if !route.is_empty() {
                 let mut ev = self.pattern_events_from(pat, from_tick);
                 if ev.is_empty() {
-                    self.status = if from_tick > 0 {
-                        "preview: nothing to play after the start marker \u{b7} drag it earlier".into()
-                    } else {
-                        "preview: pattern has no notes yet \u{b7} draw one first".into()
-                    };
+                    self.status = "preview: pattern has no notes yet \u{b7} draw one first".into();
                 } else {
                     ev.sort_unstable();
                     // v46: starting a pattern preview ends any
@@ -17693,6 +17697,8 @@ impl App {
         if from_tick > 0 && self.preview_playing.is_some() {
             let at = meter.pos_label(from_tick);
             self.status = format!("{} \u{b7} from {at}", self.status);
+        } else if marker > 0 && self.preview_playing.is_some() {
+            self.status = format!("{} \u{b7} from the start, no notes after the marker", self.status);
         }
     }
 
@@ -17792,7 +17798,7 @@ impl App {
         let roll_meter = roll_axis.map(|(_, meter)| meter);
         roll.pat.bpm = match roll_axis {
             Some((bpm, _)) => bpm.clamp(20, 999) as u16,
-            None => self.bpm().clamp(20, 999) as u16,
+            None => self.bpm_by_hand().clamp(20, 999) as u16,
         };
         // v2240: an arrow-key nudge landed earlier in this same frame; record
         // it now so the toolbar's Undo and Redo read right.
@@ -17809,10 +17815,11 @@ impl App {
         // At rest the bar is at the start marker; during preview it adds the
         // voice’s elapsed samples. A held key does not advance the bar
         // (`v296_preview_starts_at_marker_reseeks_midplay_and_stop_returns`).
-        let marker_samples = roll
-            .pat
-            .ticks_to_samples(roll.start_tick.min(roll.pat.len_ticks), sr);
-        let playhead = marker_samples
+        let mut from = roll.start_tick.min(roll.pat.len_ticks);
+        if self.preview_running() && !self.key_held() {
+            from = roll_preview_from(&roll.pat, from);
+        }
+        let playhead = roll.pat.ticks_to_samples(from, sr)
             + if self.backend.engine.audition_active() && !self.key_held() {
                 // v38 R4: a LIVE audition moves the bar with the voice's
                 // own RT cursor; otherwise the offline preview voice.
@@ -18693,7 +18700,8 @@ impl App {
     /// (`v1177_roll_uses_start_meter_past_the_next_section_boundary`).
     fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, RollMeter)> {
         let asset = asset?;
-        let cm = self.tempo_compiled()?;
+        // v3380: not the tempo a curve set where the playhead is.
+        let cm = self.compiled_with_bpm(self.bpm_by_hand())?;
         let sel = (self.sel_clips.len() == 1).then(|| self.sel_clips[0]);
         let selected = sel.and_then(|(t, k, c)| {
             let cl = self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c)?;
@@ -25020,7 +25028,11 @@ impl eframe::App for App {
                 eng.stop_preview();
             }
             self.preview_playing = None;
-        } else if eng.transport_on() && !eng.preview_active() && self.preview_playing.is_some() {
+        } else if eng.transport_on()
+            && !eng.preview_active()
+            && !eng.audition_active()
+            && self.preview_playing.is_some()
+        {
             // Transport start kills previews engine-side (manager drain) —
             // keep the rack highlight honest with it.
             self.preview_playing = None;

@@ -53,6 +53,7 @@ mod bus_waveform;
 /// v2510: automation clips read at timeline positions, for exports.
 mod export_clock;
 mod export_curves;
+mod preview_apart;
 /// v1950: change a note's pitch and keep its formants.
 pub mod voice_shift;
 #[cfg(windows)]
@@ -6418,7 +6419,9 @@ impl Proc {
                         if n.note != note || n.ch != ch {
                             return false;
                         }
-                        tc.place_note(pat, cl, n, span, sr).is_some_and(|(on, len)| on < p0 && on + len > p0)
+                        // v3380: a note playback began inside was never struck.
+                        tc.place_note(pat, cl, n, span, sr)
+                            .is_some_and(|(on, len)| on >= self.pat_from && on < p0 && on + len > p0)
                     })
                 })
         })
@@ -6466,7 +6469,9 @@ impl Proc {
     /// live feed works with the transport STOPPED, which is exactly when
     /// auditioning a patch happens. Returns whether any track produced
     /// sound.
-    fn render_midi_block(&mut self, p0: u64, block_n: usize, live_on: bool) -> bool {
+    /// v3380: clips play `[p0, p0 + clip_n)`; the instruments run `block_n`
+    /// frames, which is longer when a loop end cuts the clips short.
+    fn render_midi_block(&mut self, p0: u64, clip_n: usize, block_n: usize, live_on: bool) -> bool {
         // Clear last block's scratch first (only rows that actually sounded).
         for (t, live) in self.midi_live.iter_mut().enumerate() {
             if *live {
@@ -6575,22 +6580,7 @@ impl Proc {
         // opens the render path exactly like a physically held key. v46:
         // headless-copy rows and the default pseudo-slot drive it the same
         // way (their quiet tails keep the block alive until they decay).
-        let aud_any = !self.aud.is_empty()
-            || self.aud_held.iter().any(|h| *h > 0)
-            || self.aud_copies.iter().any(|c| c.held > 0 || c.sus || c.dc.pending())
-            || self.aud_pv_held > 0
-            || self.aud_pv_sus
-            || !self.aud_pblock.is_empty()
-            || self.aud_pv_dc.pending()
-            // v250: a voice retiring THIS block staged its final events
-            // (typically the note-off) into the rows, then drained the
-            // pool — every other signal above already reads FALSE. A
-            // mask bit means rows were staged this very block: gating
-            // the pass then would silently swallow the events the
-            // staging loop just queued (the v100/v106 ghost-note-off).
-            || self.aud_mask != 0
-            || self.aud_tail != 0
-            || self.note_routes.tail != 0;
+        let aud_any = self.aud_sounding() || self.note_routes.tail != 0;
         // The PV row only means "audio this block" for blocks that
         // actually reach a render pass.
         self.aud_pv_any = false;
@@ -6615,7 +6605,7 @@ impl Proc {
             return false;
         }
         let sr = self.sr.max(1);
-        let span_end = p0 + block_n as u64;
+        let span_end = p0 + clip_n as u64;
         let htp = self.host_tp_instr;
         let arr = self.arr.clone();
         let dflt = self.dflt_synth.clone();
@@ -7448,6 +7438,9 @@ struct Proc {
     /// Did the previous pass run pattern clips? Tells a transport stop
     /// (silence everything) from an audition tail on a parked transport.
     pat_ran: bool,
+    /// v3380: where the running pass over the timeline began (start, seek or
+    /// loop wrap). Clip notes that start before it were never struck.
+    pat_from: u64,
     /// v1670: plugin-generated notes on their way to other tracks.
     note_routes: note_route::NoteRoutes,
     /// v46: STAGED-COPY audition rows — voices that carry their own
@@ -7671,6 +7664,7 @@ fn new_proc(
         aud_release: Vec::with_capacity(1024),
         aud_tail: 0,
         pat_ran: false,
+        pat_from: 0,
         note_routes: note_route::NoteRoutes::new(),
         aud_copies: {
             let mut v = Vec::with_capacity(MAX_LOOPS * 2);
@@ -9170,34 +9164,8 @@ impl Proc {
             self.pos = p.min(SEEK_MAX);
         }
         if seek.is_some() {
-            // A jump in the timeline: nothing that was ringing still applies.
-            // v416: every EDO voice table forgets its (now dead) notes.
-            self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
-            self.aud_copies.iter_mut().for_each(|c| c.res.clear_voices());
-            self.aud_p_res.clear_voices();
-            for inst in self.synths_cache.iter().flatten() {
-                inst.all_off();
-            }
-            if let Some(d) = &self.dflt_synth {
-                d.all_off();
-            }
-            // Sustain bookkeeping dies with the old timeline position.
-            for t in 0..MAX_LOOPS {
-                self.midi_sustain[t] = false;
-                self.midi_quiet[t] = 0;
-                self.midi_ring_to[t] = 0;
-            }
-            // v33: staged live messages belong to the abandoned position.
-            self.live_ev.clear();
-            self.note_routes.release_all = true;
-            // Plugin buffers/rings in every chain: drop stale audio.
-            for tf in self.fx_cache.iter() {
-                for s in tf.slots() {
-                    if let FxKind::Vst(e) = &s.kind {
-                        e.flush();
-                    }
-                }
-            }
+            // A jump in the timeline: nothing it had ringing still applies.
+            self.silence_timeline(prev_pos);
             // v272: the master chain joins the flush (structurally
             // script-only in v272 — the arm is cheap insurance for the
             // follow-up that hosts plugins on the master bus).
@@ -9206,6 +9174,10 @@ impl Proc {
                     e.flush();
                 }
             }
+        }
+        let fresh = seek.is_some() || (transport && !self.prev_transport);
+        if fresh {
+            self.pat_from = self.pos;
         }
         let mut p0 = self.pos;
         // Does the clock advance this block? ONLY the transport moves the
@@ -9234,6 +9206,8 @@ impl Proc {
             if p0 < ls || p0 >= le {
                 p0 = ls;
                 self.pos = ls;
+                // A wrap ends no note, so earlier ones may still ring.
+                self.pat_from = if fresh { ls } else { self.pat_from.min(ls) };
             }
             if p0.saturating_add(n as u64) > le {
                 block_n = (le - p0) as usize;
@@ -9559,7 +9533,10 @@ impl Proc {
             }
         }
         self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
-        let has_midi = self.render_midi_block(p0, block_n, midi_live_on);
+        // v3380: a loop end cuts the clips short, never a preview: its
+        // instruments and their strips run the whole block.
+        let mix_n = if self.aud_sounding() { n } else { block_n };
+        let has_midi = self.render_midi_block(p0, block_n, mix_n, midi_live_on);
         // Observe the final per-track synth sum (including track
         // audition) before clips, gain, routing or effects can touch it.
         let mut heard = self.engine.synth_output.open();
@@ -9567,7 +9544,7 @@ impl Proc {
             let t = heard.trailing_zeros() as usize;
             heard &= heard - 1;
             let samples = if self.midi_live[t] {
-                &self.midi_scratch[t][..block_n]
+                &self.midi_scratch[t][..mix_n]
             } else {
                 &[]
             };
@@ -9642,6 +9619,7 @@ impl Proc {
             self.engine.auto_disp[2][t]
                 .store(auto.pan[t].map_or(nan, |v| v.to_bits()), Ordering::Relaxed);
         }
+        let by_hand = self.preview_only_mask(&entries, transport, p0, block_n);
         for t in 0..MAX_LOOPS {
             // v22: vol and gain automation COMPOSE — each curve overrides
             // only its own manual control (a gain curve keeps the fader,
@@ -9661,6 +9639,11 @@ impl Proc {
             }
             if auto.muted[t] {
                 amp[t] = 0.0;
+            }
+            if by_hand >> t & 1 != 0 {
+                let [v, g, pn] = self.mix_by_hand(t);
+                amp[t] = v * g;
+                (pgl[t], pgr[t]) = pan_gains(pn);
             }
             // v215: a NOT-soloed track drops out of the mix while any solo
             // is active ("solo = mute everything except the soloed set").
@@ -10294,7 +10277,8 @@ impl Proc {
             // track (chains keep decaying through silent gaps).
             let mut play_l = 0.0f32;
             let mut play_r = 0.0f32;
-            if live && mixer_live {
+            let mixing = i < mix_n;
+            if mixing && mixer_live {
                 if nacc != 0 {
                     for k in 0..nacc {
                         acc[acc_list[k] as usize] = 0.0;
@@ -10321,7 +10305,7 @@ impl Proc {
                     if has_midi {
                         for &tt in &acc_list[..nacc] {
                             let t = tt as usize;
-                            if self.midi_live[t] && i < block_n {
+                            if self.midi_live[t] {
                                 acc[t] += self.midi_scratch[t][i];
                             }
                         }
@@ -10419,6 +10403,7 @@ impl Proc {
                         // here (post-FX, post-trim, mono fold): exactly the
                         // contribution this track adds to the master.
                         if any_pv
+                            && live
                             && pv_mask & (1u128 << t) != 0
                             && self.engine.rec_sample(t, (pl + pr) * F1S2)
                             && self.rec_full & (1u128 << t) == 0
@@ -10573,7 +10558,7 @@ impl Proc {
                 for m in &mut mon_list[..n_mon] {
                     // v2470: a joined input already went through the playback
                     // pass (scripts: only the samples that pass covered).
-                    if m.vst || m.path == MonPath::Joined && (vst_mask[m.t] || live) {
+                    if m.vst || m.path == MonPath::Joined && (vst_mask[m.t] || mixing) {
                         continue;
                     }
                     // Runs only while input is present or the monitor's own
@@ -10851,6 +10836,7 @@ impl Proc {
             if looping {
                 if let Some(wrapped) = wrap_pos(pos_now, ls, le) {
                     pos_now = wrapped;
+                    self.pat_from = self.pat_from.min(wrapped);
                     // v1670: a sequencer may jump back without its note-offs.
                     self.note_routes.release_all = true;
                     // Wrap re-anchors the metronome grid without a burst.
@@ -16242,6 +16228,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
+    include!("v3380_roll_preview_tests.rs");
     include!("v2040_granular_preview_tests.rs");
     include!("v2660_voice_release_tests.rs");
     include!("v2250_granular_ranges_tests.rs");
