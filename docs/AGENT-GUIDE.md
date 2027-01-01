@@ -77,7 +77,11 @@ src/            application source (Rust 2021 edition)
                   the vowel
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
-                  — `play_len > avail` renders a silent extension);
+                  — `play_len > avail` renders a silent extension;
+                  v2960 `stretch` — an exact timeline:source ratio per
+                  clip. `cut` counts source samples, every other length
+                  timeline samples; convert with `Stretch::to_source` /
+                  `to_timeline`, and bound a 1:1 read with `read_end`);
                   insert/move/remove, snap, edge-trim math, auto child-lane
                   on overlap, lane removal rules
   assets.rs       asset rack store: folder scan (audio + .mid), take WAVs
@@ -117,7 +121,10 @@ src/            application source (Rust 2021 edition)
   automation.rs   automation sources (LFO / step / curve) bound to any
                   plugin param, synth param, mixer or FX control;
                   v2950: `Automation::extended` gives a curve more time
-                  (a clip longer than its curve repeats it instead)
+                  (a clip longer than its curve repeats it instead).
+                  `Automation::in_clip` is the one clip-time rule (playback +
+                  export): v3090 reads a stretched clip's curve slower or
+                  faster; it never edits the shared nodes or length
   sample_edit.rs  "Edit sample" backend (v50): reverse/ping-pong/fades/
                   pitch/bend/stretch as non-destructive per-asset edits
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
