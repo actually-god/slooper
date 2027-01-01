@@ -206,7 +206,6 @@ pub(crate) struct MenuFilter {
 impl MenuFilter {
     /// Whether the row with this full label belongs in the list. The case of
     /// letters does not matter.
-    #[allow(dead_code)] // as `searchable`
     pub(crate) fn shows(&self, label: &str) -> bool {
         let hit = self.needle.is_empty() || label.to_lowercase().contains(&self.needle);
         self.shown.set(self.shown.get() || hit);
@@ -231,7 +230,6 @@ struct MenuSearch {
 ///
 /// `combo.show_ui(ui, kit::searchable(|ui, find| ..))`
 /// `ui.menu_button(name, kit::scrolled(kit::searchable(|ui, find| ..)))`
-#[allow(dead_code)] // the dropdowns adopt it one card at a time (t_cba2e12f)
 pub(crate) fn searchable<R>(
     rows: impl FnOnce(&mut Ui, &MenuFilter) -> R,
 ) -> impl FnOnce(&mut Ui) -> R {
