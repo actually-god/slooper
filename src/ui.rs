@@ -97,6 +97,7 @@ mod ui_source;
 mod main_toolbar;
 mod auto_history;
 mod auto_inner;
+mod drum_grid;
 mod param_history;
 mod plugin_keys;
 mod pitch_stroke;
@@ -16425,14 +16426,6 @@ impl App {
     /// so both placements behave identically.
     fn drum_win_body(&mut self, ui: &mut egui::Ui) {
         self.drum_resolve();
-        // v178 (TS-023): drum step-grid chrome palette, named and homed
-        // at its painter (kit.rs module doc: data palettes live with
-        // their painter). The painted hit cell is a velocity RAMP
-        // (computed from the pad value), not a palette member. Values
-        // frozen + no-inline-literal scan: v178_stock_tints_single_home.
-        const COL_PAD_DOWN: egui::Color32 = egui::Color32::from_gray(74);
-        const COL_PAD_STEP: egui::Color32 = egui::Color32::from_gray(56);
-        const COL_PAD_DOT: egui::Color32 = egui::Color32::from_gray(130);
         let mut dirty = false;
         let mut commit_now = false;
         let ctx = ui.ctx().clone();
@@ -16440,9 +16433,6 @@ impl App {
         // v30 R1: ONE grid = ONE bar of the chosen subdivision
         // (steps per bar = metronome beats x steps per beat).
         let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
-        // v30-batch-2: light grey marks every DOWNBEAT — one light column
-        // per beat, i.e. every `sub` steps — never a hardcoded 4.
-        let sub = self.drum.sub.max(1) as usize;
         if want != self.drum.steps {
             self.drum.resize(want);
             dirty = true;
@@ -16579,166 +16569,7 @@ impl App {
                 .collect();
             self.audition_impulses(&fired);
         }
-        // The window's scroll area moves the entire grid with its header
-        // and footer, including step columns wider than the viewport.
-        egui::Grid::new("drum_grid")
-            .num_columns(self.drum.steps + 3)
-            .spacing([2.0, 3.0])
-            .show(ui, |ui| {
-                for (p, pad) in pads.iter().enumerate() {
-                    // v178 (TS-023): 52 px of monospace silently loses a
-                    // long pad name — a clipped row hovers its identity
-                    // first (v87 law, kit::row_clipped detects).
-                    let nresp = ui.allocate_ui_with_layout(
-                        egui::vec2(INSTR_NAME_W, INSTR_ROW_H),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |cell| {
-                            cell.set_min_width(INSTR_NAME_W);
-                            cell.add(egui::Label::new(crate::kit::chip(pad.name.clone()))
-                                .selectable(false)
-                                .truncate()
-                                .show_tooltip_when_elided(false))
-                        },
-                    ).inner;
-                    let base_tip = format!(
-                        "kit pad {} \u{b7} sound, velocity and mute are \
-                                 edited in this track's SYNTHS window",
-                        p + 1
-                    );
-                    let elided = nresp.intrinsic_size().is_some_and(|s| s.x > INSTR_NAME_W);
-                    let tip = if elided || crate::kit::row_clipped(&nresp, ui) {
-                        format!("pad \u{201c}{}\u{201d}\n{base_tip}", pad.name)
-                    } else {
-                        base_tip
-                    };
-                    nresp.on_hover_text(tip);
-                    if ui
-                        .add(egui::Button::new(crate::kit::chip("\u{266a}")).min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)))
-                        .on_hover_text("Audition this pad")
-                        .clicked()
-                    {
-                        if let Some(k) = pad.asset {
-                            let v = pad.vel.max(1);
-                            self.audition_impulse(k, v);
-                        }
-                    }
-                    if ui
-                        .add(egui::Button::new(crate::kit::chip("x")).min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)))
-                        .on_hover_text("Clear this pad's row")
-                        .clicked()
-                    {
-                        if let Some(row) = self.drum.grid.get_mut(p) {
-                            row.iter_mut().for_each(|v| *v = 0);
-                        }
-                        dirty = true;
-                        // v178 (TS-023): a whole row emptying at once is a
-                        // big invisible change — name the pad.
-                        self.status = format!(
-                            "drums: cleared pad \u{201c}{}\u{201d}'s row",
-                            pad.name
-                        );
-                    }
-                    for s in 0..self.drum.steps {
-                        let v = self.drum.grid[p][s];
-                        let fill = if v == 0 {
-                            // v314: dark visuals keep the frozen palette
-                            // byte-for-byte; light visuals follow the window.
-                            if ui.visuals().dark_mode {
-                                if s % sub == 0 { COL_PAD_DOWN } else { COL_PAD_STEP }
-                            } else {
-                                drum_step_light_fill(ui.visuals(), s % sub == 0)
-                            }
-                        } else {
-                            // velocity ramp (computed, not a palette member)
-                            egui::Color32::from_rgb(90 + v / 2, 55 + v / 4, 55)
-                        };
-                        let mut b = egui::Button::new(
-                            egui::RichText::new(if v == 0 { " " } else { "\u{25a0}" }).color(
-                                if v == 0 {
-                                    COL_PAD_DOT
-                                } else {
-                                    egui::Color32::WHITE
-                                },
-                            ),
-                        )
-                        .fill(fill)
-                        // v314: an explicit fill paints ONLY on a framed
-                        // button; themes with visuals.button_frame=false
-                        // (minimal) swallowed the whole grid. Force the
-                        // frame: a step cell IS its fill.
-                        .frame(true)
-                        .min_size(egui::vec2(INSTR_STEP_W, INSTR_ROW_H));
-                        if cur == s {
-                            b = b.stroke(egui::Stroke::new(1.5, ui.visuals().hyperlink_color));
-                        }
-                        let resp = ui.add(b).on_hover_text(format!(
-                            "pad {} step {} \u{2014} vel {v} (click toggles, wheel paints)",
-                            p + 1,
-                            s + 1
-                        ));
-                        self.drum_probe.push((p, s, resp.rect));
-                        if resp.hovered() {
-                            self.del_hover = Some(DelHover::DrumStep(p, s));
-                        }
-                        if resp.clicked() {
-                            let dv = pad.vel.max(1);
-                            let now = self.drum.grid[p][s];
-                            if now == 0 {
-                                self.drum.grid[p][s] = dv;
-                            } else {
-                                self.drum_step_off(p, s);
-                            }
-                            dirty = true;
-                            if now == 0 {
-                                if let Some(k) = pad.asset {
-                                    let dv2 = self.drum.grid[p][s];
-                                    self.audition_impulse(k, dv2);
-                                }
-                            }
-                        }
-                        if resp.hovered()
-                            && wheel_over(ui.ctx(), ui.layer_id(), resp.interact_rect, ui.ctx().pointer_hover_pos())
-                        {
-                            let nv = ui.input_mut(|i| {
-                                // v575: modified wheels belong to their own pan/zoom
-                                // routes. A horizontal-only wheel also stays with the grid.
-                                let bare_vertical = |ev: &egui::Event| matches!(ev,
-                                    egui::Event::MouseWheel { delta, modifiers, .. }
-                                        if modifiers.is_none() && delta.y != 0.0);
-                                let acc: f32 = i.events.iter().filter(|ev| bare_vertical(ev)).map(|ev| {
-                                    if let egui::Event::MouseWheel { delta, unit, .. } = ev {
-                                        delta.y * if *unit == egui::MouseWheelUnit::Line { 24.0 } else { 1.0 }
-                                    } else {
-                                        0.0
-                                    }
-                                }).sum();
-                                // egui has a single smoothed delta for the batch. If a
-                                // separate pan/zoom is present, leave the batch to it.
-                                if i.raw.events.iter().any(|ev| matches!(ev,
-                                    egui::Event::MouseWheel { delta, .. }
-                                        if *delta != egui::Vec2::ZERO && !bare_vertical(ev)))
-                                {
-                                    return self.drum.grid[p][s];
-                                }
-                                let current = self.drum.grid[p][s];
-                                let d = (acc * 0.35).trunc();
-                                let next = (f32::from(current) + d * 8.0).clamp(0.0, 127.0) as u8;
-                                if d != 0.0 && (current != 0 || next != 0) {
-                                    i.events.retain(|ev| !bare_vertical(ev));
-                                    i.smooth_scroll_delta = egui::Vec2::ZERO;
-                                    self.drum_wheel_claimed = true;
-                                }
-                                next
-                            });
-                            if nv != self.drum.grid[p][s] {
-                                self.drum.grid[p][s] = nv;
-                                dirty = true;
-                            }
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
+        dirty |= self.drum_grid(ui, &pads, cur);
         ui.label(crate::kit::dialog_note(format!(
             "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16770,6 +16601,8 @@ impl App {
             self.save_config();
         }
     }
+
+    // Moved to src/ui/drum_grid.rs: fn drum_grid
 
     /// v365 (card t_7cc00c74): THE drum step-off body — a click on a lit
     /// step and Delete/Backspace over it both land here. Silent (no

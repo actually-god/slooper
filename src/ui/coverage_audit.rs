@@ -1245,7 +1245,7 @@ fn v173_echo_program_scan() {
 /// The ts-019 surface map (t_39d3c141 comment #925): every named render fn
 /// must exist EXACTLY ONCE as a production fn header. A renamed or moved
 /// surface goes RED here instead of silently vanishing from coverage.
-const ROSTER: [&str; 41] = [
+const ROSTER: [&str; 42] = [
     "mix_column",
     "mixer_body",
     "mix_page",
@@ -1263,6 +1263,7 @@ const ROSTER: [&str; 41] = [
     "roll_body",
     "roll_rmb_menu",
     "drum_win_body",
+    "drum_grid",
     "smap_body",
     "sample_edit_window",
     "synth_sliders_body",

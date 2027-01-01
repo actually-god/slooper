@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 /// Marker line in `ui.rs`, and the file that now holds the code.
 const MOVED: &[(&str, &str)] = &[
     ("    // Moved to src/ui/auto_inner.rs: fn auto_inner\n", include_str!("auto_inner.rs")),
+    ("    // Moved to src/ui/drum_grid.rs: fn drum_grid\n", include_str!("drum_grid.rs")),
     ("    // Moved to src/ui/sample_edit_window.rs: fn sample_edit_window\n", include_str!("sample_edit_window.rs")),
     ("    // Moved to src/ui/roll_body.rs: fn roll_body\n", include_str!("roll_body.rs")),
 ];

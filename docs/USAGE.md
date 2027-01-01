@@ -84,7 +84,10 @@ run live and in export.
 Open **Master out** or **Drum machine** from the top bar's **Windows** menu.
 Above its pad grid the drum machine plots a waveform and spectrum of the hits
 as they play. They read the preview output before the master bus, so sample
-auditions show there too.
+auditions show there too. In the grid, each pad has a row and each step a column.
+A hit's bar is as tall as its velocity. Steps are grouped and numbered by beat,
+and while the pattern plays an outline marks the current step on every row. In a
+narrow window the pad names stay in place while you scroll the steps sideways.
 If the grid toolbar is too wide, drag its own horizontal scrollbar, just
 below the controls and above the ruler. This scrolls the controls, not the
 arrangement.
