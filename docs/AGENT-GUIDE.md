@@ -372,6 +372,10 @@ src/            application source (Rust 2021 edition)
                   v3580: "run script file": pick, dry-run, ask, then run a
                   `.slscript` on its own thread, one call per frame
                   (docs/SCRIPTING-DESIGN.md §11)
+  ui/user_scripts.rs
+                  v3600: scripts the user added as actions: the saved list,
+                  their keys, their Settings rows (§11.1). Check a new key
+                  against `App::bound_keys`, which has theirs too
   ui/instrument_undo.rs
                   v2430: Ctrl+Z for choosing, swapping and removing a track's
                   instrument (docs/UNDO-DESIGN.md "Track instruments")

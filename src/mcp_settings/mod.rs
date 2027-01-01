@@ -224,6 +224,8 @@ pub const RESTART: &[&str] = &[
     "side_wins",
     "dyn_docks",
     "win_layouts",
+    // v3600: read at boot. Listing a script never runs it.
+    "script_actions",
     "win_midi_inputs",
     "win_audio_backend",
 ];
