@@ -317,6 +317,8 @@
 
 // v2960: a clip's time stretch is saved, copied and per placement.
 #[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
+// v3710: Alt-drag on a clip edge stretches the clip.
+#[path = "v3710_alt_stretch_tests.rs"] mod v3710_alt_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
 

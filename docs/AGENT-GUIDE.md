@@ -82,6 +82,8 @@ src/            application source (Rust 2021 edition)
                   clip. `cut` counts source samples, every other length
                   timeline samples; convert with `Stretch::to_source` /
                   `to_timeline`, and bound a 1:1 read with `read_end`.
+                  v3710: Alt at the press of an edge drag sets it
+                  (`ClipResize::stretch0`, `apply_clip_edge`).
                   MIDI events get their time from `TickCtx::place` /
                   `place_note` in tempo.rs, never from ticks directly);
                   insert/move/remove, snap, edge-trim math, auto child-lane
