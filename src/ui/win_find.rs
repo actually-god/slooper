@@ -1,6 +1,7 @@
 //! v3630 (card t_814f60d2): the search box of a picker window. The rack's
 //! search key opens it while that window is the one in use, which is the
 //! window opened or clicked last; otherwise the key still searches the rack.
+//! v3690: FX chain windows have one too. It finds effects to add.
 
 use super::*;
 
@@ -25,6 +26,21 @@ pub(super) struct FindRow {
     pub(super) query: String,
     /// It changed this frame.
     pub(super) retyped: bool,
+}
+
+impl FindRow {
+    /// The status text for a query that is not empty.
+    pub(super) fn found(&self, what: &str, hits: usize) -> String {
+        match hits {
+            0 => format!("{what} search \u{b7} no match for \u{201c}{}\u{201d}", self.query),
+            _ => format!("{what} search \u{b7} {hits} match(es)"),
+        }
+    }
+}
+
+/// What the search of window `kind` looks for.
+fn sought(kind: DynKind) -> &'static str {
+    if matches!(kind, DynKind::Chain(_)) { "effect" } else { "synth" }
 }
 
 impl App {
@@ -69,13 +85,14 @@ impl App {
     }
 
     /// The search key: open the box of the window in use, else of the rack.
-    pub(super) fn open_search(&mut self) {
-        let Some(find) = self.win_finds.values_mut().find(|f| f.in_use && f.live) else {
+    pub(super) fn open_search(&mut self, ctx: &egui::Context) {
+        let Some((kind, find)) = self.win_finds.iter_mut().find(|(_, f)| f.in_use && f.live) else {
             return self.open_rack_search();
         };
+        crate::kit::close_popup(ctx); // the window's own dropdown would cover the box
         find.query.get_or_insert_default();
         find.focus = true;
-        self.status = "synth search \u{b7} type to filter, Esc closes".into();
+        self.status = format!("{} search \u{b7} type to filter, Esc closes", sought(*kind));
     }
 
     /// The rack's search took the keyboard.
@@ -85,11 +102,12 @@ impl App {
 
     /// Only the window in use can claim Escape ahead of the rack.
     pub(super) fn escape_win_find(&mut self) -> bool {
-        let Some(find) = self.win_finds.values_mut().find(|f| f.live && f.in_use && f.query.is_some()) else {
+        let open = |f: &WinFind| f.live && f.in_use && f.query.is_some();
+        let Some((kind, find)) = self.win_finds.iter_mut().find(|(_, f)| open(f)) else {
             return false;
         };
         find.query = None;
-        self.status = "synth search closed".into();
+        self.status = format!("{} search closed", sought(*kind));
         true
     }
 
@@ -111,12 +129,16 @@ impl App {
             text,
             std::mem::take(&mut find.focus),
             "name or type",
-            "Show only synthesizers whose row contains these words",
+            if matches!(kind, DynKind::Chain(_)) {
+                "List the effects to add whose row contains these words"
+            } else {
+                "Show only synthesizers whose row contains these words"
+            },
         );
         let query = text.trim().to_lowercase();
         if close {
             find.query = None;
-            self.status = "synth search closed".into();
+            self.status = format!("{} search closed", sought(kind));
             return FindRow { query: String::new(), retyped: false };
         }
         FindRow { query, retyped }
