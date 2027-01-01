@@ -2035,16 +2035,24 @@ automation files: [SCRIPTING.md](SCRIPTING.md).
 
 To run such a file on the open project without MCP, choose **run script file…**
 in the command palette, or give it a key under Settings. slooper checks the
-file, shows what it will do and asks before it runs anything. Use the same
-action again to stop a running script.
+file and asks before it runs anything. The question lists every call the script
+plans: its line, whether it reads, writes or can delete, and its values. Point at
+a row that is cut short to see all of it; a very long call ends in “…”.
+**Cancel** changes nothing, so this is also how to look at a script without
+running it. Use the same action again to stop a running script.
+
+The top bar says when the script has finished. If it cannot run, or stops early,
+a notice names the line and the reason until you click **OK** or press `Esc`.
 
 To keep a script as an action of its own, click **Add Script…** in Settings →
-**MIDI + KEYBOARD BINDINGS** and pick the file. The command palette then lists
+**MIDI + KEYBOARD BINDINGS**, or choose **add script…** in the command palette,
+and pick the file. The command palette then lists
 it as *run script “name”*, with the name from the script's first line, or the
 file name if it has none. Its row at the end of the Settings list takes a key.
 Scripts have no MIDI cell. slooper remembers where the file is, not what it
 says, so each run reads the file again, checks it and asks. If the file is gone,
-a message says so and nothing runs. **Remove** takes the script off the list and
+a message says so and nothing runs. **Remove**, or *remove script “name”* in the
+command palette, takes the script off the list and
 leaves the file on disk; undo brings it back. A plain key such as `J` does not run a
 script while a piano roll has focus; a Ctrl combination or an F key does.
 

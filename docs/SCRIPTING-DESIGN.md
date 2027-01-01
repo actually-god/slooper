@@ -394,11 +394,14 @@ for the same runner, not a second runner.
 1. Pick a file. The app makes the `--dry-run --live` checks. A script that
    fails them is refused with the message `--run-script` prints.
 2. The app asks, naming the script, its calls and the highest mode they need.
+   Below that it lists the plan, one row per planned call (v3610): line, mode,
+   tool and arguments. A loop over a live result is one row with "up to N times".
    Nothing runs before **Run**, and there is no "never ask again".
 3. `script_cli::execute` runs on its own thread. `App::script_frame` answers one
    call per frame on the UI thread, through `rpc::dispatch`. The audio thread is
    not involved, and a waiting `poll` holds no frame.
-4. The status line says how it ended. The same action stops a running script:
+4. The status line says how it ended. An error, before or during the run, also
+   opens a notice that stays until dismissed (v3610). The same action stops a running script:
    no further call runs, and the changes already made stay.
 
 Of the layers in §7, the declared mode, the protected settings and the read-only
@@ -414,7 +417,8 @@ no `--var` here.
 
 `Config.script_actions` lists the scripts the user added: name, path and key.
 Each is a palette row and a Settings row, and runs through steps 1 to 4 above,
-so it is read, checked and asked about every time. Code: `src/ui/user_scripts.rs`.
+so it is read, checked and asked about every time. The palette also adds and
+removes them (v3610). Code: `src/ui/user_scripts.rs`.
 
 * The list is not part of `MidiAction::ALL`. That table is fixed and positional;
   a script in it would need a migration for every file added or removed. For the
