@@ -3161,6 +3161,9 @@ pub struct App {
     /// v444 (card t_d5e05f6c): the bars the top-bar COUNT-IN toggle restores when
     /// it is switched back on (session-only; the persisted value is `count_in_bars`).
     count_in_last: u32,
+    /// v3020: the automatic-crossfade preferences (`Config::auto_xf*`).
+    auto_xf: bool,
+    auto_xf_curve: crate::xfcurve::XfCurve,
     /// v107/MCP: mirrors of the `Config::mcp_*` trio (Settings ▸
     /// AUTOMATION). The server itself starts/stops hot from the frame
     /// loop (`mcp_frame`) — a restart is never needed for any of them.
@@ -4583,6 +4586,8 @@ impl App {
                 0 => 2,
                 n => n,
             },
+            auto_xf: cfg.auto_xf,
+            auto_xf_curve: cfg.auto_xf_curve,
             mcp_enabled: cfg.mcp_enabled,
             mcp_port: cfg.mcp_port,
             mcp_port_edit: cfg.mcp_port.to_string(),
@@ -11448,6 +11453,8 @@ impl App {
             ui_theme: self.ui_theme.clone(),
             mpe: self.mpe_on,
             count_in_bars: crate::config::sanitize_count_in(self.count_in_bars),
+            auto_xf: self.auto_xf,
+            auto_xf_curve: self.auto_xf_curve,
             win_editor_embed: self.win_embed,
             win_midi_inputs: self.win_midi.clone(),
             win_audio_backend: self.win_backend.clone(),
@@ -11957,6 +11964,8 @@ impl App {
             "count_in_bars" => {
                 self.count_in_bars = crate::config::sanitize_count_in(cfg.count_in_bars)
             }
+            "auto_xf" => self.auto_xf = cfg.auto_xf,
+            "auto_xf_curve" => self.auto_xf_curve = cfg.auto_xf_curve,
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
             "mcp_port" => {
@@ -21811,10 +21820,6 @@ impl App {
             return;
         }
         let ppp = ctx.pixels_per_point();
-        let hwnd = self.embed_hwnd.unwrap_or(0);
-        // egui's logical screen points -> PHYSICAL, minus the parent's
-        // client origin (SetWindowPos on a child is parent-CLIENT space).
-        let (ox, oy) = crate::vstedit::embed_parent_origin(hwnd);
         let rects: Vec<(u64, (i32, i32, i32, i32))> = self
             .embed_slot
             .iter()
@@ -21822,17 +21827,7 @@ impl App {
             // its slot must not receive parent-client coordinate syncs —
             // it is a top-level now and owns its geometry.
             .filter(|&(xid, _)| !crate::vstedit::container_is_detached(*xid))
-            .map(|(xid, r)| {
-                (
-                    *xid,
-                    (
-                        (r[0] * ppp).round() as i32 - ox,
-                        (r[1] * ppp).round() as i32 - oy,
-                        (r[2] * ppp).round().max(8.0) as i32,
-                        (r[3] * ppp).round().max(8.0) as i32,
-                    ),
-                )
-            })
+            .map(|(xid, r)| (*xid, crate::vstedit::embed_container_px(*r, ppp)))
             .collect();
         for (xid, geo) in rects {
             if self.embed_sync.get(&xid) != Some(&geo) {

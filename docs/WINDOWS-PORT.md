@@ -995,6 +995,12 @@ distro's image and memcheck, not with ASan on a different host.
     subtracted in the sync; x11 twin answers (0,0) inert. win32 functional
     pin `w8b_embed_parent_origin_is_client_to_screen` proves the
     translation on the off-screen stand-in parent.
+    WRONG, removed in v3070: egui rects are relative to the window's client
+    area, not the screen, so the subtraction lifted every editor by the
+    title bar height (native trace, run 53069423932: client origin (0,23),
+    slot y 57, container at client y 34). `embed_container_px` is now the
+    whole mapping. `set_client_size` also no longer moves any container and
+    leaves embedded ones alone; the chrome owns their rect.
     (4) HIDE POLICY (p1 limitation closed): a WS_CHILD paints OVER egui's
     GL surface, so containers hide (`set_container_visible` = SW_HIDE /
     SW_SHOWNA — no activation, no geometry) while ANY menu/popup is open

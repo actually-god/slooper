@@ -265,6 +265,8 @@
 // v2950: a curve extended by a bar is edited and heard there.
 #[path = "v2950_auto_extend_tests.rs"] mod v2950_auto_extend_pins;
 
+// v3020: the global auto-crossfade preferences persist.
+#[path = "v3020_auto_xf_tests.rs"] mod v3020_auto_xf_pins;
 // v2100: named synth settings are a dropdown in the instrument window.
 #[path = "v2100_synth_picker_tests.rs"] mod v2100_synth_picker_pins;
 
