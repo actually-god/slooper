@@ -255,6 +255,74 @@ fn v1370_ctrl_f_focuses_a_floating_rack() {
     assert_eq!(count(&mut app, &ctx, "horn"), 0);
 }
 
+/// Start with pre-v2910 untyped keys. The same physical directory and
+/// child appear twice, in audio then MIDI order. Ignore the count text.
+#[test]
+fn v2910_rack_expansion_follows_type_across_search_and_restart() {
+    fn toggle(app: &mut App, ctx: &egui::Context, prefix: &str, index: usize) {
+        let rows = shot(app, ctx);
+        let p = rows.iter().filter(|(s, _)| s.contains(prefix))
+            .nth(index).unwrap_or_else(|| panic!("missing {prefix} #{index}")).1.center();
+        click_at(app, ctx, p);
+    }
+
+    let mut app = headless_app("v2910");
+    let root = app.rack[0].path.clone();
+    let kit = std::path::Path::new(&root).join("808").join("dry");
+    wav(&kit, "lowbeat.wav");
+    crate::midipat::Pattern::new(120).save_mid(&kit.join("lowseq.mid")).unwrap();
+    app.rack_rescan(0);
+    for tail in ["#808", "808/dry"] {
+        app.rack_collapsed.insert(format!("{root}\u{1}{tail}"));
+    }
+    let ctx = egui::Context::default();
+    shot(&mut app, &ctx);
+    toggle(&mut app, &ctx, "+ 808 (", 1);
+    let rows = shot(&mut app, &ctx);
+    assert_eq!(rows.iter().filter(|(s, _)| s.contains("+ 808 (")).count(), 1,
+        "opening MIDI/808 must leave Audio/808 closed");
+    toggle(&mut app, &ctx, "+ 808/dry (", 0);
+    assert_eq!(count(&mut app, &ctx, "lowseq"), 1);
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 0);
+    drop(app);
+
+    let mut app = App::new(Backend::start());
+    app.rack_rescan(0);
+    let ctx = egui::Context::default();
+    shot(&mut app, &ctx);
+    assert_eq!(count(&mut app, &ctx, "lowseq"), 1, "MIDI restored");
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 0);
+    let saved = app.rack_collapsed.clone();
+    click_search(&mut app, &ctx);
+    type_text(&mut app, &ctx, "low");
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 1);
+    toggle(&mut app, &ctx, "- 808 (", 0);
+    assert_eq!(app.rack_collapsed, saved);
+    for action in ["collapse all", "expand all"] {
+        click_text(&mut app, &ctx, action);
+        assert_eq!(app.rack_collapsed, saved, "{action} during search");
+    }
+    key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(app.rack_search.is_none());
+    assert_eq!(app.rack_collapsed, saved);
+    toggle(&mut app, &ctx, "+ 808 (", 0);
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 0, "audio child still folded");
+    assert_eq!(count(&mut app, &ctx, "lowseq"), 1);
+    toggle(&mut app, &ctx, "+ 808/dry (", 0);
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 1);
+    click_text(&mut app, &ctx, "group: type");
+    toggle(&mut app, &ctx, "+ 808 (", 0);
+    toggle(&mut app, &ctx, "+ 808/dry (", 0);
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 1);
+    assert_eq!(count(&mut app, &ctx, "lowseq"), 1);
+    click_text(&mut app, &ctx, "collapse all");
+    click_text(&mut app, &ctx, "group: folder");
+    assert_eq!(count(&mut app, &ctx, "lowseq"), 0);
+    click_text(&mut app, &ctx, "expand all");
+    assert_eq!(count(&mut app, &ctx, "lowseq"), 1);
+    assert_eq!(count(&mut app, &ctx, "lowbeat"), 1);
+}
+
 /// Both toggle labels leave room for the magnifier on the one toolbar row.
 #[test]
 fn v1370_magnifier_shares_the_toolbar_row_in_both_group_modes() {
