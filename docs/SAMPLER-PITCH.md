@@ -128,7 +128,8 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   existing curve (0 ¢ on a note without one) it starts on that curve, and
   within 4 px of a note end it reaches that end. Only the span from press
   to release is replaced (`NoteBend::splice`); the rest of the curve stays
-  within ε. Release
+  within ε, except in pieces under two file steps (2/1000 of the note)
+  where the old curve is too steep to store more finely. Release
   commits through the deterministic
   SMART FIT (v268, card t_91a42416): the FEWEST nodes such that the
   curve reconstructed WITH per-node curvature stays within ε = 4 ¢ of
