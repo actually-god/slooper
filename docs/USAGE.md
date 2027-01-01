@@ -540,8 +540,8 @@ on the clip). Three buttons then act on the selected asset:
   earlier one fades out and the later one fades in over exactly the part they
   share, in playback and in exports. A clip that paste, place or a file drop
   had to move to a child lane because its own was busy crossfades too. The
-  curve is **root** (equal power) unless you change the global setting
-  (`auto_xf_curve`; `auto_xf` turns automatic crossfades off). Right-click the
+  curve is **root** (equal power) unless you pick another one in Settings →
+  **CROSSFADE**, where **Auto crossfade** turns this off. Right-click the
   track head → **Clip crossfade** to give one track a curve of its own. A fade
   you set by hand stays and plays on top of the automatic one. Lines on the
   clips show both automatic fades; a fade set by hand is a shaded corner. A
