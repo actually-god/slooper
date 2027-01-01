@@ -122,9 +122,14 @@ Keep our Z gesture (already the glide-lane language — and coincidentally
 septabee's). The glide lane strip is REPLACED by on-note curves.
 
 - **Draw**: hover/hold a note → `Z + drag` outward from the note body.
-  The stroke starts at (note start, 0 ¢) and follows the pointer:
-  x maps to time within the note (clamped to note length), y maps to
-  cents (note's row = 0 ¢). Release commits through the deterministic
+  The stroke starts where the button goes down and follows the pointer
+  in either direction (v3010): x maps to time within the note (clamped to
+  note length), y maps to cents (note's row = 0 ¢). Within 4 px of the
+  existing curve (0 ¢ on a note without one) it starts on that curve, and
+  within 4 px of a note end it reaches that end. Only the span from press
+  to release is replaced (`NoteBend::splice`); the rest of the curve stays
+  within ε, and a curve without room for the change is left alone. Release
+  commits through the deterministic
   SMART FIT (v268, card t_91a42416): the FEWEST nodes such that the
   curve reconstructed WITH per-node curvature stays within ε = 4 ¢ of
   the drawn stroke, each node carrying the best curvature from the fit
@@ -141,7 +146,7 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   a stroke commits — **continuous** = the smart-fit
   multi-point curve above (the default; the pre-v268 commit behaviour
   modulo the fit); **simple** = exactly ONE curve point: the stroke
-  becomes a single segment (start → one bend endpoint) carrying the
+  becomes a single segment (press → one bend endpoint) carrying the
   best-fit curvature, regardless of tolerance. The mode persists in the
   app config (`nb_draw_mode`; old configs load continuous) and
   switching modes NEVER touches stored curves.

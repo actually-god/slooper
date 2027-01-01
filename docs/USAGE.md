@@ -1073,9 +1073,16 @@ the note body, no separate lane to discover:
 - **Draw**: hold **Z** and drag across the note, or turn on **Pitch curve**
   on the roll's toolbar and drag without the key. The stroke becomes the
   curve — along the note's length in time, cents off the note's row in
-  height. Release the stroke over **another note** and the slide lands
+  height. It starts where you press and ends where you release, in either
+  direction. Release the stroke over **another note** and the slide lands
   exactly on that note's pitch: an 808-style note-to-note slide in one
   gesture.
+- **Redraw a part**: zoom in and draw over the part you want to change.
+  Only the curve between press and release changes; the rest keeps its
+  shape. Press within 4 pixels of the curve to start exactly on it. Moving
+  back takes the end of the stroke off again. If the 16 points a curve can
+  hold are not enough for the change, nothing changes and the status line
+  says so.
 - **Draw mode** (the roll's top config row): **continuous** (the default)
   commits the stroke as a *smart fit* — the fewest points that stay within
   4 cents of what you drew, each with its own curvature; **simple** commits

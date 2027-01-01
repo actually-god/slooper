@@ -784,6 +784,21 @@ impl App {
             ((row_c(n) - y) / px_per_cent)
                 .clamp(-crate::midipat::NB_MAX_CENTS, crate::midipat::NB_MAX_CENTS)
         };
+        // Time within a note for a pitch stroke at `x`. Near an end of the note
+        // it is that end, so no sliver of the old curve is left beside it.
+        let nb_t = |n: &crate::midipat::Note, x: f32| {
+            let (s0, dur) = (t_of(n.start), t_of(n.len.max(1)).max(1e-6));
+            let (x0, x1) = note_x_span(s0, dur);
+            let x = x.clamp(grid_x0, rect.max.x - SB);
+            let near = pitch_stroke::NB_GRAB_PX.min((x1 - x0) * 0.25);
+            if x <= x0 + near {
+                0.0
+            } else if x >= x1 - near {
+                1.0
+            } else {
+                ((sec_at(x) - s0) / dur).clamp(0.0, 1.0) as f32
+            }
+        };
         let hover = ui.input(|i| i.pointer.hover_pos());
         // v247 (sweep finding #7): ONE membership set per paint pass serves both
         // note loops (bodies here + velocity bars below) — the linear per-note
@@ -2105,7 +2120,10 @@ impl App {
                     }
                     if !warping {
                         roll.gesture = RollGesture::NbDraw { idx };
-                        roll.nb_live = vec![(0.0, 0.0)];
+                        // The stroke starts under the pointer, not at the note head.
+                        let t = nb_t(&roll.pat.notes[idx], pt.x);
+                        let old = cur.and_then(|c| roll.pat.note_bends.get(c as usize));
+                        roll.nb_live = vec![(t, pitch_stroke::on_curve(old, t, c_at_y(row, pt.y), px_per_cent))];
                         // v268: the mode rides the draw echo too — the user
                         // sees WHAT will commit before releasing.
                         let mode_hint = if self.nb_draw_mode == 1 {
@@ -2504,37 +2522,19 @@ impl App {
                         }
                     }
                     RollGesture::NbDraw { idx } => {
-                        // Append forward stroke samples; a backstroke updates the last sample.
-                        // Use the inverse of the paint mapping (100 cents per keyboard row).
-                        if in_grid(pt) {
-                            let mut echo: Option<String> = None;
-                            if let Some(n) = roll.pat.notes.get(idx) {
-                                let s0 = t_of(n.start);
-                                let dur = t_of(n.len.max(1)).max(1e-6);
-                                let row = n.note as i32;
-                                let t =
-                                    ((sec_at(pt.x) - s0) / dur).clamp(0.0, 1.0) as f32;
-                                let c = c_at_y(row, pt.y);
-                                // v168 (pbc-2): the LIVE pitch under the pen
-                                // — EDO-aware label + cents, every frame.
-                                echo = Some(format!(
-                                    "drawing \u{b7} {} \u{b7} {:+.0} cents",
-                                    crate::tune::label_pitch_text_live(row, c),
-                                    c
-                                ));
-                                let live = &mut roll.nb_live;
-                                let extend = live.last().is_some_and(|lp| t - lp.0 >= 1e-4);
-                                if extend {
-                                    live.push((t, c));
-                                } else if let Some(lp) = live.last_mut() {
-                                    lp.1 = c;
-                                } else {
-                                    live.push((t, c));
-                                }
-                            }
-                            if let Some(e) = echo {
-                                self.status = e;
-                            }
+                        // Use the inverse of the paint mapping (100 cents per keyboard
+                        // row). Past the canvas edge the stroke stops at the edge.
+                        if let Some(n) = roll.pat.notes.get(idx) {
+                            let row = n.note as i32;
+                            let c = c_at_y(row, pt.y);
+                            // v168 (pbc-2): the LIVE pitch under the pen
+                            // — EDO-aware label + cents, every frame.
+                            self.status = format!(
+                                "drawing \u{b7} {} \u{b7} {:+.0} cents",
+                                crate::tune::label_pitch_text_live(row, c),
+                                c
+                            );
+                            pitch_stroke::extend(&mut roll.nb_live, nb_t(n, pt.x), c);
                         }
                     }
                     RollGesture::NbPt { idx, pi } => {
@@ -2840,11 +2840,12 @@ impl App {
                     // dead-gesture path (the zero case = no bars set).
                     self.status = vel_curve_result_echo(&self.short_keys, n, under);
                 } else if let RollGesture::NbDraw { idx } = roll.gesture {
-                    // Fit the freehand stroke in the selected draw mode, then bake and
-                    // re-audition the edit. Resolve the endpoint pitch before fitting.
-                    let live = std::mem::take(&mut roll.nb_live);
-                    if live.len() >= 2 && idx < roll.pat.notes.len() {
-                        let srcrow = roll.pat.notes[idx].note as i32;
+                    // Fit the freehand stroke in the selected draw mode, replace just
+                    // the part of the curve under it, then bake and re-audition.
+                    let mut live = std::mem::take(&mut roll.nb_live);
+                    'draw: {
+                        let Some(&src) = roll.pat.notes.get(idx) else { break 'draw };
+                        let srcrow = src.note as i32;
                         // Use the same topmost note hit test as hover,
                         // selection and Z-press: time overlap alone does
                         // not make a note a landing target. A hit on
@@ -2857,30 +2858,27 @@ impl App {
                         } else {
                             None
                         };
-                        let end_c = land
-                            .map(|(target, _, _)| (roll.pat.notes[target].note as i32 - srcrow) as f32 * 100.0)
-                            .unwrap_or_else(|| c_at_y(srcrow, pt.y));
-                        let mut pts: Vec<(f32, f32)> =
-                            live.into_iter().filter(|p| p.0 < 0.995).collect();
-                        pts.push((1.0, end_c));
-                        // Simple fits one segment (start and end points); continuous fits
-                        // additional segments as needed within NB_FIT_EPS.
-                        let (fpts, fit_err) = if self.nb_draw_mode == 1 {
-                            let start = pts.first().copied().unwrap_or((0.0, 0.0));
-                            let (bc, berr, _) = fit_best_segment(&pts, 0, pts.len() - 1);
-                            let p0 = crate::midipat::NBPt::plain(start.0, start.1);
-                            let p1 = fit_node((1.0, end_c), bc);
-                            (vec![p0, p1], berr)
-                        } else {
-                            fit_pitch_stroke(&pts, NB_FIT_EPS)
+                        pitch_stroke::extend(&mut live, nb_t(&src, pt.x), c_at_y(srcrow, pt.y));
+                        let land = land.map(|(target, _, _)| {
+                            (roll.pat.notes[target].note as i32 - srcrow) as f32 * 100.0
+                        });
+                        let cur = src.bend.map(|c| c as usize);
+                        let old = cur.and_then(|c| roll.pat.note_bends.get(c));
+                        let simple = self.nb_draw_mode == 1;
+                        let (nb, fit_err, end_c) = match pitch_stroke::redraw(old, &live, land, simple, px_per_cent) {
+                            Ok(done) => done,
+                            Err(why) => {
+                                self.status = why.into();
+                                break 'draw;
+                            }
                         };
-                        let nb = crate::midipat::NoteBend::new(fpts);
                         let npts = nb.pts.len();
-                        let cur = roll.pat.notes[idx].bend;
-                        let reuse = cur
-                            .map(|c| c as usize)
-                            .filter(|c| *c < roll.pat.note_bends.len());
-                        match reuse {
+                        // Another note may hold the same curve: it keeps the old one.
+                        let own = cur.filter(|&c| {
+                            c < roll.pat.note_bends.len()
+                                && roll.pat.notes.iter().filter(|n| n.bend == Some(c as u32)).count() == 1
+                        });
+                        match own {
                             Some(ci) => roll.pat.note_bends[ci] = nb,
                             None => {
                                 roll.pat.note_bends.push(nb);
@@ -2914,8 +2912,6 @@ impl App {
                                 note_name(roll.pat.notes[idx].note)
                             )
                         });
-                    } else if !live.is_empty() {
-                        self.status = "curve too short \u{b7} drag a longer stroke across the note".into();
                     }
                 } else if let RollGesture::NbPt { idx, pi } = roll.gesture {
                     // v105: a committed point edit answers with its values

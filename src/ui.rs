@@ -95,6 +95,7 @@ mod auto_history;
 mod auto_inner;
 mod param_history;
 mod plugin_keys;
+mod pitch_stroke;
 mod roll_body;
 mod roll_commands;
 mod roll_history;
@@ -72380,13 +72381,13 @@ mod tests {
             let ci = n0.bend.expect("source note carries the curve handle");
             let nb = &r.pat.note_bends[ci as usize];
             assert!(nb.active(), "curve is audible");
-            assert_eq!(nb.pts.len(), 2, "2-pt straight slide: {:?}", nb.pts);
-            assert_eq!((nb.pts[0].t, nb.pts[0].cents), (0.0, 0.0), "starts in tune");
-            assert!(
-                (nb.pts[1].cents - 300.0).abs() < 1.0,
-                "ends at target pitch +300 cents, got {}",
-                nb.pts[1].cents
-            );
+            // v3010: pressed halfway, so the first half stays in tune and
+            // the straight slide starts there.
+            assert_eq!(nb.pts.len(), 3, "in tune, then a straight slide: {:?}", nb.pts);
+            assert_eq!((nb.pts[0].t, nb.cents_at(0.49)), (0.0, 0.0), "starts in tune");
+            assert!((nb.pts[1].t - 0.5).abs() < 0.01, "slides from the press: {:?}", nb.pts);
+            assert_eq!((nb.pts[2].t, nb.pts[2].cents), (1.0, 300.0), "ends at the target pitch");
+            assert!((nb.cents_at(0.75) - 150.0).abs() < 2.0, "straight: {:?}", nb.pts);
             assert!(r.nb_live.is_empty(), "stroke buffer cleared on commit");
             // v167 (pbc-1): the curve is NOT baked to the audible lane —
             // it plays as sample-accurate kind-7 events, and owns its
@@ -72515,7 +72516,7 @@ mod tests {
         frame(
             &mut app,
             &ctx,
-            vec![z(true), moved(egui::pos2(grid_x0 + 50.0, row60)), btn(egui::pos2(grid_x0 + 50.0, row60), egui::PointerButton::Primary, true)],
+            vec![z(true), moved(egui::pos2(grid_x0 + 1.0, row60)), btn(egui::pos2(grid_x0 + 1.0, row60), egui::PointerButton::Primary, true)],
         );
         // 3 drag steps ON the line c = 300*t (dy = −c·row_h/100 px: one
         // row = 100 ¢ — v267 law): exact collinearity in t — RDP must
@@ -73073,7 +73074,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let press = egui::pos2(grid_x0 + 50.0, row60);
+        let press = egui::pos2(grid_x0 + 1.0, row60); // the note head: a stroke over the whole note
         frame(
             &mut app,
             &ctx,
@@ -73156,7 +73157,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let press = egui::pos2(grid_x0 + 50.0, row60);
+        let press = egui::pos2(grid_x0 + 1.0, row60); // the note head: a stroke over the whole note
         frame(
             &mut app,
             &ctx,
@@ -73534,6 +73535,7 @@ mod tests {
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
+    include!("ui/v3010_draw_anchor_tests.rs");
     include!("ui/v1690_roll_add_node_tests.rs");
     include!("ui/v1710_roll_remove_node_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
