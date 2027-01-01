@@ -115,7 +115,7 @@ fn save_row(ui: &mut Ui, shape: FadeShape) {
     };
     const NEEDS_CUSTOM: &str = "this fade uses a built-in curve \u{b7} drag the dot on it in the sample editor, then save your own";
     ui.horizontal(|ui| {
-        ui.add_enabled(custom.is_some(), egui::TextEdit::singleline(&mut name)
+        ui.add_enabled(custom.is_some(), crate::kit::text_box(&mut name)
             .id_salt("fade-curve-name")
             .desired_width(crate::kit::SE_EXPORT_NAME_W)
             .char_limit(48)

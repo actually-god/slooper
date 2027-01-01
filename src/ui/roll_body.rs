@@ -51,6 +51,9 @@ impl App {
         });
         let mut nb_picked: Option<(&'static str, f32)> = None;
         ui.horizontal(|ui| {
+                    // v3450: the rack toolbar's tighter gap keeps "clear" inside
+                    // the window at the larger text size.
+                    crate::kit::compact_gap(ui);
                     // DAW-style routing: pick the TRACK whose instrument AND
                     // mixer chain previews this pattern.
                     ui.label("preview:");
