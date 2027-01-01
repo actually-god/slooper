@@ -83,6 +83,17 @@ impl Stretch {
     pub fn to_source(&self, t: u64) -> u64 {
         scale(t, self.den, self.num)
     }
+
+    /// v3130: the first source sample that plays at timeline sample `t` or
+    /// later. Cutting here puts every event on exactly one side of `t`.
+    pub fn first_source_at(&self, t: u64) -> u64 {
+        if self.is_identity() {
+            return t;
+        }
+        let (num, den) = (self.num as u128, self.den as u128);
+        let x = (t as u128 * den).saturating_sub(den / 2).div_ceil(num);
+        x.min(u64::MAX as u128) as u64
+    }
 }
 
 /// `x * num / den`, rounded to nearest, saturating. `den` is never 0.
@@ -190,6 +201,11 @@ impl Clip {
     pub fn data_end(&self, alen: u64) -> u64 {
         self.data_start().saturating_add(self.data_len(alen))
     }
+    /// v3130: how long a note of this clip can still sound. A clip that ends
+    /// early does not cut its notes: their note-offs come after its end.
+    pub fn ring_end(&self, alen: u64) -> u64 {
+        self.end(alen).max(self.data_end(alen))
+    }
     /// v2960: where a mixer that reads one source sample per timeline sample
     /// has to stop. On an unstretched clip this is where its data ends; on a
     /// stretched one it keeps the read inside the source.
@@ -283,7 +299,7 @@ impl Clip {
         let mut right = Clip {
             pos: at,
             pre_pad: 0,
-            cut: self.cut + self.stretch.to_source(d),
+            cut: self.cut + self.stretch.first_source_at(d),
             // `None` source tail stays open; a bounded tail shrinks.
             play_len: self.play_len.map(|l| l - d),
             fade_in: 0,
@@ -1030,7 +1046,9 @@ mod tests {
                     let (l, r) = c.split_at(at, alen).unwrap();
                     assert_eq!((l.pos, l.end(alen), r.pos, r.end(alen)), (c.pos, at, at, c.end(alen)));
                     assert_eq!((l.stretch, r.stretch), (c.stretch, c.stretch));
-                    assert_eq!(r.cut, c.stretch.to_source(at - c.pos));
+                    let d = at - c.pos;
+                    assert_eq!(r.cut, c.stretch.first_source_at(d));
+                    assert!(c.stretch.to_timeline(r.cut) >= d && c.stretch.to_timeline(r.cut - 1) < d);
                 }
             }
         }

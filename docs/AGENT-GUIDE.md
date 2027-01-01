@@ -81,7 +81,9 @@ src/            application source (Rust 2021 edition)
                   v2960 `stretch` — an exact timeline:source ratio per
                   clip. `cut` counts source samples, every other length
                   timeline samples; convert with `Stretch::to_source` /
-                  `to_timeline`, and bound a 1:1 read with `read_end`);
+                  `to_timeline`, and bound a 1:1 read with `read_end`.
+                  MIDI events get their time from `TickCtx::place` /
+                  `place_note` in tempo.rs, never from ticks directly);
                   insert/move/remove, snap, edge-trim math, auto child-lane
                   on overlap, lane removal rules. v3060: `auto_fades`
                   derives the automatic crossfades of a track on demand,
