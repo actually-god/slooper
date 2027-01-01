@@ -471,9 +471,9 @@ pub(super) fn bend_controls(ui: &mut Ui, ed: &mut SampleEdit) -> bool {
     let menu_was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(curve_id)));
     egui::ComboBox::from_id_salt(curve_id)
         .selected_text(super::se_bend_shape_name(ed.bend_shape))
-        .show_ui(ui, |ui| {
+        .show_ui(ui, crate::kit::searchable(|ui, find| {
             // Flat is fade-only; legacy Flat bends render and read as Linear.
-            for k in Curve::ALL.into_iter().filter(|k| *k != Curve::Flat) {
+            for k in Curve::ALL.into_iter().filter(|k| *k != Curve::Flat && find.shows(k.name())) {
                 if ui.selectable_label(super::se_bend_shape_name(ed.bend_shape) == k.name(), k.name())
                     .on_hover_text("how the pitch offset travels from start to end")
                     .clicked()
@@ -481,7 +481,7 @@ pub(super) fn bend_controls(ui: &mut Ui, ed: &mut SampleEdit) -> bool {
                     ed.bend_shape = k;
                 }
             }
-        })
+        }))
         .response
         .on_hover_text("the shape of the pitch sweep between start and end (linear = straight)");
     super::se_paint_bend_preview(ui, ed);
