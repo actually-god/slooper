@@ -55,6 +55,7 @@ app's own tool list.
 | set | `{"set":"n","value":"$name.path"}` | Stores a value in a variable. |
 | assert | `{"assert":[{"ref":"$name.path","eq":3}]}` | Checks a captured value without a call. |
 | for | `{"for":"i","range":[0,16]}` … `{"end":true}` | Runs the lines in between once per value. `range` is `[start, end)`. `in` takes a list. |
+| for over a result | `{"for":"t","in":"$m.tracks","max":64}` … `{"end":true}` | The same, once per item of a list an earlier call returned. `max` is required. A longer list stops the script before the first item. |
 | note | `{"note":"text"}` | A comment. It is not printed. |
 
 Conditions in `expect`, `until` and `assert` use `path` or `ref` and one of
@@ -110,7 +111,7 @@ read `<file>.exit` after the run.
 | 3 | No running slooper with MCP on. |
 | 4 | The app's read-only setting refused a write. |
 | 5 | The app did not answer in time. The command may still run, so check the project before you retry. |
-| 6 | An `expect`, `assert` or `poll` condition was not met. |
+| 6 | An `expect`, `assert` or `poll` condition was not met, or a loop's result list was longer than its `max`. |
 
 An error tied to a script line names it, for example
 `error: hello.slscript:4: …`.
