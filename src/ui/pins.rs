@@ -318,3 +318,5 @@
 #[path = "v3290_auto_xfade_tests.rs"] mod v3290_auto_xfade_pins;
 // v3370: the top bar folds its time controls by measured space.
 #[path = "v3370_topbar_fold_tests.rs"] mod v3370_topbar_fold_pins;
+// v3450: default text sizes.
+#[path = "v3450_default_text_size_tests.rs"] mod v3450_default_text_size_pins;

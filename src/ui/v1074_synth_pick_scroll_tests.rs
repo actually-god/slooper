@@ -221,6 +221,8 @@ fn v1089_synth_pick_long_path_scrolls_only_horizontally() {
 fn v1074_synth_pick_floor_reaches_every_control() {
     // One app; every run opens the picker again, unscrolled.
     let mut app = picker_app("v1074floor");
+    // A known last path, independent of OS and installed plugin directories.
+    app.vst_dirs = vec!["last-folder".into()];
     let top = run(&mut app, "top", Some(FLOOR), 0, 0);
     eprintln!("v1074 floor: content {:?} viewport {:?} outer {:?}", top.content, top.viewport, top.outer);
     assert!(
@@ -269,7 +271,9 @@ fn v1074_synth_pick_floor_reaches_every_control() {
         end.content,
         d.content
     );
-    assert!(shown(&end.texts, "Add folder\u{2026}"), "wheel-to-end lands the folder block");
+    // The Add button is already covered by the sweep above. At the floor
+    // the final path can be a full viewport below it.
+    assert!(shown(&end.texts, "last-folder"), "wheel-to-end shows the last folder row");
 }
 
 fn fixture_instruments() -> impl Iterator<Item = usize> {

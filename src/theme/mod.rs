@@ -1571,7 +1571,10 @@ impl ThemeState {
         if self.key.as_ref() == Some(&key) {
             return None;
         }
-        self.key = Some(key);
+        if self.key.replace(key).is_none() {
+            // First sync of this context: the base every theme scales.
+            ctx.all_styles_mut(crate::kit::default_text_sizes);
+        }
         if builtin {
             set_active_theme(None);
             if self.applied.take().is_some() {

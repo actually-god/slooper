@@ -247,7 +247,7 @@ pub(super) fn export_default_name(asset_name: &str) -> String {
 
 /// The editor and header use the same input and action (law 6).
 pub(super) fn export_controls(ui: &mut Ui, key: &str, name: &mut String) -> (Response, Response) {
-    let name = ui.add(egui::TextEdit::singleline(name)
+    let name = ui.add(crate::kit::text_box(name)
         .id_salt(("sample-export-name", key))
         .desired_width(crate::kit::SE_EXPORT_NAME_W))
         .on_hover_text("new asset name (empty = original name + \" (edit)\")");

@@ -62,7 +62,7 @@ fn v1040_file_dialog_controls_share_one_style() {
         assert_eq!(t.1, 18.0, "{label}: title is the 18 px heading");
         assert_eq!(t.2, st, "{label}: title is STRONG like every dialog");
     }
-    // primary action buttons: strong 13 px label, >= 90 px, 18 px tall, 2 px corner.
+    // primary action buttons: strong label, >= 90 px, 18 px tall, 2 px corner.
     for (label, seed, btn) in [
         ("export", &v1040_seed_export as Seed, "Export"),
         ("save", &v1040_seed_save, "Save"),
@@ -72,7 +72,7 @@ fn v1040_file_dialog_controls_share_one_style() {
         // windows paint last: the dialog button is the LAST galley of that text
         // (the main GUI has its own "Export" / "Save" toolbar items).
         let t = v.iter().rev().find(|(s, ..)| s == btn).unwrap_or_else(|| panic!("{btn} not painted"));
-        assert_eq!(t.1, 13.0, "{label}: {btn} label is 13 px");
+        assert_eq!(t.1, crate::kit::TEXT_BODY_PX, "{label}: {btn} label is body size");
         assert_eq!(t.2, ctx.global_style().visuals.strong_text_color(), "{label}: {btn} is the strong primary");
         let c = t.3.center();
         let fr = v
@@ -98,7 +98,7 @@ fn v1040_file_dialog_controls_share_one_style() {
     let eh = v1037_box(&ev, bx, "/tmp/v1040.wav").height();
     assert!((h - eh).abs() < 0.5, "export path box {eh} vs save name box {h}");
     assert!((h - 19.0).abs() < 0.5, "text box row is 19 px, got {h}");
-    // notes: 9 px weak (the shared dialog_note).
+    // notes: small weak (the shared dialog_note).
     for (label, seed, note) in [
         ("export", &v1040_seed_export as Seed, "Whole project = every sounding track, all lanes, mixer trims, pans, effects and the master chain. Per-track and selection exports skip the master chain."),
         ("opts", &v1040_seed_opts, "Tracks, clips and assets always load \u{2014} these are the setup slices."),
@@ -108,7 +108,7 @@ fn v1040_file_dialog_controls_share_one_style() {
             .iter()
             .find(|(s, ..)| s.replace('\n', " ").trim() == note)
             .unwrap_or_else(|| panic!("{label}: note {note:?} must paint"));
-        assert_eq!(n.1, 9.0, "{label}: note 9 px");
+        assert_eq!(n.1, crate::kit::TEXT_SMALL_PX, "{label}: note is small");
         assert_eq!(n.2, ctx.global_style().visuals.weak_text_color(), "{label}: note weak tone");
     }
 }
