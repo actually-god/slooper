@@ -13,13 +13,15 @@ pub(super) struct PaintErase {
     /// press is still a click and opens the clip menu.
     live: bool,
     removed: usize,
+    /// v3520: it crossed clips on a read-only track, which stay.
+    kept: bool,
     /// Armed with Shift held: live from the press, so it is never a click.
     shift: bool,
 }
 
 impl PaintErase {
     pub(super) fn new(at: egui::Pos2) -> Self {
-        Self { from: at, prev: at, live: false, removed: 0, shift: false }
+        Self { from: at, prev: at, live: false, removed: 0, kept: false, shift: false }
     }
 
     pub(super) fn shift(at: egui::Pos2) -> Self {
@@ -78,7 +80,10 @@ pub(super) fn pass(ctx: &egui::Context, app: &mut App) {
             let lifted = s.shift && !shift && !app.asset_paint;
             // Nothing is removed from under a floating window.
             if !lifted && !over_side_window(app, at) {
-                let ids = crossed(app, s.prev, at);
+                let mut ids = crossed(app, s.prev, at);
+                let all = ids.len();
+                ids.retain(|id| !app.track_read_only(id.0));
+                s.kept |= ids.len() < all;
                 if !ids.is_empty() {
                     s.removed += app.delete_clips(&ids);
                 }
@@ -98,7 +103,8 @@ pub(super) fn pass(ctx: &egui::Context, app: &mut App) {
         return;
     }
     if s.live {
-        app.status = format!("{} clip(s) removed (assets stay in the rack)", s.removed);
+        let kept = if s.kept { " \u{b7} clips on read-only tracks stay" } else { "" };
+        app.status = format!("{} clip(s) removed (assets stay in the rack){kept}", s.removed);
     }
     if s.removed > 0 {
         // The whole sweep is one undo step.

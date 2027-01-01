@@ -418,6 +418,7 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
             .ok_or_else(|| ToolError::invalid("creating a lane needs a non-empty \"name\""))?
             .to_string();
         let track = want_track(app, args)?;
+        super::mcp_clips::writable(app, track)?;
         let at = super::mcp_clips::pos_trio(app, args)?;
         Some((name, track, at))
     } else {
@@ -449,7 +450,7 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
         }
         (None, Some((name, track, at))) => {
             let n0 = app.assets.len();
-            let Some((id, lane)) = app.create_auto_asset_at(&auto, &json, &name, track, at) else {
+            let Some((id, Some(lane))) = app.create_auto_asset_at(&auto, &json, &name, track, at) else {
                 return Err(ToolError::invalid(format!(
                     "the lane was not created \u{2014} {}",
                     app.status
@@ -505,6 +506,9 @@ fn automation_record(app: &mut App, args: &Value) -> ToolResult {
     }
     if app.sample_rate == 0 {
         return Err(ToolError::busy("the audio engine is not ready yet (sample rate unknown) \u{2014} retry shortly"));
+    }
+    if want {
+        super::mcp_clips::writable(app, t)?;
     }
     let ids_before: Vec<u32> = app.assets.iter().map(|a| a.id).collect();
     app.toggle_auto_rec(t); // arm, or stop-and-bounce — the strip's own body
