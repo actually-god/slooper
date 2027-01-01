@@ -8,7 +8,7 @@ use egui::{vec2, Context, Event, Modifiers, PointerButton, Pos2};
 const NONE: AutoFades = AutoFades { fade_in: None, fade_out: Vec::new() };
 
 /// Track 0 with one clip of a 3 s sample at 0, snap off.
-fn rig(tag: &str) -> (App, Context, u64) {
+pub(super) fn rig(tag: &str) -> (App, Context, u64) {
     let mut app = headless_app(tag);
     let ctx = Context::default();
     app.snap_on = false;
@@ -22,7 +22,7 @@ fn rig(tag: &str) -> (App, Context, u64) {
     (app, ctx, len)
 }
 
-fn settle(app: &mut App, ctx: &Context) {
+pub(super) fn settle(app: &mut App, ctx: &Context) {
     for _ in 0..3 {
         frame_keys(app, ctx, vec![]);
     }
@@ -33,7 +33,7 @@ fn fades(app: &App, t: usize) -> Vec<Vec<AutoFades>> {
 }
 
 /// Copy `id` and paste it at `at` with the real clipboard keys.
-fn copy_paste(app: &mut App, ctx: &Context, id: (usize, usize, usize), at: u64) {
+pub(super) fn copy_paste(app: &mut App, ctx: &Context, id: (usize, usize, usize), at: u64) {
     app.select_one(id);
     frame_keys(app, ctx, vec![Event::Copy]);
     app.last_click_track = Some(0);
@@ -55,14 +55,14 @@ fn pair(s: u64, e: u64) -> Shared {
     (vec![(s, e)], Some((s, e)))
 }
 
-fn at(app: &App, lane: (usize, usize), pos: u64, into: f32) -> Pos2 {
+pub(super) fn at(app: &App, lane: (usize, usize), pos: u64, into: f32) -> Pos2 {
     let r = app.lane_rects.iter().find(|(id, _)| *id == lane).expect("painted lane").1;
     let x = pos as f64 / app.sample_rate as f64 * app.px_per_sec as f64;
     r.left_center() + vec2(x as f32 + into, 0.0)
 }
 
 /// Press at the first point, visit the others, release at the last.
-fn drag(app: &mut App, ctx: &Context, pts: &[Pos2]) {
+pub(super) fn drag(app: &mut App, ctx: &Context, pts: &[Pos2]) {
     let btn = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
