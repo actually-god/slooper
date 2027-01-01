@@ -148,7 +148,10 @@ rows shows the top ones that fit; with no room for any, click it to select
 the track. **Right-click a lane** for its
 menu: a clip has the clip commands, and empty space has **Paste here** and
 **Track color**. Both have **Select all clips** and **Clear this track's
-clips**.
+clips**. To color a track, open **Track color** there or in its mixer
+strip's right-click menu, type part of a color's name and click the color.
+**Reset** goes back to the built-in colors; `Esc` closes the list and changes
+nothing.
 
 ### Scrolling & panning the timeline
 
