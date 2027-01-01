@@ -1,5 +1,6 @@
 //! v2960 (card t_52ce4b11): a clip's time stretch belongs to that one
-//! placement and survives save/load, undo snapshots, copy/paste and split.
+//! placement and survives save/load and copy/paste. Split and the edge
+//! arithmetic are pinned in `arrange.rs`.
 use super::*;
 use crate::arrange::Stretch;
 
