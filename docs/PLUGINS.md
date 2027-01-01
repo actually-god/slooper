@@ -438,9 +438,10 @@ transients are never cached. Status-line text announces every decision;
 ### Huge parameter lists are searchable
 
 A 2.9 k-param plugin is unautomatable in a raw list: every automation
-target picker carries a shared search box and renders at most 400 rows;
-the parameter window has its own filter. (`filtered_targets` in
-`src/ui.rs`.)
+target picker has a search and renders at most 400 rows
+(`target_rows` in `src/ui.rs`). In the automation manager the search
+box is inside the open **target** dropdown. The parameter window has its
+own filter.
 
 ## v24: the three reports, actually fixed (and the regressions v23 caused)
 
