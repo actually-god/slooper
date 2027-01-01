@@ -156,27 +156,56 @@ impl Clip {
         };
         Some((left, right))
     }
-    /// Linear fade multiplier (0..1) at absolute timeline sample `s`,
-    /// clamped to the clip's fadeable length (a fade longer than the clip
-    /// still reaches the other end exactly). 1.0 outside both fades.
+    /// Source-backed samples after both trims. Neither silence pad nor
+    /// the timeline's minimum one-sample footprint extends a fade.
+    pub fn playable_len(&self, alen: u64) -> u64 {
+        self.avail(alen).min(self.play_len.unwrap_or(u64::MAX))
+    }
+
+    /// Linear fades at absolute timeline sample `s`. Overlaps multiply,
+    /// just like the two fades in the sample editor.
     pub fn fade_at(&self, s: u64, alen: u64) -> f32 {
-        let span = self.span(alen);
-        let fi = self.fade_in.min(span / 2);
-        let fo = self.fade_out.min(span / 2);
-        if s < self.pos || s >= self.end(alen) {
-            return 0.0;
+        let fade = self.fades(alen);
+        if s < fade.start || s >= fade.end { 0.0 } else { fade.at(s) }
+    }
+
+    /// Resolve the ramps once per clip, outside the audio sample loop.
+    pub(crate) fn fades(&self, alen: u64) -> ClipFades {
+        let start = self.data_start();
+        let end = start.saturating_add(self.playable_len(alen));
+        let fi = self.fade_in.min(end - start);
+        let fo = self.fade_out.min(end - start);
+        ClipFades {
+            start, end,
+            in_end: start + fi,
+            out_start: end - fo,
+            in_step: if fi > 0 { 1.0 / fi as f32 } else { 0.0 },
+            out_step: if fo > 0 { 1.0 / fo as f32 } else { 0.0 },
         }
-        let off = s - self.pos;
-        // v34 R14: the fade-IN rides the audio (a left pad is already
-        // silence; the ramp must start where the source starts).
-        let aoff = s.saturating_sub(self.data_start());
-        if fi > 0 && aoff < fi {
-            return aoff as f32 / fi as f32;
+    }
+}
+
+pub(crate) struct ClipFades {
+    pub start: u64,
+    pub end: u64,
+    in_end: u64,
+    out_start: u64,
+    in_step: f32,
+    out_step: f32,
+}
+
+impl ClipFades {
+    /// Gain within the playable window `[start, end)`.
+    #[inline]
+    pub fn at(&self, s: u64) -> f32 {
+        let mut gain = 1.0;
+        if s < self.in_end {
+            gain = (s - self.start) as f32 * self.in_step;
         }
-        if fo > 0 && off + fo >= span {
-            return (span - off) as f32 / fo as f32;
+        if s >= self.out_start {
+            gain *= (self.end - s) as f32 * self.out_step;
         }
-        1.0
+        gain
     }
 }
 
@@ -949,14 +978,15 @@ mod tests {
         assert_eq!(cl.fade_at(1100, alen), 1.0); // after the ramp: unity
         assert!((cl.fade_at(1900, alen) - 0.5).abs() < 1e-6); // fade-out mid
         assert!((cl.fade_at(1999, alen) - 0.005).abs() < 1e-6); // ~0 at end
-                                                                // Oversized fades clamp to half the span so they never cross.
+        // Both oversized fades cover the playable span independently.
         let big = Clip {
             fade_in: 9999,
             fade_out: 9999,
             ..cl
         };
-        assert!((big.fade_at(1500, alen) - 1.0).abs() < 1e-9);
-        assert!(big.fade_at(1499, alen) < 1.0 && big.fade_at(1501, alen) < 1.0);
+        assert!((big.fade_at(1500, alen) - 0.25).abs() < 1e-6);
+        assert!((big.fade_at(1250, alen) - 0.1875).abs() < 1e-6);
+        assert!((big.fade_at(1750, alen) - 0.1875).abs() < 1e-6);
         // No fades: unity everywhere inside.
         let flat = Clip {
             fade_in: 0,
