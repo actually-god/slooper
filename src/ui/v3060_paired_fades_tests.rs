@@ -147,20 +147,20 @@ fn v3060_pasted_clip_inside_a_longer_one_pairs_unless_it_is_a_layer() {
     }
 }
 
-/// A manual fade on the base clip survives the edits and replaces only its
-/// own automatic fade.
+/// A manual fade on the base clip survives the edits, and so does the
+/// automatic one beside it.
 #[test]
-fn v3060_manual_fade_stays_and_overrides_its_side() {
+fn v3060_manual_fade_stays_beside_the_automatic_one() {
     let (mut app, ctx, len) = rig("v3060manual");
     copy_paste(&mut app, &ctx, (0, 0, 0), 96_000);
     app.arr.tracks[0].lanes[0].clips[0].fade_out = 22;
     settle(&mut app, &ctx);
-    assert_eq!(shared(&app), (vec![], Some((96_000, len))));
+    assert_eq!(shared(&app), pair(96_000, len));
     let from = at(&app, (0, 1), 96_000, 30.0);
     drag(&mut app, &ctx, &[from, from + vec2(20.0, 0.0)]);
     let pos = app.arr.tracks[0].lanes[1].clips[0].pos;
     assert!(pos > 96_000);
-    assert_eq!(shared(&app), (vec![], Some((pos, len))));
+    assert_eq!(shared(&app), pair(pos, len));
     assert_eq!(app.arr.tracks[0].lanes[0].clips[0].fade_out, 22);
 }
 
