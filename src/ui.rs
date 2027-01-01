@@ -33402,12 +33402,10 @@ struct RackDirGroup {
     /// v1390: has sub-folders on disk, filtered out or not — picks the
     /// collapse key, so a filter never loses a collapsed parent.
     nested: bool,
-    /// Unfiltered subtree file count — the parent header's `(n)` was
-    /// `files.iter().filter(in_top).count()` (NOT kind-filtered; same here).
-    total: usize,
-    /// Header-skip flags matching the old `files.iter().any(in_top &&
-    /// filter)`: slot 0 = every kind, 1..=3 = kind 0..=2 (audio/midi/auto).
-    any: [bool; 4],
+    /// v3360: subtree file count per view slot, the header's `(n)`. Slot 0 =
+    /// every kind (folder view), 1..=3 = kind 0..=2 (audio/midi/auto), so a
+    /// type section counts only its own files. 0 = no header in that slot.
+    totals: [usize; 4],
     /// `(file index, kind)` rows for `dir == top`, in file scan order —
     /// the exact order the old `files.iter().filter(…)` produced.
     direct: Vec<(u32, u8)>,
@@ -33418,8 +33416,9 @@ struct RackDirGroup {
 /// One child group: the old per-kid `mine` collection + `kc` count.
 struct RackKidView {
     dir: String,
-    /// Unfiltered subtree count (`dir == kd || dir.starts_with(kd + "/")`).
-    total: usize,
+    /// Subtree count (`dir == kd || dir.starts_with(kd + "/")`) per view
+    /// slot, like `RackDirGroup::totals`.
+    totals: [usize; 4],
     /// `(file index, kind)` rows for `dir == kd`, in file scan order.
     rows: Vec<(u32, u8)>,
 }
@@ -33444,7 +33443,7 @@ fn rack_tree_model(
                 .iter()
                 .map(|dir| RackKidView {
                     dir: dir.clone(),
-                    total: 0,
+                    totals: [0; 4],
                     rows: Vec::new(),
                 })
                 .collect();
@@ -33452,8 +33451,7 @@ fn rack_tree_model(
                 top,
                 nested: !kids.is_empty(),
                 kids,
-                total: 0,
-                any: [false; 4],
+                totals: [0; 4],
                 direct: Vec::new(),
                 kid,
             }
@@ -33477,16 +33475,18 @@ fn rack_tree_model(
             continue;
         };
         let kind = rack_kind_of(f);
+        let count = |totals: &mut [usize; 4]| {
+            totals[0] += 1;
+            totals[1 + kind as usize] += 1;
+        };
         let g = &mut groups[gi];
-        g.total += 1;
-        g.any[0] = true;
-        g.any[1 + kind as usize] = true;
+        count(&mut g.totals);
         if !f.dir.contains('/') {
             g.direct.push((ix as u32, kind));
             continue;
         }
         if let Some(&(_, ki)) = kid_at.get(f.dir.as_str()) {
-            g.kid[ki].total += 1;
+            count(&mut g.kid[ki].totals);
             g.kid[ki].rows.push((ix as u32, kind));
         }
         // Child header counts (the old `kc`): this file also lands in every
@@ -33500,7 +33500,7 @@ fn rack_tree_model(
             }
         }
         for ki in anc.iter() {
-            g.kid[*ki].total += 1;
+            count(&mut g.kid[*ki].totals);
         }
     }
     RackDirCache {
@@ -34552,7 +34552,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // Shared tree renderer for both grouping modes.
                         // v237: `slot` picks which files of a group get rows
                         // — 0 = every kind (folder view), 1..=3 = kind
-                        // 0..=2 (type view) — exactly the cached `any[]`
+                        // 0..=2 (type view) — exactly the cached `totals`
                         // slots; replaces the pre-v237 filter closure that
                         // made every group re-scan `files` per frame.
                         let mut render_tree = |ui: &mut egui::Ui,
@@ -34800,9 +34800,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 open
                             };
                             for g in cache.groups.iter() {
-                                // Use the cached membership flags and row
-                                // indices; `files` supplies the row data.
-                                if !g.any[slot as usize] {
+                                // Use the cached counts and row indices;
+                                // `files` supplies the row data.
+                                if g.totals[slot as usize] == 0 {
                                     continue;
                                 }
                                 let open = header(
@@ -34814,7 +34814,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         g.top.clone()
                                     },
                                     g.top.clone(),
-                                    g.total,
+                                    g.totals[slot as usize],
                                     is_rec(&g.top),
                                     false,
                                     g.top.clone(),
@@ -34854,7 +34854,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         app,
                                         kid.dir.clone(),
                                         kid.dir.clone(),
-                                        kid.total,
+                                        kid.totals[slot as usize],
                                         is_rec(&kid.dir),
                                         true,
                                         kid.dir.clone(),
@@ -66903,11 +66903,12 @@ mod tests {
         app.rack_group_by_dir = false;
         let p3 = {
             frame(&mut app, &ctx, vec![]);
-            let g = galley_centers(&mut app, &ctx, "- kringel (5)", false);
-            // Two sections (AUDIO and MIDI) each carry the tree — the v28
-            // header-count semantics (all kinds) carried over deliberately.
-            assert_eq!(g.len(), 2, "type view nests too (audio + midi)");
-            g[0]
+            // Two sections (AUDIO and MIDI) each carry the tree, and v3360:
+            // each counts only its own files (four wavs, one .mid).
+            let audio = galley_centers(&mut app, &ctx, "- kringel (4)", false);
+            let midi = galley_centers(&mut app, &ctx, "- kringel (1)", false);
+            assert_eq!((audio.len(), midi.len()), (1, 1), "type view nests too (audio + midi)");
+            audio[0]
         };
         click_pt(&mut app, &ctx, p3);
         // v2910: collapsing the audio tree leaves the MIDI copy open.
@@ -108187,9 +108188,8 @@ mod tests {
     }
 
     /// AC1: the cached model equals the pre-v237 per-frame scans EXACTLY —
-    /// dirs order, tree, per-group totals (UNFILTERED like the old
-    /// `total`/`kc`), per-slot skip flags, and direct/kid row lists in
-    /// file scan order, for all four view slots (all/audio/midi/auto).
+    /// dirs order, tree, per-group subtree totals, and direct/kid row lists
+    /// in file scan order, for all four view slots (all/audio/midi/auto).
     #[test]
     fn v237_tree_model_matches_direct_scan() {
         let (app, _ctx, base) = v237_rig("v237oracle");
@@ -108212,17 +108212,12 @@ mod tests {
             assert_eq!(g.kids, *kids);
             let prefix = format!("{top}/");
             let in_top = |r: &RackFile| r.dir == top || r.dir.starts_with(&prefix);
-            assert_eq!(
-                g.total,
-                files.iter().filter(|r| in_top(r)).count(),
-                "parent header count (unfiltered) group {top}"
-            );
             for slot in 0..4usize {
                 let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
                 assert_eq!(
-                    g.any[slot],
-                    files.iter().any(|r| in_top(r) && filt(r)),
-                    "skip flag group {top} slot {slot}"
+                    g.totals[slot],
+                    files.iter().filter(|r| in_top(r) && filt(r)).count(),
+                    "parent header count group {top} slot {slot}"
                 );
                 let want: Vec<(u32, u8)> = files
                     .iter()
@@ -108242,15 +108237,16 @@ mod tests {
             for (kd, kid) in kids.iter().zip(g.kid.iter()) {
                 assert_eq!(kid.dir, *kd);
                 let kprefix = format!("{kd}/");
-                assert_eq!(
-                    kid.total,
-                    files
-                        .iter()
-                        .filter(|r| r.dir == *kd || r.dir.starts_with(&kprefix))
-                        .count(),
-                    "kid subtree count (unfiltered) {kd}"
-                );
                 for slot in 0..4usize {
+                    let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
+                    assert_eq!(
+                        kid.totals[slot],
+                        files
+                            .iter()
+                            .filter(|r| (r.dir == *kd || r.dir.starts_with(&kprefix)) && filt(r))
+                            .count(),
+                        "kid subtree count {kd} slot {slot}"
+                    );
                     let want: Vec<(u32, u8)> = files
                         .iter()
                         .enumerate()

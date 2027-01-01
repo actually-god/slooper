@@ -323,6 +323,76 @@ fn v2910_rack_expansion_follows_type_across_search_and_restart() {
     assert_eq!(count(&mut app, &ctx, "lowbeat"), 1);
 }
 
+/// A folder holding several kinds counts only the section's kind, at every
+/// depth, and the rows under it match. Folder view counts all of them.
+#[test]
+fn v3360_rack_type_sections_count_their_own_files() {
+    /// Every painted folder header and file row of the rig, top to bottom.
+    fn rows(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        let mut v = shot(app, ctx);
+        v.retain(|(s, _)| {
+            s.contains("808") || ["lowkick", "lowsnare", "lowfill", "topwav", "topmid"].contains(&s.as_str())
+        });
+        v.sort_by(|a, b| a.1.min.y.total_cmp(&b.1.min.y));
+        // The " *" recordings marker is not under test.
+        v.into_iter().map(|(s, _)| s.trim_end_matches(" *").to_string()).collect()
+    }
+    let builds = || RACK_TREE_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+
+    let mut app = headless_app("v3360");
+    let root = std::path::PathBuf::from(&app.rack[0].path);
+    let dry = root.join("808").join("dry");
+    wav(&dry, "lowkick.wav");
+    wav(&dry.join("deep"), "lowsnare.wav");
+    wav(&root, "topwav.wav");
+    for mid in [dry.join("lowfill.mid"), root.join("topmid.mid")] {
+        crate::midipat::Pattern::new(120).save_mid(&mid).unwrap();
+    }
+    app.rack_rescan(0);
+    let ctx = egui::Context::default();
+    shot(&mut app, &ctx);
+    let (built, scanned) = (builds(), app.rack_files_gen);
+
+    let by_type = [
+        "topwav",
+        "- 808 (2)",
+        "\u{b7} - 808/dry (2)",
+        "lowkick",
+        "\u{b7} - 808/dry/deep (1)",
+        "lowsnare",
+        "topmid",
+        "- 808 (1)",
+        "\u{b7} - 808/dry (1)",
+        "lowfill",
+    ];
+    assert_eq!(rows(&mut app, &ctx), by_type, "audio section, then MIDI");
+
+    click_text(&mut app, &ctx, "group: type");
+    let all = rows(&mut app, &ctx);
+    let heads: Vec<&str> = all.iter().map(String::as_str).filter(|s| s.contains("808")).collect();
+    assert_eq!(
+        heads,
+        ["- 808 (3)", "\u{b7} - 808/dry (3)", "\u{b7} - 808/dry/deep (1)"],
+        "folder view counts every kind"
+    );
+    assert_eq!(all.len() - heads.len(), 5, "every file has one row: {all:?}");
+
+    click_text(&mut app, &ctx, "group: folder");
+    for _ in 0..30 {
+        shot(&mut app, &ctx);
+    }
+    assert_eq!(rows(&mut app, &ctx), by_type);
+    assert_eq!(builds(), built, "painting or regrouping must not recount");
+    assert_eq!(app.rack_files_gen, scanned, "painting must not rescan the folder");
+
+    // Folded headers keep the section's count, and a changed folder recounts.
+    click_text(&mut app, &ctx, "collapse all");
+    assert_eq!(rows(&mut app, &ctx), ["topwav", "+ 808 (2)", "topmid", "+ 808 (1)"]);
+    std::fs::remove_file(dry.join("deep").join("lowsnare.wav")).unwrap();
+    app.rack_rescan(0);
+    assert_eq!(rows(&mut app, &ctx), ["topwav", "+ 808 (1)", "topmid", "+ 808 (1)"]);
+}
+
 /// Both toggle labels leave room for the magnifier on the one toolbar row.
 #[test]
 fn v1370_magnifier_shares_the_toolbar_row_in_both_group_modes() {

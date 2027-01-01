@@ -136,8 +136,12 @@ fn hides_only(tag: &str, kind: usize) {
         // The project asset is audio; the saved project is not a type row.
         assert_eq!(shows(&v, "vocalise"), kind != 0);
         assert!(shows(&v, "oldsong"));
-        // The sub-folder header counts what is left ('*' = recordings).
-        assert!(shows(&v, "- kit-a (2) *"), "{v:?}");
+        // The sub-folder header counts what is left ('*' = recordings):
+        // both kinds in folder view, one per section in type view (v3360).
+        let heads: Vec<&str> =
+            v.iter().map(|(t, _)| t.as_str()).filter(|t| t.contains("kit-a (")).collect();
+        let want: &[&str] = if by_dir { &["- kit-a (2) *"] } else { &["- kit-a (1) *"; 2] };
+        assert_eq!(heads, want, "by_dir {by_dir}");
 
         click(&mut app, &ctx, kind);
         assert!(app.rack_show[kind]);
