@@ -339,7 +339,19 @@ fn resolve(app: &App, a: &Addr) -> Result<Clip, ToolError> {
             )));
         }
     }
+    writable(app, a.t)?;
     Ok(cl)
+}
+
+/// v3520: a read-only track refuses every clip write, as it does in the GUI.
+pub(super) fn writable(app: &App, t: usize) -> Result<(), ToolError> {
+    if app.track_read_only(t) {
+        return Err(ToolError::wrong_kind(format!(
+            "{} is read-only \u{2014} its clips cannot be changed until that is turned off",
+            app.trk_phrase(t)
+        )));
+    }
+    Ok(())
 }
 
 // ── observed rows ─────────────────────────────────────────────────────────
@@ -490,6 +502,7 @@ fn clips_move(app: &mut App, args: &Value) -> ToolResult {
             app.n_tracks.saturating_sub(1)
         )));
     }
+    writable(app, dest_t)?;
     let dest_nl = app.arr.tracks[dest_t].lanes.len();
     let dest_k = to_lane.unwrap_or(a.k);
     // `dest_nl` itself is legal = "new child lane"; the keep-the-slot

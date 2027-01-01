@@ -121,6 +121,7 @@ mod tempo_undo;
 mod sample_undo;
 mod params_windows;
 mod chain_windows;
+mod track_guard;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -6243,6 +6244,9 @@ impl App {
             }
             return;
         }
+        if self.refuse_read_only_selection("nudge") {
+            return;
+        }
         let (unit, name) = if coarse {
             (self.bar_samples() as f64, "1 bar".to_string())
         } else if self.snap_on {
@@ -6311,6 +6315,9 @@ impl App {
             || self.drag_clip.is_some()
             || self.clip_resize.is_some()
         {
+            return;
+        }
+        if self.refuse_read_only_selection("quantize") {
             return;
         }
         let mut n = 0usize;
@@ -6934,6 +6941,9 @@ impl App {
     /// the track default / built-in kind color). Audio, MIDI and
     /// automation clips all follow one rule — see [`clip_paint_color`].
     fn color_selection(&mut self, col: Option<u8>) {
+        if self.refuse_read_only_selection("color") {
+            return;
+        }
         let mut n = 0usize;
         for &(t, k, c) in self.sel_clips.iter() {
             if let Some(cl) = self
@@ -6978,6 +6988,9 @@ impl App {
     /// whole selection) and undoable the same way. The engine cards
     /// (tm-toggle-midi/-audio) read `Clip.follow`; this is the GUI's write.
     fn follow_selection(&mut self, f: crate::tempo::Follow) {
+        if self.refuse_read_only_selection("follow tempo") {
+            return;
+        }
         let mut n = 0usize;
         for &(t, k, c) in self.sel_clips.iter() {
             if let Some(cl) = self
@@ -9796,6 +9809,10 @@ impl App {
         if movers.is_empty() {
             return;
         }
+        let tracks: Vec<usize> = movers.iter().map(|m| self.row_at(m.1).0).collect();
+        if self.refuse_read_only("move", tracks) {
+            return;
+        }
         // Phase A: lift every mover BEFORE inserting anything, in
         // DESCENDING id order so a removal never shifts a pending
         // removal's index. Every tracked id behind a removal in the same
@@ -10329,6 +10346,9 @@ impl App {
         if self.sel_clips.is_empty() {
             return;
         }
+        if self.refuse_read_only_selection("delete") {
+            return;
+        }
         let n = self.sel_clips.len();
         let ids = self.sel_clips.clone();
         self.delete_clips(&ids);
@@ -10344,6 +10364,7 @@ impl App {
     fn delete_clips(&mut self, ids: &[(usize, usize, usize)]) -> usize {
         self.cancel_grid_gestures();
         let mut ids = ids.to_vec();
+        ids.retain(|id| !self.track_read_only(id.0));
         ids.sort();
         ids.dedup();
         let mut n = 0usize;
@@ -10369,6 +10390,9 @@ impl App {
         if self.sel_clips.is_empty() {
             let key = echo_key(&self.short_keys, MidiAction::SplitSelection, "splits at the playhead");
             self.status = format!("split: select a clip first{key}");
+            return;
+        }
+        if self.refuse_read_only_selection("split") {
             return;
         }
         let ph = self.backend.engine.pos();
@@ -10463,6 +10487,9 @@ impl App {
         if t >= self.n_tracks.min(self.arr.tracks.len()) {
             return;
         }
+        if self.refuse_read_only("add lane", [t]) {
+            return;
+        }
         self.arr.add_lane(t);
         self.push_project();
         self.status = format!(
@@ -10539,6 +10566,9 @@ impl App {
                 return;
             }
         };
+        if self.refuse_read_only_selection("merge") {
+            return;
+        }
         let mut ids = self.sel_clips.clone();
         ids.sort();
         let resolved: Vec<_> = ids.iter().filter_map(|&(t, k, c)| {
@@ -10768,7 +10798,7 @@ impl App {
     fn clipboard_cut(&mut self) {
         if self.sel_clips.is_empty() {
             self.status = "cut: select clips first".into();
-        } else {
+        } else if !self.refuse_read_only_selection("cut") {
             self.clipboard_copy();
             self.delete_selection();
         }
@@ -10857,6 +10887,11 @@ impl App {
             return;
         };
         let t_target = self.playhead_target_track();
+        let tracks: Vec<usize> =
+            cb.items.iter().map(|it| (t_target + it.t_off).min(self.n_tracks - 1)).collect();
+        if self.refuse_read_only("paste", tracks) {
+            return;
+        }
         let pos = self.backend.engine.pos();
         let mut sel: Vec<(usize, usize, usize)> = Vec::new();
         // v0.15 bug hunt: asset ids inside the clipboard are kept in sync
@@ -10929,6 +10964,9 @@ impl App {
         let Some((id, asset, span)) = self.selected_placeable_asset() else { return };
         let name = asset.name.clone();
         let t = self.playhead_target_track();
+        if self.refuse_read_only("place asset", [t]) {
+            return;
+        }
         let pos = self.backend.engine.pos();
         let clip = Clip { spill: true, ..self.new_clip(id, pos) };
         let placed = self.insert_on_free_lane(t, clip, span);
@@ -11032,6 +11070,9 @@ impl App {
     /// v1252: press on lane `(t, k)` - the first copy lands in the grid cell
     /// under the pointer.
     fn paint_begin(&mut self, t: usize, k: usize, at: u64) {
+        if self.refuse_read_only("paint", [t]) {
+            return;
+        }
         let Some((asset, len)) = self.paint_asset() else { return };
         let pos = self.paint_line(at, false);
         let mut s = PaintStroke { t, k, asset, len, lo: pos, hi: pos, placed: 0 };
@@ -13027,7 +13068,11 @@ impl App {
     /// `remove_asset_at`) and the FILE is unlinked.
     fn rack_del(&mut self, path: &str) {
         let p = PathBuf::from(path);
-        let note = match self.assets.iter().position(|a| a.path == p) {
+        let k = self.assets.iter().position(|a| a.path == p);
+        if k.is_some_and(|k| self.refuse_read_only_asset(k)) {
+            return;
+        }
+        let note = match k {
             Some(k) => self.remove_asset_at(k),
             None => String::new(),
         };
@@ -14081,7 +14126,7 @@ impl App {
         }
         if self.auto_rec[i].armed {
             self.commit_auto_rec(i);
-        } else {
+        } else if !self.refuse_read_only("record", [i]) {
             // v1312: recorders are per track, like the audio and MIDI takes.
             self.auto_rec[i] = AutoRecState {
                 armed: true,
@@ -14180,21 +14225,19 @@ impl App {
         );
         self.last_auto_asset = Some(id); // v34 R1
         let pos = self.snap_to(start);
-        let lane = self.arr.place_auto(
-                i,
-                self.new_clip(id, pos),
-                len as u64,
-                &arr_alen(&self.assets, self.sample_rate),
-            );
+        let lane = self.place_take(i, self.new_clip(id, pos), len as u64);
         self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
-        self.status = format!(
-            "{}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
-            self.trk_phrase(i),
-            crate::automation::describe_target(&target),
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "{}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
+                self.trk_phrase(i),
+                crate::automation::describe_target(&target),
+                lane + 1
+            ),
+            None => self.saved_without_clip(i, id),
+        };
     }
 
     /// v0.15: apply a "Set value" dialog entry to the control it belongs
@@ -14773,6 +14816,11 @@ impl App {
     fn drum_commit(&mut self) {
         self.drum_resolve();
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
+        if let Some(why) = self.read_only_reason("drums", [t]) {
+            self.drum_commit_note = Some(why.clone());
+            self.status = why;
+            return;
+        }
         let step = self.drum.step_samples(self.bar_samples(), self.beats());
         let base = self.snap_to(self.backend.engine.pos());
         let n_pads = self.kit(t).len();
@@ -16999,8 +17047,8 @@ impl App {
     /// v293: the manager's "Save as new asset + clip" body with an optional
     /// explicit clip start (`None` = the playhead snapped to the grid, the
     /// GUI's own rule; MCP `automation.write` passes the agent's position).
-    /// Returns `(asset id, lane)` when the file was written and the clip
-    /// placed.
+    /// Returns `(asset id, lane)` when the file was written; the lane is `None`
+    /// when a read-only track took no clip.
     pub(crate) fn create_auto_asset_at(
         &mut self,
         auto: &crate::automation::Automation,
@@ -17008,7 +17056,7 @@ impl App {
         name: &str,
         track: usize,
         at: Option<u64>,
-    ) -> Option<(u32, usize)> {
+    ) -> Option<(u32, Option<usize>)> {
         let dir = self.record_dir();
         let base: String = name
             .chars()
@@ -17061,21 +17109,17 @@ impl App {
         );
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
         let pos = at.unwrap_or_else(|| self.snap_to(self.backend.engine.pos()));
-        let lane = self
-            .arr
-            .place_auto(
-                track,
-                self.new_clip(id, pos),
-                auto.len_samples as u64,
-                &arr_alen(&self.assets, self.sample_rate),
-            );
+        let lane = self.place_take(track, self.new_clip(id, pos), auto.len_samples as u64);
         self.rack_reindex_after_write(Some(0));
         self.push_project();
-        self.status = format!(
-            "automation \u{201c}{name}\u{201d} > {} lane {} \u{b7} AUTO on the clip edits it",
-            self.trk_phrase(track),
-            lane + 1,
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "automation \u{201c}{name}\u{201d} > {} lane {} \u{b7} AUTO on the clip edits it",
+                self.trk_phrase(track),
+                lane + 1,
+            ),
+            None => self.saved_without_clip(track, id),
+        };
         Some((id, lane))
     }
 
@@ -17095,11 +17139,10 @@ impl App {
             self.status = "MIDI rec: wait for the audio engine".into();
             return;
         }
-        let armed = &mut self.midi_rec[i];
-        if armed.armed {
+        if self.midi_rec[i].armed {
             self.commit_midi_rec(i, at);
-        } else {
-            *armed = MidiRecState {
+        } else if !self.refuse_read_only("record", [i]) {
+            self.midi_rec[i] = MidiRecState {
                 armed: true,
                 start: at,
                 evs: Vec::new(),
@@ -17358,16 +17401,19 @@ impl App {
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
         let pos = self.snap_to(start);
-        let lane = self.arr.place_auto(t, self.new_clip(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
+        let lane = self.place_take(t, self.new_clip(id, pos), len);
         // Re-scan so the rack shows the new file instantly.
         self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
-        self.status = format!(
-            "{}: MIDI take · clip in lane {} (“{name}”)",
-            self.trk_phrase(t),
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "{}: MIDI take · clip in lane {} (“{name}”)",
+                self.trk_phrase(t),
+                lane + 1
+            ),
+            None => self.saved_without_clip(t, id),
+        };
     }
 
     /// The default script synth instance used when no track is picked for
@@ -19107,19 +19153,17 @@ impl App {
         );
         let pos = self.snap_to(self.backend.engine.pos());
         let track = track.min(self.n_tracks - 1);
-        let lane = self.arr.place_auto(
-            track,
-            self.new_clip(id, pos),
-            len,
-            &arr_alen(&self.assets, self.sample_rate),
-        );
+        let lane = self.place_take(track, self.new_clip(id, pos), len);
         self.rack_reindex_after_write(Some(0));
         self.push_project();
-        self.status = format!(
-            "piano roll: saved \u{201c}{name}\u{201d} > {}, lane {}",
-            self.trk_phrase(track),
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "piano roll: saved \u{201c}{name}\u{201d} > {}, lane {}",
+                self.trk_phrase(track),
+                lane + 1
+            ),
+            None => self.saved_without_clip(track, id),
+        };
         Some(id)
     }
 
@@ -22425,9 +22469,14 @@ impl App {
     /// Arm every ticked source on each of `tracks`; a track with none ticked
     /// is skipped and named.
     fn record_start(&mut self, tracks: &[usize]) {
-        let (armed, skipped): (Vec<usize>, Vec<usize>) = tracks
-            .iter()
-            .copied()
+        // v3520: a read-only track takes no take; the others still record.
+        let (locked, open): (Vec<usize>, Vec<usize>) =
+            tracks.iter().copied().partition(|&t| self.track_read_only(t));
+        if open.is_empty() && self.refuse_read_only("record", locked.iter().copied()) {
+            return;
+        }
+        let (armed, skipped): (Vec<usize>, Vec<usize>) = open
+            .into_iter()
             .filter(|&t| t < self.rec_src.len())
             .partition(|&t| {
                 let s = self.rec_src[t];
@@ -22512,6 +22561,9 @@ impl App {
                     self.rec_names(&skipped)
                 ));
             }
+            if !locked.is_empty() {
+                echo.push_str(&format!(" \u{b7} skipped {} (read-only)", self.rec_names(&locked)));
+            }
             if !a_over_p.is_empty() {
                 echo.push_str(&format!(
                     " \u{b7} 'a' wins over 'p' on {}",
@@ -22526,6 +22578,9 @@ impl App {
     }
 
     fn clear_track(&mut self, i: usize) {
+        if self.refuse_read_only("clear", [i]) {
+            return;
+        }
         self.arr.clear_track(i);
         self.cancel_grid_gestures();
         self.sel_clips.clear();
@@ -22642,23 +22697,21 @@ impl App {
         } else {
             at
         };
-        let lane = self.arr.place_auto(
-            track,
-            self.new_clip(id, pos),
-            len,
-            &arr_alen(&self.assets, self.sample_rate),
-        );
+        let lane = self.place_take(track, self.new_clip(id, pos), len);
         self.push_project();
-        self.status = format!(
-            "{}: {} · clip in lane {}",
-            self.trk_phrase(track),
-            if preview {
-                "preview bounced"
-            } else {
-                "recorded"
-            },
-            lane + 1
-        );
+        self.status = match lane {
+            Some(lane) => format!(
+                "{}: {} · clip in lane {}",
+                self.trk_phrase(track),
+                if preview {
+                    "preview bounced"
+                } else {
+                    "recorded"
+                },
+                lane + 1
+            ),
+            None => self.saved_without_clip(track, id),
+        };
     }
 
     /// v42: merge the selected asset with asset `j` into a NEW asset.
@@ -40014,6 +40067,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         return;
     };
     let name = a.name.clone();
+    let locked = app.track_read_only(t);
     let sr = app.sample_rate.max(1) as f64;
     let alen = a.timeline_len(app.sample_rate);
     let span = cl.span(alen);
@@ -40113,12 +40167,12 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 "This clip's own gain in dB \u{b7} other clips of the same asset keep their own \
                  \u{b7} commits when you release the slider",
             );
-            if p_changed(&r, before_g, &mut db) {
+            if p_changed(&r, before_g, &mut db) && !app.refuse_read_only("gain", [t]) {
                 if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
                     cl.gain = 10f32.powf(db / 20.0);
                 }
             }
-            if r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
+            if !locked && r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
                 app.status = format!("{name}: gain {db:+.1} dB");
                 app.push_project();
             }
@@ -40164,7 +40218,8 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             // Leaving the box without typing hands back its rounded text.
             let edited = p_changed(&r, before_f, &mut percent)
                 && len > 0
-                && percent != sample_header_tools::fade_percent_shown(ms(cur), ms(len));
+                && percent != sample_header_tools::fade_percent_shown(ms(cur), ms(len))
+                && !app.refuse_read_only(label, [t]);
             let mut now = cur;
             if edited {
                 now = (f64::from(percent) / 100.0 * len as f64).round() as u64;
@@ -40177,7 +40232,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 }
             }
             // A typed number has no release: it commits at once.
-            if (edited && !r.dragged()) || (r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary)) {
+            if (edited && !r.dragged())
+                || (!locked && r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary))
+            {
                 app.status = format!("{name}: {label} {}", sample_header_tools::fade_length(ms(now.min(len)), ms(len)));
                 app.push_project();
             }
@@ -40192,6 +40249,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                     "Unity gain, no fades"
                 })
                 .clicked()
+            && !app.refuse_read_only("reset", [t])
         {
             if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
                 cl.gain = 1.0;
@@ -41055,6 +41113,10 @@ fn track_block(
     let lane_h = th / nl as f32;
     let block_top = ui.cursor().min;
     for k in 0..nl {
+        // v3520: a menu on an earlier lane may just have removed this one.
+        if k >= app.arr.tracks[t].lanes.len() {
+            break;
+        }
         lane_row(ui, app, t, k, w, px, sr, lane_h, vis, cull_ok);
     }
     // v280 (card t_804a3ae8): the CHILD-lane dividers — the boundaries
@@ -41212,6 +41274,9 @@ fn lane_row(
     }
     let x0 = rect.min.x - app.hscroll;
     let snapu = app.snap_unit();
+    // v3520: on a read-only track a press still selects clips and seeks; the
+    // handles that change a clip are off.
+    let locked = app.track_read_only(t);
     let clips: Vec<(Clip, String)> = app.arr.tracks[t].lanes[k]
         .clips
         .iter()
@@ -41279,6 +41344,9 @@ fn lane_row(
     // rule made the feature undiscoverable and read as broken).
     const EDGE_PX: f32 = GRAB_EDGE_LANE;
     let edge_at = |app: &App, pt: egui::Pos2| -> Option<(usize, u8)> {
+        if locked {
+            return None;
+        }
         let mut best: Option<(f32, usize, u8)> = None;
         for (ci, (c, _)) in clips.iter().enumerate() {
             let alen = app.asset_len(c.asset);
@@ -41401,7 +41469,7 @@ fn lane_row(
                     }
                     prev = Some(p);
                 }
-                if hover_pt.is_some() {
+                if hover_pt.is_some() && !locked {
                     for (i, nd) in auto.nodes.iter().enumerate() {
                         if let Some(p) = auto_node_center(app, c, nd, x0, sr, px, cres) {
                             app.auto_node_pts.push((c.asset as usize, i, p));
@@ -41567,7 +41635,7 @@ fn lane_row(
     }
     // Rack drag: ghost preview while a native egui drag hovers this strip
     // (contains_pointer keeps working even while the source is dragged).
-    let drop_in: Option<usize> = resp.dnd_hover_payload::<usize>().map(|a| *a);
+    let drop_in: Option<usize> = resp.dnd_hover_payload::<usize>().map(|a| *a).filter(|_| !locked);
     if let (Some(a), Some(pt)) = (drop_in, ui.input(|i| i.pointer.hover_pos())) {
         let pt = pt.clamp(
             egui::pos2(rect.min.x, rect.min.y),
@@ -41693,7 +41761,7 @@ fn lane_row(
     // the release target is unmistakable.
     let drop_in_flight =
         !app.os_drops.is_empty() || egui::DragAndDrop::payload::<usize>(ui.ctx()).is_some();
-    if drop_in_flight && hover_pt.is_some_and(|p| rect.contains(p)) {
+    if drop_in_flight && !locked && hover_pt.is_some_and(|p| rect.contains(p)) {
         ui.painter().rect_stroke(
             lane_clip_rect(rect, rect.min.x + 1.0, rect.max.x - 1.0),
             2.0,
@@ -41706,7 +41774,7 @@ fn lane_row(
     // receives it directly; the old manual cross-panel handoff never did).
     if let Some(a) = resp.dnd_release_payload::<usize>().map(|a| *a) {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
-            if rect.contains(pt) {
+            if rect.contains(pt) && !app.refuse_read_only("drop", [t]) {
                 let ns = app.snap_to(s_at(x0, pt.x, sr, px));
                 let nc = app.new_clip(a as u32, ns);
                 app.arr.insert(t, k, nc);
@@ -41731,6 +41799,9 @@ fn lane_row(
     if !app.os_drops.is_empty() {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) && !over_side_window(app, pt) {
+                if app.refuse_read_only("drop", [t]) {
+                    app.os_drops.clear();
+                }
                 let pos = app.snap_to(s_at(x0, pt.x, sr, px));
                 let mut placed: Vec<(usize, usize, usize)> = Vec::new();
                 let mut names: Vec<String> = Vec::new();
@@ -41904,7 +41975,7 @@ fn lane_row(
                     .iter()
                     .enumerate()
                     .filter(|(_, (c, _))| {
-                        app.assets
+                        !locked && app.assets
                             .get(c.asset as usize)
                             .is_some_and(|a| a.is_auto())
                     })
@@ -42092,7 +42163,11 @@ fn lane_row(
                         });
                     }
                 }
-            } else if let Some(d) = app.drag_clip.clone() {
+            } else if let Some(d) = app
+                .drag_clip
+                .clone()
+                .filter(|d| !app.refuse_read_only("move", d.items.iter().map(|i| i.0)))
+            {
                 let new_base = drag_base(app, &d, s_at_signed(x0, pt.x, sr, px));
                 let dx = new_base as i64 - d.base0 as i64;
                 // Also with dx 0: the pointer may have come back.
@@ -42115,7 +42190,9 @@ fn lane_row(
                 if d.lane0.is_some() {
                     let (tt, cur, cc, _, _) = d.items[0];
                     let target_t = app.track_at_y(t, &track_rect, pt.y);
-                    let moved = if target_t != tt {
+                    let moved = if target_t != tt && app.refuse_read_only("move", [target_t]) {
+                        None
+                    } else if target_t != tt {
                         // v34 R17: inside the TARGET track the pointer's Y
                         // picks the lane — drop onto the parent or any
                         // child, not the lane the old keep-the-slot rule
@@ -42193,7 +42270,8 @@ fn lane_row(
     // the wheel over a node bends its curvature (and is consumed so the
     // scroll area never scrolls instead).
     let shift_erase = app.paint_erase.is_some_and(|s| s.owns_click());
-    if app.auto_node.is_none()
+    if !locked
+        && app.auto_node.is_none()
         && app.drag_clip.is_none()
         && app.clip_resize.is_none()
         && app.marquee.is_none()
@@ -42871,8 +42949,7 @@ fn grid_context_menu(
             ui.close();
         }
         if ui.button(cut).on_hover_text("copy the selection, then delete it").clicked() {
-            app.clipboard_copy();
-            app.delete_selection();
+            app.clipboard_cut();
             ui.close();
         }
         if ui.button(dup).on_hover_text("copy the selection into new clips in place").clicked() {
@@ -43003,6 +43080,11 @@ fn grid_context_menu(
                 // Descending so removals never invalidate later indices.
                 ids.sort_unstable();
                 ids.reverse();
+                let tracks: Vec<usize> = ids.iter().map(|i| i.0).chain([tt]).collect();
+                if app.refuse_read_only("move", tracks) {
+                    ui.close();
+                    return;
+                }
                 app.sel_clips.clear();
                 let mut moved = Vec::new();
                 for (ft, fl, fc) in ids {
@@ -46929,6 +47011,9 @@ impl App {
         if k == 0 {
             return; // base lane only — nothing to remove
         }
+        if self.refuse_read_only("remove lane", [t]) {
+            return;
+        }
         let n = self.arr.tracks[t].lanes[k].clips.len();
         if n == 0 || self.lane_rm_never_warn {
             self.do_remove_lane(t, false);
@@ -46965,6 +47050,10 @@ impl App {
     pub(crate) fn request_rack_delete(&mut self, path: &str) {
         if self.pending_confirm.is_some() {
             return; // one modal at a time
+        }
+        let k = self.assets.iter().position(|a| a.path == std::path::Path::new(path));
+        if k.is_some_and(|k| self.refuse_read_only_asset(k)) {
+            return;
         }
         let stem = PathBuf::from(path)
             .file_stem()
@@ -47014,6 +47103,9 @@ impl App {
     pub(crate) fn request_asset_removal(&mut self, k: usize) {
         if self.pending_confirm.is_some() {
             return; // one modal at a time
+        }
+        if self.refuse_read_only_asset(k) {
+            return;
         }
         let name = match self.assets.get(k) {
             Some(a) => a.name.clone(),
@@ -47141,6 +47233,9 @@ impl App {
         if nl <= 1 {
             return; // base lane only — nothing to remove
         }
+        if self.refuse_read_only("remove lane", [t]) {
+            return;
+        }
         if !self.arr.remove_lane(t, nl - 1) {
             return;
         }
@@ -47202,7 +47297,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
-                    if asset < app.assets.len() {
+                    if asset < app.assets.len() && !app.refuse_read_only_asset(asset) {
                         let name = app.assets[asset].name.clone();
                         let note = app.remove_asset_at(asset);
                         app.status = format!(
@@ -73971,6 +74066,7 @@ mod tests {
     include!("ui/v1681_pitch_curve_range_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
+    include!("ui/v3520_read_only_guard_tests.rs");
     include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");

@@ -634,6 +634,9 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // armed track must not stop it, arm=false on an unarmed one
             // must not start anything.
             let mut note = None;
+            if want {
+                super::mcp_clips::writable(app, t)?;
+            }
             if want != track_armed(app, t) {
                 // v29/v169 button semantics: recording means playback
                 // (start_transport_now), EVERY ticked source arms at
@@ -1298,6 +1301,9 @@ fn assets_remove(app: &mut App, args: &Value) -> ToolResult {
             )));
         }
         let name = app.assets[k].name.clone();
+        if app.refuse_read_only_asset(k) {
+            return Err(ToolError::wrong_kind(app.status.clone()));
+        }
         let note = app.remove_asset_at(k); // remaps referencing views (its own contract)
         app.save_config();
         app.status = format!("MCP: removed asset \u{201c}{name}\u{201d}{note}");
@@ -1323,6 +1329,9 @@ fn assets_remove(app: &mut App, args: &Value) -> ToolResult {
                  are never deleted. Rack roots: {roots:?}"
             )));
         };
+        if app.assets.iter().position(|a| a.path == p).is_some_and(|k| app.refuse_read_only_asset(k)) {
+            return Err(ToolError::wrong_kind(app.status.clone()));
+        }
         app.rack_del(&p.to_string_lossy()); // rescan + push_project + echo (its seam)
         app.save_config();
         return Ok(json!({
@@ -1338,6 +1347,9 @@ fn assets_remove(app: &mut App, args: &Value) -> ToolResult {
 fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
     let target = want_str(args, "target")?;
     let t = want_track(app, args)?;
+    if target == "channel" {
+        super::mcp_clips::writable(app, t)?; // before a `path` is imported
+    }
     if args.get("asset").is_some() == args.get("path").is_some() {
         return Err(ToolError::invalid(
             "assets.assign needs EXACTLY ONE source: {asset: id} or {path: \"file\"}",
