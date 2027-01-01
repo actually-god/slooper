@@ -48,7 +48,11 @@ fn draw(app: &mut App, ctx: &egui::Context, width: f32, events: Vec<egui::Event>
         time: Some(test_time()),
         events,
         ..Default::default()
-    }, |ui| app.ui_root(ui));
+    }, |ui| {
+        // eframe also runs the app's logic again when a pass is discarded.
+        app.handle_shortcuts(ui.ctx());
+        app.ui_root(ui);
+    });
     let texts = out.shapes.iter().filter_map(|s| {
         let egui::epaint::Shape::Text(t) = &s.shape else { return None };
         let r = t.galley.rect.translate(t.pos.to_vec2());
@@ -192,4 +196,82 @@ fn v3370_smaller_controls_restore_the_bar_but_keep_an_open_menu() {
     }
     assert!(!egui::Popup::is_any_open(&ctx));
     assert!(draw(&mut app, &ctx, w, vec![]).inline(w), "the narrower row fits again");
+}
+
+/// Presses and releases each key that has a control in the bar. Every press
+/// must send its one engine command, once. Returns the passes of the busiest
+/// frame that carried a press.
+fn press_time_keys(app: &mut App, ctx: &egui::Context, w: f32, at: &str, remeasure: bool) -> usize {
+    use egui::Key;
+    let (tx, sent) = std::sync::mpsc::channel();
+    app.backend.cmd_tx = tx;
+    let key = |key, pressed| egui::Event::Key {
+        key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    let mut passes = 1;
+    for (k, running) in [(Key::M, false), (Key::M, false), (Key::Space, false), (Key::Space, true), (Key::Home, false), (Key::End, false)] {
+        app.backend.engine.set_transport(running);
+        draw(app, ctx, w, vec![]);
+        if remeasure {
+            ctx.all_styles_mut(|s| s.spacing.item_spacing.x += 0.01);
+        }
+        while sent.try_recv().is_ok() {}
+        let metro = app.metro_on;
+        passes = passes.max(draw(app, ctx, w, vec![key(k, true)]).passes);
+        draw(app, ctx, w, vec![key(k, false)]);
+        draw(app, ctx, w, vec![]);
+        let actions: Vec<&str> = sent.try_iter().filter_map(|c| match c {
+            Cmd::SetMetro { .. } => Some("metro"),
+            Cmd::PlayAll => Some("play"),
+            Cmd::StopAll => Some("stop"),
+            Cmd::Seek { .. } => Some("seek"),
+            _ => None,
+        }).collect();
+        let want = match k {
+            Key::M => "metro",
+            Key::Space if running => "stop",
+            Key::Space => "play",
+            _ => "seek",
+        };
+        assert_eq!(actions, [want], "{k:?} {at}");
+        assert_eq!(app.metro_on, metro ^ (k == Key::M), "{k:?} {at}");
+    }
+    app.backend.engine.set_transport(false);
+    passes
+}
+
+#[test]
+fn v3370_each_shortcut_acts_once_in_every_fold_state() {
+    let (mut app, ctx) = rig("v3370-keys");
+    let (wide, slim) = (1440.0, 1000.0);
+    for w in [wide, wide] {
+        assert!(draw(&mut app, &ctx, w, vec![]).inline(w));
+    }
+    press_time_keys(&mut app, &ctx, wide, "inline", false);
+
+    let bar = draw(&mut app, &ctx, slim, vec![]);
+    assert!(!bar.inline(slim));
+    press_time_keys(&mut app, &ctx, slim, "folded, More… closed", false);
+    // The pass that measures the row draws the inline controls, then egui
+    // discards it and runs the app again.
+    let passes = press_time_keys(&mut app, &ctx, slim, "folded, while measuring", true);
+    assert_eq!(passes, 2, "the presses must land in a measuring frame");
+
+    let more = draw(&mut app, &ctx, slim, vec![]).text("More\u{2026}").unwrap().center();
+    let click = |pressed| egui::Event::PointerButton {
+        pos: more, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    draw(&mut app, &ctx, slim, vec![egui::Event::PointerMoved(more), click(true)]);
+    draw(&mut app, &ctx, slim, vec![click(false)]);
+    assert!(egui::Popup::is_any_open(&ctx));
+    press_time_keys(&mut app, &ctx, slim, "folded, More… open", false);
+    assert!(egui::Popup::is_any_open(&ctx), "More… stayed open for every press");
+
+    draw(&mut app, &ctx, slim, vec![egui::Event::PointerMoved(more), click(true)]);
+    draw(&mut app, &ctx, slim, vec![click(false)]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    for w in [wide, wide] {
+        assert!(draw(&mut app, &ctx, w, vec![]).inline(w), "restored");
+    }
+    press_time_keys(&mut app, &ctx, wide, "inline again", false);
 }
