@@ -20,6 +20,9 @@ it directly from slooper, so we vendor and patch:
 5. **Load diagnostics.** Keep the native loader error (including its Win32
    source) and distinguish unsupported binaries from other load failures.
    Report missing entry points only after both symbol lookups fail.
+6. **DLLs beside the plugin (Windows).** Load with
+   `LOAD_WITH_ALTERED_SEARCH_PATH`, so a plugin finds the private DLLs in its
+   own folder. Scoped to that load; the process search path is unchanged.
 
 Renamed the crate to `vst2` to avoid any ambiguity with the unrelated
 published `vst` crate. Plugin-authoring machinery (`plugin_main!` etc.) is
