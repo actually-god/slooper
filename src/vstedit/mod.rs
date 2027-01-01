@@ -1462,13 +1462,9 @@ mod seam_tests {
         let w = code_lines(&twin_path("win32"));
         // 3 decorate raises + the CLAP req_show re-raise (v259) = 4.
         assert_eq!(
-            w.matches("SWP_NOMOVE | SWP_NOSIZE").count(),
+            w.matches("bring_to_front(self.win);").count(),
             4,
             "all Win32 decorate fns raise (front-on-open twin parity)"
-        );
-        assert!(
-            w.contains("SetWindowPos"),
-            "win32 raise must ride the existing SetWindowPos seam"
         );
         // The creation path stays BARE: make_editor/make_editor3 may not
         // raise, title, or touch properties before effEditOpen proves.
@@ -1484,6 +1480,28 @@ mod seam_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// v3390: on Windows a raise alone leaves the editor behind the main
+    /// window, so the one raise helper also takes the foreground. Not for
+    /// probe windows, and never by making the main window the owner. What the
+    /// user sees is pinned by `v3390_editor_opens_in_front_of_the_main_window`.
+    #[test]
+    fn v3390_win32_raise_takes_the_foreground() {
+        let w = code_lines(&twin_path("win32"));
+        let start = w.find("unsafe fn bring_to_front(").expect("the shared raise");
+        let body = &w[start..start + w[start..].find("\n}\n").unwrap()];
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("the raise lost `{needle}`"));
+        let order = [
+            at("if probe_mode() {\n        return;"),
+            at("SetWindowPos(win, None,"),
+            at("if container_is_detached("),
+            at("SetForegroundWindow(win)"),
+        ];
+        assert!(order.is_sorted(), "probe windows are left alone, docked ones only raised: {order:?}");
+        for forbidden in ["GWLP_HWNDPARENT", "AttachThreadInput"] {
+            assert!(!w.contains(forbidden), "win32 editors must not share the UI thread's input: {forbidden}");
         }
     }
 

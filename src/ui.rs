@@ -5404,6 +5404,7 @@ impl App {
         let escape_press = |event: &egui::Event| matches!(event,
             egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
         if self.learning_slot.is_none()
+            && self.cable_choose.is_none()
             && self.midi_learning_slot.is_none()
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
@@ -5518,6 +5519,7 @@ impl App {
                 && self.palette.is_none()
                 && self.value_menu.is_none()
                 && self.win_menu.is_none()
+                && self.cable_choose.is_none()
             {
                 // v1320: an armed roll tool is what Escape lets go of first
                 // (the arranger Paint rule), one per press.
@@ -9957,6 +9959,8 @@ impl App {
         if self.value_menu.is_some()
             || self.win_menu.is_some()
             || self.palette.is_some()
+            // v3320: egui does not list the cable chooser among the open popups.
+            || self.cable_choose.is_some()
             || self.rack_rename.is_some()
             || self.track_rename.is_some()
             || self.rack_newsub.is_some()
