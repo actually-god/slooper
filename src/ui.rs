@@ -12552,9 +12552,8 @@ impl App {
                 }
                 // The sliders set tenths; whole times stay whole.
                 let tenths = |ms: f32| (ms * 10.0).round() / 10.0;
-                // v3050: a fade reads as in its box, then how long that is.
                 let len_ms = self.se_len_ms(self.assets[asset_idx].data.len());
-                let fade = |ms: f32| format!("{} % ({} ms)", sample_header_tools::fade_percent_shown(ms, len_ms), tenths(ms));
+                let fade = |ms: f32| sample_header_tools::fade_length(ms, len_ms);
                 if (ed.fade_in_ms - cur.fade_in_ms).abs() > 0.01 || ed.fade_in_shape() != cur.fade_in_shape() {
                     v.push(format!(
                         "fade in {} \u{b7} {}",
@@ -39725,7 +39724,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
 const STRIP_MENU_HINT: &str = "Right-click the row to choose its controls.";
 
 /// Exactly one clip selected: an inline property row under the toolbar —
-/// per-clip **gain** (dB), **fade in** / **fade out** (ms) and length. The
+/// per-clip **gain** (dB), **fade in** / **fade out** (percent) and length. The
 /// fades are the sample's own for audio, the clip's for MIDI.
 /// Values write through live; the engine snapshot rides on drag release.
 fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
@@ -39741,7 +39740,8 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     };
     let name = a.name.clone();
     let sr = app.sample_rate.max(1) as f64;
-    let span = cl.span(a.samples());
+    let alen = a.timeline_len(app.sample_rate);
+    let span = cl.span(alen);
     // v1102: the sample-editor key (audio assets only), read while `a` is live.
     let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.edit_key(cl.asset as usize));
     // v2290 (card t_40eb5ad7): an audio clip shows its SAMPLE's fades, the
@@ -39810,7 +39810,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         // Budget the rail, padded value (including its unit), and label as
         // one wrap cell: add_sized is a layout offer, not a hard cap.
         let db_unit = " dB";
-        let ms_unit = " ms";
+        let percent_unit = " %";
         let slider_size = |ui: &egui::Ui, label: &str, widest_number: &str, unit: &str| {
             let sp = ui.spacing();
             let width = |text: &str, style: &egui::TextStyle| {
@@ -39859,35 +39859,51 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             if !sample_header_tools::is_enabled(app, id) {
                 continue;
             }
-            let mut ms = cur as f64 * 1000.0 / sr;
-            let before_f = ms;
+            // v3400: percent of the sound in the clip, which is what the engine
+            // fades over. Rail, box and rounding are the sample fades' own.
+            let len = cl.playable_len(alen);
+            let ms = |samples: u64| (samples as f64 * 1000.0 / sr) as f32;
+            let look = sample_header_tools::Number::percent_of_sample(ms(len));
+            let before_f = sample_header_tools::fade_percent(ms(cur), ms(len));
+            let mut percent = before_f;
             let r = ui.add_sized(
-                slider_size(ui, label, "5000", ms_unit),
-                crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
+                slider_size(ui, label, "99.999", percent_unit),
+                crate::kit::filled_slider(&mut percent, look.rail.clone())
                     .text(label)
-                    .suffix(ms_unit)
-                    .step_by(5.0)
-                    .max_decimals(0)
+                    .suffix(percent_unit)
+                    .logarithmic(true)
+                    .smallest_positive(look.finest.unwrap_or(1.0).into())
+                    .drag_value_speed(1.0)
+                    .max_decimals(look.decimals)
+                    // Whole samples rarely hit the typed percentage, and egui
+                    // drops a half-typed number whose value moved.
+                    .update_while_editing(false)
                     // An older project's fade stays exact, and may be longer.
                     .clamping(egui::SliderClamping::Edits),
             );
             r.clone().on_hover_text(if is_in {
-                "Fade-IN over the first N milliseconds of this clip \u{b7} commits on release"
+                "Fade-IN length, in percent of this clip's sound \u{b7} 100 % fades over all of it \u{b7} commits on release"
             } else {
-                "Fade-OUT over the last N milliseconds of this clip \u{b7} commits on release"
+                "Fade-OUT length, in percent of this clip's sound \u{b7} 100 % fades over all of it \u{b7} commits on release"
             });
-            if p_changed(&r, before_f, &mut ms) {
+            // Leaving the box without typing hands back its rounded text.
+            let edited = p_changed(&r, before_f, &mut percent)
+                && len > 0
+                && percent != sample_header_tools::fade_percent_shown(ms(cur), ms(len));
+            let mut now = cur;
+            if edited {
+                now = (f64::from(percent) / 100.0 * len as f64).round() as u64;
                 if let Some(cl) = app.arr.tracks[t].lanes[k].clips.get_mut(c) {
-                    let samples = (ms * sr / 1000.0) as u64;
                     if is_in {
-                        cl.fade_in = samples;
+                        cl.fade_in = now;
                     } else {
-                        cl.fade_out = samples;
+                        cl.fade_out = now;
                     }
                 }
             }
-            if r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary) {
-                app.status = format!("{name}: {label} {ms:.0} ms");
+            // A typed number has no release: it commits at once.
+            if (edited && !r.dragged()) || (r.drag_stopped() && !r.drag_stopped_by(egui::PointerButton::Secondary)) {
+                app.status = format!("{name}: {label} {}", sample_header_tools::fade_length(ms(now.min(len)), ms(len)));
                 app.push_project();
             }
         }
@@ -41151,31 +41167,15 @@ fn lane_row(
         }
         // Fade wedges visualise the envelope the sliders control: the
         // shaded triangle is where the clip is quieter than full level.
-        let wedge = COL_FADE_WEDGE;
-        if c.fade_in > 0 {
-            let fx = ((c.fade_in as f64 / sr * px) as f32).min(cres_audio.width());
-            if fx > 1.0 {
+        // v3400: on the engine's own ramps, so never across a silence pad.
+        let fades = c.fades(alen);
+        let (top, bottom) = (cres.min.y, cres.max.y);
+        for (silent, full, full_y) in [(fades.start, fades.in_end, top), (fades.end, fades.out_start, bottom)] {
+            let [silent, full] = [silent, full].map(|s| x_of(x0, s, sr, px));
+            if (full - silent).abs() > 1.0 {
                 ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(cres_audio.min.x, cres_audio.min.y),
-                        egui::pos2(cres_audio.min.x, cres_audio.max.y),
-                        egui::pos2(cres_audio.min.x + fx, cres_audio.min.y),
-                    ],
-                    wedge,
-                    egui::Stroke::NONE,
-                ));
-            }
-        }
-        if c.fade_out > 0 {
-            let fx = ((c.fade_out as f64 / sr * px) as f32).min(cres.width());
-            if fx > 1.0 {
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(cres.max.x - fx, cres.max.y),
-                        egui::pos2(cres.max.x, cres.min.y),
-                        egui::pos2(cres.max.x, cres.max.y),
-                    ],
-                    wedge,
+                    vec![egui::pos2(silent, top), egui::pos2(silent, bottom), egui::pos2(full, full_y)],
+                    COL_FADE_WEDGE,
                     egui::Stroke::NONE,
                 ));
             }
@@ -126513,6 +126513,8 @@ mod tests {
 
     // v3050: sample fades in percent of the sample (card t_8cf95895).
     include!("ui/v3050_fade_percent_tests.rs");
+    // v3400: clip fades in percent of the clip (card t_14ed7807).
+    include!("ui/v3400_clip_fade_percent_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");
