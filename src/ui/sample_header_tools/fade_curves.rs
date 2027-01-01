@@ -76,12 +76,14 @@ pub(super) fn take_echo(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp(echo_id()))
 }
 
-/// The user's part of a fade's curve menu: the saved curves, then the row that
-/// saves the current one. `label` names the fade. Returns the curve picked.
-pub(super) fn menu(ui: &mut Ui, label: &str, shape: FadeShape) -> Option<FadeShape> {
+/// The user's part of a fade's curve menu: the saved curves that `find` shows,
+/// then the row that saves the current one, whatever the search. `label` names
+/// the fade. Returns the curve picked.
+pub(super) fn menu(ui: &mut Ui, find: &crate::kit::MenuFilter, label: &str, shape: FadeShape) -> Option<FadeShape> {
     let mut picked = None;
-    let names = list();
-    if !names.is_empty() {
+    let mut names = list();
+    names.retain(|n| find.shows(n));
+    if !names.is_empty() && Curve::ALL.into_iter().any(|c| find.shows(c.name())) {
         ui.separator();
     }
     for name in &names {
@@ -98,6 +100,7 @@ pub(super) fn menu(ui: &mut Ui, label: &str, shape: FadeShape) -> Option<FadeSha
         }
         delete_menu(ui, &row, name);
     }
+    find.end_of_choices(ui);
     ui.separator();
     save_row(ui, shape);
     picked
@@ -178,3 +181,8 @@ fn delete_menu(ui: &Ui, row: &Response, name: &str) {
 #[cfg(test)]
 #[path = "v2640_saved_fade_curves_tests.rs"]
 mod tests;
+
+// v3350: the curve dropdown has a search box.
+#[cfg(test)]
+#[path = "v3350_fade_curve_search_tests.rs"]
+mod search_tests;

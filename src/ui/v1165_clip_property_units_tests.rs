@@ -12,13 +12,17 @@ fn v1165_clip_property_value_boxes_show_units_at_minimum_width() {
     assert!(win_visible(&app, 3) && is_docked(&app, 3) && dock_edge(&app, 3) == 1);
     // v2290: only MIDI clips keep their own fade sliders in the strip.
     let asset = app.assets.len() as u32;
-    let pattern = std::sync::Arc::new(crate::midipat::Pattern::new(120));
+    // 128 s, long enough for the widest percentage.
+    let mut pattern = crate::midipat::Pattern::new(120);
+    pattern.len_ticks = 256 * u32::from(crate::midipat::PPQ);
+    let pattern = std::sync::Arc::new(pattern);
     app.assets.push(crate::assets::Asset::midi(asset, "riff".into(), std::path::PathBuf::new(), pattern, false));
     let mut clip = Clip::new(asset, 0);
     app.sample_rate = 48_000;
     clip.gain = 10.0_f32.powf(-59.5 / 20.0);
-    clip.fade_in = 4995 * 48;
-    clip.fade_out = 5000 * 48;
+    // v3400: 99.995 % and 100 % of the clip.
+    clip.fade_in = 6_143_693;
+    clip.fade_out = 6_144_000;
     app.arr.insert(0, 0, clip);
     app.select_one((0, 0, 0));
 
@@ -51,7 +55,7 @@ fn v1165_clip_property_value_boxes_show_units_at_minimum_width() {
     drop(ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point));
     out.textures_delta.clear();
 
-    for (label, value, unit) in [("gain", -59.5, "dB"), ("fade in", 4995.0, "ms"), ("fade out", 5000.0, "ms")] {
+    for (label, value, unit) in [("gain", -59.5, "dB"), ("fade in", 99.995, "%"), ("fade out", 100.0, "%")] {
         let (_, caption, _) = header.iter().find(|(text, _, _)| text == label)
             .unwrap_or_else(|| panic!("missing clip property {label:?}: {header:?}"));
         // egui paints the numeric box just left of its label, with its

@@ -373,7 +373,7 @@ impl Number {
 
     /// v3050: percent of a sample `len_ms` long. Logarithmic like the times,
     /// so the shortest fades stay within reach on a long sample.
-    fn percent_of_sample(len_ms: f32) -> Self {
+    pub fn percent_of_sample(len_ms: f32) -> Self {
         Self {
             rail: 0.0..=100.0,
             typed: 0.0..=100.0,
@@ -572,7 +572,7 @@ fn percent_decimals(len_ms: f32) -> usize {
 /// v3050: a fade of `ms` as a share of a sample `len_ms` long. A longer fade
 /// plays over the whole sample, so it reads 100. Rounded just enough that a
 /// percentage survives being stored in milliseconds.
-fn fade_percent(ms: f32, len_ms: f32) -> f32 {
+pub(super) fn fade_percent(ms: f32, len_ms: f32) -> f32 {
     if ms > 0.0 && len_ms > 0.0 {
         egui::emath::round_to_decimals((f64::from(ms) / f64::from(len_ms) * 100.0).min(100.0), 4) as f32
     } else {
@@ -583,6 +583,11 @@ fn fade_percent(ms: f32, len_ms: f32) -> f32 {
 /// The percentage as its box shows it.
 pub(super) fn fade_percent_shown(ms: f32, len_ms: f32) -> f32 {
     egui::emath::round_to_decimals(f64::from(fade_percent(ms, len_ms)), percent_decimals(len_ms)) as f32
+}
+
+/// A fade as its box shows it, then how long that is.
+pub(super) fn fade_length(ms: f32, len_ms: f32) -> String {
+    format!("{} % ({} ms)", fade_percent_shown(ms, len_ms), (ms * 10.0).round() / 10.0)
 }
 
 const FADE_HELP: &str = "Sample fade length, in percent of the sample \u{b7} affects every clip that uses this sample \u{b7} \
@@ -666,15 +671,15 @@ fn fade_parts(ui: &mut Ui, label: &str, is_in: bool, number: &Number, caption_w:
         .height(2.0 * ui.spacing().combo_height)
         // Typing a name must not close the menu; a pick closes it itself.
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show_ui(ui, |ui| {
-            for k in Curve::ALL.map(FadeShape::Preset) {
+        .show_ui(ui, crate::kit::searchable(|ui, find| {
+            for k in Curve::ALL.map(FadeShape::Preset).into_iter().filter(|k| find.shows(k.name())) {
                 if ui.selectable_label(shape == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
                     picked = Some(k);
                     ui.close();
                 }
             }
-            picked = picked.or(fade_curves::menu(ui, label, shape));
-        })
+            picked = picked.or(fade_curves::menu(ui, find, label, shape));
+        }))
         .response | fade_picture(ui, shape, is_in))
         .on_hover_text(format!("{} \u{b7} {FADE_CURVE_HELP}", shape.label()));
     let mut response = length | picker;

@@ -36,7 +36,7 @@ fn click(app: &mut App, ctx: &Context, want: &str) {
 }
 
 /// Show the fades of asset `k` in the clip row or in the editor, not both.
-fn show(app: &mut App, ctx: &Context, k: usize, strip: bool) {
+pub(super) fn show(app: &mut App, ctx: &Context, k: usize, strip: bool) {
     let clips = &app.arr.tracks[0].lanes[0].clips;
     let clip = clips.iter().position(|c| c.asset as usize == k).expect("a clip of this asset");
     app.sel_clips.clear();
@@ -53,7 +53,7 @@ fn show(app: &mut App, ctx: &Context, k: usize, strip: bool) {
 
 /// The curve picker of the fade called `label`: what it reads, and where.
 #[track_caller]
-fn picker(app: &mut App, ctx: &Context, label: &str) -> (String, Pos2) {
+pub(super) fn picker(app: &mut App, ctx: &Context, label: &str) -> (String, Pos2) {
     let all = texts(app, ctx);
     let cap = all.iter().rev().find(|(t, _)| t == label).expect("the fade's caption").1;
     all.iter().filter(|(_, r)| r.min.x > cap.max.x && (r.center().y - cap.center().y).abs() < 4.0)
@@ -87,12 +87,12 @@ fn save_as(app: &mut App, ctx: &Context, name: &str) {
     click(app, ctx, "save curve");
 }
 
-fn edit(app: &App, k: usize) -> SampleEdit {
+pub(super) fn edit(app: &App, k: usize) -> SampleEdit {
     app.sample_edits.get(&app.assets[k].edit_key(k)).cloned().unwrap_or_default()
 }
 
 /// Two samples with fades, each with a clip. The first one's fade in is bent.
-fn rig(tag: &str) -> (App, Context, [usize; 2]) {
+pub(super) fn rig(tag: &str) -> (App, Context, [usize; 2]) {
     let (mut app, ctx, first, key) = v1105_selected_sample(tag);
     ctx.global_style_mut(|s| s.animation_time = 0.0);
     let _ = std::fs::remove_dir_all(dir());

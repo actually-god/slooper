@@ -798,6 +798,10 @@ project saved on an audio clip still play the same way, on top of the
 sample's fades. A dark triangle in the clip corner shows a clip fade, and
 **reset** clears it.
 
+A clip fade is set in percent of the sound in the clip, so 100 % always fades
+over all of it. Silence added before or after the sound does not count.
+Trimming the clip keeps the fade's duration and changes its percentage.
+
 **Split** (toolbar icon) or **`S`** cuts every selected clip at the
 playhead into two halves that keep playing seamlessly (the right half
 continues the source at the matching offset). The playhead must be
