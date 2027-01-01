@@ -10693,9 +10693,6 @@ impl App {
                 .and_then(|a| a.pattern.as_ref())
                 .map(|p| p.bpm.max(1))
                 .unwrap_or(120);
-            let tick_s = |tick: u32, bpm: u16| {
-                tick as f64 * 60.0 / bpm.max(1) as f64 / PPQ as f64 * sr as f64
-            };
             let s_tick = |s: f64| {
                 ((s / sr as f64) * bpm0 as f64 / 60.0 * PPQ as f64)
                     .round()
@@ -10711,58 +10708,37 @@ impl App {
                 else {
                     continue;
                 };
-                let alen = self.asset_len(cl.asset);
-                let w0 = cl.data_start() as f64;
-                let w1 = cl.data_end(alen).max(cl.data_start()) as f64;
+                // v3720: where playback puts each event: trim and stretch
+                // included. `None` = trimmed away by the clip edges.
+                let (ctx, span) = (crate::tempo::TickCtx::legacy(), cl.span(self.asset_len(cl.asset)));
+                let place = |t: u32| {
+                    let at = ctx.place(&pat, cl, t, span, sr)?;
+                    Some(s_tick((at - base) as f64))
+                };
                 for n in pat.notes.iter() {
-                    let at = (cl.pos as f64) + tick_s(n.start, pat.bpm);
-                    if at < w0 || at >= w1 {
-                        continue; // trimmed away by the clip edges
-                    }
-                    let st = s_tick(at - base as f64);
+                    let Some((on, held)) = ctx.place_note(&pat, cl, n, span, sr) else {
+                        continue;
+                    };
+                    let st = s_tick((on - base) as f64);
+                    let len = s_tick((on + held - base) as f64).saturating_sub(st).max(1);
                     // The curve table is per pattern: bring the entry along.
                     let bend = n.bend.and_then(|i| pat.note_bends.get(i as usize)).map(|nb| {
                         out.note_bends.push(nb.clone());
                         out.note_bends.len() as u32 - 1
                     });
-                    out.notes.push(Note { start: st, bend, ..*n });
-                    out.len_ticks = out.len_ticks.max(st + n.len + 1);
+                    out.notes.push(Note { start: st, len, bend, ..*n });
+                    out.len_ticks = out.len_ticks.max(st + len + 1);
                 }
-                for e in pat.ccs.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.ccs.push(Cc {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
-                for e in pat.press.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.press.push(Press {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
-                for e in pat.bends.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.bends.push(Bend {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
+                out.ccs.extend(pat.ccs.iter().filter_map(|e| Some(Cc { at: place(e.at)?, ..*e })));
+                out.press.extend(pat.press.iter().filter_map(|e| Some(Press { at: place(e.at)?, ..*e })));
+                out.bends.extend(pat.bends.iter().filter_map(|e| Some(Bend { at: place(e.at)?, ..*e })));
                 // Glides stay glides. One that a clip edge cuts keeps its
                 // shape as straight pieces.
                 if out.bend_segs.is_empty() {
                     out.glide_ch = pat.glide_ch;
                 }
                 for g in pat.bend_segs.iter() {
-                    let place = |t: u32| (cl.pos as f64) + tick_s(t, pat.bpm);
-                    let inside = |t: u32| place(t) >= w0 && place(t) < w1;
+                    let inside = |t: u32| place(t).is_some();
                     let mut parts = vec![*g];
                     if !inside(g.t0) || !inside(g.t1) {
                         let mut baked = Vec::new();
@@ -10770,22 +10746,11 @@ impl App {
                         baked.retain(|b| inside(b.at));
                         parts = Pattern::glides_through(&baked);
                     }
-                    let shift = |t: u32| s_tick(place(t) - base as f64);
-                    out.bend_segs.extend(parts.iter().map(|g| crate::midipat::BendSeg {
-                        t0: shift(g.t0),
-                        t1: shift(g.t1),
-                        ..*g
+                    out.bend_segs.extend(parts.iter().filter_map(|g| {
+                        Some(crate::midipat::BendSeg { t0: place(g.t0)?, t1: place(g.t1)?, ..*g })
                     }));
                 }
-                for e in pat.polys.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.polys.push(Poly {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
+                out.polys.extend(pat.polys.iter().filter_map(|e| Some(Poly { at: place(e.at)?, ..*e })));
             }
             out.sort();
             out.bake_bends();
