@@ -4,7 +4,10 @@
 
 use super::{App, ClipId, ECHO_PREVIEW_STOPPED};
 use crate::audio::{Cmd, PREVIEW_ALONE};
+use eframe::egui;
 use std::sync::Arc;
+
+const WAIT_FOR_AUDIO: &str = "wait for the audio engine";
 
 /// `App::preview_playing` of a clip audition. Not a rack key, so a click on the
 /// clip's rack row still starts that row's own preview.
@@ -22,6 +25,27 @@ impl App {
         match one {
             Some((id, a)) if !a.is_midi() && !a.is_auto() => Ok(id),
             _ => Err("select one audio clip first"),
+        }
+    }
+
+    /// The clip row follows the same placement key as the shortcut, never the
+    /// rack's whole-file preview (even if it is playing this clip's asset).
+    pub(super) fn clip_audition_button(&mut self, ui: &mut egui::Ui) {
+        let target = self.clip_audition_target();
+        let playing = self.preview_playing.as_deref()
+            .is_some_and(|p| target.is_ok_and(|id| key(id) == p));
+        let reason = target.err().or((!playing && self.sample_rate == 0).then_some(WAIT_FOR_AUDIO));
+        let label = if playing { "Stop audition" } else { "Play from playhead" };
+        let button = ui.add_enabled(reason.is_none(), egui::Button::new(crate::kit::transport_label(label)));
+        let button = if let Some(why) = reason {
+            button.on_disabled_hover_text(why)
+        } else if playing {
+            button.on_hover_text("Stop auditioning this clip")
+        } else {
+            button.on_hover_text("Play only this clip from the playhead to its end. Playback and recording continue underneath.")
+        };
+        if button.clicked() {
+            self.toggle_clip_audition();
         }
     }
 
@@ -56,7 +80,7 @@ impl App {
     /// stretch, gain and fades.
     fn clip_from_playhead(&self, (t, k, c): ClipId) -> Result<Arc<[f32]>, &'static str> {
         if self.sample_rate == 0 {
-            return Err("wait for the audio engine");
+            return Err(WAIT_FOR_AUDIO);
         }
         let engine = &self.backend.engine;
         let (table, arr) = engine.playback_project(

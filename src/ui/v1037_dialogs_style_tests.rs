@@ -12,11 +12,11 @@
 //     -> `kit::dialog_field` (19 px; monospace only for the numeric Set value).
 //   * notes: Learn knob's first hint was italic, its siblings plain; Instance
 //     routing's 'none reported' / empty-state / legend hints -> `kit::dialog_note`
-//     (weak 9 px, the Rename / Set value / SAVE PROJECT recipe). The routing
+//     (weak small, the Rename / Set value / SAVE PROJECT recipe). The routing
 //     window's two explanatory PARAGRAPHS (NO_GRAPH_COPY / DEVICES_COPY) stay
 //     small at full tone on purpose: the weak tone is 2.70:1 (law 8) and must
 //     not be applied to MORE copy.
-//   * buttons already identical (13 px default Button chrome, 18 px tall,
+//   * buttons already identical (body size default Button chrome, 18 px tall,
 //     2 px rounding) - asserted so they stay that way.
 
 type V1037Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
@@ -152,7 +152,9 @@ fn v1037_dialog_controls_share_one_style() {
         let b = v1037_box(&v, bx, around);
         // 0.5 px: the monospace Set value box rounds its font metrics 0.125 px taller.
         assert!((b.height() - ref_h).abs() < 0.5, "{label}: text box is {ref_h} px tall like SAVE PROJECT's name box, got {b:?}");
-        assert_eq!(v1037_find(&v, around).1, 13.0, "{label}: box text is the 13 px body size");
+        // The numeric box is monospace text, which has a size of its own.
+        let px = if label == "setvalue" { 13.0 } else { crate::kit::TEXT_BODY_PX };
+        assert_eq!(v1037_find(&v, around).1, px, "{label}: box text size");
     }
     // the name boxes are proportional (same family as SAVE PROJECT's), only the
     // numeric Set value box is monospace: widths of the same glyph differ.
@@ -162,7 +164,7 @@ fn v1037_dialog_controls_share_one_style() {
     let w_num = v1037_find(&sv2, "50").3.width() / 2.0;
     assert!(w_num > w_name, "numeric Set value box is monospace ({w_num} vs {w_name} px/char)");
 
-    // ---- notes: weak 9 px, never italic/full-tone ----
+    // ---- notes: weak small, never italic/full-tone ----
     for (label, seed, note) in [
         ("rename", &rename as Seed, "/x/kick.wav"),
         ("setvalue", &setvalue, "Value in dB \u{b7} Enter applies, Esc cancels"),
@@ -173,11 +175,11 @@ fn v1037_dialog_controls_share_one_style() {
             .iter()
             .find(|(s, ..)| s.replace('\n', " ").trim() == note.trim())
             .unwrap_or_else(|| panic!("{label}: note {note:?} not painted"));
-        assert_eq!(n.1, 9.0, "{label}: note is the 9 px small style");
+        assert_eq!(n.1, crate::kit::TEXT_SMALL_PX, "{label}: note is the small style");
         assert_eq!(n.2, ctx.global_style().visuals.weak_text_color(), "{label}: note wears the weak tone");
     }
 
-    // ---- buttons: identical chrome in every dialog (13 px label, 18 px tall, 2 px corner) ----
+    // ---- buttons: identical chrome in every dialog (label, 18 px tall, 2 px corner) ----
     for (label, seed, btn) in [
         ("rename", &rename as Seed, "Apply"),
         ("newsub", &newsub, "Create"),
@@ -191,7 +193,7 @@ fn v1037_dialog_controls_share_one_style() {
     ] {
         let (v, _) = v1037_open(&mut app, seed);
         let t = v1037_find(&v, btn);
-        assert_eq!(t.1, 13.0, "{label}: {btn} label is 13 px");
+        assert_eq!(t.1, crate::kit::TEXT_BODY_PX, "{label}: {btn} label is body size");
         let c = t.3.center();
         let fr = v
             .iter()

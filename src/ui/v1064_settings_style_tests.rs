@@ -5,7 +5,7 @@
 // DRIFT FOUND (before -> after; the reference is named per row):
 //   * section headings: the INPUTS / OUTPUTS port lists and the MIDI DEVICES
 //     list re-spelled `RichText::new(t).strong()` while `settings_sect` owned
-//     the in-panel heading -> ONE `kit::section_title` (13 px strong; zero
+//     the in-panel heading -> ONE `kit::section_title` (body size strong; zero
 //     px/tone change - it IS the settings_sect recipe, now shared).
 //   * notes: 24 hand-spelled `.weak().small()` recipes across the panel, the
 //     io-health rows and both port lists -> `kit::dialog_note` (the v1037
@@ -22,7 +22,7 @@
 //   * the SETTINGS heading rides `kit::dialog_title` (the v1037 18 px strong
 //     chrome) instead of a bare `ui.heading(RichText::new(..).strong())`.
 // Buttons / checkboxes / combos already shared the default egui chrome with
-// the main GUI (13 px label, 2 px rounding, 18 px tall) - asserted below so
+// the main GUI (label, 2 px rounding, 18 px tall) - asserted below so
 // they stay that way.
 
 type V1064Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
@@ -93,10 +93,10 @@ fn v1064_settings_controls_share_one_style() {
     let titles = v.iter().filter(|(s, ..)| s == "SETTINGS").count();
     assert_eq!(titles, 1, "one SETTINGS title, in the window header");
 
-    // ---- section headings: 13 px STRONG (kit::section_title == the settings_sect idiom)
+    // ---- section headings: STRONG (kit::section_title == the settings_sect idiom)
     for head in ["MONITORING", "ASSET PREVIEW", "PROJECTS"] {
         let h = v1064_find(&v, head);
-        assert_eq!(h.1, 13.0, "{head}: section heading is the 13 px body size");
+        assert_eq!(h.1, crate::kit::TEXT_BODY_PX, "{head}: section heading is the body size");
         assert_eq!(
             h.2,
             st.strong_text_color(),
@@ -104,17 +104,17 @@ fn v1064_settings_controls_share_one_style() {
         );
     }
 
-    // ---- notes: weak 9 px (kit::dialog_note), never a spelled-out twin
+    // ---- notes: weak small (kit::dialog_note), never a spelled-out twin
     for note in ["Scales the whole interface; applied live.", "visible panels:"] {
         let n = v1064_find(&v, note);
-        assert_eq!(n.1, 9.0, "{note:?}: note is the 9 px small style");
+        assert_eq!(n.1, crate::kit::TEXT_SMALL_PX, "{note:?}: note is the small style");
         assert_eq!(n.2, st.weak_text_color(), "{note:?}: note wears the weak tone");
     }
 
     // ---- text boxes: the ONE 19 px dialog_field row (reference: SAVE PROJECT
-    // name box, v1037) - the search box is proportional 13 px.
+    // name box, v1037) - the search box is proportional body size.
     let sb = v1064_find(&v, "search settings\u{2026}");
-    assert_eq!(sb.1, 13.0, "search box text is the 13 px body size");
+    assert_eq!(sb.1, crate::kit::TEXT_BODY_PX, "search box text is the body size");
     let bx = st.extreme_bg_color;
     let c = sb.3.center();
     let box_h = v
@@ -128,11 +128,11 @@ fn v1064_settings_controls_share_one_style() {
         "search box is the {box_h} px dialog_field row (~19)"
     );
 
-    // ---- buttons: identical chrome to the main GUI (13 px label, 2 px
+    // ---- buttons: identical chrome to the main GUI (label, 2 px
     // rounding, 18 px tall frame - the v1037 button contract)
     for btn in ["Apply", "Browse\u{2026}"] {
         let b = v1064_find(&v, btn);
-        assert_eq!(b.1, 13.0, "{btn}: button label is 13 px");
+        assert_eq!(b.1, crate::kit::TEXT_BODY_PX, "{btn}: button label is body size");
         let c = b.3.center();
         let fr = v
             .iter()
@@ -144,15 +144,15 @@ fn v1064_settings_controls_share_one_style() {
         assert_eq!(fr.1.height(), 18.0, "{btn}: frame is 18 px tall");
     }
 
-    // ---- checkboxes: the 13 px body label (the main-GUI checkbox idiom)
+    // ---- checkboxes: the body label (the main-GUI checkbox idiom)
     let cb = v1064_find(&v, "asset rack");
-    assert_eq!(cb.1, 13.0, "checkbox label is the 13 px body size");
+    assert_eq!(cb.1, crate::kit::TEXT_BODY_PX, "checkbox label is the body size");
 
     // ---- the interface-scale slider: the kit clip-properties cell - track
     // band + trailing fill in the selected-chip token (ui.rs clip props paint
     // the same pair; the bare default slider had no trailing fill).
     let val = v1064_find(&v, "1.00");
-    assert_eq!(val.1, 13.0, "scale slider value is the 13 px body size");
+    assert_eq!(val.1, crate::kit::TEXT_BODY_PX, "scale slider value is the body size");
     let track = v
         .iter()
         .filter(|(s, _, _, r)| {

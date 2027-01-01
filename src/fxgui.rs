@@ -1790,6 +1790,10 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor, drawn: u32) {
     // unchanged: enum params pick, step params snap, units ride the
     // readout; v1..v3 scripts declare neither and render as plain
     // sliders.
+    // v3450: each parameter stacks a control and its small readout.
+    // Recover the extra text height from those two gaps, not the window.
+    let gap = &mut ui.spacing_mut().item_spacing.y;
+    *gap = gap.min(0.5);
     for (k, p) in ed.desc.params.iter().enumerate() {
         if 1u32.checked_shl(k as u32).is_some_and(|bit| drawn & bit != 0) {
             continue;
