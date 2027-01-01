@@ -341,6 +341,8 @@
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
 // v3540: the automatic track height fits the mixer strip.
 #[path = "v3540_track_height_tests.rs"] mod v3540_track_height_pins;
+// v3720: Alt+wheel zooms the track heights.
+#[path = "v3720_track_zoom_tests.rs"] mod v3720_track_zoom_pins;
 
 // v3630: the search key filters the synth picker while it is in use.
 #[path = "v3630_synth_find_tests.rs"] mod v3630_synth_find_pins;

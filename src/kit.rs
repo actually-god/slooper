@@ -1881,8 +1881,8 @@ impl ToolCursor {
 // docs/USAGE.md "Modifier cursors".
 //
 // Icons (egui 0.36 CursorIcon set — no custom glyphs):
-//   ZoomIn     ctrl/cmd+wheel time zoom (arrangement + roll); alt+wheel row
-//              zoom shares it — egui has no axis-specific zoom glyph (the
+//   ZoomIn     ctrl/cmd+wheel time zoom (arrangement + roll); alt+wheel track
+//              height zoom (arrangement, v3720) and row zoom (roll) share it — egui has no axis-specific zoom glyph (the
 //              ZoomIn/ZoomOut pair encodes wheel DIRECTION, unknowable at
 //              hover time). Documented gap, not faked with a resize glyph
 //              (that vocabulary belongs to the law-5 separator family).
@@ -1898,8 +1898,8 @@ impl ToolCursor {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ModSurface {
     /// The timeline lane area (grid_vis): ctrl/cmd+wheel = time zoom,
-    /// shift+wheel = horizontal pan. Alt has NO entry here — the snap
-    /// bypass lives on the curve canvas (Automation). The ruler band above
+    /// shift+wheel = horizontal pan, alt+wheel = track height zoom (v3720).
+    /// The snap bypass lives on the curve canvas (Automation). The ruler band above
     /// keeps its own v35 owner cursor (PointingHand / ResizeHorizontal).
     Arrangement,
     /// The roll canvas (canvas_rect): ctrl/cmd+wheel = time zoom, alt+wheel
@@ -1937,6 +1937,8 @@ pub fn modifier_cursor(
                 Some(C::ZoomIn) // wheel = timeline time zoom (ui_root router)
             } else if modifiers.shift {
                 Some(C::AllScroll) // wheel = horizontal pan (ui_root router)
+            } else if modifiers.alt {
+                Some(C::ZoomIn) // wheel = track height zoom (ui_root router)
             } else {
                 None
             }
