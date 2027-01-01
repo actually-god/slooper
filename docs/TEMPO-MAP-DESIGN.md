@@ -535,7 +535,7 @@ src/midipat.rs @@ pub fn len_samples(&self, rate: u32) -> u64 { @@ C4 pattern sp
 src/midipat.rs @@ let us = (60_000_000u32 / self.bpm.max(1) as u32) @@ C5 SMF export: ONE tempo meta (≈L890)
 src/assets.rs @@ (Some(pat), _) => pat.len_samples(sample_rate.max(1)), @@ C6 Asset::timeline_len (≈L66)
 src/audio/mod.rs @@ Some(Some(pat)) => tc.alen(pat, c, sr), @@ C7 clip length of a MIDI clip (v420: via TickCtx; selection render) (≈L3379)
-src/audio/mod.rs @@ let s0 = tc.at(pat, cl, note.start, sr); @@ C8 (v420 DONE: TickCtx walk) RT/offline note scheduling (x20 ticks_to_samples sites, 4 render fns) (≈L4313)
+src/audio/mod.rs @@ let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue }; @@ C8 (v420 DONE: TickCtx walk; v3130: via `TickCtx::place_note` / `place`, stretch included) RT/offline note scheduling (x20 ticks_to_samples sites, 4 render fns) (≈L5364)
 src/ui.rs @@ tick as f64 * 60.0 / bpm.max(1) as f64 / PPQ as f64 * sr as f64 @@ C9 bounce-to-one-pattern tick_s (hand-rolled spb) (≈L9295)
 src/ui.rs @@ pat.samples_to_ticks(at.saturating_sub(start), self.sample_rate.max(1)) @@ C10 roll record/paste position (≈L16099)
 src/ui.rs @@ let base = pat.ticks_to_samples(from_tick, sr); @@ C11 MIDI audition/preview render (≈L16255)

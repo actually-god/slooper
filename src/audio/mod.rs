@@ -1552,7 +1552,7 @@ pub struct Engine {
     /// PRESERVE RHYTHM warp is derived. `set_project` and `set_tempo_map`
     /// both re-derive from this, so a map edit re-warps without a GUI push.
     src_proj: std::sync::Mutex<Option<SrcProject>>,
-    /// v431: small FIFO of baked warps (keyed by the source Arc identity +
+    /// v431: cache of baked warps and v3080 clip stretches (keyed by the source Arc identity +
     /// window + segments), so a clip drag inside one section never re-bakes.
     bake_cache: std::sync::Mutex<Vec<BakeEntry>>,
     /// v0.11 R5: automation asset table (parallel to `assets`) + gen.
@@ -2906,11 +2906,20 @@ impl Engine {
         self.publish_project(assets, arr, len);
     }
 
-    /// v431: derive the PRESERVE RHYTHM warp (identity when no clip needs
-    /// one - the same Arcs come back, so the default path is byte-for-byte
+    /// v3080: the audio every clip of a project plays 1:1, stretched clips
+    /// baked (or fetched from the playback cache). For UI code that mixes
+    /// clips itself.
+    pub(crate) fn stretched_project(
+        &self, assets: Arc<AssetTable>, arr: Arc<Arrangement>,
+    ) -> (Arc<AssetTable>, Arc<Arrangement>) {
+        derive_stretch(&self.bake_cache, assets, arr)
+    }
+
+    /// v431: derive the PRESERVE RHYTHM warp (and v3080 the clip stretches;
+    /// identity when no clip needs one - the same Arcs come back, so the default path is byte-for-byte
     /// today's) and publish the result.
     fn publish_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
-        let (assets, arr, len) = derive_rhythm(
+        let (assets, arr, len) = derive_project(
             &self.bake_cache, self.tempo_map().as_deref(), self.sample_rate(), assets, arr, len,
         );
         // v229 (OPT-R2): the clip-xf pair table is derived HERE (manager
@@ -3563,11 +3572,11 @@ pub(crate) struct OfflineRender {
 }
 
 impl OfflineRender {
-    /// Bake any preserve-rhythm audio from the captured tempo map on the
-    /// worker, without republishing the result or redoing it for each stem.
+    /// Bake stretched clips, and any preserve-rhythm audio from the captured
+    /// tempo map, on the worker, without republishing the result or redoing it for each stem.
     pub(crate) fn prepare(mut self) -> Self {
         let p = &mut self.project;
-        (p.assets, p.arr, p.len) = derive_rhythm(
+        (p.assets, p.arr, p.len) = derive_project(
             &std::sync::Mutex::default(), p.tempo.as_deref(), p.rate,
             p.assets.clone(), p.arr.clone(), p.len,
         );
@@ -5360,13 +5369,8 @@ fn stage_midi_events(
 ) {
     let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
-    let base = cl.pos.saturating_sub(cl.cut);
     for note in pat.notes.iter() {
-        let s0 = tc.at(pat, cl, note.start, sr);
-        if s0 < cl.cut || s0 - cl.cut >= span {
-            continue;
-        }
-        let on = base + s0;
+        let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
         let vel = (note.vel as f32 * cl.gain * cl.fade_at(on, avail))
             .clamp(0.0, 127.0)
             .round() as u8;
@@ -5374,22 +5378,15 @@ fn stage_midi_events(
             continue;
         }
         ev.push((on, 3, note.ch, note.note, vel));
-        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         ev.push((on + len_s, 0, note.ch, note.note, 0));
     }
     for m in pat.ccs.iter() {
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
-        ev.push((base + s, 1, m.ch, m.num, m.val));
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
+        ev.push((at, 1, m.ch, m.num, m.val));
     }
     for m in pat.press.iter() {
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
-        ev.push((base + s, 2, m.ch, 0, m.val));
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
+        ev.push((at, 2, m.ch, 0, m.val));
     }
     // v42/MPE lanes: bends (kind 5, 14-bit split) and per-note AT (kind 4).
     // v167 (pbc-1): events inside an owned note curve's tick window are
@@ -5401,12 +5398,9 @@ fn stage_midi_events(
         if crate::midipat::Pattern::in_curve_region(&regs, m.at) {
             continue;
         }
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
         ev.push((
-            base + s,
+            at,
             5,
             m.ch,
             (m.val & 0x7F) as u8,
@@ -5419,11 +5413,8 @@ fn stage_midi_events(
         });
     }
     for m in pat.polys.iter() {
-        let s = tc.at(pat, cl, m.at, sr);
-        if s < cl.cut || s - cl.cut >= span {
-            continue;
-        }
-        ev.push((base + s, 4, m.ch, m.note, m.val));
+        let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
+        ev.push((at, 4, m.ch, m.note, m.val));
     }
 }
 
@@ -5516,8 +5507,8 @@ pub(crate) fn curve_wire_st(msg: [u8; 3]) -> f32 {
 /// v167: materialize every active curve of `pat` that overlaps the ABSOLUTE
 /// sample window [w0, w1) into kind-7 events via [`note_curve_events`] —
 /// the single per-note generator shared by both staging passes, the roll
-/// preview and the pins. The note trim law mirrors note staging
-/// (`s0 < cut || s0 - cut >= span` skips). RT-safe given a non-allocating
+/// preview and the pins. Notes are placed and trimmed like in note staging
+/// (`TickCtx::place_note`). RT-safe given a non-allocating
 /// `push` (scratch Vec / ev buffer behind it).
 fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
     pat: &crate::midipat::Pattern,
@@ -5530,7 +5521,6 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
 ) {
     let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
-    let base = cl.pos.saturating_sub(cl.cut);
     // v214: notes this pass actually renders (same trim law as below), so
     // the per-note reset is suppressed only by OWNERS that exist here.
     let mut owned: Vec<(u8, u64, u64)> = Vec::new();
@@ -5540,12 +5530,8 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = tc.at(pat, cl, note.start, sr);
-        if s0 < cl.cut || s0 - cl.cut >= span {
-            continue;
-        }
-        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
-        owned.push((note.ch, base + s0, base + s0 + len_s));
+        let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
+        owned.push((note.ch, on, on + len_s));
     }
     for note in pat.notes.iter() {
         let Some(i) = note.bend else { continue };
@@ -5553,12 +5539,7 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = tc.at(pat, cl, note.start, sr);
-        if s0 < cl.cut || s0 - cl.cut >= span {
-            continue; // same trim law as the note staging above
-        }
-        let on = base + s0;
-        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
+        let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
         let allow = !curve_owner_at(&owned, note.ch, on + len_s);
         note_curve_events(nb, note.ch, on, len_s, w0, w1, allow, &mut push);
     }
@@ -5600,9 +5581,10 @@ pub(crate) fn note_curve_events<F: FnMut(u64, u8, u8, u8)>(
     let b = r.min(w1);
     if a < b {
         let mut prev = f32::NAN;
+        let shaped = nb.shaped();
         for s in a..b {
             let t = ((s - on) as f32 / len_s as f32).clamp(0.0, 1.0);
-            let st = nb.cents_at(t) * 0.01;
+            let st = nb.cents_with(t, shaped) * 0.01;
             if !prev.is_nan() && (st - prev).abs() < 1e-4 {
                 continue;
             }
@@ -6305,17 +6287,12 @@ fn stage_track_events(
             let avail = tc.alen(pat, cl, sr);
             let span = cl.span(avail);
             // Clip timeline window vs this block.
-            if cl.end(avail) <= p0 || cl.pos >= span_end {
+            if cl.ring_end(avail) <= p0 || cl.pos >= span_end {
                 continue;
             }
-            let base = cl.pos.saturating_sub(cl.cut);
             for note in pat.notes.iter() {
-                let s0 = tc.at(pat, cl, note.start, sr);
-                if s0 < cl.cut || s0 - cl.cut >= span {
-                    continue; // head trimmed away or past clip end
-                }
-                let on = base + s0;
-                let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
+                // Skipped: head trimmed away or past clip end.
+                let Some((on, len_s)) = tc.place_note(pat, cl, note, span, sr) else { continue };
                 if on >= p0 && on < span_end {
                     let vel = (note.vel as f32 * cl.gain * cl.fade_at(on, avail))
                         .clamp(0.0, 127.0)
@@ -6324,7 +6301,8 @@ fn stage_track_events(
                         ev.push(((on - p0) as usize, 3, note.ch, note.note, vel));
                     }
                     let off_tl = on + len_s;
-                    if off_tl >= p0 && off_tl < span_end {
+                    // v3130: `<=`, as below: the next block no longer looks for it.
+                    if off_tl >= p0 && off_tl <= span_end {
                         ev.push(((off_tl - p0) as usize, 0, note.ch, note.note, 0));
                     }
                     *ring = (*ring).max(off_tl);
@@ -6334,22 +6312,18 @@ fn stage_track_events(
                     *ring = (*ring).max(on + len_s);
                 }
             }
+            // v3130: past its end a clip only still owes note-offs.
+            if cl.end(avail) <= p0 {
+                continue;
+            }
             for m in pat.ccs.iter() {
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push(((at - p0) as usize, 1, m.ch, m.num, m.val));
                 }
             }
             for m in pat.press.iter() {
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push(((at - p0) as usize, 2, m.ch, 0, m.val));
                 }
@@ -6366,11 +6340,7 @@ fn stage_track_events(
                 if crate::midipat::Pattern::in_curve_region(regs, m.at) {
                     continue;
                 }
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push((
                         (at - p0) as usize,
@@ -6387,11 +6357,7 @@ fn stage_track_events(
                 });
             }
             for m in pat.polys.iter() {
-                let s = tc.at(pat, cl, m.at, sr);
-                if s < cl.cut || s - cl.cut >= span {
-                    continue;
-                }
-                let at = base + s;
+                let Some(at) = tc.place(pat, cl, m.at, span, sr) else { continue };
                 if at >= p0 && at < span_end {
                     ev.push(((at - p0) as usize, 4, m.ch, m.note, m.val));
                 }
@@ -6445,21 +6411,15 @@ impl Proc {
                         return false;
                     };
                     let avail = tc.alen(pat, cl, sr);
-                    if cl.pos >= p0 || cl.end(avail) <= p0 {
+                    if cl.pos >= p0 || cl.ring_end(avail) <= p0 {
                         return false;
                     }
                     let span = cl.span(avail);
-                    let base = cl.pos.saturating_sub(cl.cut);
                     pat.notes.iter().any(|n| {
                         if n.note != note || n.ch != ch {
                             return false;
                         }
-                        let s0 = tc.at(pat, cl, n.start, sr);
-                        if s0 < cl.cut || s0 - cl.cut >= span {
-                            return false;
-                        }
-                        let on = base + s0;
-                        on < p0 && on + tc.len_of(pat, cl, n.start, n.len, sr).max(1) > p0
+                        tc.place_note(pat, cl, n, span, sr).is_some_and(|(on, len)| on < p0 && on + len > p0)
                     })
                 })
         })
@@ -8315,6 +8275,115 @@ fn clip_read_segments(p0: u64, n: usize, lead: u64, wrap: (u64, u64)) -> ([(u64,
 /// v431: the project exactly as pushed (assets, arrangement, length).
 type SrcProject = (Arc<AssetTable>, Arc<Arrangement>, u64);
 
+/// Everything baked before a project can be mixed 1:1: clip stretches, then
+/// the tempo warp on top. Playback and export both come through here, always
+/// off the RT thread.
+fn derive_project(
+    cache: &std::sync::Mutex<Vec<BakeEntry>>,
+    map: Option<&crate::tempo::CompiledMap>,
+    sr: u32,
+    assets: Arc<AssetTable>,
+    arr: Arc<Arrangement>,
+    len: u64,
+) -> (Arc<AssetTable>, Arc<Arrangement>, u64) {
+    cache.lock().unwrap().iter_mut().for_each(|e| e.used = false);
+    let (assets, arr) = derive_stretch(cache, assets, arr);
+    let out = derive_rhythm(cache, map, sr, assets, arr, len);
+    // Keep what this project plays, however many clips that is, plus the
+    // newest others (undo, a clip dragged back): at most 16 and 256 MB.
+    let mut cache = cache.lock().unwrap();
+    let (mut count, mut samples) = (0, 0);
+    for i in (0..cache.len()).rev().filter(|&i| !cache[i].used).collect::<Vec<_>>() {
+        count += 1;
+        samples += cache[i].out.len();
+        if count > 16 || samples > 1 << 26 {
+            cache.remove(i);
+        }
+    }
+    out
+}
+
+/// v3080 (card t_f16476a4): bake every stretched AUDIO clip into a buffer
+/// appended to the asset table, and re-point the clip at it unstretched.
+/// Position, length, pad, gain and fades stay as they are. Touching pieces of
+/// one split clip share a buffer, so a split changes nothing you hear. No
+/// stretched audio clip = the input Arcs come straight back.
+fn derive_stretch(
+    cache: &std::sync::Mutex<Vec<BakeEntry>>,
+    assets: Arc<AssetTable>,
+    arr: Arc<Arrangement>,
+) -> (Arc<AssetTable>, Arc<Arrangement>) {
+    let alen = |cl: &crate::arrange::Clip| assets.get(cl.asset as usize).map_or(0, |d| d.len() as u64);
+    // Silence after the source is not baked.
+    let sounding = |cl: &crate::arrange::Clip| cl.playable_len(alen(cl));
+    let mut new_arr: Option<Arrangement> = None;
+    let mut table: Vec<Arc<[f32]>> = Vec::new();
+    for (t, track) in arr.tracks.iter().enumerate() {
+        for (l, lane) in track.lanes.iter().enumerate() {
+            let mut todo: Vec<usize> = (0..lane.clips.len())
+                .filter(|&c| !lane.clips[c].stretch.is_identity() && sounding(&lane.clips[c]) > 0)
+                .collect();
+            todo.sort_by_key(|&c| lane.clips[c].pos);
+            let mut rest = &todo[..];
+            while let Some(&first) = rest.first() {
+                let head = &lane.clips[first];
+                let start = head.data_start();
+                let mut out_len = sounding(head);
+                let mut n = 1;
+                while let Some(&next) = rest.get(n) {
+                    let cl = &lane.clips[next];
+                    let joined = (cl.asset, cl.stretch, cl.pre_pad) == (head.asset, head.stretch, 0)
+                        && cl.pos == start.saturating_add(out_len)
+                        // Each split rounds `cut` to a source sample.
+                        && cl.cut.abs_diff(head.cut.saturating_add(head.stretch.to_source(out_len))) <= n as u64;
+                    if !joined {
+                        break;
+                    }
+                    out_len = out_len.saturating_add(sounding(cl));
+                    n += 1;
+                }
+                let (run, after) = rest.split_at(n);
+                rest = after;
+                // Only a damaged project asks for more (3 hours at 48 kHz); it
+                // plays unstretched instead of exhausting the memory.
+                if out_len > 1 << 29 {
+                    continue;
+                }
+                let (avail, full) = (head.avail(alen(head)), head.data_len(alen(head)));
+                // To the end of the source, give or take those roundings.
+                let src_len = if full.abs_diff(out_len) <= (n as u64 - 1) * (1 + head.stretch.to_timeline(1)) {
+                    out_len = full;
+                    avail
+                } else {
+                    head.stretch.to_source(out_len).clamp(1, avail)
+                };
+                let baked = bake_warp(
+                    cache, &assets[head.asset as usize], head.cut, src_len,
+                    &[crate::tempo::WarpSeg { in_len: src_len, out_len }],
+                );
+                if table.is_empty() {
+                    table = assets.as_ref().clone();
+                }
+                let id = table.len() as u32;
+                table.push(baked);
+                let a2 = new_arr.get_or_insert_with(|| (*arr).clone());
+                for &c in run {
+                    let cl = &mut a2.tracks[t].lanes[l].clips[c];
+                    // The buffer can be longer than this piece: keep its end.
+                    cl.play_len = cl.play_len.or(Some(sounding(cl)));
+                    cl.cut = cl.data_start() - start;
+                    cl.asset = id;
+                    cl.stretch = Default::default();
+                }
+            }
+        }
+    }
+    match new_arr {
+        Some(a2) => (Arc::new(table), Arc::new(a2)),
+        None => (assets, arr),
+    }
+}
+
 /// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md 6.2/7): bake
 /// every `Follow::Rhythm` AUDIO clip that crosses a differently-tempo'd
 /// section into a time-stretched buffer appended to the asset table and
@@ -8380,7 +8449,8 @@ fn derive_rhythm(
     (tbl, Arc::new(a2), len.max(end))
 }
 
-/// v431: bake (or fetch) the warp of `data[cut..cut+src_len]`.
+/// v431: bake (or fetch) the warp of `data[cut..cut+src_len]`. v3080: a
+/// single segment is a plain clip stretch.
 fn bake_warp(
     cache: &std::sync::Mutex<Vec<BakeEntry>>,
     data: &Arc<[f32]>,
@@ -8389,29 +8459,33 @@ fn bake_warp(
     segs: &[crate::tempo::WarpSeg],
 ) -> Arc<[f32]> {
     let mut cache = cache.lock().unwrap();
-    if let Some(e) = cache.iter().find(|e| {
+    if let Some(e) = cache.iter_mut().find(|e| {
         Arc::ptr_eq(&e.src, data) && e.cut == cut && e.src_len == src_len && e.segs == segs
     }) {
+        e.used = true;
         return e.out.clone();
     }
-    let pairs: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
     let a = (cut as usize).min(data.len());
     let b = (a + src_len as usize).min(data.len());
-    let out: Arc<[f32]> = Arc::from(crate::sample_edit::warp(&data[a..b], &pairs));
-    if cache.len() >= 16 {
-        cache.remove(0);
-    }
+    let out: Arc<[f32]> = Arc::from(match segs {
+        [one] => crate::sample_edit::stretch_to(&data[a..b], one.out_len as usize),
+        _ => {
+            let pairs: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
+            crate::sample_edit::warp(&data[a..b], &pairs)
+        }
+    });
     cache.push(BakeEntry {
         src: data.clone(),
         cut,
         src_len,
         segs: segs.to_vec(),
         out: out.clone(),
+        used: true,
     });
     out
 }
 
-/// v431: one cached PRESERVE RHYTHM bake (`bake_warp`). Holds the
+/// v431: one cached bake (`bake_warp`). Holds the
 /// source Arc so its pointer identity can never be recycled under the key.
 struct BakeEntry {
     src: Arc<[f32]>,
@@ -8419,6 +8493,8 @@ struct BakeEntry {
     src_len: u64,
     segs: Vec<crate::tempo::WarpSeg>,
     out: Arc<[f32]>,
+    /// v3080: part of the project derived last (see `derive_project`).
+    used: bool,
 }
 
 /// Per-block compact track lists for the mix loop (v0.10 / 128 tracks).
@@ -16174,6 +16250,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1890_private_copy_tests.rs");
+    include!("v3080_audio_stretch_tests.rs");
     include!("v2480_export_values_tests.rs");
     include!("v2510_export_curves_tests.rs");
     include!("v2540_export_plugin_curves_tests.rs");
@@ -16183,6 +16260,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
     include!("v2380_bent_export_tests.rs");
+    include!("v3130_midi_stretch_tests.rs");
 }
 
 #[cfg(test)]

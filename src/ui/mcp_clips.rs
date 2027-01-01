@@ -499,7 +499,7 @@ fn clips_move(app: &mut App, args: &Value) -> ToolResult {
     }
     let mut at = (a.t, a.k, a.i);
     if dest_t != a.t || dest_k != a.k {
-        let Some((nl, ni)) = app.arr.move_clip_to(a.t, a.k, a.i, dest_t, Some(dest_k)) else {
+        let Some((nl, ni)) = app.arr.move_clip_to(a.t, a.k, a.i, dest_t, to_lane) else {
             return Err(ToolError::not_found("the clip vanished before the move (re-run clips.list)"));
         };
         at = (dest_t, nl, ni);

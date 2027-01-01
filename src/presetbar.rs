@@ -82,6 +82,9 @@ pub struct PickerItem {
     /// popup's width recovers its full identity on hover (name + on-disk
     /// file in this directory); `None` = no file identity to recover.
     pub clip_dir: Option<PathBuf>,
+    /// v3180: the whole text when `display` is a shortened one; the search
+    /// box reads this.
+    pub full: Option<String>,
 }
 
 /// Everything a shared picker row says about itself (copy stays at the
@@ -107,7 +110,8 @@ pub struct PickerRowSpec<'a> {
 /// INLINE — wrap in `ui.horizontal` when the caller needs trailing
 /// controls on the row (the v79 row appends its file button). Returns
 /// the row index picked this frame, `None` otherwise; `current` is the
-/// check-marked row (`None` = no check state).
+/// check-marked row (`None` = no check state). v3180: the open list has a
+/// search box; both indices count all of `items`, not the narrowed list.
 pub fn picker_row(
     ui: &mut egui::Ui,
     salt: egui::Id,
@@ -122,14 +126,17 @@ pub fn picker_row(
     let pick = egui::ComboBox::from_id_salt(salt)
         .selected_text(caption)
         .width(spec.width)
-        .show_ui(ui, |ui| {
-            if items.is_empty() {
-                if let Some(e) = spec.empty_text {
-                    ui.label(egui::RichText::new(e).weak().small());
+        .show_ui(
+            ui,
+            crate::kit::searchable(|ui, find| {
+                if items.is_empty() {
+                    if let Some(e) = spec.empty_text {
+                        ui.label(egui::RichText::new(e).weak().small());
+                    }
                 }
-            }
-            picker_rows(ui, items, current)
-        });
+                picker_rows(ui, items, current, Some(find))
+            }),
+        );
     pick.response.on_hover_text(spec.hover);
     // show_ui only runs the contents closure while the popup is open,
     // so inner arrives Option-wrapped.
@@ -137,14 +144,19 @@ pub fn picker_row(
 }
 
 /// The ONE popup-row painter: selectable text + hover, shared by the
-/// preset bar's Load picker and every `picker_row`.
+/// preset bar's Load picker and every `picker_row`. `find` hides the rows
+/// its search does not match (`None` = the list has no search box).
 fn picker_rows(
     ui: &mut egui::Ui,
     items: &[PickerItem],
     current: Option<usize>,
+    find: Option<&crate::kit::MenuFilter>,
 ) -> Option<usize> {
     let mut pick: Option<usize> = None;
     for (i, it) in items.iter().enumerate() {
+        if find.is_some_and(|f| !f.shows(it.full.as_ref().unwrap_or(&it.display))) {
+            continue;
+        }
         // The v87 (TS-013) contract lives INSIDE this painter: a row that
         // runs past the popup's fixed width recovers its full identity on
         // hover (name + on-disk file); a fully-visible row keeps the plain
@@ -342,6 +354,7 @@ pub enum PresetBarAction {
 /// `name` is bound directly to the caller's field (the box commits live);
 /// `presets` is the caller's cached list (it refreshes after Save/Delete).
 /// `after_reset` adds surface-specific controls to the same flow row.
+/// v3190: the open load list has a search box; it leaves `name` alone.
 pub fn render(
     ui: &mut egui::Ui,
     salt: egui::Id,
@@ -389,7 +402,7 @@ pub fn render(
         let pick = egui::ComboBox::from_id_salt(salt)
             .selected_text(caption)
             .width(spec.load_width)
-            .show_ui(ui, |ui| {
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
                 if presets.is_empty() {
                     if let Some(e) = spec.empty_text {
                         ui.label(egui::RichText::new(e).weak().small());
@@ -401,17 +414,20 @@ pub fn render(
                 // PickerItem::clip_dir.
                 let items: Vec<PickerItem> = presets
                     .iter()
+                    .filter(|p| find.shows(p))
                     .map(|p| PickerItem {
                         display: p.clone(),
                         hover: spec.row_hover.to_string(),
                         clip_dir: spec.row_dir.map(|d| d.to_path_buf()),
+                        full: None,
                     })
                     .collect();
-                if let Some(i) = picker_rows(ui, &items, None) {
+                if let Some(i) = picker_rows(ui, &items, None, None) {
                     act = Some(PresetBarAction::Load(items[i].display.clone()));
                 }
                 if let Some(dt) = spec.delete_text {
-                    if !presets.is_empty() {
+                    // v3190: a search without a match shows only that.
+                    if !items.is_empty() {
                         ui.separator();
                         // v181 (TS-025 R6): the destructive slot wears the
                         // kit DESTROY identity (same token the rack's
@@ -425,7 +441,7 @@ pub fn render(
                         }
                     }
                 }
-            });
+            }));
         if let Some(h) = spec.load_hover {
             pick.response.on_hover_text(h);
         }

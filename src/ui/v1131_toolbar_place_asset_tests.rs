@@ -69,7 +69,8 @@ fn v1131_toolbar_place_asset_places_at_playhead_keeps_clipboard_one_undo() {
 
     let t0 = &app.arr.tracks[0];
     assert_eq!(t0.lanes[0].clips, [original], "original clip remains in place");
-    assert_eq!(t0.lanes[1].clips, [app.new_clip(asset as u32, 48_000)]);
+    // v3060: the base lane was busy, so the clip carries the spill mark.
+    assert_eq!(t0.lanes[1].clips, [Clip { spill: true, ..app.new_clip(asset as u32, 48_000) }]);
     assert_eq!(app.sel_clips, [(0, 1, 0)], "selection follows the new clip");
     assert_eq!(app.sel_anchor, Some((0, 1, 0)));
     assert_eq!(app.status, "placed \u{201c}kick\u{201d} at the playhead \u{b7} track 1");
