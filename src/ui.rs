@@ -3087,6 +3087,9 @@ pub struct App {
     /// it (that is what the title-bar float/dock buttons are for).
     carry_was_docked: bool,
     dock_rects: Vec<[f32; 4]>,
+    /// v3020: thickness of each dock edge (left, right, bottom, top) and the
+    /// windows last drawn on it. See [`live_dock_thickness`].
+    dock_thick: [(f32, Vec<usize>); 4],
     dock_collapsed: Vec<bool>,
     /// v1277: the button cluster each docked header painted last frame, as
     /// `(window, rect)`. [`header_bar_hit`] leaves these to the buttons.
@@ -4561,6 +4564,7 @@ impl App {
             drag_pending: None,
             carry_was_docked: false,
             dock_rects: vec![[0.0; 4]; 4],
+            dock_thick: Default::default(),
             dock_collapsed: vec![false; 4],
             head_btn_rects: Vec::new(),
             dyn_wins: Vec::new(),
@@ -15401,7 +15405,7 @@ impl App {
             egui::Id::new("master_out_window"),
             |w| w.resizable(true).default_width(560.0).default_height(190.0),
             true,
-            |app, ui| app.master_out_body(ui),
+            |app, ui| app.master_win_scrolled(ui),
         );
         self.show_master = open;
     }
@@ -15615,6 +15619,23 @@ impl App {
     /// below the controls when there is height, and is omitted when there
     /// is neither; the compact LUFS column (`lufs_lean`) keeps momentary,
     /// integrated and reset. Every readout is the LIVE master output.
+    /// v3020: below its smallest layout the body keeps that size and scrolls
+    /// (a dock edge never widens for it).
+    fn master_win_scrolled(&mut self, ui: &mut egui::Ui) {
+        let offered = ui.available_size();
+        if !offered.is_finite() || (offered.x >= MASTER_MIN.x && offered.y >= MASTER_MIN.y) {
+            return self.master_out_body(ui);
+        }
+        crate::kit::floating_scroll(
+            ui,
+            |a| a.id_salt("master_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                let layout = *ui.layout();
+                ui.allocate_ui_with_layout(offered.max(MASTER_MIN), layout, |ui| self.master_out_body(ui));
+            },
+        );
+    }
+
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
         let footprints = self.mix_geom.protected.begin(ui);
         // v249 (card t_0ebc1af5): this body is the ONE consumer of the
@@ -30134,6 +30155,8 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
     let same_orient = |i: usize| -> bool {
         !is_docked(app, i) || (dock_edge(app, i) == 2 || dock_edge(app, i) == 3) == horiz
     };
+    // v3020: an occupied edge keeps its thickness, whatever lands on it.
+    let live = live_dock_thickness(app, edge);
     let thick_raw = ids
         .iter()
         .map(|i| {
@@ -30161,11 +30184,16 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
         })
         .fold(0.0f32, f32::max);
     let (band_a, band_b) = if horiz { (left, right) } else { (top, bot) };
-    let thick = if horiz {
-        thick_raw.min((bot - top) * 0.6).max(24.0)
+    let (span, reserve) = if horiz {
+        (bot - top, crate::kit::ARRANGE_DOCK_RESERVE.y)
     } else {
-        thick_raw.min((right - left) * 0.6).max(24.0)
+        (right - left, crate::kit::ARRANGE_DOCK_RESERVE.x)
     };
+    let thick = match live {
+        Some(t) => t.min(span - reserve),
+        None => thick_raw.min(span * 0.6),
+    }
+    .max(24.0);
     // Along-band sizes: MIRRORS draw_docked_edge's v98 proportional
     // fair-share ONE-for-ONE (v243): same wants source (recorded along,
     // never-recorded members want the UNIFORM split — the old strip_def
@@ -30444,6 +30472,7 @@ fn float_all_windows(app: &mut App) {
 /// squeezed no matter how often you clicked it).
 fn reset_window_layout(app: &mut App) {
     app.side_wins = crate::config::SideWins::default();
+    app.dock_thick = Default::default(); // v3020: back to saved/default sizes
     for (n, w) in app.dyn_wins.iter_mut().enumerate() {
         // Re-dock every dynamic window onto the RIGHT edge (its stock
         // home, next to the MIXER); float rects survive for later.
@@ -30574,6 +30603,7 @@ fn apply_win_layout(app: &mut App, name: &str) {
         return;
     };
     app.side_wins = lay.side;
+    app.dock_thick = Default::default(); // v3020: the layout brings its own
     // Visibility first: an opened window REGISTERS while drawing and the
     // geometry pass below then overwrites whatever its seed carried.
     for d in &lay.dyns {
@@ -31048,7 +31078,7 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         DynKind::Roll => app.roll_pass(ui, idx, true),
         DynKind::Auto => app.auto_pass(ui, idx, true),
         DynKind::Drums => app.drum_win_scrolled(ui),
-        DynKind::Master => app.master_out_body(ui),
+        DynKind::Master => app.master_win_scrolled(ui),
         DynKind::Synth(t) => app.synth_sliders_scrolled(ui, t),
         DynKind::Fx(t, r) => app.fx_editor_body(ui, t, r),
         // W8b p2-b: native (embedded Win32) editor chrome — the SAME body
@@ -31093,13 +31123,16 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 ///      never-moved first seed — a boot or fair-share LAYOUT COMPROMISE is
 ///      never persisted back as user intent (the old 2 px along-axis latch
 ///     also flattened every stacked 700/300 split to fair share on frame 1).
-fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rect, latch_along: bool, squeezed: bool) {
+///
+/// v3020: this records a member's share ALONG a shared edge. The thickness
+/// belongs to the edge: [`draw_docked_edge`] records it. A LONE dock's along
+/// dimension is the whole edge, not a share, so it never comes here (v98).
+fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rect) {
     if outer.width() < 8.0 || outer.height() < 8.0 {
         return; // tabbed co-members paint zeroed rects: nothing was laid out
     }
     let dragging = ui.ctx().input(|i| i.pointer.any_down());
     let edge = dock_edge(app, idx);
-    let cross_h = edge == 2 || edge == 3;
     // v213 (DOCK-HOLD): the latch fires on a REAL-TIME delta — this
     // dimension MOVED THIS FRAME under a held pointer, i.e. an actual
     // divider drag. The old pocket-vs-painted test also latched a boot
@@ -31108,63 +31141,21 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
     // recorded 375 vs painted 205 -> 205 persisted without a single
     // resize — v98 rule (b) says a compromise is never user intent, and
     // `any_down` was too blind to tell the two apart).
-    let rem_id = egui::Id::new(("dock-remember", idx));
-    let prev = ui
-        .ctx()
-        .data(|d| d.get_temp::<[f32; 4]>(rem_id))
-        .unwrap_or([0.0; 4]);
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(
-            rem_id,
-            [outer.min.x, outer.min.y, outer.width(), outer.height()],
-        )
-    });
-    let mut dirty = false;
-    {
-        let wr = match idx {
-            0 => &mut app.side_wins.rack,
-            1 => &mut app.side_wins.binds,
-            2 => &mut app.side_wins.monitor,
-            3 => &mut app.side_wins.mixer,
-            _ => &mut app.dyn_wins[idx - 4].rect,
-        };
-        let (ci, ai) = if cross_h { (3usize, 2usize) } else { (2usize, 3usize) };
-        let (size_c, size_a) = if cross_h {
-            (outer.height(), outer.width())
-        } else {
-            (outer.width(), outer.height())
-        };
-        let (pi, pa) = if cross_h { (3usize, 2usize) } else { (2usize, 3usize) };
-        let moved_c = dragging && (size_c - prev[pi]).abs() > 2.0;
-        let moved_a = dragging && (size_a - prev[pa]).abs() > 2.0;
-        if !squeezed {
-            if moved_c {
-                wr[ci] = size_c;
-                dirty = true;
-            } else if wr[ci] < 40.0 && size_c > 40.0 {
-                wr[ci] = size_c; // first record (never-moved window)
-            }
-        }
-        // v98 review: a LONE dock's along dimension is the WHOLE edge
-        // (809px for a side dock), not a share — persisting it and feeding
-        // it back when the edge later gains members starves them (a
-        // pre-v98 fair-share CAP used to mask exactly this). LONE call
-        // sites pass latch_along=false; multi-member sites latch shares.
-        if latch_along {
-            if moved_a {
-                wr[ai] = size_a;
-                dirty = true;
-            } else if wr[ai] < 40.0 && size_a > 40.0 {
-                wr[ai] = size_a;
-            }
-        }
-    }
-    if dirty {
+    let (ai, size) = if edge >= 2 { (2, outer.width()) } else { (3, outer.height()) };
+    let rem_id = egui::Id::new(("dock-remember", idx, ai));
+    let prev = ui.ctx().data(|d| d.get_temp::<f32>(rem_id)).unwrap_or(0.0);
+    ui.ctx().data_mut(|d| d.insert_temp(rem_id, size));
+    let moved = dragging && (size - prev).abs() > 2.0;
+    let wr = win_rect_mut(app, idx);
+    if moved {
+        wr[ai] = size;
         app.side_dirty = true;
         // v337: a committed separator drag IS the context's geometry
         // changing — snapshot it (the disk save rides the side_dirty
         // debounce: save-on-release, law 5 — never per frame).
         dock_hist_commit(app, idx, dock_ctx_now(app, idx));
+    } else if wr[ai] < 40.0 && size > 40.0 {
+        wr[ai] = size;
     }
 }
 
@@ -31258,6 +31249,45 @@ fn fit_font(ctx: &egui::Context, full: &str, avail: f32, font: egui::FontId) -> 
     String::new()
 }
 
+/// v3020: MASTER OUT's smallest full layout (v49: the essential controls).
+const MASTER_MIN: egui::Vec2 = egui::vec2(240.0, 130.0);
+/// v3020: room a tab strip keeps beside the header buttons (about one tab).
+const DOCK_TABS_MIN_W: f32 = 64.0;
+
+/// The tabs of `idx`'s group. `fresh`: another tab was shown last frame, so
+/// bring this one into view.
+fn dock_tabs(ui: &mut egui::Ui, app: &mut App, idx: usize, fresh: bool) {
+    for m in tab_group_drawn(app, idx) {
+        let act = m == idx;
+        let full = win_title(app, m);
+        let short: String = if full.chars().count() > 13 {
+            let s: String = full.chars().take(12).collect();
+            format!("{}…", s.trim_end())
+        } else {
+            full.clone()
+        };
+        let resp = ui.add(egui::Button::selectable(act, &short).small()).on_hover_text(format!(
+            "{full} — click to show · drag away to detach \
+             · right-click for dock/tab/close"
+        ));
+        if act && fresh {
+            resp.scroll_to_me(None);
+        }
+        let rr = resp.rect.intersect(ui.clip_rect());
+        let clicked = resp.clicked();
+        if rr.is_positive() {
+            app.tab_rects.push((m, [rr.min.x, rr.min.y, rr.width(), rr.height()]));
+        }
+        resp.context_menu(crate::kit::scrolled(|ui| {
+            let mut done = false;
+            window_slot_menu(ui, app, m, &mut done);
+        }));
+        if clicked && !act {
+            set_group_active(app, m);
+        }
+    }
+}
+
 /// Header row of a docked window; records the panel rect used for
 /// drag grabs, drop ranking and the OS-drop guard.
 fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
@@ -31278,40 +31308,40 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         // v44 R1: fold the header itself — the title gives way first, then
         // the window buttons clip only at truly degenerate widths.
         let mut title = None;
+        let tabbed = r.width() > 90.0 && is_tabbed(app, idx);
+        let scroll_chip = idx == 3 && mix_scroll_in_head(app, r.width());
+        let mut room = r.width()
+            - titlebar_band_w(ui, idx, scroll_chip)
+            - ui.spacing().item_spacing.x;
+        // v3020: in a narrow tab group the tabs come before the mixer's two
+        // chips; Settings has both switches.
+        let chips = idx == 3 && !(tabbed && room < DOCK_TABS_MIN_W);
+        if idx == 3 && !chips {
+            room = r.width() - titlebar_band_w(ui, 0, false) - ui.spacing().item_spacing.x;
+        }
+        let mut tab_bar = None;
         if r.width() > 90.0 {
             // v47 R1: tab group? The header row IS the tab strip: one tab
             // per member — click switches the shown body, dragging a tab
             // away carries THAT window out (the carry pass hit-tests the
             // tab rects recorded here), and every tab answers with the
             // same slot menu as a lone title.
-            let members = tab_group_drawn(app, idx);
-            if members.len() > 1 {
-                for &m in &members {
-                    let act = m == idx;
-                    let full = win_title(app, m);
-                    let short: String = if full.chars().count() > 13 {
-                        let s: String = full.chars().take(12).collect();
-                        format!("{}…", s.trim_end())
-                    } else {
-                        full.clone()
-                    };
-                    let resp = ui
-                        .add(egui::Button::selectable(act, &short).small())
-                        .on_hover_text(format!(
-                            "{full} — click to show · drag away to detach \
-                             · right-click for dock/tab/close"
-                        ));
-                    let rr = resp.rect;
-                    let clicked = resp.clicked();
-                    app.tab_rects
-                        .push((m, [rr.min.x, rr.min.y, rr.width(), rr.height()]));
-                    resp.context_menu(crate::kit::scrolled(|ui| {
-                        let mut done = false;
-                        window_slot_menu(ui, app, m, &mut done);
-                    }));
-                    if clicked && !act {
-                        set_group_active(app, m);
-                    }
+            if tabbed {
+                // v3020: the strip scrolls in the room left of the buttons. It
+                // used to push the docked panel wider, one tab at a time.
+                let seen = egui::Id::new(("dock-tab-shown", dock_edge(app, idx), dock_order(app, idx)));
+                let fresh = ui.ctx().data(|d| d.get_temp::<usize>(seen)) != Some(idx);
+                ui.ctx().data_mut(|d| d.insert_temp(seen, idx));
+                let out = crate::kit::floating_scroll(
+                    ui,
+                    |a| a.id_salt(("dock_tabs", idx)).vscroll(false).max_width(room.max(DOCK_TABS_MIN_W)),
+                    |ui| ui.horizontal(|ui| dock_tabs(ui, app, idx, fresh)),
+                );
+                if out.content_size.x > out.inner_rect.width() + 0.5 {
+                    let mut bar = out.inner_rect;
+                    bar.min.y = bar.max.y;
+                    bar.max.y += crate::kit::SCROLLBAR_W;
+                    tab_bar = Some(bar);
                 }
             } else {
                 // v284 (card t_8bd8858b): the title yields to the band —
@@ -31321,11 +31351,8 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 // sweep's first-boot artifact); the >90 px fold gate, the
                 // hover identity and the buttons themselves stay as they
                 // were — only the title gives way.
-                let avail = r.width()
-                    - titlebar_band_w(ui, idx, idx == 3 && mix_scroll_in_head(app, r.width()))
-                    - ui.spacing().item_spacing.x;
                 title = Some(ui.label(
-                    RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body))
+                    RichText::new(fit_title(ui.ctx(), &win_title(app, idx), room, egui::TextStyle::Body))
                         .strong(),
                 ));
             }
@@ -31347,6 +31374,10 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
             window_slot_menu(ui, app, idx, &mut done);
         }));
         let buttons = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if tabbed {
+                // Too narrow for both: the buttons clip, never cover a tab.
+                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+            }
             if ui
                 .small_button("x")
                 .on_hover_text("Close this window")
@@ -31382,17 +31413,20 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
             // next to the float button (right_to_left: added last = LEFT of
             // the window buttons). Mixer (idx 3) only; the FLOATING
             // placement renders the chip twin in the title bar.
-            if idx == 3 {
+            if chips {
                 mixer_link_toggle(ui, app);
                 // v455 (card t_aeba5266): the COLUMN view's scroll-mode
                 // toggle joins the header row (left of the link chip)
                 // instead of owning a second stacked body row.
-                if mix_scroll_in_head(app, r.width()) {
+                if scroll_chip {
                     mix_scroll_mode_toggle(ui, app);
                 }
             }
+            ui.clip_rect()
         });
-        app.head_btn_rects.push((idx, buttons.response.rect));
+        app.head_btn_rects.push((idx, buttons.response.rect.intersect(buttons.inner)));
+        // A press on the tab scrollbar scrolls; it must not carry the window.
+        app.head_btn_rects.extend(tab_bar.map(|bar| (idx, bar)));
     });
     if !app.dock_collapsed[idx] {
         ui.separator();
@@ -31870,63 +31904,68 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-/// Apply the center budget to the existing resizable panel. egui caches
-/// the painted outer size every idle frame, so keep its unclamped state
-/// when a viewport squeeze (not a divider drag) makes the panel smaller.
-fn show_dock_panel<R>(
+/// v3020: the thickness `edge` has right now, while a window drawn there last
+/// frame is still on it. `None` = nobody is left, so the next window to land
+/// brings its saved or default size.
+fn live_dock_thickness(app: &App, edge: i16) -> Option<f32> {
+    let (thick, members) = app.dock_thick.get(edge as usize)?;
+    let stays = |&i: &usize| win_visible(app, i) && is_docked(app, i) && dock_edge(app, i) == edge;
+    (*thick > 0.0 && members.iter().any(stays)).then_some(*thick)
+}
+
+/// The size a vacant edge opens at: the widest recorded member, else the
+/// built-in footprint. v98: a recorded size wins outright; the old
+/// `.max(def_*)` floor yanked a deliberately thinned dock back to the default
+/// width on every boot.
+fn saved_dock_thickness(app: &App, edge: i16, ids: &[usize]) -> f32 {
+    let ci = if edge >= 2 { 3 } else { 2 };
+    let saved = ids.iter().map(|i| win_rect(app, *i)[ci]).fold(0.0f32, f32::max);
+    if saved > 8.0 {
+        saved
+    } else {
+        strip_def(ids[0], edge)
+    }
+}
+
+/// Draw one edge's resizable panel at `thick`, within the center budget.
+/// Returns the new thickness while its own divider is dragged, else `thick`:
+/// neither the contents nor a small viewport can change it (v3020). egui
+/// caches the painted size by panel id, so that cache is overwritten first.
+fn show_dock_panel(
     ui: &mut egui::Ui, panel: egui::Panel, id: egui::Id, edge: i16,
-    wanted: f32, max_cross: f32, body: impl FnOnce(&mut egui::Ui, bool) -> R,
-) -> (egui::InnerResponse<R>, bool) {
+    thick: f32, max_cross: f32, body: impl FnOnce(&mut egui::Ui),
+) -> f32 {
     let axis = usize::from(edge >= 2);
-    let saved = egui::containers::panel::PanelState::load(ui.ctx(), id);
-    let preferred = saved.map_or(wanted, |s| s.size()[axis]);
+    let mut size = egui::Vec2::ZERO;
+    size[axis] = thick;
+    let outer_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    ui.ctx().data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { outer_rect }));
     let resize_id = id.with("__resize"); // egui Panel's divider response
     let resizing = ui.ctx().dragged_id() == Some(resize_id)
         || ui.ctx().drag_stopped_id() == Some(resize_id);
-    let squeezed = preferred > max_cross && !resizing;
-    let out = panel.max_size(max_cross).show(ui, |ui| body(ui, squeezed));
-    if squeezed {
-        let mut outer_rect = out.response.rect;
-        // Keep the natural thickness, anchored to the same edge egui uses.
-        if edge == 1 || edge == 2 {
-            outer_rect.min[axis] = outer_rect.max[axis] - preferred;
-        } else {
-            outer_rect.max[axis] = outer_rect.min[axis] + preferred;
-        }
-        ui.ctx().data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { outer_rect }));
+    let panel = panel.default_size(thick).min_size(20.0).max_size(max_cross);
+    let out = panel.show(ui, body);
+    if resizing {
+        out.response.rect.size()[axis]
+    } else {
+        thick
     }
-    (out, squeezed)
 }
 
-fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize, max_cross: f32) {
+fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize, thick: f32, max_cross: f32) -> f32 {
     let edge = dock_edge(app, idx);
-    let known = win_rect(app, idx);
-    // v35 R6: minimums down to an interactable border + header only, so
-    // stacks of docks can be squeezed to nearly nothing and pulled back.
-    // v98: a recorded size wins outright; the built-in footprint is the
-    // fallback for NEVER-recorded rects only. The old `.max(def_*)` floor
-    // yanked a deliberately-thinned dock back to the default width on
-    // every boot — same "my size doesn't stick" class as the margin
-    // ratchet fixed by remember_dock_size.
-    let w = if known[2] > 8.0 { known[2] } else { def_w(idx) };
-    let h = if known[3] > 8.0 { known[3] } else { def_h(idx) };
     // v337: the LONE panel Id is salted by EDGE (the multi branch's
-    // v35 idiom: egui caches a resizable panel's size by Id). Without
-    // the salt a window re-docking across edges paints the PREVIOUS
-    // edge's saved panel size instead of the restored record — proven:
-    // a RIGHT record of 420 landed as the left-era 340-class size with
-    // the ghost honestly predicting 420 (v337_ghost_equals_landed
-    // phase 1). The salt makes every re-dock apply its default afresh.
+    // v35 idiom: egui caches a resizable panel's size by Id).
     let id = egui::Id::new(("dockw", idx, edge));
-    let (panel, wanted) = match edge {
-        0 => (egui::Panel::left(id), w),
-        1 => (egui::Panel::right(id), w),
-        3 => (egui::Panel::top(id), h),
-        _ => (egui::Panel::bottom(id), h),
+    let panel = match edge {
+        0 => egui::Panel::left(id),
+        1 => egui::Panel::right(id),
+        3 => egui::Panel::top(id),
+        _ => egui::Panel::bottom(id),
     };
-    let panel = panel.resizable(true).default_size(wanted).min_size(20.0);
-    let (ir, squeezed) = show_dock_panel(ui, panel, id, edge, wanted, max_cross, |ui, _| docked_window(ui, app, idx));
-    remember_dock_size(ui, app, idx, ir.response.rect, false, squeezed);
+    // A collapsed top/bottom dock is its header only: no thickness to drag.
+    let panel = panel.resizable(edge < 2 || !app.dock_collapsed[idx]);
+    show_dock_panel(ui, panel, id, edge, thick, max_cross, |ui| docked_window(ui, app, idx))
 }
 
 /// v182 (TS-026): ONE declaration (ts-028 audit: this was declared twice,
@@ -31942,23 +31981,37 @@ const MIN_SHARE: f32 = 56.0;
 /// eat the canvas. So: one wrapper panel across the edge (uniform
 /// thickness) whose interior is split by nested opposite-orientation
 /// panels, each resizable along the edge and each owning one window.
-fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], max_cross: f32) {
+///
+/// v3020: `members` are all windows on the edge, hidden tabs included. They
+/// share its thickness, so each one records it.
+fn draw_docked_edge(
+    ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], members: Vec<usize>, max_cross: f32,
+) {
+    let old = live_dock_thickness(app, edge).unwrap_or_else(|| saved_dock_thickness(app, edge, ids));
+    let thick = draw_docked_members(ui, app, edge, ids, old, max_cross);
+    let ci = if edge >= 2 { 3 } else { 2 };
+    for &i in &members {
+        let rec = win_rect(app, i)[ci];
+        if (rec - thick).abs() > 0.5 {
+            win_rect_mut(app, i)[ci] = thick;
+            app.side_dirty |= rec > 8.0; // a first record alone is no edit
+        }
+        if (thick - old).abs() > 0.5 {
+            dock_hist_commit(app, i, dock_ctx_now(app, i)); // v337: divider drag
+        }
+    }
+    app.dock_thick[edge as usize] = (thick, members);
+}
+
+/// Paint the windows of one edge at `thick`; returns its new thickness.
+fn draw_docked_members(
+    ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], thick: f32, max_cross: f32,
+) -> f32 {
     if ids.len() == 1 {
-        draw_docked(ui, app, ids[0], max_cross);
-        return;
+        return draw_docked(ui, app, ids[0], thick, max_cross);
     }
     match edge {
         2 | 3 => {
-            // v98: strip thickness = the LARGEST user-RECORDED member cross
-            // (a rect entry >8 counts as recorded); the built-in footprint
-            // is only the fallback when nobody has a size yet. The old
-            // unconditional `.max(def_h)` floor raised thin user layouts
-            // back up every boot.
-            let saved = ids
-                .iter()
-                .map(|i| win_rect(app, *i)[3])
-                .fold(0.0f32, f32::max);
-            let h = if saved > 8.0 { saved } else { def_h(ids[0]) };
             let wrap_id = egui::Id::new(("dockedge", edge));
             let wrap = if edge == 3 {
                 egui::Panel::top(wrap_id)
@@ -31967,8 +32020,8 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], 
             };
             // Like a lone dock, the wrapper divider resizes thickness;
             // the nested dividers below still resize along the edge.
-            let wrap = wrap.resizable(true).default_size(h).min_size(20.0);
-            show_dock_panel(ui, wrap, wrap_id, edge, h, max_cross, |ui, squeezed| {
+            let wrap = wrap.resizable(true);
+            show_dock_panel(ui, wrap, wrap_id, edge, thick, max_cross, |ui| {
                     // v35 R6 fair-share + v49 R4 live max_size (dragging one
                     // divider can NEVER starve a neighbour out of existence)
                     // stay; v98 RE-SCOPES the cap: the old rule capped each
@@ -32009,7 +32062,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], 
                                 .resizable(false)
                                 .exact_size(b.height())
                                 .show(ui, |ui| docked_window(ui, app, *i));
-                            remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
+                            remember_dock_size(ui, app, *i, ir.response.rect);
                         } else {
                             let sized = (wants[n] * scale).max(48.0);
                             // Live remaining along the strip this frame.
@@ -32028,19 +32081,12 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], 
                                 .min_size(20.0)
                                 .max_size(max_w)
                                 .show(ui, |ui| docked_window(ui, app, *i));
-                            remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
+                            remember_dock_size(ui, app, *i, ir.response.rect);
                         }
                     }
-                });
+                })
         }
         _ => {
-            // Left/right edges: thickness = widest recorded member (see the
-            // v98 note on the bottom branch above).
-            let saved = ids
-                .iter()
-                .map(|i| win_rect(app, *i)[2])
-                .fold(0.0f32, f32::max);
-            let w = if saved > 8.0 { saved } else { def_w(ids[0]) };
             let wrap_id = egui::Id::new(("dockedge", edge));
             let panel = match edge {
                 0 => egui::Panel::left(wrap_id),
@@ -32048,8 +32094,8 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], 
             };
             // v32 R8: resizable thickness (see bottom-edge note above).
             // v35 R6: thinner floors — docked stacks squeeze to a border.
-            let panel = panel.resizable(true).default_size(w).min_size(56.0);
-            show_dock_panel(ui, panel, wrap_id, edge, w, max_cross, |ui, squeezed| {
+            let panel = panel.resizable(true);
+            show_dock_panel(ui, panel, wrap_id, edge, thick, max_cross, |ui| {
                 // v35 R6 fair-share + v49 R4 live max_size + the v98
                 // proportional along-scale — see the bottom-edge branch above.
                 let strip = ui.max_rect().height();
@@ -32081,7 +32127,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], 
                             .resizable(false)
                             .exact_size(b.width())
                             .show(ui, |ui| docked_window(ui, app, *i));
-                        remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
+                        remember_dock_size(ui, app, *i, ir.response.rect);
                     } else {
                         let sized = (wants[n] * scale).max(48.0);
                         // Leave the divider hit target to Panel::top.
@@ -32097,19 +32143,26 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], 
                             .min_size(20.0)
                             .max_size(max_h)
                             .show(ui, |ui| docked_window(ui, app, *i));
-                        remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
+                        remember_dock_size(ui, app, *i, ir.response.rect);
                     }
                 }
-            });
+            })
         }
     }
 }
 
 fn docked_window(ui: &mut egui::Ui, app: &mut App, idx: usize) {
-    docked_head(ui, app, idx);
-    if !app.dock_collapsed[idx] {
-        window_body(ui, app, idx);
+    // v3020: the slot takes the rect it was offered (a collapsed one only the
+    // header's height). A wide header or a short body used to resize the panel.
+    let mut slot = ui.max_rect();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(*ui.layout()));
+    docked_head(&mut child, app, idx);
+    if app.dock_collapsed[idx] {
+        slot.max.y = child.min_rect().max.y.min(slot.max.y);
+    } else {
+        window_body(&mut child, app, idx);
     }
+    ui.advance_cursor_after_rect(slot);
 }
 
 /// v182 (TS-026): the float-window dock affordance chrome — ONE home for
@@ -32404,17 +32457,18 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             }
             reps.push(rep);
         }
+        let i = edge as usize;
         if reps.is_empty() {
+            app.dock_thick[i] = Default::default();
             continue;
         }
-        let i = edge as usize;
         waiting[i] = false;
         let axis = i / 2;
         let span = ui.available_rect_before_wrap().size()[axis];
         let reserve = crate::kit::ARRANGE_DOCK_RESERVE[axis];
         let opposite = if waiting[i ^ 1] { MIN_SHARE } else { 0.0 };
         let max_cross = (span - reserve - opposite).max(0.0);
-        draw_docked_edge(ui, app, edge, &reps, max_cross);
+        draw_docked_edge(ui, app, edge, &reps, ids, max_cross);
     }
     for i in 0..n {
         // v35: DYNAMIC windows own their floating chrome (each owner
