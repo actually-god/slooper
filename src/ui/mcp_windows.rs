@@ -372,6 +372,7 @@ fn list(app: &mut App, _args: &Value) -> ToolResult {
 
 const OPEN_DESC: &str = "Open a window by id. Primaries (rack/binds/monitor/\
                          mixer) and drums/master/settings/chain:<track>/synths:<track> \
+                         (synths:preview = the synth of previews without a track) \
                          always; synth:<track> opens the slider window ONLY for \
                          a bound script synth (unbound = not_found naming the \
                          ♪ picker — instruments bind outside chain.*; \
@@ -412,8 +413,11 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         }
     };
     if let Some(t) = track_of(kind) {
-        let master_fx = matches!(kind, DynKind::Fx(FX_MASTER, _) | DynKind::Chain(FX_MASTER));
-        if t >= app.n_tracks && !master_fx {
+        let no_track = matches!(
+            kind,
+            DynKind::Fx(FX_MASTER, _) | DynKind::Chain(FX_MASTER) | DynKind::Synths(PREVIEW_SYNTH)
+        );
+        if t >= app.n_tracks && !no_track {
             return Err(ToolError::out_of_range(format!(
                 "track {t} out of range (0..{} for {id})",
                 app.n_tracks
@@ -494,7 +498,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         }
         DynKind::Synths(t) => {
             app.synth_pick = Some(t);
-            let echo = format!("synth browser opened for {}", app.trk_phrase(t));
+            let place = if t == PREVIEW_SYNTH { "previews without a track".into() } else { app.trk_phrase(t) };
+            let echo = format!("synth browser opened for {place}");
             commit(app, echo);
         }
         DynKind::Roll => {
@@ -1498,6 +1503,10 @@ mod tests {
         let ack = sc(&mut app, "windows.open", json!({"id": "synths:1"}));
         assert_eq!(ack["window"]["open"], true, "synths browser is not gated");
         assert_eq!(app.synth_pick, Some(1));
+        // v3570: nor is the picker of previews that go through no track.
+        let ack = sc(&mut app, "windows.open", json!({"id": "synths:preview"}));
+        assert_eq!((&ack["window"]["id"], &ack["window"]["open"]), (&json!("synths:preview"), &json!(true)));
+        assert_eq!(app.status, "synth browser opened for previews without a track");
     }
 
     #[test]

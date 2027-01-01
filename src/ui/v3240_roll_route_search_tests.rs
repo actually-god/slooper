@@ -13,7 +13,7 @@ struct Rig {
     ctx: egui::Context,
     /// Visible texts of the last frame.
     texts: Vec<(String, egui::Rect)>,
-    /// Those of them in an open list, from top to bottom.
+    /// Those of them in an open list, from top to bottom, without the synth buttons.
     list: Vec<(String, egui::Rect)>,
     /// Separator lines in an open list.
     rules: usize,
@@ -73,7 +73,9 @@ impl Rig {
                 let shapes: Vec<_> = open.filter_map(|l| g.get(*l)).flat_map(|p| p.all_entries()).collect();
                 let flat = |s: &egui::Shape| matches!(s, egui::Shape::LineSegment { points: [a, b], .. } if a.y == b.y);
                 let rules = shapes.iter().filter(|s| flat(&s.shape)).count();
-                (shapes.into_iter().filter_map(text).collect(), rules)
+                // v3570: each row also has a synth button, covered by its own pins.
+                let names = shapes.into_iter().filter_map(text).filter(|t| t.0 != "\u{266a} synth");
+                (names.collect(), rules)
             });
         });
         out.textures_delta.clear();

@@ -243,7 +243,7 @@ parsers, never indices:
   `prim_visible/set`).
 - dynamic: **`DynKind::key()` / `from_key()` as-is** — `"drums"`,
   `"master"`, `"roll"`, `"auto"`, `"params"`, `"chain:<t>"`,
-  `"synth:<t>"`, `"synths:<t>"`, `"fx:<t>:<r>"`, `"vst:<t>"`,
+  `"synth:<t>"`, `"synths:<t>"`, `"synths:preview"`, `"fx:<t>:<r>"`, `"vst:<t>"`,
   `"vstfx:<t>:<r>"`. Already stable, already persisted in config (v35).
   A PARAMETERS window is `"params:synth:<t>"` or `"params:chain:<t>:<r>"`,
   one per hosted plugin (v2670). The bare `"params"` still parses: it is the
