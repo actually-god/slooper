@@ -102,6 +102,8 @@ fn clips_on(app: &App, t: usize) -> Vec<usize> {
 fn v3430_separator_drags_a_track_to_one_pixel_and_back() {
     for lanes in [1, 2, 5] {
         let (mut app, ctx) = rig(&format!("v3430-drag-{lanes}"), lanes);
+        app.trk_height[0] = 40.0; // keeps five lanes and their bar on screen
+        settle(&mut app, &ctx);
         let auto = app.track_h(T);
         let others = [app.track_h(T - 1), app.track_h(T + 1)];
         let from = sep(&app, T);
@@ -291,6 +293,7 @@ fn v3430_short_automation_clip_ignores_point_clicks() {
 #[test]
 fn v3430_short_mixer_strips_keep_whole_rows() {
     let (mut app, ctx) = rig("v3430-mixer", 1);
+    app.show_master = false; // the whole dock height for the strips
     assert!(!mixer_independent(&app), "the docked mixer follows the tracks");
     let strip = |app: &App, t: usize| app.mix_strip_rects.iter().find(|(i, _)| *i == t).expect("strip").1;
     let text = |app: &mut App, want: &str| {

@@ -472,6 +472,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_STRIP_ROUTE_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_ROW_MAX_H: f32 = 26.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_ROW_MIN_H: f32 = 15.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots). v327 card t_ef7c20a4: reused as the FIXED row height of the fixed-interactables law (the height every control already paints at on the 96pt floor)
+    ("ui.rs", "const MIX_STRIP_ROWS: f32 = 6.0;", 1), // v3540 (card t_9cadd673): row count of the strip stack; TRACK_AUTO_H is computed from it, the row height and the gap
     ("ui.rs", "const MIX_STRIP_SC_W: f32 = 24.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_SRC_W: f32 = 12.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_SYNTH_W: f32 = 56.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)

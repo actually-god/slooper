@@ -81,9 +81,14 @@ numbers drift).
 | surface | built-in (controls / separators) | minimal (controls / separators) |
 |---|---|---|
 | arrangement + topbar | 25 / 7 | 14 / 5 |
-| mixer | 98 / 18 | 95 / 18 |
+| mixer | 89 / 18 | 87 / 18 |
 | plugin editor | 28 / 3 | 24 / 3 |
 | piano roll (config rows) | 30 / 155 | 29 / 155 |
+
+_v3540 (card t_9cadd673): tracks nobody resized are 110 px tall instead of
+96, so the two bottom rows of the last strip in view now sit below the docked
+mixer's fold (98/18 → 89/18 built-in, 95/18 → 87/18 in Minimal). No control
+was removed; scrolling the tracks shows those rows._
 
 _v3450 (card t_75971089): with the larger type, the scrollable grid row's
 `auto-quantize new recordings` label now falls outside the measurement band
