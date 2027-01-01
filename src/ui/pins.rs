@@ -227,6 +227,8 @@
 #[path = "v2460_ninth_slot_tests.rs"] mod v2460_ninth_slot_pins;
 // v2520: editors of built-in effects stay open side by side.
 #[path = "v2520_many_fx_editors_tests.rs"] mod v2520_many_fx_editors_pins;
+// v3170: the preset dropdown of those editors has a search box.
+#[path = "v3170_fx_preset_search_tests.rs"] mod v3170_fx_preset_search_pins;
 // v2630: windows of built-in synths stay open side by side.
 #[path = "v2630_many_synth_windows_tests.rs"] mod v2630_many_synth_windows_pins;
 // v2710: every synth window plots the output of its own track.
