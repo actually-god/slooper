@@ -84,7 +84,7 @@ fn beside_point(edge: i16) -> Pos2 {
         0 => pos2(6.0, 700.0),
         1 => pos2(1434.0, 700.0),
         2 => pos2(1100.0, 847.0),
-        _ => pos2(1100.0, 106.0), // below the rack's header, inside the band
+        _ => pos2(1100.0, 20.0), // over the top bar, above the rack's header
     }
 }
 
@@ -93,7 +93,7 @@ fn drop_beside(edge: i16) {
     let before = seam(&app, edge);
     let vp = egui::Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 853.0));
     let to = beside_point(edge);
-    assert_eq!(snap_zone(vp, to), Some(edge), "the drop point is in the edge's band");
+    assert_eq!(snap_zone(vp, to), Some(edge), "the drop point is near the edge");
     let ghost = dock_slot_rect(&app, 3, edge, to, vp);
     let from = mixer_title(&app);
     drag(&mut app, &ctx, from, to);

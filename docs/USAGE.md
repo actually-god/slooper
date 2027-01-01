@@ -223,14 +223,16 @@ Every window — the four panels AND every tool/plugin window (piano roll,
 drum machine, master out, chain, synth, FX editor, plugin parameters) — is
 either **docked** into a screen edge or a **free-floating** window:
 
-- **Drag a title bar** to carry a window. While over a dock edge ONE
-  blue **ghost slot** shows exactly where the window will land and how
-  big it will be — nothing else lights up; release inside it to dock
+- **Drag a title bar** to carry a window. Near an edge a blue **strip** shows
+  where to drop it. Move onto the strip and ONE blue **ghost slot** shows
+  exactly where the window will land and how big it will be; release to dock
   (dropping further along an edge re-orders the windows stacked there).
-  Carrying a DOCKED window to a different edge/slot just re-slots it;
-  releasing it away from every edge simply returns it to its slot —
-  moving inside the dock never undocks. (To make a docked window float:
-  its float button, the slot menu, or double-click the title.)
+  Released anywhere else, also just beside the strip or outside slooper, it
+  does not dock: a free window stays where you dropped it and a docked one
+  returns to its slot. (To make a docked window float: its float button, the
+  slot menu, or double-click the title.)
+- **Escape while dragging** cancels: the window goes back to where you picked
+  it up.
 - **Dock / float buttons**: every free window's title bar carries a
   **dock** button (re-docks into its last slot); every docked header
   carries a **float** button beside `–`/`x` (pulls it out as a free
