@@ -77,7 +77,11 @@ src/            application source (Rust 2021 edition)
                   the vowel
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
-                  — `play_len > avail` renders a silent extension);
+                  — `play_len > avail` renders a silent extension;
+                  v2960 `stretch` — an exact timeline:source ratio per
+                  clip. `cut` counts source samples, every other length
+                  timeline samples; convert with `Stretch::to_source` /
+                  `to_timeline`, and bound a 1:1 read with `read_end`);
                   insert/move/remove, snap, edge-trim math, auto child-lane
                   on overlap, lane removal rules. v3060: `auto_fades`
                   derives the automatic crossfades of a track on demand,

@@ -23,6 +23,77 @@ use std::borrow::Cow;
 use crate::audio::MAX_LOOPS;
 use crate::quantize::round_up_to;
 
+/// v2960: how long a clip plays its source, as an exact fraction
+/// `timeline samples : source samples` (`2/1` = twice as long). A fraction
+/// and not a float, so a requested length is hit to the sample and a saved
+/// project reloads the same value. Always reduced, never zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "(u64, u64)", into = "(u64, u64)")]
+pub struct Stretch {
+    num: u64,
+    den: u64,
+}
+
+impl Default for Stretch {
+    fn default() -> Self {
+        Stretch { num: 1, den: 1 }
+    }
+}
+
+impl From<(u64, u64)> for Stretch {
+    /// A zero in a damaged project file repairs to "not stretched".
+    fn from((num, den): (u64, u64)) -> Self {
+        Stretch::reduced(num as u128, den as u128)
+    }
+}
+
+impl From<Stretch> for (u64, u64) {
+    fn from(s: Stretch) -> Self {
+        (s.num, s.den)
+    }
+}
+
+impl Stretch {
+    fn reduced(mut num: u128, mut den: u128) -> Self {
+        if num == 0 || den == 0 {
+            return Stretch::default();
+        }
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        (num, den) = (num / a, den / a);
+        // Many stretches in a row can outgrow 64 bits: drop low bits of both.
+        while num.max(den) > u64::MAX as u128 {
+            (num, den) = ((num >> 1).max(1), (den >> 1).max(1));
+        }
+        Stretch { num: num as u64, den: den as u64 }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.num == self.den
+    }
+
+    /// Timeline samples that `src` source samples last (nearest).
+    pub fn to_timeline(&self, src: u64) -> u64 {
+        scale(src, self.num, self.den)
+    }
+
+    /// Source samples played in `t` timeline samples (nearest).
+    pub fn to_source(&self, t: u64) -> u64 {
+        scale(t, self.den, self.num)
+    }
+}
+
+/// `x * num / den`, rounded to nearest, saturating. `den` is never 0.
+fn scale(x: u64, num: u64, den: u64) -> u64 {
+    if num == den {
+        return x;
+    }
+    let v = (x as u128 * num as u128 + den as u128 / 2) / den as u128;
+    v.min(u64::MAX as u128) as u64
+}
+
 /// A placed instance of an asset: start position in timeline samples. The
 /// asset id indexes the engine/GUI asset table.
 ///
@@ -68,6 +139,10 @@ pub struct Clip {
     /// reads it: a tempo-map edit re-warps every `Rhythm` audio clip
     /// (`audio/mod.rs`, `set_tempo_map` / the v431 re-warp pass).
     pub follow: crate::tempo::Follow,
+    /// v2960: time stretch of this placement only. `cut` counts SOURCE
+    /// samples; `pre_pad`, `play_len` and the fades count timeline samples.
+    /// Set it through [`Clip::stretch_left_to`] / [`Clip::stretch_right_to`].
+    pub stretch: Stretch,
 }
 
 impl Clip {
@@ -85,11 +160,16 @@ impl Clip {
             fade_out: 0,
             color: None,
             follow: crate::tempo::Follow::Time,
+            stretch: Stretch::default(),
         }
     }
-    /// Samples of playable source left after `cut`.
+    /// SOURCE samples left after `cut` (not stretched; see [`Clip::data_len`]).
     pub fn avail(&self, alen: u64) -> u64 {
         alen.saturating_sub(self.cut)
+    }
+    /// v2960: timeline length of everything left after `cut`.
+    pub fn data_len(&self, alen: u64) -> u64 {
+        self.stretch.to_timeline(self.avail(alen))
     }
     /// v34 R14: timeline sample where the SOURCE audio starts (after any
     /// left pad).
@@ -100,7 +180,7 @@ impl Clip {
     /// included: `pre_pad` left, silence tail when `play_len` exceeds
     /// the source).
     pub fn span(&self, alen: u64) -> u64 {
-        (self.pre_pad + self.play_len.unwrap_or_else(|| self.avail(alen))).max(1)
+        self.pre_pad.saturating_add(self.play_len.unwrap_or_else(|| self.data_len(alen))).max(1)
     }
     /// End on the timeline.
     pub fn end(&self, alen: u64) -> u64 {
@@ -108,7 +188,55 @@ impl Clip {
     }
     /// Timeline sample where the SOURCE data ends (silence beyond this).
     pub fn data_end(&self, alen: u64) -> u64 {
-        self.data_start().saturating_add(self.avail(alen))
+        self.data_start().saturating_add(self.data_len(alen))
+    }
+    /// v2960: where a mixer that reads one source sample per timeline sample
+    /// has to stop. On an unstretched clip this is where its data ends; on a
+    /// stretched one it keeps the read inside the source.
+    pub fn read_end(&self, alen: u64) -> u64 {
+        self.data_start().saturating_add(self.playable_len(alen).min(self.avail(alen)))
+    }
+    /// v2960: stretch so the clip starts at `start`; its end stays put.
+    pub fn stretch_left_to(&self, start: u64, alen: u64) -> Clip {
+        let end = self.end(alen);
+        let cl = self.stretch_span(end.saturating_sub(start), alen);
+        Clip { pos: end - cl.span(alen), ..cl }
+    }
+    /// v2960: stretch so the clip ends at `end`; its start stays put.
+    pub fn stretch_right_to(&self, end: u64, alen: u64) -> Clip {
+        self.stretch_span(end.saturating_sub(self.pos), alen)
+    }
+    /// The same content over exactly `span` timeline samples (at least 1).
+    /// Silence and fades scale along; the source window does not move.
+    fn stretch_span(&self, span: u64, alen: u64) -> Clip {
+        let (old, span) = (self.span(alen), span.max(1));
+        if span == old {
+            return *self;
+        }
+        let part = |x: u64| scale(x, span, old);
+        let play = self.play_len.unwrap_or_else(|| self.avail(alen));
+        // Rounding may not squeeze the content out of a very short clip.
+        let pre_pad = part(self.pre_pad).min(span - u64::from(play > 0));
+        let new_play = span - pre_pad;
+        let stretch = match self.play_len {
+            // An open tail ends where the source does: this ratio lands there.
+            None => Stretch::reduced(new_play as u128, play as u128),
+            Some(_) => {
+                let (n, d) = if play > 0 { (new_play, play) } else { (span, old) };
+                let Stretch { num, den } = self.stretch;
+                // `num / den * n / d`, cross-reduced so the products fit.
+                let (a, b) = (Stretch::reduced(num as u128, d as u128), Stretch::reduced(n as u128, den as u128));
+                Stretch::reduced(a.num as u128 * b.num as u128, a.den as u128 * b.den as u128)
+            }
+        };
+        Clip {
+            pre_pad,
+            play_len: self.play_len.map(|_| new_play),
+            fade_in: part(self.fade_in),
+            fade_out: part(self.fade_out),
+            stretch,
+            ..*self
+        }
     }
     /// Split at absolute timeline sample `at` (strictly inside the clip's
     /// span) into the left/right halves. `None` when `at` is not a valid
@@ -145,27 +273,34 @@ impl Clip {
             };
             return Some((left, right));
         }
-        let d = at - a0; // consumed audio samples
+        let d = at - a0; // consumed timeline samples of audio
+        let rest = self.end(alen) - at;
         let left = Clip {
             play_len: Some(d),
             fade_out: 0,
             ..*self
         };
-        let right = Clip {
+        let mut right = Clip {
             pos: at,
             pre_pad: 0,
-            cut: self.cut + d,
+            cut: self.cut + self.stretch.to_source(d),
             // `None` source tail stays open; a bounded tail shrinks.
             play_len: self.play_len.map(|l| l - d),
             fade_in: 0,
             ..*self
         };
+        // v2960: a cut between two source samples can move an open, stretched
+        // tail by a few samples. Bound it, so the clip still ends where it did.
+        if right.span(alen) != rest {
+            right.play_len = Some(rest);
+        }
         Some((left, right))
     }
-    /// Source-backed samples after both trims. Neither silence pad nor
-    /// the timeline's minimum one-sample footprint extends a fade.
+    /// Source-backed timeline samples after both trims, stretch included.
+    /// Neither silence pad nor the timeline's minimum one-sample footprint
+    /// extends a fade. A 1:1 read stops at [`Clip::read_end`].
     pub fn playable_len(&self, alen: u64) -> u64 {
-        self.avail(alen).min(self.play_len.unwrap_or(u64::MAX))
+        self.data_len(alen).min(self.play_len.unwrap_or(u64::MAX))
     }
 
     /// Linear fades at absolute timeline sample `s`. Overlaps multiply,
@@ -315,14 +450,14 @@ impl Track {
 // keep that deterministic order — the later row still wins the tail.
 
 /// The data-backed timeline span of one clip against its asset length:
-/// `[data_start, min(data_end(alen), end(alen)))`. `alen == 0` (MIDI /
+/// `[data_start, read_end(alen))`. `alen == 0` (MIDI /
 /// dangling audio id) yields `None` — such clips contribute nothing here.
 fn data_span(cl: &Clip, alen: u64) -> Option<(u64, u64)> {
     if alen == 0 {
         return None;
     }
     let s = cl.data_start();
-    let e = cl.data_end(alen).min(cl.end(alen));
+    let e = cl.read_end(alen);
     if e > s {
         Some((s, e))
     } else {
@@ -813,6 +948,94 @@ mod tests {
         assert_eq!((r.fade_in, r.fade_out), (0, 200), "right keeps the fade-out");
     }
 
+    /// Whatever the trims, pads and earlier stretches: the dragged edge lands
+    /// on the requested sample, the other one and the source window stay put.
+    #[test]
+    fn v2960_stretch_hits_the_requested_edge_and_keeps_the_other() {
+        let mut seed = 7u64;
+        let mut rnd = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for i in 0..20_000 {
+            let alen = 1 + rnd(200_000);
+            let cut = rnd(alen);
+            let c = Clip {
+                cut,
+                pre_pad: if rnd(2) == 0 { 0 } else { rnd(5_000) },
+                // Bounded tails are trimmed or extended past the source.
+                play_len: (rnd(2) == 0).then(|| 1 + rnd(alen * 2)),
+                fade_in: rnd(500),
+                ..Clip::new(3, 1_000_000 + rnd(1_000_000))
+            };
+            let c = if rnd(2) == 0 { c } else { c.stretch_right_to(c.pos + 1 + rnd(400_000), alen) };
+            let want = 1 + rnd(900_000);
+            let right = c.stretch_right_to(c.pos + want, alen);
+            assert_eq!((right.pos, right.end(alen)), (c.pos, c.pos + want), "{i}: right edge of {c:?}");
+            let left = c.stretch_left_to(c.end(alen) - want, alen);
+            assert_eq!((left.pos, left.end(alen)), (c.end(alen) - want, c.end(alen)), "{i}: left edge of {c:?}");
+            for s in [right, left] {
+                assert_eq!((s.asset, s.cut, s.gain), (c.asset, c.cut, c.gain), "{i}: {s:?}");
+                assert_eq!(s.play_len.is_none(), c.play_len.is_none(), "{i}: an open tail stays open");
+                // A 1:1 reader may never run past the source.
+                assert!(s.cut + (s.read_end(alen).max(s.data_start()) - s.data_start()) <= alen, "{i}: {s:?}");
+            }
+        }
+    }
+
+    /// Pad, content and fades keep their proportions, the ratio is the one
+    /// asked for, and going back restores the clip.
+    #[test]
+    fn v2960_stretch_is_proportional_and_reversible() {
+        let alen = 10_000;
+        let c = Clip { pre_pad: 1_000, cut: 4_000, fade_in: 100, fade_out: 200, ..Clip::new(3, 5_000) };
+        let d = c.stretch_right_to(c.pos + 14_000, alen);
+        assert_eq!((d.pre_pad, d.fade_in, d.fade_out, d.stretch), (2_000, 200, 400, Stretch::from((2, 1))));
+        assert_eq!((d.data_start(), d.data_end(alen)), (7_000, 19_000));
+        assert_eq!(d.stretch_right_to(c.end(alen), alen), c);
+        let t = Clip { play_len: Some(3_000), ..c };
+        let h = t.stretch_left_to(t.pos + 2_000, alen);
+        assert_eq!((h.pre_pad, h.play_len, h.stretch), (500, Some(1_500), Stretch::from((1, 2))));
+        assert_eq!(h.stretch.to_source(1_500), 3_000, "the same source samples play");
+        assert_eq!(h.stretch_left_to(t.pos, alen), t);
+        // No change of length, past the other edge, and a clip of one sample.
+        assert_eq!(t.stretch_left_to(t.pos, alen), t);
+        assert_eq!(t.stretch_left_to(u64::MAX, alen).span(alen), 1);
+        assert_eq!(t.stretch_right_to(0, alen).span(alen), 1);
+    }
+
+    /// The ramps cover the stretched content, not the length of the source.
+    #[test]
+    fn v2960_fades_scale_with_the_stretch() {
+        let alen = 4_000;
+        let c = Clip { fade_in: 1_000, fade_out: 1_000, ..Clip::new(3, 500) };
+        for (span, n) in [(8_000, 2_000), (2_000, 500)] {
+            let s = c.stretch_right_to(500 + span, alen);
+            let at = |o: u64| s.fade_at(500 + o, alen);
+            assert_eq!((at(0), at(n / 2), at(n), at(span - n)), (0.0, 0.5, 1.0, 1.0), "{s:?}");
+            assert_eq!((at(span - n / 2), at(span)), (0.5, 0.0), "{s:?}");
+            assert_eq!(s.read_end(alen), 500 + span.min(alen));
+        }
+    }
+
+    /// Splitting a stretched clip leaves no gap, keeps the ratio and resumes
+    /// at the matching source sample.
+    #[test]
+    fn v2960_split_of_a_stretched_clip_is_seamless() {
+        let alen = 10_000;
+        for play_len in [None, Some(7_000)] {
+            for want in [3_333, 17_777, 30_000] {
+                let c = Clip { play_len, ..Clip::new(3, 500) }.stretch_right_to(500 + want, alen);
+                for at in [501, 1_234, 500 + want / 2, 499 + want] {
+                    let (l, r) = c.split_at(at, alen).unwrap();
+                    assert_eq!((l.pos, l.end(alen), r.pos, r.end(alen)), (c.pos, at, at, c.end(alen)));
+                    assert_eq!((l.stretch, r.stretch), (c.stretch, c.stretch));
+                    assert_eq!(r.cut, c.stretch.to_source(at - c.pos));
+                }
+            }
+        }
+    }
+
     #[test]
     fn v34_split_with_left_pad() {
         // 5000-sample asset; clip starts at 1000 with a 800-sample pad.
@@ -1182,6 +1405,7 @@ mod tests {
             fade_out: 200,
             color: None,
             follow: crate::tempo::Follow::Time,
+            stretch: Stretch::default(),
         };
         assert_eq!(cl.fade_at(999, alen), 0.0); // outside the clip
         assert_eq!(cl.fade_at(1000, alen), 0.0); // fade-in starts silent
