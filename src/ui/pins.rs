@@ -124,6 +124,8 @@
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
+// v3240: the roll's preview list has a search box.
+#[path = "v3240_roll_route_search_tests.rs"] mod v3240_roll_route_search_pins;
 #[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
 #[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
 #[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
