@@ -176,6 +176,7 @@ language" works without any embedded interpreter.
 | set | `{"set":"n","value":"$a.count"}` | bind a variable from a literal or a capture |
 | assert | `{"assert":[{"ref":"$st.ok","eq":true}]}` | assert on captured/variable values without a call |
 | for / end | `{"for":"i","range":[0,16]}` … `{"end":true}` (also `"in":[…]`) | bounded loop, ≤ 4096 iterations, nesting ≤ 4, whole script ≤ 10 000 expanded steps; `i` is a variable inside |
+| for over a result | `{"for":"t","in":"$m.tracks","max":64}` … `{"end":true}` | the same loop over a list an earlier call returned (v3120, §3.1) |
 | note | `{"note":"free text"}` | stderr trace only; never in the stdout log |
 
 * **Substitution** (the only "expression" language): a JSON string that is
@@ -188,6 +189,41 @@ language" works without any embedded interpreter.
   machine (sample folders) is a `vars` default overridden with `--var`, and the
   `--var` values are echoed in the log header — the run is reproducible from
   (script, vars, project).
+
+### 3.1 Loops over a result (v3120)
+
+`in` may be exactly one `"$name"` / `"$name.path"` reference to a list, so a
+script can act once per track, clip or asset the project really has:
+
+```
+{"slscript":1,"mode":"write","name":"level-all"}
+{"call":"mixer.list","as":"m"}
+{"for":"t","in":"$m.tracks","max":64}
+{"call":"mixer.set","args":{"track":"$t.track","control":"vol","value":100}}
+{"end":true}
+```
+
+* **`max` is required** (1..=4096). The 10 000-step cap charges `max`
+  iterations, nested loops multiply, and the check still runs before the
+  first call.
+* The list is read once, when the loop is reached, and walked in list order.
+  A later change to the capture does not change the running loop.
+* More than `max` items, or a value that is not a list, stops the script at
+  the loop's line with exit 6 and runs no iteration. Nothing is cut short. An
+  empty list runs nothing. If the list is known without a call (a header var
+  or `--var`), a wrong list is a validation error instead (exit 2).
+* Items are data: a `$` inside a track name is not substituted again.
+* A name first assigned inside the loop is unknown after it, because the list
+  may be empty.
+* Permissions (§7) do not change. Mode, `--max-mode` and the tool table are
+  checked on the body before the first call. The `mcp_*` settings check and
+  the app's read-only latch apply to every iteration.
+* `--dry-run` cannot know the list, so it prints each body call once with
+  `"each":[{"for":"t","in":"<$m.tracks>","max":64}]` and adds `max_calls`, the
+  most calls a run can make, to the closing line. A known list is planned
+  item by item.
+* The header stays `"slscript":1`. This form was refused before, and plans
+  and logs of existing scripts are byte-identical.
 
 ## 4. Execution, errors, exit codes
 
@@ -217,7 +253,7 @@ whose object keys come out sorted (pinned by the runner card), so identical
 | 3 | no usable live instance | endpoint file absent, connect refused, MCP not ticked on in Settings ▸ AUTOMATION |
 | 4 | refused by the app's read-only latch (`-32003`) | user flipped the latch; untick it or run a `read` script |
 | 5 | transport / UI-thread trouble: `-32002`, `-32000`, HTTP ≠ 200, `-32001` after retries, malformed reply | frozen frame loop, giant `project.load` |
-| 6 | an `expect` / `assert` / `poll` condition failed | state differs from what the script claimed |
+| 6 | an `expect` / `assert` / `poll` condition failed, or a loop's result list was longer than `max` or not a list | state differs from what the script claimed |
 
 First failure wins (the script stops, so there is exactly one code).
 stderr always carries `error: <script>:<line>: <message>`; the stdout log
@@ -247,7 +283,8 @@ Pacing sleeps and poll intervals are the runner's only uses of the clock.
    elapsed text, plugin-scan progress). The docs mark them; `--log calls`
    excludes results entirely so that tests assert the call stream, not the
    weather.
-5. Loops expand statically in index order; `in` lists keep their order.
+5. Loops over literal values expand statically in index order; `in` lists,
+   literal or from a result, keep their order.
 6. Failure is deterministic too: the failing step, its line, and the exit code
    are a pure function of (script, vars, app state).
 
@@ -316,8 +353,8 @@ script shape for risky edits: a first step `project.save` under a scratch name.
 
 ## 9. Open questions for the operator (non-blocking for the runner)
 
-1. **Embedded language** (rhai / mlua / wasm): would give loops-over-results,
-   functions, string building. It is a new dependency and arbitrary code
+1. **Embedded language** (rhai / mlua / wasm): would give functions and string
+   building. Loops over results no longer need one (v3120, §3.1). It is a new dependency and arbitrary code
    execution inside the app's trust domain; this design deliberately does not
    take it. If wanted, it is a separate decision card; `.slscript` stays the
    deterministic core either way.
