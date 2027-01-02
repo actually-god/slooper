@@ -120,13 +120,14 @@ impl App {
         for seed in &mut self.dyn_seed {
             seed.0 = moved(seed.0);
         }
+        let rekey = |key: String| match DynKind::from_key(&key) {
+            Some(d @ (DynKind::Fx(..) | DynKind::Params(Some(_)))) => moved(d).key(),
+            _ => key,
+        };
         let hist = std::mem::take(&mut self.dock_hist.0).into_iter();
-        self.dock_hist.0 = hist
-            .map(|(key, v)| match DynKind::from_key(&key) {
-                Some(d @ (DynKind::Fx(..) | DynKind::Params(Some(_)))) => (moved(d).key(), v),
-                _ => (key, v),
-            })
-            .collect();
+        self.dock_hist.0 = hist.map(|(key, v)| (rekey(key), v)).collect();
+        let wins = std::mem::take(&mut self.external_wins).into_iter();
+        self.external_wins = wins.map(|(key, v)| (rekey(key), v)).collect();
     }
 
     /// Chain `t` was rebuilt: its open editors go on with the new instances.

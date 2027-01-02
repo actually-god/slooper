@@ -3222,6 +3222,11 @@ pub struct App {
     /// a stale layer can never win a press. `None` = no float painted.
     win_float_layers: Vec<Option<egui::LayerId>>,
     native_panels: HashMap<usize, native_panel::Host>,
+    /// v3950: each window's last spot outside (persisted), the displays
+    /// there are, and the native windows being placed or followed.
+    external_wins: crate::config::ExternalWins,
+    displays: Vec<native_panel::place::Display>,
+    native_track: HashMap<usize, native_panel::place::Track>,
     detach_next: Option<usize>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
@@ -4663,6 +4668,9 @@ impl App {
             tab_rects: Vec::new(),
             win_float_layers: Vec::new(),
             native_panels: HashMap::new(),
+            external_wins: cfg.external_wins.clone(),
+            displays: Vec::new(),
+            native_track: HashMap::new(),
             detach_next: None,
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
@@ -11705,6 +11713,7 @@ impl App {
             show_binds: self.show_binds,
             side_wins: self.side_wins,
             dock_hist: self.dock_hist.clone(),
+            external_wins: self.external_wins.clone(),
             dyn_docks: {
                 // Merge, never clobber: a startup-time save runs BEFORE
                 // any dynamic window registers its slot, and must not
@@ -25501,9 +25510,12 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         // v258: ui-hook duration stamp for the frame recorder.
         let _m = crate::frametime::ui_mark_pair();
+        if let Some(displays) = native_panel::place::displays(frame) {
+            native_panel::place::set_displays(ui.ctx(), self, displays);
+        }
         self.ui_root(ui);
     }
 }
@@ -26748,7 +26760,7 @@ impl App {
     /// Runtime-only — a restart re-applies the store rect through the
     /// fresh-state `default_*` path, so nothing here needs persisting.
     fn request_float_rect(&mut self, idx: usize, r: [f32; 4]) {
-        self.native_panels.remove(&idx);
+        native_panel::place::leave(self, idx);
         let n = 4 + self.dyn_wins.len();
         if self.float_rect_req.len() < n {
             self.float_rect_req.resize(n, None);
@@ -30974,6 +30986,7 @@ fn apply_win_layout(app: &mut App, name: &str) {
         return;
     };
     app.native_panels.clear();
+    app.external_wins.values_mut().for_each(|w| w.open = false);
     app.side_wins = lay.side;
     app.dock_thick = Default::default(); // v3020: the layout brings its own
     // Visibility first: an opened window REGISTERS while drawing and the
@@ -31099,6 +31112,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         if is_docked(app, idx) || !win_visible(app, idx) {
             app.win_float_layers[idx] = None;
             app.native_panels.remove(&idx);
+            if is_docked(app, idx) {
+                native_panel::place::leave(app, idx);
+            }
+        } else if native_panel::place::waiting(app, idx) && native_panel::available(ui.ctx(), app, idx) {
+            // v3950: it was outside when it was last open.
+            native_panel::place::reopen(ui.ctx(), app, idx);
         }
     }
     // Slot menus can run mid-dock paint. Change owners before layout instead.
