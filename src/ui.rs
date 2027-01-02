@@ -40074,10 +40074,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             .selected_text(app.q_label())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .height(snap_popup_h())
-            .show_ui(ui, |ui| {
+            // v4120: the open list has a search box.
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
                 q_changed = snap_selector_body(
                     ui,
-                    &Default::default(),
+                    find,
                     &mut app.q_sub,
                     &mut app.q_custom,
                     &mut app.snap_custom_presets,
@@ -40087,7 +40088,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                     &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
                     &mut del,
                 );
-            });
+            }));
         if q_changed {
             app.save_config();
         }
@@ -46160,13 +46161,16 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 };
                 egui::ComboBox::from_id_salt("ui_theme_cb")
                     .selected_text(cur)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         for id in crate::theme::choices() {
                             let label = if id == crate::theme::BUILTIN_ID {
                                 "built-in".to_string()
                             } else {
                                 id.clone()
                             };
+                            if !find.shows(&label) {
+                                continue;
+                            }
                             if ui.selectable_value(&mut app.ui_theme, id, label).changed() {
                                 // "builtin" normalises to the on-disk empty id
                                 // (the same canonical form MCP writes).
@@ -46182,7 +46186,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                                 app.status = format!("ui theme: {shown}");
                             }
                         }
-                    })
+                    }))
                     .response
                     .on_hover_text(
                         "The active custom theme: one <id>.theme.jsonc file in the \

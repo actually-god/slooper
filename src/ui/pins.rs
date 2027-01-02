@@ -139,6 +139,8 @@
 #[path = "v3900_arranger_snap_search_tests.rs"] mod v3900_arranger_snap_search_pins;
 // v4080: and its loop mode dropdown.
 #[path = "v4080_loop_mode_search_tests.rs"] mod v4080_loop_mode_search_pins;
+// v4120: and its quantize dropdown.
+#[path = "v4120_quantize_sub_search_tests.rs"] mod v4120_quantize_sub_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
@@ -353,6 +355,8 @@
 #[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
 // v3930: the dark / light dropdown in Settings has a search box.
 #[path = "v3930_theme_variant_search_tests.rs"] mod v3930_theme_variant_search_pins;
+// v4130: and so has the ui theme dropdown beside it.
+#[path = "v4130_ui_theme_search_tests.rs"] mod v4130_ui_theme_search_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
