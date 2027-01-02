@@ -16,6 +16,8 @@ struct Child {
     close: bool,
     id: Option<ViewportId>,
     position: Option<Pos2>,
+    /// eframe still has the window: it was in the last frame's output.
+    alive: bool,
     labels: Vec<(String, Pos2)>,
     /// What its rows need, and the height it has for them.
     rows: (f32, f32),
@@ -121,10 +123,19 @@ impl Rig {
         };
         input.viewports.entry(ViewportId::ROOT).or_default().inner_rect =
             Some(Rect::from_min_size(pos2(180.0, 60.0), SIZE));
+        let alive = self.child.borrow().alive;
+        if let Some(id) = self.child.borrow().id.filter(|_| alive) {
+            input.viewports.entry(id).or_default();
+        }
         let app = &mut self.app;
         let out = self.ctx.run_ui(input, |ui| { app.handle_shortcuts(ui.ctx()); app.ui_root(ui); });
         let focus = out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus);
-        (visible(out), focus)
+        let listed = self.child.borrow().id.is_some_and(|id| out.viewport_output.contains_key(&id));
+        self.child.borrow_mut().alive = listed;
+        let labels = visible(out);
+        // v4110: KWin can drop the focus with a window that is still there.
+        assert!(!focus || !alive, "asked for only once the menu is gone");
+        (labels, focus)
     }
 
     fn idle(&mut self) -> (Vec<(String, Pos2)>, bool) {
@@ -186,8 +197,8 @@ impl Rig {
     /// The menu is gone and the main window took the focus once. `focus` is
     /// from the frame that closed it.
     fn assert_closed(&mut self, focus: bool, how: &str) {
-        let next = self.frame(vec![], vec![]);
-        assert!(focus || next.1, "{how}: focus returns to the main window");
+        let asked = (0..3).filter(|_| self.frame(vec![], vec![]).1).count() + focus as usize;
+        assert_eq!(asked, 1, "{how}: focus returns to the main window");
         self.assert_gone(how);
     }
 
@@ -240,8 +251,8 @@ fn v4010_separate_window_pick_leaves_the_focus_with_that_window() {
     rig.open(0);
     rig.drag_out();
     let focus = rig.click_child("open in separate window");
-    let next = rig.frame(vec![], vec![]);
-    assert!(!focus && !next.1, "the main window does not take it");
+    let asked = (0..3).any(|_| rig.frame(vec![], vec![]).1);
+    assert!(!focus && !asked, "the main window does not take it");
     rig.assert_gone("separate window");
     assert_eq!(rig.child.borrow().others, [win_title(&rig.app, 0)], "the rack has its own window");
 }
