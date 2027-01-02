@@ -338,6 +338,9 @@ either **docked** into a screen edge or a **free-floating** window:
   *hide window SETTINGS* in **Ctrl+K**. It reopens where you left it.
   Its search box and category chips filter the list: type (e.g. `theme`) or
   tap a chip; click **all** to clear the filter.
+- The **theme** dropdown in the GUI section switches between dark and light. It
+  opens with a search box: type part of a name, then click it. While a custom
+  theme is active, that theme sets the variant and the dropdown is greyed out.
 
 #### Synth, effect and chain windows
 
