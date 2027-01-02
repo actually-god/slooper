@@ -3803,6 +3803,7 @@ pub struct App {
     pending_proj_dir: Option<PathBuf>,
     load_sel: LoadSel,
     show_load_opts: bool,
+    load_opts_host: Option<native_panel::Host>,
     /// v34 R10: status lines from the OFF-THREAD export worker (rendering
     /// a whole project on the manager thread used to starve RT while it
     /// ran, and the queued snapshot could lag the GUI state on screen).
@@ -4919,6 +4920,7 @@ impl App {
             pending_proj_dir: None,
             load_sel: LoadSel::all(),
             show_load_opts: false,
+            load_opts_host: None,
             export_tx: __se_tx,
             export_rx: __se_rx,
             export_job: ExportJob::default(),
@@ -24109,11 +24111,13 @@ impl App {
     /// picking a .slooper file. The arrangement rides along with the
     /// import itself; these toggles pick the setup slices.
     fn load_opts_window(&mut self, ui: &mut egui::Ui) {
-        if !self.show_load_opts {
-            return;
-        }
-        let Some(pr) = self.pending_proj.as_ref() else {
-            self.show_load_opts = false;
+        let ctx = ui.ctx().clone();
+        self.show_load_opts &= self.pending_proj.is_some();
+        let Some(pr) = self.pending_proj.as_ref().filter(|_| self.show_load_opts) else {
+            // One owner for every way a chooser outside the main window goes.
+            if self.load_opts_host.take().is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             return;
         };
         let name = pr.name.clone();
@@ -24121,12 +24125,9 @@ impl App {
         let mut sel = self.load_sel;
         let mut import = false;
         let mut cancel = false;
-        egui::Window::new(crate::kit::dialog_title("Load project"))
-            .id(egui::Id::new("v42-load-opts"))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
+        let id = egui::Id::new("v42-load-opts");
+        let title = "Load project";
+        let body = |ui: &mut egui::Ui| {
                 // v1031: the weak "always load" note moved below the slice
                 // checkboxes (footnote) so the header is title + ONE question
                 // row; the two stacked text rows wrapped to 2 lines anyway.
@@ -24169,7 +24170,52 @@ impl App {
                         cancel = true;
                     }
                 });
+        };
+        if let Some(host) = self.load_opts_host {
+            let mut body = body;
+            let mut closed = false;
+            let builder = host.builder(title).with_resizable(false);
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+                // The root's shortcut router never sees this window's keys.
+                closed |= ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+                // The dialog's own margins, so its lines break where they did.
+                let frame = egui::Frame::central_panel(ui.style())
+                    .inner_margin(ui.spacing().window_margin)
+                    .fill(ui.visuals().window_fill());
+                egui::CentralPanel::default().frame(frame).show(ui, &mut body);
             });
+            // Closing wins over a click on Import in the same frame.
+            import &= !closed;
+            cancel |= closed;
+        } else {
+            let mut window = egui::Window::new(crate::kit::dialog_title(title))
+                .id(id)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .drag_area(egui::WindowDrag::TitleBar)
+                .collapsible(false)
+                .resizable(false);
+            // Each time it opens in the middle; an anchored window can't be dragged.
+            let layer = egui::LayerId::new(egui::Order::Middle, id);
+            if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+                window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
+            }
+            let shown = window.show(&ctx, body);
+            // Only egui's own title drag moves the chooser out.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            let drop = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p));
+            if let (Some(p), Some(shown)) = (drop, shown) {
+                let size = shown.response.rect.size();
+                let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                self.load_opts_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+                self.status = "load options: moved to a separate window".into();
+                ctx.request_repaint();
+            }
+        }
+        if import || cancel {
+            ctx.request_repaint();
+        }
         if import {
             self.show_load_opts = false;
             self.load_sel = sel;
@@ -47347,6 +47393,7 @@ impl App {
                 self.pending_proj_dir = path.parent().map(|d| d.to_path_buf());
                 self.load_sel = LoadSel::all();
                 self.show_load_opts = true;
+                self.load_opts_host = None; // a new question opens in the app
             }
             Err(e) => self.status = format!("load: {e}"),
         }
