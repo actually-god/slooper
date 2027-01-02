@@ -91,7 +91,8 @@ narrow window the pad names stay in place while you scroll the steps sideways.
 Click a pad's name to pick its sound, set the velocity its new steps start at,
 or rename it. The next buttons play the pad, mute it (**m** while muted) and
 clear its row (**x**). All of this edits the drum kit of the **track** chosen
-above, the same kit that track's instrument window shows.
+above, the same kit that track's instrument window shows. The track dropdown
+opens with a search box: type part of a track's name, then click the track.
 Click a step to turn it on or off. Drag from an empty step to **paint** every step
 you cross, or from a lit one to **erase**; dragging with the right button always
 erases. Steps that are already on keep their velocity, and crossing a step twice

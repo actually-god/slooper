@@ -16589,13 +16589,13 @@ impl App {
             ui.label("track");
             egui::ComboBox::from_id_salt("drum_track")
                 .selected_text(self.arr.track_label(self.drum.track, LabelForm::Compact).into_owned())
-                .show_ui(ui, |ui| {
+                // v4100: the open list has a search box. It looks at the whole
+                // name, also where the row shortens it.
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     for t in 0..self.n_tracks {
-                        if ui
-                            .selectable_label(
-                                self.drum.track == t,
-                                fit_row(ui, &self.arr.track_label(t, LabelForm::Full)),
-                            )
+                        let label = self.arr.track_label(t, LabelForm::Full);
+                        if find.shows(&label) && ui
+                            .selectable_label(self.drum.track == t, fit_row(ui, &label))
                             .on_hover_text("edit this track's drum kit")
                             .clicked()
                         {
@@ -16606,7 +16606,7 @@ impl App {
                             self.status = format!("drums: editing {}\u{2019}s kit", self.trk_phrase(t));
                         }
                     }
-                });
+                }));
             // v30 R1: the step clock is a subdivision of the beat.
             let sub = self.drum.sub;
             let sub_lbl = SUBDIVISIONS
