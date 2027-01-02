@@ -31368,6 +31368,21 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 }
+            } else if let Some(xid) = pos.filter(|p| !vp.contains(*p))
+                .and_then(|_| native_member_container(app, idx))
+            {
+                // Keep the placeholder in the original slot. A float has
+                // already followed the pointer; reuse Escape's one-frame return.
+                if !app.carry_was_docked {
+                    let [x, y] = app.drag_press_pt;
+                    app.carry_back = Some((idx, [x - grab[0], y - grab[1]]));
+                }
+                let at = (pt - egui::vec2(grab[0], grab[1])) * ui.ctx().pixels_per_point();
+                let origin = (at.x.round() as i32, at.y.round() as i32);
+                crate::vsthost::post(move || {
+                    crate::vstedit::detach_at(xid, origin);
+                });
+                ui.ctx().request_repaint();
             } else if native_panel::available(ui.ctx(), idx) && pos.is_some() && !vp.contains(pt) {
                 native_panel::detach(ui.ctx(), app, idx, Some(pt - egui::vec2(grab[0], grab[1])));
             } else {

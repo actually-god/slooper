@@ -243,19 +243,25 @@ pub fn main_thread_hwnd() -> Option<u64> {
     }
 }
 
+// The UI diffs slots before posting. A detach may already be ahead of
+// this job in the queue. Recheck on execution, for *all* slot operations.
+fn embedded_child(win: HWND) -> bool {
+    unsafe { GetWindowLongW(win, GWL_STYLE) as u32 & WS_CHILD.0 != 0 }
+}
+
 /// W8b: move (and optionally resize) a container inside its embed parent's
 /// client area (`w`/`h` <= 0 = move only). SYNCHRONOUS: containers are
 /// owned by the vst2-gui thread, so callers elsewhere MUST route through
 /// `vsthost::post` (the UI-thread site in `ui.rs` does — a direct
 /// `SetWindowPos` could block the caller behind a GUI thread stuck in
-/// plugin code). `false` when the window is gone.
+/// plugin code). `false` when the window is gone or detached.
 pub fn set_container_rect(handle: u64, x: i32, y: i32, w: i32, h: i32) -> bool {
     if handle == 0 {
         return false;
     }
     let win = hwnd_of(handle);
     unsafe {
-        if !IsWindow(Some(win)).as_bool() {
+        if !embedded_child(win) {
             return false;
         }
         let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -277,7 +283,7 @@ pub fn set_container_scroll(handle: u64, ox: i32, oy: i32) -> bool {
     }
     let win = hwnd_of(handle);
     unsafe {
-        if !IsWindow(Some(win)).as_bool() {
+        if !embedded_child(win) {
             return false;
         }
         match first_sized_child(win) {
@@ -301,18 +307,17 @@ pub fn set_container_scroll(handle: u64, ox: i32, oy: i32) -> bool {
 /// this because a native child window paints OVER egui's GL surface: while
 /// an egui menu/popup is open (or a window is being carried across the
 /// dock), the container must disappear or it would swallow the popup.
-/// `false` when the window is gone.
+/// `false` when the window is gone or detached.
 pub fn set_container_visible(handle: u64, show: bool) -> bool {
     if handle == 0 {
         return false;
     }
     let win = hwnd_of(handle);
     unsafe {
-        if !IsWindow(Some(win)).as_bool() {
+        if !embedded_child(win) {
             return false;
         }
-        // The BOOL return is the PREVIOUS visibility state — deliberately
-        // dropped: the contract is "false only when the window is gone".
+        // The BOOL return is the PREVIOUS visibility state.
         let _ = ShowWindow(win, if show { SW_SHOWNA } else { SW_HIDE });
         true
     }
@@ -339,6 +344,16 @@ pub fn set_container_visible(handle: u64, show: bool) -> bool {
 /// W8a-style editors are "detached" by definition and the chrome pass
 /// keeps its hands off them.
 pub fn detach_to_toplevel(handle: u64) -> bool {
+    detach_container(handle, None)
+}
+
+/// Drag drop, in physical pixels relative to the main client. Translate
+/// while we still know the parent, not from the last (possibly clipped) slot.
+pub(crate) fn detach_at(handle: u64, origin: (i32, i32)) -> bool {
+    detach_container(handle, Some(origin))
+}
+
+fn detach_container(handle: u64, origin: Option<(i32, i32)>) -> bool {
     if handle == 0 {
         return false;
     }
@@ -369,12 +384,17 @@ pub fn detach_to_toplevel(handle: u64) -> bool {
                 rc = RECT { left: o.x, top: o.y, right: o.x + w, bottom: o.y + h };
             }
         }
-        SetWindowLongW(
-            win,
-            GWL_STYLE,
-            container_style(false, probe_mode()).0 as i32,
-        );
+        let mut at = POINT { x: rc.left, y: rc.top };
+        if let Some((x, y)) = origin {
+            let Some(parent) = parent_of(win) else { return false };
+            at = POINT { x, y };
+            if !ClientToScreen(parent, &mut at).as_bool() {
+                return false;
+            }
+        }
+        let old = SetWindowLongW(win, GWL_STYLE, container_style(false, probe_mode()).0 as i32);
         if SetParent(win, None).is_err() {
+            SetWindowLongW(win, GWL_STYLE, old);
             return false;
         }
         let (mut w, mut h) = ((rc.right - rc.left).max(8), (rc.bottom - rc.top).max(8));
@@ -387,7 +407,14 @@ pub fn detach_to_toplevel(handle: u64) -> bool {
             }
         }
         let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-        let _ = SetWindowPos(win, None, rc.left, rc.top, w, h, flags);
+        let _ = SetWindowPos(win, None, at.x, at.y, w, h, flags);
+        // The carry/menu hid the child. Changing WS_VISIBLE alone is not
+        // a show or a raise, and the chrome no longer manages this window.
+        if !probe_mode() {
+            let _ = ShowWindow(win, SW_SHOWNA);
+            bring_to_front(win);
+        }
+        note_dpi(win, window_dpi(win));
         true
     }
 }
@@ -412,8 +439,11 @@ pub fn redock_to_embed(handle: u64) -> bool {
         if WINDOW_STYLE(GetWindowLongW(win, GWL_STYLE) as u32).0 & WS_CHILD.0 != 0 {
             return IsChild(parent, win).as_bool(); // already back
         }
-        SetWindowLongW(win, GWL_STYLE, container_style(true, probe_mode()).0 as i32);
-        if SetParent(win, Some(parent)).is_err() {
+        let old = SetWindowLongW(win, GWL_STYLE, container_style(true, probe_mode()).0 as i32);
+        let _ = SetParent(win, Some(parent));
+        // SetParent returns the *previous* parent (null for a top-level).
+        if !IsChild(parent, win).as_bool() {
+            SetWindowLongW(win, GWL_STYLE, old);
             return false;
         }
         // Park keeping the size: the chrome sync pass lands the slot rect
@@ -430,6 +460,9 @@ pub fn redock_to_embed(handle: u64) -> bool {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        // A reparent doesn't guarantee WM_DPICHANGED. Supersede any
+        // pending monitor scale before the view's next Live step.
+        note_dpi(win, window_dpi(parent));
         true
     }
 }
@@ -531,6 +564,10 @@ fn forget_window(win: HWND) {
         t.dpi.remove(&k);
     }
     super::edit_keys::forget(win.0 as u64);
+}
+
+fn window_dpi(win: HWND) -> u32 {
+    unsafe { GetDpiForWindow(win) }
 }
 
 /// v710: record the DPI a `WM_DPICHANGED` announced for `win`.
@@ -995,6 +1032,15 @@ unsafe fn first_sized_child(win: HWND) -> Option<(HWND, u32, u32, bool)> {
     child_windows(win)
         .into_iter()
         .find(|(_, w, h, _)| *w > 0 && *h > 0)
+}
+
+/// Once proven, a live editor must survive a long carry. A hidden host
+/// child clips every pixel and makes IsWindowVisible false for its entire
+/// subtree. Resume the ordinary watchdog as soon as the slot is shown.
+unsafe fn editor_alive(win: HWND) -> bool {
+    (embedded_child(win) && !IsWindowVisible(win).as_bool())
+        || first_sized_child(win).is_some_and(|(_, w, h, vis)| w >= 8 && h >= 8 && vis)
+        || container_painted(win)
 }
 
 /// Child count for the UI (the XQueryTree twin).
@@ -1652,9 +1698,7 @@ impl Editor {
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         // Dead-editor watchdog.
-                        let alive = first_sized_child(self.win)
-                            .is_some_and(|(_, w, h, vis)| w >= 8 && h >= 8 && vis)
-                            || container_painted(self.win);
+                        let alive = editor_alive(self.win);
                         self.dead_ticks = if alive { 0 } else { self.dead_ticks + 1 };
                         if self.dead_ticks > DEAD_TICKS_PATIENCE {
                             self.teardown(true);
@@ -1886,7 +1930,7 @@ fn pump_vst3_editors() {
 /// 96 via [`super::dpi_scale_factor`]). Failure and decline are both
 /// silent-by-design (logged under `SLOOPER_VSTEDIT_DEBUG`).
 fn offer_content_scale(plugin: &mut vst3_host::LiveEditor, win: HWND, dbg: bool, title: &str) {
-    let dpi = unsafe { GetDpiForWindow(win) };
+    let dpi = window_dpi(win);
     offer_content_scale_dpi(plugin, dpi, dbg, title);
 }
 
@@ -2155,9 +2199,7 @@ impl Editor3 {
                         }
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
-                        let alive = first_sized_child(self.win)
-                            .is_some_and(|(_, w, h, vis)| w >= 8 && h >= 8 && vis)
-                            || container_painted(self.win);
+                        let alive = editor_alive(self.win);
                         self.dead_ticks = if alive { 0 } else { self.dead_ticks + 1 };
                         if self.dead_ticks > DEAD_TICKS_PATIENCE {
                             self.teardown(true);
@@ -2591,9 +2633,7 @@ impl EditorClap {
                         self.house = Instant::now();
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
-                        let alive = first_sized_child(self.win)
-                            .is_some_and(|(_, w, h, vis)| w >= 8 && h >= 8 && vis)
-                            || container_painted(self.win);
+                        let alive = editor_alive(self.win);
                         self.dead_ticks = if alive { 0 } else { self.dead_ticks + 1 };
                         if self.dead_ticks > DEAD_TICKS_PATIENCE {
                             self.teardown(true);
@@ -2689,6 +2729,11 @@ pub(crate) fn pump_clap_editors() {
     // posix-fd / request_callback) run on the SAME thread as the editor
     // state machines — the plugin main thread — every pump tick.
     crate::claphost::pump_services();
+    // Win32 queues are thread-local. The VST thread cannot deliver input,
+    // paint or title-bar messages to a container created on clap-gui.
+    if let Err(e) = crate::ffiguard::guarded(pump_messages) {
+        eprintln!("[slooper] CLAP editor message pump threw: {e}");
+    }
     REG4.with(|reg| {
         let mut eds = reg.borrow_mut();
         for e in eds.iter_mut() {
@@ -2842,6 +2887,9 @@ pub fn probe_child(spec: &str) -> i32 {
 // there; the parent stand-in is positioned off-screen so nothing ever
 // appears). They drive the shipped `create_container` / `set_container_rect`
 // / close-protocol code directly; only the plugin side is stand-in.
+#[cfg(test)]
+pub(crate) use embed_tests::embedded_pair;
+
 #[cfg(all(test, windows))]
 mod embed_tests {
     use super::*;
@@ -3551,6 +3599,95 @@ mod embed_tests {
     // ui.rs posts to the vst2-gui thread) against the off-screen stand-in
     // parent, plus the WM_DPICHANGED verdict via a direct SendMessage of
     // the message the window station would deliver.
+
+    /// Create and retire both test windows on the actual editor thread. The
+    /// returned guard outlives the UI calls and flushes all pending posts.
+    pub(crate) fn embedded_pair() -> (u64, u64, impl Drop) {
+        use crate::vsthost::on_gui_thread;
+        struct Pair(u64, u64);
+        impl Drop for Pair {
+            fn drop(&mut self) {
+                let (p, c) = (self.0, self.1);
+                let _ = on_gui_thread(move || {
+                    drop(Ctx(hwnd_of(c)));
+                    drop(Parent(hwnd_of(p)));
+                });
+            }
+        }
+        let (p, c) = on_gui_thread(|| {
+            let p = make_parent();
+            let win = unsafe { create_container_at("V3910", (480, 256), Some(p.0)) }.unwrap();
+            let parent = p.0 .0 as u64;
+            std::mem::forget(p); // Pair owns both handles now
+            (parent, win.0 as u64)
+        }).unwrap();
+        (p, c, Pair(p, c))
+    }
+
+    #[test]
+    fn v3910_slow_carry_does_not_retire_the_editor() {
+        let p = make_parent();
+        let _ = unsafe { ShowWindow(p.0, SW_SHOWNA) };
+        let mut fx = stand_in_plugin(1);
+        let handle = Vst2Handle::from_addr(&mut fx as *mut _ as usize);
+        let cells = crate::vsthost::VstParams::new(&[]);
+        let mut e = unsafe { make_editor(handle, "V3910", Shared::new(), cells, 0, Some(p.0 .0 as usize)) }.unwrap();
+        e.step();
+        assert!(matches!(e.phase, Phase::Live { .. }));
+        assert!(set_container_visible(e.win.0 as u64, false));
+        for _ in 0..=DEAD_TICKS_PATIENCE {
+            e.house = Instant::now().checked_sub(HOUSEKEEPING).unwrap();
+            e.step();
+        }
+        assert!(matches!(e.phase, Phase::Live { .. }), "the host hid it, not the plugin");
+        let id = e.win.0 as u64;
+        let child = HWND(fx.object);
+        let (x, y) = client_origin(p.0);
+        assert!(detach_at(id, (-750, 87)));
+        pump_messages();
+        e.step();
+        assert_eq!((placed(e.win).0, placed(e.win).1), (x - 750, y + 87));
+        assert!(container_is_detached(id));
+        assert!(!set_container_scroll(id, 80, 40));
+        assert_eq!((placed(child).0, placed(child).1), client_origin(e.win));
+        assert!(unsafe { IsWindowVisible(child) }.as_bool());
+        assert!(redock_to_embed(id));
+        assert!(set_container_rect(id, 30, 47, 480, 256));
+        e.step();
+        assert_eq!(placed(child), (x + 30, y + 47, 480, 256));
+        assert_eq!(unsafe { GetParent(child) }.unwrap(), e.win);
+        assert_eq!(fx.object, child.0, "the original view survived");
+        e.teardown(false);
+    }
+
+    #[test]
+    fn v3910_clap_owner_dispatches_native_editor_messages() {
+        let win = unsafe { create_container_at("V3910", (320, 200), None) }.unwrap();
+        let _c = Ctx(win);
+        assert!(request_wm_delete(win.0 as u64));
+        pump_clap_editors();
+        assert!(take_close_request(win), "the VST pump cannot service the CLAP thread's windows");
+    }
+
+    #[test]
+    fn v3910_late_slot_jobs_leave_the_detached_window_alone() {
+        let p = make_parent();
+        let win = unsafe { create_container_at("V3910", (320, 200), Some(p.0)) }.unwrap();
+        let _c = Ctx(win);
+        let id = win.0 as u64;
+        assert!(set_container_visible(id, false));
+        assert!(detach_to_toplevel(id));
+        let native = placed(win);
+        set_container_rect(id, 120, 60, 160, 80);
+        set_container_visible(id, false);
+        assert_eq!(placed(win), native, "slot coordinates are not desktop coordinates");
+        assert_eq!(container_is_viewable(id), Some(true));
+        // A pending scale from the other monitor must not reach the view.
+        note_dpi(win, 288);
+        assert!(redock_to_embed(id));
+        assert_eq!(take_dpi_change(win), Some(unsafe { GetDpiForWindow(p.0) }));
+        assert!(unsafe { IsChild(p.0, win) }.as_bool());
+    }
 
     #[test]
     fn w8c_detach_to_toplevel_round_trip() {
