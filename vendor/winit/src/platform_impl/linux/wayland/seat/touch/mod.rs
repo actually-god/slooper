@@ -33,7 +33,7 @@ impl TouchHandler for WinitState {
             None => return,
         };
 
-        let seat_state = match self.seats.get_mut(&touch.seat().id()) {
+        let seat_state = match touch.seat().and_then(|seat| self.seats.get_mut(&seat.id())) {
             Some(seat_state) => seat_state,
             None => {
                 warn!("Received wl_touch::down without seat");
@@ -68,7 +68,7 @@ impl TouchHandler for WinitState {
         _: u32,
         id: i32,
     ) {
-        let seat_state = match self.seats.get_mut(&touch.seat().id()) {
+        let seat_state = match touch.seat().and_then(|seat| self.seats.get_mut(&seat.id())) {
             Some(seat_state) => seat_state,
             None => {
                 warn!("Received wl_touch::up without seat");
@@ -111,7 +111,7 @@ impl TouchHandler for WinitState {
         id: i32,
         position: (f64, f64),
     ) {
-        let seat_state = match self.seats.get_mut(&touch.seat().id()) {
+        let seat_state = match touch.seat().and_then(|seat| self.seats.get_mut(&seat.id())) {
             Some(seat_state) => seat_state,
             None => {
                 warn!("Received wl_touch::motion without seat");
@@ -148,7 +148,7 @@ impl TouchHandler for WinitState {
     }
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &WlTouch) {
-        let seat_state = match self.seats.get_mut(&touch.seat().id()) {
+        let seat_state = match touch.seat().and_then(|seat| self.seats.get_mut(&seat.id())) {
             Some(seat_state) => seat_state,
             None => {
                 warn!("Received wl_touch::cancel without seat");
@@ -208,12 +208,14 @@ pub struct TouchPoint {
 }
 
 pub trait TouchDataExt {
-    fn seat(&self) -> &WlSeat;
+    /// SLOOPER PATCH: `None` for events that were queued when the compositor
+    /// took the touch device away. Upstream panics.
+    fn seat(&self) -> Option<&WlSeat>;
 }
 
 impl TouchDataExt for WlTouch {
-    fn seat(&self) -> &WlSeat {
-        self.data::<TouchData>().expect("failed to get touch data.").seat()
+    fn seat(&self) -> Option<&WlSeat> {
+        self.data::<TouchData>().map(TouchData::seat)
     }
 }
 

@@ -2931,6 +2931,11 @@ pub fn detach_to_toplevel(_handle: u64) -> bool {
     false
 }
 
+/// Linux editors already move freely; never reparent them on a title drop.
+pub(crate) fn detach_at(_handle: u64, _origin: (i32, i32)) -> bool {
+    false
+}
+
 /// Inert on Linux — see the detach/re-dock note above.
 pub fn redock_to_embed(_handle: u64) -> bool {
     false

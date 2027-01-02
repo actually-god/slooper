@@ -357,6 +357,10 @@ impl App {
     /// * typing in one value box, or one run of the wheel (it ends after 0.4 s
     ///   of rest), until a press.
     pub(super) fn edit_gesture(&mut self, ctx: &egui::Context) -> bool {
+        // The root has no pointer or text focus for a native sample drag.
+        if ctx.viewport_id() == egui::ViewportId::ROOT && sample_edit_window::editing(ctx) && !user_acted(ctx) {
+            return true;
+        }
         let (down, pressed, released, wheel) = ctx.input(|i| {
             let p = &i.pointer;
             (p.any_down(), p.any_pressed(), p.any_released(), i.time_since_last_scroll() < 0.4)

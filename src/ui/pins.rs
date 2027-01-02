@@ -370,6 +370,13 @@
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
+// v3880: the sampler map layer list has the shared search box.
+#[path = "v3880_smap_layer_search_tests.rs"] mod v3880_smap_layer_search_pins;
+// v3960: the automation value picker can leave the main window.
+#[path = "v3960_auto_pick_outside_tests.rs"] mod v3960_auto_pick_outside_pins;
+// v3980: so can the "Load project" chooser.
+#[path = "v3980_load_opts_outside_tests.rs"] mod v3980_load_opts_outside_pins;
+
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 
@@ -380,4 +387,9 @@
 
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
+
+#[path = "v3820_native_sample_tests.rs"] mod v3820_native_sample_pins;
+// v3940: each row of the drum grid controls its own pad.
+#[path = "v3940_drum_channel_tests.rs"] mod v3940_drum_channel_pins;
+
 #[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
