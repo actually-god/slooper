@@ -135,6 +135,7 @@ mod grain_view;
 mod tri_view;
 mod topbar_fit;
 mod win_find;
+mod native_panel;
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -298,9 +299,10 @@ struct DrumMachine {
     grid: Vec<Vec<u8>>,
     track: usize,
     playing: bool,
-    /// Engine position when playback was armed (step clock base).
-    step_start: u64,
-    /// Last step fired (audition edge detector).
+    /// Local preview time and progress within the current step (not saved).
+    step_time: f64,
+    step_fraction: f64,
+    /// Last step fired, or usize::MAX before the first hit.
     last_step: usize,
 }
 
@@ -397,7 +399,8 @@ impl DrumMachine {
             grid: vec![vec![0u8; 16]; 8],
             track: 0,
             playing: false,
-            step_start: 0,
+            step_time: 0.0,
+            step_fraction: 0.0,
             last_step: usize::MAX,
         }
     }
@@ -3055,6 +3058,7 @@ pub struct App {
     /// v301 (IGRAPH-2): the routing-graph window's open flag — written ONLY
     /// through `set_igraph_open` (it also arms/disarms the manager's reads).
     igraph_open: bool,
+    igraph_host: Option<native_panel::Host>,
     /// v301: "MIDI wires" toggle (doc § 6.3 — DEFAULT OFF) and "all slots".
     igraph_show_midi: bool,
     igraph_show_all: bool,
@@ -3218,6 +3222,8 @@ pub struct App {
     /// docked/hidden slots are cleared every frame by `free_drag_pass`, so
     /// a stale layer can never win a press. `None` = no float painted.
     win_float_layers: Vec<Option<egui::LayerId>>,
+    native_panels: HashMap<usize, native_panel::Host>,
+    detach_next: Option<usize>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
     win_layouts: Vec<crate::config::WinLayout>,
@@ -4617,6 +4623,7 @@ impl App {
             enable_runner: std::sync::Arc::new(crate::ports::run_enable),
             igraph: None,
             igraph_open: false,
+            igraph_host: None,
             igraph_show_midi: false,
             igraph_show_all: false,
             igraph_peers: Vec::new(),
@@ -4657,6 +4664,8 @@ impl App {
             dyn_seed: dyn_seed_for(&cfg.dyn_docks),
             tab_rects: Vec::new(),
             win_float_layers: Vec::new(),
+            native_panels: HashMap::new(),
+            detach_next: None,
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
             palette: None,
@@ -5458,13 +5467,7 @@ impl App {
         // v1370: the rack search. Like the palette it runs before the
         // text-focus guard; dialogs and learn modes keep their keys.
         // v3630: a picker window in use searches its own list instead.
-        if self.command_key(ctx, MidiAction::SearchRack)
-            && !self.key_modal_open()
-            && self.learning_slot.is_none()
-            && self.midi_learning_slot.is_none()
-            && self.knob_learn.is_none()
-            && self.value_learning.is_none()
-        {
+        if self.search_key(ctx) {
             self.open_search(ctx);
             return;
         }
@@ -6234,6 +6237,16 @@ impl App {
     /// focused roll's key block all stand down — see `handle_shortcuts`.
     fn key_modal_open(&self) -> bool {
         self.show_tpl || self.other_key_modal_open()
+    }
+
+    fn search_key(&self, ctx: &egui::Context) -> bool {
+        self.command_key(ctx, MidiAction::SearchRack)
+            && !self.key_modal_open()
+            && self.learning_slot.is_none()
+            && self.midi_learning_slot.is_none()
+            && self.knob_learn.is_none()
+            && self.value_learning.is_none()
+            && self.pending_confirm.is_none()
     }
 
     /// [`Self::key_modal_open`] for every dialog but the track templates.
@@ -14871,34 +14884,32 @@ impl App {
     /// v29 R5: audition a pad impulse at velocity (scaled copy — the
     /// preview engine has no gain parameter, and impulses are short).
     fn audition_impulse(&mut self, k: usize, vel: u8) {
-        self.audition_impulses(&[(k, vel)]);
+        self.audition_impulses(k as u32, &[(k, vel)]);
     }
 
     /// v1280: the preview engine plays ONE voice, so pads that fire on the
-    /// same step go out as one summed buffer. The last pad tags the voice.
-    fn audition_impulses(&mut self, hits: &[(usize, u8)]) {
+    /// same step go out as one summed buffer.
+    fn audition_impulses(&mut self, id: u32, hits: &[(usize, u8)]) {
         if self.sample_rate == 0 {
             return;
         }
-        let audible: Vec<(usize, f32, Arc<[f32]>)> = hits
+        let audible: Vec<(f32, Arc<[f32]>)> = hits
             .iter()
             .filter_map(|&(k, vel)| {
                 let a = self.assets.get(k)?;
                 if vel == 0 || a.is_auto() || a.is_midi() {
                     return None;
                 }
-                Some((k, (vel as f32 / 127.0).powi(2), a.data.clone()))
+                Some(((vel as f32 / 127.0).powi(2), a.data.clone()))
             })
             .collect();
-        let Some(&(k, ..)) = audible.last() else {
-            return;
-        };
         let data: Arc<[f32]> = match &audible[..] {
-            [(_, g, d)] if *g >= 0.995 => d.clone(),
+            [] => return,
+            [(g, d)] if *g >= 0.995 => d.clone(),
             _ => {
-                let len = audible.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
+                let len = audible.iter().map(|(_, d)| d.len()).max().unwrap_or(0);
                 let mut mix = vec![0.0f32; len];
-                for (_, g, d) in &audible {
+                for (g, d) in &audible {
                     for (m, s) in mix.iter_mut().zip(d.iter()) {
                         *m += *s * *g;
                     }
@@ -14907,7 +14918,7 @@ impl App {
             }
         };
         self.backend.cmd(Cmd::PreviewPlay {
-            id: k as u32,
+            id,
             samples: data,
         });
     }
@@ -14975,6 +14986,7 @@ impl App {
             return;
         }
         self.drum_commit_note = None;
+        self.stop_drum_preview();
         self.push_project();
         // v52 R3: make the result impossible to miss — the target track
         // becomes the selected track and every freshly stamped clip is
@@ -15678,9 +15690,8 @@ impl App {
     /// carry a different patch. This window owns: the target track, the
     /// subdivision selector (16th notes by default), one row per kit pad
     /// (name, audition, row clear) and the velocity grid — click toggles
-    /// a hit, a drag paints or erases, the mouse wheel sets velocity, "play" runs the pattern
-    /// off the transport (auditioning hits), and "commit" bounces it to
-    /// the arrangement.
+    /// a hit, a drag paints or erases, the mouse wheel sets velocity.
+    /// Play loops the pattern independently; commit writes the arrangement.
     fn drum_window(&mut self, ui: &mut egui::Ui) {
         // v35: DRUM MACHINE joins the dock system — registry slot, one
         // shared body, floating chrome (with carry tracking) owned here.
@@ -16492,17 +16503,6 @@ impl App {
         let mut commit_now = false;
         let ctx = ui.ctx().clone();
         self.drum_probe.clear();
-        // v30 R1: ONE grid = ONE bar of the chosen subdivision
-        // (steps per bar = metronome beats x steps per beat).
-        let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
-        if want != self.drum.steps {
-            self.drum.resize(want);
-            dirty = true;
-        }
-        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
-        self.drum.ensure_rows(self.kit(trk).len());
-        // Snapshot: the body needs &mut self for audition clicks.
-        let pads: Vec<DrumPad> = self.kit(trk).to_vec();
         ui.horizontal(|ui| {
             ui.label("track");
             egui::ComboBox::from_id_salt("drum_track")
@@ -16558,12 +16558,19 @@ impl App {
                 .min_size(egui::vec2(crate::kit::DRUM_TRANSPORT_W, 0.0));
             if ui
                 .add(pp_btn)
-                .on_hover_text(if playing { "stop the pattern loop" } else { "play the kit in a loop" })
+                .on_hover_text(if playing {
+                    "Stop the pattern loop"
+                } else {
+                    "Loop this pattern at project tempo without starting the transport or writing clips"
+                })
                 .clicked()
             {
-                self.drum.playing = !self.drum.playing;
-                self.drum.step_start = self.backend.engine.pos();
-                self.drum.last_step = usize::MAX;
+                if playing {
+                    self.stop_drum_preview();
+                } else {
+                    self.drum.playing = true;
+                    self.drum.last_step = usize::MAX;
+                }
                 // v178 (TS-023): the step clock starts/stops with no other
                 // feedback than a moving outline — echo the transport verb.
                 self.status = if self.drum.playing {
@@ -16593,27 +16600,29 @@ impl App {
                 commit_now = true;
             }
         });
+        // v30 R1: ONE grid = ONE bar of the chosen subdivision
+        // (steps per bar = metronome beats x steps per beat).
+        let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
+        if want != self.drum.steps {
+            self.drum.resize(want);
+            dirty = true;
+        }
+        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
+        self.drum.ensure_rows(self.kit(trk).len());
+        // Snapshot: the body needs &mut self for audition clicks.
+        let pads: Vec<DrumPad> = self.kit(trk).to_vec();
         // v1279: hits show between the config row and the pad grid.
         self.drum_output.show_preview(ui, &self.backend.engine);
-        // Step clock: while playing, the pattern runs off the
-        // transport position; fired steps audition their hits.
-        let step_s = self
-            .drum
-            .step_samples(self.bar_samples(), self.beats())
-            .max(1);
-        let cur = if self.drum.playing {
-            (self
-                .backend
-                .engine
-                .pos()
-                .saturating_sub(self.drum.step_start)
-                / step_s) as usize
-                % self.drum.steps.max(1)
-        } else {
-            usize::MAX
-        };
-        if self.drum.playing && cur != self.drum.last_step {
-            self.drum.last_step = cur;
+        if commit_now {
+            self.drum_commit();
+            dirty = true;
+        }
+        let rate = f64::from(self.bpm()) * f64::from(self.drum.sub) / (60.0 * self.beat_q());
+        let fire = self.drum.advance_preview(ui.input(|i| i.time), rate);
+        let cur = if self.drum.playing { self.drum.last_step } else { usize::MAX };
+        dirty |= self.drum_grid(ui, &pads, cur);
+        // Read after grid input: even edits on the boundary count, exactly once.
+        if fire {
             let fired: Vec<(usize, u8)> = pads
                 .iter()
                 .enumerate()
@@ -16626,9 +16635,8 @@ impl App {
                     }
                 })
                 .collect();
-            self.audition_impulses(&fired);
+            self.audition_impulses(crate::audio::PREVIEW_DRUMS, &fired);
         }
-        dirty |= self.drum_grid(ui, &pads, cur);
         ui.label(crate::kit::dialog_note(format!(
             "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16636,10 +16644,6 @@ impl App {
         )));
         if self.drum.playing {
             ctx.request_repaint();
-        }
-        if commit_now {
-            self.drum_commit();
-            dirty = true;
         }
         // v52 R3: an empty/silent commit gets a popup, not a whisper: the
         // one-line status at the bottom of a fullscreen DAW was missed, and
@@ -21078,27 +21082,32 @@ impl App {
                 egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
                     .width(240.0)
                     .selected_text(format!("#{cur}  {cur_name}"))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         if audio_assets.is_empty() {
                             ui.label(crate::kit::dialog_note(
                                 "no audio assets yet \u{2014} add a rack folder or record",
                             ));
                         }
                         for (k, name) in audio_assets.iter() {
+                            let label = format!("#{k} {name}");
+                            if !find.shows(&label) {
+                                continue;
+                            }
                             // ComboBox's button response never marks
                             // `changed` on a pick — watch the popup rows.
                             if ui
-                                .selectable_label(cur == *k, format!("#{k} {name}"))
+                                .selectable_label(cur == *k, label)
                                 .on_hover_text(format!("switch the {stem} to this sample"))
                                 .clicked()
                             {
-                                picked = Some(*k);
+                                picked = Some((*k, name));
                             }
                         }
-                    });
+                    }));
             });
-            if let Some(k) = picked {
+            if let Some((k, name)) = picked {
                 self.sampler_set_asset(t, k);
+                self.status = format!("{} {stem}: {name}", self.trk_phrase(t));
             }
             ui.label(crate::kit::dialog_note(
                 "or drag an AUDIO asset from the rack \u{2014} or straight from your \
@@ -26754,6 +26763,7 @@ impl App {
     /// Runtime-only — a restart re-applies the store rect through the
     /// fresh-state `default_*` path, so nothing here needs persisting.
     fn request_float_rect(&mut self, idx: usize, r: [f32; 4]) {
+        self.native_panels.remove(&idx);
         let n = 4 + self.dyn_wins.len();
         if self.float_rect_req.len() < n {
             self.float_rect_req.resize(n, None);
@@ -28992,6 +29002,7 @@ fn over_side_window(app: &App, pt: egui::Pos2) -> bool {
     let hits = |idx: usize, a: [f32; 4]| {
         a[2] > 80.0
             && app.side_wins.dock[idx][0] != 1
+            && !app.native_panels.contains_key(&idx)
             && egui::Rect::from_min_size(egui::pos2(a[0], a[1]), egui::vec2(a[2], a[3]))
                 .contains(pt)
     };
@@ -29961,6 +29972,9 @@ fn note_float_layer(app: &mut App, idx: usize, layer: Option<egui::LayerId>) {
 /// canvas) register no area, so `layer_id_at` never names them; a popup or
 /// menu does, and it keeps the gesture (v3560).
 fn gesture_layer_owns(ctx: &egui::Context, app: &App, idx: usize, p: egui::Pos2) -> bool {
+    if app.native_panels.contains_key(&idx) {
+        return false;
+    }
     let top = ctx.layer_id_at(p);
     match top.map(|t| t.order) {
         Some(egui::Order::Middle) => {}
@@ -30974,6 +30988,7 @@ fn apply_win_layout(app: &mut App, name: &str) {
     let Some(lay) = app.win_layouts.iter().find(|l| l.name == name).cloned() else {
         return;
     };
+    app.native_panels.clear();
     app.side_wins = lay.side;
     app.dock_thick = Default::default(); // v3020: the layout brings its own
     // Visibility first: an opened window REGISTERS while drawing and the
@@ -31098,7 +31113,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     for idx in 0..n {
         if is_docked(app, idx) || !win_visible(app, idx) {
             app.win_float_layers[idx] = None;
+            app.native_panels.remove(&idx);
         }
+    }
+    // Slot menus can run mid-dock paint. Change owners before layout instead.
+    if let Some(idx) = app.detach_next.take().filter(|&i| i < n && win_visible(app, i)) {
+        native_panel::detach(ui.ctx(), app, idx, None);
     }
     // v3560: only the carry below moves a floating window. egui's own drag
     // moved it on a long press, from the painted title-bar buttons and, on
@@ -31354,6 +31374,8 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 }
+            } else if native_panel::available(ui.ctx(), idx) && pos.is_some() && !vp.contains(pt) {
+                native_panel::detach(ui.ctx(), app, idx, Some(pt - egui::vec2(grab[0], grab[1])));
             } else {
                 match drop_target(app, vp, pt, idx) {
                     // v47 R1: released over another docked window's header —
@@ -31897,6 +31919,15 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         *done = true;
         ui.close();
     }
+    if native_panel::available(ui.ctx(), idx) && ui.button("open in separate window")
+        .on_hover_text("Move to another display, just like dragging the title outside the main window")
+        .clicked()
+    {
+        app.detach_next = Some(idx);
+        app.status = format!("{}: opening in a separate window", win_title(app, idx));
+        *done = true;
+        ui.close();
+    }
     // W8b p2-c (Windows embed mode): a native plugin-editor member can
     // leave the dock system ENTIRELY and become its own top-level window —
     // past "float out", which stays egui-chrome'd. Re-dock lives on the
@@ -32037,7 +32068,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     }
     cmds.push(("open settings".into(), "settings", Act::Settings(None)));
     cmds.extend(hide_settings);
-    for (name, q) in SETTINGS_CHIPS {
+    // v3680: crossfade has no chip, as a tenth would take another row.
+    for (name, q) in SETTINGS_CHIPS.into_iter().chain([("crossfade", "crossfade")]) {
         cmds.push((
             format!("settings \u{b7} {name}"),
             "settings",
@@ -32598,6 +32630,12 @@ fn docked_window(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     let mut slot = ui.max_rect();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(*ui.layout()));
     docked_head(&mut child, app, idx);
+    // A primary floated by the header paints below in draw_float. Don't
+    // submit its body twice (the rack search would change layers mid-pass).
+    if idx < 4 && !is_docked(app, idx) {
+        ui.advance_cursor_after_rect(slot);
+        return;
+    }
     if app.dock_collapsed[idx] {
         slot.max.y = child.min_rect().max.y.min(slot.max.y);
     } else {
@@ -32728,6 +32766,9 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
 }
 
 fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
+    if let Some(&host) = app.native_panels.get(&idx) {
+        return native_panel::show(ui.ctx(), app, idx, host);
+    }
     let old = win_rect(app, idx);
     let known = old[2] > 80.0 && old[3] > 60.0;
     let fb = float_footprint(app, idx);
@@ -46173,8 +46214,56 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ),
             );
 
-            // ---- audio ports -------------------------------------------------
+            // ---- v3680: automatic crossfades ---------------------------------
+            // Below the bindings: their reset button must show without
+            // scrolling (v1087_mixer_scroll_setting_preserves_bindings_reset_fold).
             }
+            if settings_sect(
+                ui,
+                &app.sett_filter,
+                "CROSSFADE",
+                "crossfade auto automatic fade curve overlap overlapping clips root equal power linear sine cosine exp log",
+            ) {
+                any = true;
+                let (mut on, mut curve) = (app.auto_xf, app.auto_xf_curve);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut on, "Auto crossfade").on_hover_text(
+                        "On (default): where two audio clips on a track overlap, the earlier \
+                         one fades out and the later one fades in. Off: they play on top of \
+                         each other. Fades you set by hand always play.",
+                    );
+                    ui.label("curve:");
+                    ui.add_enabled_ui(app.auto_xf, |ui| {
+                        egui::ComboBox::from_id_salt("auto_xf_curve")
+                            .selected_text(curve.label())
+                            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                                for c in crate::xfcurve::XfCurve::BUILTINS {
+                                    if find.shows(c.label()) {
+                                        ui.selectable_value(&mut curve, c, c.label());
+                                    }
+                                }
+                            }))
+                            .response
+                            .on_hover_text(
+                                "Shape of the automatic fades. root (default) keeps the volume \
+                                 even through the overlap. A track with its own Clip crossfade \
+                                 curve keeps that one.",
+                            )
+                            .on_disabled_hover_text("Turn on Auto crossfade to choose a curve.");
+                    });
+                });
+                if (on, curve) != (app.auto_xf, app.auto_xf_curve) {
+                    app.set_auto_xf(on, curve);
+                    app.save_config();
+                    app.status = if on {
+                        format!("auto crossfade: on \u{b7} {}", curve.label())
+                    } else {
+                        "auto crossfade: off".into()
+                    };
+                }
+            }
+
+            // ---- audio ports -------------------------------------------------
             if settings_sect(
                 ui,
                 &app.sett_filter,
@@ -61797,6 +61886,24 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // The unfiltered Windows panel can outgrow even a 2600 px viewport.
+    // Wheel the left dock as in v1028 and require the whole footer in its clip.
+    fn v3810_assert_settings_footer(app: &mut App, ctx: &egui::Context) {
+        assert!(app.sett_filter.is_empty());
+        let screen = egui::vec2(1440.0, 853.0);
+        let want = format!("version: v{} · build {}", env!("CARGO_PKG_VERSION"), crate::BUILD_STAMP);
+        for _ in 0..40 {
+            let wheel = v598_wheel(egui::pos2(200.0, screen.y * 0.5), -60.0);
+            let (texts, _) = v1028_frame(app, ctx, screen, wheel);
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("dev chain:")), "retired footer painted");
+            if v1028_shown(&texts, &want) {
+                assert_eq!(texts.iter().filter(|(t, _, _)| t.starts_with("version: v")).count(), 1);
+                return;
+            }
+        }
+        panic!("Settings footer {want:?} unreachable in theme {:?}", app.ui_theme);
+    }
+
     /// v304 (AC3/R2): the T2 surface hooks change ONLY paint/visibility —
     /// each hidden surface's galley is absent with the flag set, present
     /// without; the protected keys are refused (warning) and still paint.
@@ -61859,8 +61966,7 @@ mod tests {
         // RETIRED (the frozen "v130" stamp under a "dev chain:" label read
         // as "the app is old" — third report after v91/v217/v262). It must
         // never paint in ANY theme state, and the primary footer row (the
-        // sole version row) always stays. The footer sits BELOW the 853 px
-        // fold — probe with the tall-viewport galley_centers.
+        // sole version row) always stays.
         dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
@@ -61868,10 +61974,7 @@ mod tests {
             galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
             "v325: the retired dev-chain row never paints (baseline theme)"
         );
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "v325: the primary footer row is the sole version row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // PROTECTED keys: the resolver warns and the surfaces still paint.
         // The idle strip only shows the engine state past the status TTL —
         // age status_at so the protected strip's idle summary paints.
@@ -61945,11 +62048,7 @@ mod tests {
             found
         };
         assert!(!topbar_copy, "version_row folded: no topbar copy");
-        // The footer sits below the 853 px fold — tall-viewport probe.
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "reachable via the Settings footer version row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // 2) applied_label folded -> the status strip idle summary carries it.
         app.ui_theme = "applied".to_string();
         app.applied = Some((3, 4));
@@ -61973,10 +62072,7 @@ mod tests {
             galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
             "v325: retired dev-chain row never paints"
         );
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "reachable via the primary footer row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // 4) tier fold -> the More… hub carries the same render fns.
         app.ui_theme = "tier".to_string();
         frame(&mut app, &ctx, vec![]);

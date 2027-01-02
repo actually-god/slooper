@@ -289,6 +289,7 @@
 #[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
 // v3730: the curve dropdown of the sampler key map has a search box.
 #[path = "v3730_smap_curve_search_tests.rs"] mod v3730_smap_curve_search_pins;
+#[path = "v3850_sampler_asset_search_tests.rs"] mod v3850_sampler_asset_search_pins;
 // v3090: a stretched curve is heard over its new length.
 #[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
@@ -344,6 +345,8 @@
 #[path = "v3580_script_action_tests.rs"] mod v3580_script_action_pins;
 // v3600: scripts added as actions, by name and key across a restart.
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
+// v3680: the global crossfade switch and curve in Settings.
+#[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
@@ -361,12 +364,17 @@
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
+// v3880: the sampler map layer list has the shared search box.
+#[path = "v3880_smap_layer_search_tests.rs"] mod v3880_smap_layer_search_pins;
+
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
+
+#[path = "v3780_native_panel_tests.rs"] mod v3780_native_panel_pins;
 
 // v3640: the drum step grid.
 #[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;
 
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
-#[path = "v3880_smap_layer_search_tests.rs"] mod v3880_smap_layer_search_pins;
+#[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
