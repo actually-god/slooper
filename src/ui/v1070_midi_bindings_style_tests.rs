@@ -12,8 +12,6 @@
 // stays that way:
 //   * window title bar + body scroll: the shared side-window chrome (v594 /
 //     v1028) - one renderer for all four windows.
-//   * search row: target_search_inline - the shared search box renderer
-//     (v584/v597), so the two surfaces cannot drift.
 //   * target combo: default ComboBox chrome (the v1064 SETTINGS contract).
 //   * "bind knob…": STRONG primary-action label on the default 18 px /
 //     2 px button chrome (kit::dialog_primary's weight family).
@@ -152,23 +150,6 @@ fn v1070_bindings_controls_share_one_style() {
         .unwrap_or_else(|| panic!("combo selected text not painted"));
     assert_eq!(cb.1, crate::kit::TEXT_BODY_PX, "combo text is the body size");
 
-    // ---- the search row: the shared target_search_inline renderer (the
-    // automation manager rides the same fn) - hint on the ~19 px row.
-    let sb = v1070_find(&v, "filter binding target");
-    assert_eq!(sb.1, crate::kit::TEXT_BODY_PX, "search hint is the body size");
-    let bx = st.extreme_bg_color;
-    let sc = sb.3.center();
-    let box_h = v
-        .iter()
-        .filter(|(s, _, fill, r)| s == "R" && *fill == bx && r.contains(sc))
-        .map(|(.., r)| r.height())
-        .next()
-        .unwrap_or_else(|| panic!("no search-box fill rect"));
-    assert!(
-        (box_h - 19.0).abs() < 1.5,
-        "search box is the {box_h} px singleline row (~19)"
-    );
-
     // ---- row labels: body (the main-GUI row size).
     let row = v
         .iter()
@@ -257,6 +238,6 @@ fn v1070_bindings_use_the_kit_chrome() {
     assert_eq!(
         region.matches(concat!("TextEdit::", "singleline")).count(),
         0,
-        "the window's only text box is the shared search renderer"
+        "the window's only text box is the shared search of its dropdown"
     );
 }

@@ -199,6 +199,8 @@
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
 // v3230: the target dropdown of the automation manager has a search box.
 #[path = "v3230_auto_target_search_tests.rs"] mod v3230_auto_target_search_pins;
+// v3740: so has the one of the MIDI bindings window.
+#[path = "v3740_bind_target_search_tests.rs"] mod v3740_bind_target_search_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
 #[path = "v1990_playhead_start_tests.rs"] mod v1990_playhead_start_pins;
@@ -287,6 +289,7 @@
 #[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
 // v3730: the curve dropdown of the sampler key map has a search box.
 #[path = "v3730_smap_curve_search_tests.rs"] mod v3730_smap_curve_search_pins;
+#[path = "v3850_sampler_asset_search_tests.rs"] mod v3850_sampler_asset_search_pins;
 // v3090: a stretched curve is heard over its new length.
 #[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
@@ -342,6 +345,8 @@
 #[path = "v3580_script_action_tests.rs"] mod v3580_script_action_pins;
 // v3600: scripts added as actions, by name and key across a restart.
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
+// v3680: the global crossfade switch and curve in Settings.
+#[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
@@ -349,6 +354,8 @@
 #[path = "v3510_dock_drop_tests.rs"] mod v3510_dock_drop_pins;
 // v3540: the automatic track height fits the mixer strip.
 #[path = "v3540_track_height_tests.rs"] mod v3540_track_height_pins;
+// v3720: Alt+wheel zooms the track heights.
+#[path = "v3720_track_zoom_tests.rs"] mod v3720_track_zoom_pins;
 
 // v3630: the search key filters the synth picker while it is in use.
 #[path = "v3630_synth_find_tests.rs"] mod v3630_synth_find_pins;
@@ -367,3 +374,4 @@
 
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
+#[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;

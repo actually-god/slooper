@@ -333,8 +333,9 @@ src/            application source (Rust 2021 edition)
   ui/drum_grid.rs
                   v3640: the drum machine's step surface (`App::drum_grid`):
                   pad names, beat groups, velocity bars, step cursor and step
-                  edits; config row, step clock and commit stay in ui.rs
-                  (`drum_win_body`, `drum_commit`)
+                  edits. The local preview clock (v3870) advances on UI time;
+                  `drum_win_body` in ui.rs reads the edited column and sends
+                  one mixed preview. Only `drum_commit` stamps clips.
   ui/drum_paint.rs
                   v3750: paint and erase strokes on that grid, and
                   `App::drum_edit`, the one way to change its steps (records
@@ -655,7 +656,8 @@ so concurrent additions survive. Do not add new registrations or pin
    strip's six rows stop moving; v3540) plus the
    per-frame `grid_anchor` (top of the track stack) and shared `vscroll` —
    if you touch track layout, both consumers must agree. The separation bar
-   under each track is also its resize handle (`TRACK_SEP_HIT`).
+   under each track is also its resize handle (`TRACK_SEP_HIT`); Alt+wheel over
+   the lanes scales all heights (`App::zoom_tracks`, v3720).
 5. **Adding a `Config` field**: `#[serde(default)]` covers deserialization
    but NOT struct literals — update every `Config { .. }` literal in
    `config.rs` (Default impl + round-trip test) in the same edit.

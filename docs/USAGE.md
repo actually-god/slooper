@@ -93,6 +93,13 @@ you cross, or from a lit one to **erase**; dragging with the right button always
 erases. Steps that are already on keep their velocity, and crossing a step twice
 changes nothing. The mouse wheel over a step sets its velocity. `Ctrl+Z` takes
 back one click, drag, wheel turn or clear at a time.
+
+Press **play** in the drum machine to loop the pattern from its first step
+at the project tempo. Paint or erase as it plays: the next time the outline
+reaches that step, you hear the edit. **stop** ends the preview. Neither button
+moves the project playhead or writes clips. **commit to track** stamps the hits
+at the playhead and ends the loop.
+
 If the grid toolbar is too wide, drag its own horizontal scrollbar, just
 below the controls and above the ruler. This scrolls the controls, not the
 arrangement.
@@ -157,6 +164,14 @@ clips**. To color a track, open **Track color** there or in its mixer
 strip's right-click menu, type part of a color's name and click the color.
 **Reset** goes back to the built-in colors; `Esc` closes the list and changes
 nothing.
+
+### Track heights
+
+**Alt + wheel over the lanes zooms every track's height**, up for taller and
+down for shorter. The point under the pointer stays where it is, and nothing
+scrolls or zooms in time. Each track stops at 1 px and at 1600 px. Tracks you
+never resized get a fixed height this way, as if you had dragged their
+separators.
 
 ### Scrolling & panning the timeline
 
@@ -423,6 +438,7 @@ under modifiers.
 |---------|----------|---------|--------|
 | Arrangement timeline | Ctrl/Cmd | wheel | time zoom |
 | Arrangement timeline | Shift | wheel | horizontal pan |
+| Arrangement lanes | Alt | wheel | track height zoom |
 | Clip edge | Alt | drag | stretch the clip — column-resize cursor |
 | Arrangement lane | Shift | drag | paint copies of the selected asset — pencil cell cursor |
 | Arrangement lane | Shift + right button | click or drag | delete clips — delete (not-allowed) cursor |
@@ -440,7 +456,8 @@ Notes: the piano roll's grid keeps its own cursors even under modifiers
 tools above, which take over the whole grid the moment Shift is held (and
 keep their cursor through the stroke): the pencil cell means "a press
 paints", the not-allowed cursor means "dragging deletes". egui ships no
-axis-specific zoom glyph, so time and row zoom share one zoom cursor. Clip
+axis-specific zoom glyph, so time, row and track height zoom share one zoom
+cursor. Clip
 multi-select (Ctrl/Shift+click) and the routing popups' Shift+click
 "turn a run on" carry their affordance in the hover text, not the cursor.
 Hosted plugin GUIs (VST3/CLAP editors) are outside this.
@@ -451,7 +468,7 @@ window stacked underneath: with a synth window over the piano roll, the
 wheel over the synth acts on the synth and the roll stays put, while the
 wheel over the roll's exposed part scrolls the roll. The same rule guards
 the main timeline (a floating window covering the pointer blocks its
-Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
+Ctrl/Shift/Alt+wheel gestures), and raising a window (clicking its title)
 hands the wheel over to it on the next frame.
 
 **Ctrl/Cmd + wheel zooms the surface under the pointer.** Over the arrangement
@@ -551,8 +568,8 @@ on the clip). Three buttons then act on the selected asset:
   earlier one fades out and the later one fades in over exactly the part they
   share, in playback and in exports. A clip that paste, place or a file drop
   had to move to a child lane because its own was busy crossfades too. The
-  curve is **root** (equal power) unless you change the global setting
-  (`auto_xf_curve`; `auto_xf` turns automatic crossfades off). Right-click the
+  curve is **root** (equal power) unless you pick another one in Settings →
+  **CROSSFADE**, where **Auto crossfade** turns this off. Right-click the
   track head → **Clip crossfade** to give one track a curve of its own. A fade
   you set by hand stays and plays on top of the automatic one. Lines on the
   clips show both automatic fades; a fade set by hand is a shaded corner. A
@@ -1292,8 +1309,10 @@ click its volume fader in the picker.
 - **MIDI-to-value bindings** map a controller knob or button onto a
   project value (e.g. a hardware fader → track volume, a pad → mute).
   Open the dockable **MIDI bindings** window (Windows menu or Settings →
-  GUI). The search, **bind to** picker and **bind knob…** or **bind switch**
-  button are grouped above the bound controls. Knobs read the raw 0–127;
+  GUI). The **bind to** dropdown and the **bind knob…** or **bind switch**
+  button are above the bound controls. The dropdown opens with a search box:
+  type part of a target's name and click the match; `Esc` closes it and
+  changes nothing. Knobs read the raw 0–127;
   switches toggle. Scroll to reach bound controls that don't fit in the
   window. Each bound row carries **relearn** and an **✕** to unbind. These
   bindings save with the project, separately from global action bindings.
