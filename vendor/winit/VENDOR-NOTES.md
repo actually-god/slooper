@@ -1,7 +1,7 @@
 # `vendor/winit` — provenance and patch
 
 Vendored from **winit 0.30.13** (crates-io, Apache-2.0/MIT, `LICENSE` ships
-next to this file). Two deviations, every site marked `SLOOPER PATCH`:
+next to this file). Every deviation is marked `SLOOPER PATCH`:
 
 * `src/platform_impl/linux/x11/event_processor.rs` — the `FocusIn`/`FocusOut`
   handlers `.expect()` that focusing/unfocusing the X input context succeeds.
@@ -21,6 +21,13 @@ next to this file). Two deviations, every site marked `SLOOPER PATCH`:
   and `CursorLeft` when the drag leaves it.
   The system sends no pointer motion then, so a drop was handled where the
   pointer had been before the drag.
+* `src/platform_impl/linux/x11/monitor.rs` (`select_xrandr_input`) — Xlib
+  throws away events of an extension no one registered with it, so the RandR
+  events asked for through XCB never arrived and the cached monitor list stayed
+  as it was at start. The patch registers a converter that keeps the event
+  type, which is all the event loop reads. To check by hand: two displays on
+  `Xvfb -crtcs 2@1600x1200`, turn one off with `xrandr`, and a slooper window
+  that was on it moves to the other.
 
 * `src/platform_impl/linux/wayland/` — upstream has no `wl_data_device` code,
   so a native Wayland window got no file drops. `seat/file_drop.rs` (new) sends
