@@ -1644,16 +1644,16 @@ pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut
         });
     };
 
-    // Keep a modal hit target in the owner even when the only copy of
-    // the question is on another display. No extra chrome or dimming.
-    let shield = id.with("backdrop");
-    let backdrop = egui::Modal::new(shield)
-        .backdrop_color(Color32::TRANSPARENT)
-        .frame(egui::Frame::NONE)
-        .show(ctx, |_| {});
     let escape = ctx.input(|i| i.key_pressed(Key::Escape));
     if let Some(builder) = ctx.data(|d| d.get_temp::<egui::ViewportBuilder>(id)) {
         let child = egui::ViewportId::from_hash_of(id);
+        // Keep a modal hit target in the owner while the only copy of the
+        // question is on another display. No extra chrome or dimming. In
+        // the app the question shows itself, and menus still open (v3340).
+        let backdrop = egui::Modal::new(id.with("backdrop"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |_| {});
         if backdrop.backdrop_response.clicked() {
             ctx.send_viewport_cmd_to(child, egui::ViewportCommand::Focus);
         }
@@ -1677,9 +1677,8 @@ pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut
     } else if escape {
         return Confirm::No;
     } else {
-        let layer = egui::LayerId::new(egui::Order::Foreground, id);
-        ctx.set_sublayer(backdrop.response.layer_id, layer);
-        let mut window = egui::Window::new(title).id(id).order(layer.order)
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut window = egui::Window::new(title).id(id)
             .pivot(egui::Align2::CENTER_CENTER)
             .drag_area(egui::WindowDrag::TitleBar)
             .collapsible(false).resizable(false);
