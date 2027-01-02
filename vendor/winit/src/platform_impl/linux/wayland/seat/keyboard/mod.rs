@@ -38,7 +38,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 return;
             },
         };
-        let keyboard_state = match seat_state.keyboard_state.as_mut() {
+        // SLOOPER PATCH: not the events of a keyboard that is gone. The one that
+        // replaced it may have no keymap yet, and upstream panics.
+        let keyboard_state = seat_state.keyboard_state.as_mut();
+        let keyboard_state = match keyboard_state.filter(|k| k.keyboard == *wl_keyboard) {
             Some(keyboard_state) => keyboard_state,
             None => {
                 warn!("Received keyboard event {event:?} without keyboard");

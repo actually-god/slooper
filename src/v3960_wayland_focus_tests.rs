@@ -39,9 +39,9 @@ fn v3960_wayland_focus_request_names_the_last_input() {
         s.wait("two windows", |d| d.windows.len() == 2 && d.configured);
         s.wait("seat", |d| d.seats.len() == 1);
         s.desk.seats[0].capabilities(wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer);
-        s.wait("keyboard and pointer", |d| d.keyboards.len() == 1 && d.pointer.is_some());
+        s.wait("keyboard and pointer", |d| d.keyboards.len() == 1 && d.pointers.len() == 1);
         let keyboard = s.desk.keyboards[0].clone();
-        let pointer = s.desk.pointer.clone().unwrap();
+        let pointer = s.desk.pointers[0].clone();
         let second = s.desk.windows[1].clone();
         let asked = |s: &mut Script, serial: u32| {
             // Once the window has read the events sent before this.

@@ -133,6 +133,8 @@ fn v1040_file_dialogs_use_the_kit_chrome() {
         seg(concat!("fn save_prompt_", "window("), "/// v61 (S12): TRACK TEMPLATES"),
         seg(concat!("fn track_template_", "window("), "/// Browse the projects folder"),
         seg(concat!("fn load_", "window("), "// v170 (card t_3d0dfae8)"),
+        // v3980: the body is a closure shared by the in-app and the separate
+        // window, so it sits ABOVE the `Window::new` call: start at the fn.
         seg(concat!("fn load_opts_", "window("), "/// v293: mark a render worker"),
     ];
     for (k, s) in segs.iter().enumerate() {
@@ -142,10 +144,9 @@ fn v1040_file_dialogs_use_the_kit_chrome() {
     }
     assert_eq!(segs[0].matches(concat!("kit::dialog_", "primary(")).count(), 1, "EXPORT Export");
     assert_eq!(segs[1].matches(concat!("kit::dialog_", "primary(")).count(), 1, "SAVE PROJECT Save");
-    // v3980: the in-app window and the separate one share one title variable.
-    assert_eq!(v251_active_calls(segs[4], concat!("let title = \"Load ", "project\";")), 1, "Load project title");
-    assert_eq!(v251_active_calls(segs[4], concat!("egui::Window::new(crate::kit::dialog_", "title(title))")), 1, "Load project title rides the kit");
     assert_eq!(segs[4].matches(concat!("kit::dialog_", "primary(")).count(), 1, "Load project Import");
+    assert_eq!(segs[4].matches(concat!("let title = \"Load ", "project\";")).count(), 1, "Load project title");
+    assert_eq!(v251_active_calls(segs[4], concat!("egui::Window::new(crate::kit::dialog_", "title(title))")), 1, "Load project title rides the kit");
     assert_eq!(segs[4].matches(concat!("min_size(egui::vec2(", "110")).count(), 0, "no 110 px Import twin");
     let kit = include_str!("../kit.rs");
     let body = |signature: &str| {
