@@ -100,7 +100,7 @@ impl App {
                         .width(tgt_w)
                         // v3230: the open list has the shared search box.
                         .show_ui(ui, crate::kit::searchable(|ui, find| {
-                            for (id, label) in target_rows(targets, |l| find.shows(l)) {
+                            for (id, label) in filtered_targets(targets, |l| find.shows(l)) {
                                 // v0.15: switching outputs RESCALES the
                                 // curve — the asset's min/max follow the
                                 // selected output's limits automatically.
