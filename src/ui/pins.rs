@@ -386,6 +386,9 @@
 // v4030: the export window can leave the main window.
 #[path = "v4030_export_outside_tests.rs"] mod v4030_export_outside_pins;
 
+// v4050: the project save dialog can leave the main window.
+#[path = "v4050_save_prompt_outside_tests.rs"] mod v4050_save_prompt_outside_pins;
+
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 

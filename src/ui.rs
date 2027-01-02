@@ -3821,6 +3821,9 @@ pub struct App {
     /// Text override for the projects folder ("" = `~/slooper-projects`).
     project_dir: String,
     show_save_prompt: bool,
+    save_prompt_host: Option<native_panel::Host>,
+    /// Asked for again while it is outside: bring that window forward.
+    save_prompt_raise: bool,
     save_draft: String,
     show_load: bool,
     /// v61 (S12): TRACK TEMPLATES window open + the strip that opened it
@@ -4938,6 +4941,8 @@ impl App {
             export_job: ExportJob::default(),
             project_dir: cfg.project_dir.clone(),
             show_save_prompt: false,
+            save_prompt_host: None,
+            save_prompt_raise: false,
             save_draft: String::new(),
             show_load: false,
             show_tpl: false,
@@ -23144,6 +23149,10 @@ impl App {
     /// project (`force_name`, save as, always asks).
     fn request_save(&mut self, force_name: bool) {
         if self.proj_name.is_empty() || force_name {
+            if self.show_save_prompt && self.save_prompt_host.is_some() {
+                self.save_prompt_raise = true; // and keep the name typed there
+                return;
+            }
             self.save_draft = self.proj_name.clone();
             self.show_save_prompt = true;
         } else {
@@ -47214,21 +47223,34 @@ fn per_track_binding_home(a: MidiAction) -> bool {
     )
 }
 
+/// The save dialog, in the main window and as a window of its own.
+const SAVE_PROMPT_TITLE: &str = "SAVE PROJECT";
+
 /// First-save (or Save As) name prompt.
 fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(SAVE_PROMPT_TITLE);
+    let window_id = egui::ViewportId::from_hash_of(id);
     if !app.show_save_prompt {
+        // One owner for every way a dialog outside the main window goes. Ask
+        // for the focus once eframe has dropped it: sooner, KWin can leave
+        // the keyboard with no window at all.
+        if app.save_prompt_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.save_prompt_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         return;
     }
     let mut open = true;
     let dir = app.projects_dir();
     let mut do_save = false;
     let mut enter_hit = false;
-    egui::Window::new(crate::kit::dialog_title("SAVE PROJECT"))
-        .open(&mut open)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ui, |ui| {
+    let asking = app.pending_confirm.is_some();
+    let mut body = |ui: &mut egui::Ui| {
             ui.set_width(360.0);
             // v1031: the caption and its name box share ONE row (the label
             // used to stack above the box as a second header row).
@@ -47238,7 +47260,7 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
                     crate::kit::dialog_field(ui, &mut app.save_draft, 240.0, false, None)
                 })
                 .inner;
-            enter_hit = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            enter_hit |= re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.label(
                 crate::kit::dialog_note(format!("as {}/<name>.{}", dir.display(), project::EXT)),
             );
@@ -47257,7 +47279,48 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
             {
                 do_save = true;
             }
+    };
+    if let Some(host) = app.save_prompt_host {
+        if std::mem::take(&mut app.save_prompt_raise) {
+            ctx.send_viewport_cmd_to(window_id, egui::ViewportCommand::Focus);
+        }
+        let builder = host.builder(SAVE_PROMPT_TITLE).with_resizable(false);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // The main window's shortcut router never sees these keys. Like
+            // there, Escape leaves the dialog alone under an open question.
+            open &= !ui.input(|i| i.viewport().close_requested() || (!asking && i.key_pressed(egui::Key::Escape)));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, &mut body);
         });
+    } else {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut window = egui::Window::new(crate::kit::dialog_title(SAVE_PROMPT_TITLE))
+            .id(id)
+            .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .resizable(false)
+            .collapsible(false);
+        // Opens centered each time, as `kit::confirm` does.
+        if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
+        }
+        let shown = window.show(&ctx, body);
+        // Only egui's own title drag moves it out.
+        let released = !ctx.embed_viewports()
+            && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+            && ctx.input(|i| i.pointer.primary_released());
+        let drop = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p));
+        if let (Some(p), Some(shown)) = (drop, shown) {
+            let size = shown.response.rect.size();
+            let drop = p - egui::vec2(size.x * 0.5, 0.0);
+            app.save_prompt_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+            app.status = "save dialog: moved to a separate window".into();
+            ctx.request_repaint();
+        }
+    }
     if !open {
         // Closing wins over Enter in the same frame: X never saves.
         app.show_save_prompt = false;
@@ -47265,6 +47328,13 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
     } else if do_save || enter_hit {
         let n = app.save_draft.clone();
         app.do_save(&n);
+        if app.save_prompt_host.is_some() && !asking && app.pending_confirm.is_some() {
+            // "Overwrite?" is asked in the main window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+    if !app.show_save_prompt {
+        ctx.request_repaint();
     }
 }
 
