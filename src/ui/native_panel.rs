@@ -90,3 +90,11 @@ pub(super) fn show(ctx: &egui::Context, app: &mut App, idx: usize, host: Host) {
         ctx.request_repaint();
     }
 }
+
+impl crate::kit::ConfirmAsk {
+    /// Like a panel, place once in desktop coordinates; unlike a panel,
+    /// the confirmation is fixed to its measured size and never docks.
+    pub(crate) fn native_builder(&self, ctx: &egui::Context, rect: egui::Rect) -> egui::ViewportBuilder {
+        Host::at_drop(ctx, Some(rect.min), rect.size()).builder(self.title).with_resizable(false)
+    }
+}
