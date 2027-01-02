@@ -3205,6 +3205,9 @@ pub struct App {
     /// merely renders it).
     win_menu: Option<(usize, [f32; 2])>,
     win_menu_armed: bool,
+    win_menu_host: Option<native_panel::Host>,
+    /// Frames the open window menu has been held at the pointer (up to 2).
+    win_menu_held: u8,
     /// v3340: the Escape now held down closed a dropdown or menu.
     escape_spent: bool,
     /// v47 R1: tab rects painted by `docked_head` THIS frame as
@@ -4688,6 +4691,8 @@ impl App {
             dbl_dock_lock: 0.0,
             win_menu: None,
             win_menu_armed: false,
+            win_menu_host: None,
+            win_menu_held: 0,
             escape_spent: false,
             sett_filter: String::new(),
             show_midi: cfg.show_midi,
@@ -31226,8 +31231,11 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     let press_pos = pos.unwrap_or_default();
     if rpressed {
         if let Some(idx) = pos.and_then(|p| header_hit(app, ui.ctx(), p, true)) {
+            // Replaces one that is already open, here or outside.
             app.win_menu = Some((idx, [press_pos.x, press_pos.y]));
             app.win_menu_armed = false;
+            app.win_menu_host = None;
+            app.win_menu_held = 0;
         }
     }
     if dbl {
@@ -32343,55 +32351,111 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
 /// closed-forever trap), and armed click-away for either button. The
 /// opening right-click releases inside; Escape is routed centrally.
 fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
-    let Some((idx, pos)) = app.win_menu else {
-        app.win_menu_armed = false;
+    let ctx = ui.ctx().clone();
+    let Some((idx, pos)) = app.win_menu.filter(|m| win_visible(app, m.0)) else {
+        win_menu_close(&ctx, app);
         return;
     };
-    if !win_visible(app, idx) {
-        app.win_menu = None;
-        return;
-    }
     let armed = app.win_menu_armed;
     app.win_menu_armed = true;
     let mut open = true;
     let mut done = false;
-    let resp = egui::Window::new(crate::kit::dialog_title("window menu"))
-        .id(egui::Id::new("slooper_win_slot_menu"))
-        .open(&mut open)
-        .fixed_pos(egui::pos2(pos[0], pos[1]))
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
-            // v1036 (card t_433f7af3, law 6): the entries scroll on the
-            // shared `kit::floating_scroll` once they outgrow the viewport
-            // (dock edges + tab-merge rows grow with the window count);
-            // no bar while they fit.
-            let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
-            let out = crate::kit::floating_scroll(
-                ui,
-                |a| {
-                    a.id_salt("win_menu_scroll")
-                        .max_height(max_h)
-                        .hscroll(false)
-                        .auto_shrink([true, true])
-                },
-                |ui| window_slot_menu(ui, app, idx, &mut done),
-            );
-            publish_scroll_extent(ui.ctx(), WIN_MENU_SCROLL_EXTENT, &out);
+    let id = egui::Id::new("slooper_win_slot_menu");
+    let title = "window menu";
+    let host = app.win_menu_host;
+    // Each time it opens at the pointer: two frames, as egui only guesses
+    // its size in the first. Not `current_pos`, which egui undoes on a
+    // window its title bar can move.
+    let hold = app.win_menu_held < 2;
+    app.win_menu_held += hold as u8;
+    if hold {
+        // The right-click also raises the window it is for, and egui keeps
+        // the old order of two it raises in one frame.
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        ctx.request_repaint();
+    }
+    let mut body = |ui: &mut egui::Ui| {
+        // v1036 (card t_433f7af3, law 6): the entries scroll on the
+        // shared `kit::floating_scroll` once they outgrow the viewport
+        // (dock edges + tab-merge rows grow with the window count);
+        // no bar while they fit.
+        let max_h = if host.is_some() {
+            ui.available_height()
+        } else {
+            (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H)
+        };
+        let out = crate::kit::floating_scroll(
+            ui,
+            |a| {
+                a.id_salt("win_menu_scroll")
+                    .max_height(max_h)
+                    .hscroll(false)
+                    .auto_shrink([true, true])
+            },
+            |ui| window_slot_menu(ui, app, idx, &mut done),
+        );
+        publish_scroll_extent(ui.ctx(), WIN_MENU_SCROLL_EXTENT, &out);
+    };
+    let rect = if let Some(host) = host {
+        let builder = host.builder(title).with_resizable(false);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+            // The root's shortcut router never sees this window's keys.
+            open &= !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                // Closing wins over a click on an entry in the same frame.
+                if open {
+                    body(ui);
+                }
+            });
         });
-    if let Some(r) = resp {
-        let rect = r.response.rect;
-        // v152 single seam (kit::armed_outside_click): same click-away law
-        // as the value menu — press either button outside to dismiss.
-        let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, false);
-        if done || click_elsewhere || !open {
-            app.win_menu = None;
-            app.win_menu_armed = false;
-        }
+        // Any click in the main window is a click away from it.
+        Some(egui::Rect::NOTHING)
     } else {
-        // Window could not draw at all — never keep stale state.
-        app.win_menu = None;
-        app.win_menu_armed = false;
+        let mut window = egui::Window::new(crate::kit::dialog_title(title))
+            .id(id)
+            .open(&mut open)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .resizable(false);
+        if hold {
+            window = window.fixed_pos(egui::pos2(pos[0], pos[1]));
+        }
+        window.show(&ctx, body).map(|r| r.response.rect)
+    };
+    // `None`: the window could not draw at all — never keep stale state.
+    // v152 single seam (kit::armed_outside_click): same click-away law
+    // as the value menu — press either button outside to dismiss.
+    let Some(rect) = rect.filter(|r| !done && open && !crate::kit::armed_outside_click(ui, armed, *r, 4.0, false)) else {
+        win_menu_close(&ctx, app);
+        return;
+    };
+    // Only egui's own title drag moves the menu out.
+    let released = host.is_none()
+        && !ctx.embed_viewports()
+        && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+        && ctx.input(|i| i.pointer.primary_released());
+    if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+        let drop = p - egui::vec2(rect.width() * 0.5, 0.0);
+        app.win_menu_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), rect.size()));
+        app.status = "window menu: moved to a separate window".into();
+        ctx.request_repaint();
+    }
+}
+
+/// The one owner of every way the window menu goes. One outside the main
+/// window gives the focus back, unless its pick opens a window of its own.
+fn win_menu_close(ctx: &egui::Context, app: &mut App) {
+    app.win_menu = None;
+    app.win_menu_armed = false;
+    app.win_menu_held = 0;
+    if app.win_menu_host.take().is_some() {
+        if app.detach_next.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
     }
 }
 
