@@ -1831,7 +1831,8 @@ once ([what closes one](#synth-effect-and-chain-windows)). In each window:
   remove. A slot whose file vanished or failed to load stays visible as
   *× not loaded* until the next rescan. Clicking a loaded slot opens its
   editor.
-- **+ effect** adds a scripted effect; **+ VST plugin** adds a scanned
+- **+ effect** adds a scripted effect: its dropdown opens with a search box,
+  so type part of the name and click the effect. **+ VST plugin** adds a scanned
   binary plugin. `Ctrl+F` searches both lists at once. **Effects folder** / **Rescan effects** manage script
   location (default: `share/slooper/effects` next to the installed program,
   else `~/.local/share/slooper/effects` — Windows
