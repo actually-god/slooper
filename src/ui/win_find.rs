@@ -86,13 +86,29 @@ impl App {
 
     /// The search key: open the box of the window in use, else of the rack.
     pub(super) fn open_search(&mut self, ctx: &egui::Context) {
-        let Some((kind, find)) = self.win_finds.iter_mut().find(|(_, f)| f.in_use && f.live) else {
+        let Some(kind) = self.win_finds.iter().find_map(|(&k, f)| (f.in_use && f.live).then_some(k)) else {
             return self.open_rack_search();
         };
+        self.start_find(ctx, kind);
+    }
+
+    /// The native child owns the key even before its first pointer press.
+    pub(super) fn picker_search_keys(&mut self, ctx: &egui::Context, kind: DynKind) {
+        if self.search_key(ctx) {
+            self.start_find(ctx, kind);
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !crate::kit::close_popup(ctx) {
+            if let Some(f) = self.win_finds.get_mut(&kind) {
+                f.query = None;
+            }
+        }
+    }
+
+    fn start_find(&mut self, ctx: &egui::Context, kind: DynKind) {
+        let find = self.win_finds.entry(kind).or_default();
         crate::kit::close_popup(ctx); // the window's own dropdown would cover the box
         find.query.get_or_insert_default();
         find.focus = true;
-        self.status = format!("{} search \u{b7} type to filter, Esc closes", sought(*kind));
+        self.status = format!("{} search \u{b7} type to filter, Esc closes", sought(kind));
     }
 
     /// The rack's search took the keyboard.

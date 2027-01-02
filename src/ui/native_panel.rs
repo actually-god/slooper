@@ -29,8 +29,11 @@ impl Host {
     }
 }
 
-pub(super) fn available(ctx: &egui::Context, idx: usize) -> bool {
-    idx == 0 && !ctx.embed_viewports()
+pub(super) fn available(ctx: &egui::Context, app: &App, idx: usize) -> bool {
+    // Embedded plugin containers have their own native detach protocol.
+    !ctx.embed_viewports() && (idx == 0 || (idx >= 4 && !matches!(
+        app.dyn_wins[idx - 4].kind, DynKind::Vst(_) | DynKind::VstFx(..) | DynKind::Params(None)
+    )))
 }
 
 pub(super) fn detach(ctx: &egui::Context, app: &mut App, idx: usize, drop: Option<egui::Pos2>) {
@@ -59,10 +62,30 @@ fn focus_search(app: &mut App, idx: usize) {
 }
 
 pub(super) fn show(ctx: &egui::Context, app: &mut App, idx: usize, host: Host) {
-    let id = egui::ViewportId::from_hash_of(("panel", dock_hist_key(app, idx)));
+    show_body(ctx, app, idx, host, |app, ui| window_body(ui, app, idx));
+}
+
+// The registry slot stays with an editor even when its chain row is renumbered.
+pub(super) fn viewport(idx: usize) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("panel", idx))
+}
+
+// The root observes history before each child paints. Keep the previous
+// child pass's drag together until it sees release.
+pub(super) fn editing(ctx: &egui::Context, app: &App) -> bool {
+    app.native_panels.keys().any(|&i| i >= 4 && ctx.input_for(viewport(i), |v| v.pointer.any_down()))
+}
+
+// Immediate viewports can repeat a sizing pass. Borrow the owner each time and
+// return the final pass's response, just like the in-app floating scaffold.
+pub(super) fn show_body<R>(
+    ctx: &egui::Context, app: &mut App, idx: usize, host: Host,
+    mut body: impl FnMut(&mut App, &mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let id = viewport(idx);
     let builder = host.builder(win_title(app, idx)).with_min_inner_size(win_min_size(app, idx));
     let mut dock = false;
-    ctx.show_viewport_immediate(id, builder, |ui, _| {
+    let response = ctx.show_viewport_immediate(id, builder, |ui, _| {
         let child = ui.ctx();
         dock |= child.input(|i| i.viewport().close_requested());
         // Don't run the root's history/transport/gesture tick a second time.
@@ -77,10 +100,37 @@ pub(super) fn show(ctx: &egui::Context, app: &mut App, idx: usize, host: Host) {
                 child.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-        egui::CentralPanel::default().show(ui, |ui| {
+        if idx >= 4 {
+            let kind = app.dyn_wins[idx - 4].kind;
+            if matches!(kind, DynKind::Chain(_) | DynKind::Synths(_)) {
+                app.picker_search_keys(child, kind);
+            }
+        }
+        // A child hover must never arm Delete at the same coordinates in the
+        // arranger (or another editor). Resolve the child key after painting.
+        let root_hover = app.del_hover.take();
+        let response = egui::CentralPanel::default().show(ui, |ui| {
             dock |= ui.small_button("dock").on_hover_text("Dock into the last slot").clicked();
-            window_body(ui, app, idx);
+            ui.push_id(id, |ui| Some(body(app, ui))).inner
         });
+        let child = ui.ctx();
+        if idx >= 4 && !app.keys_taken(child) {
+            let kind = app.dyn_wins[idx - 4].kind;
+            let delete = child.input(|i| key_presses(i).any(|p| {
+                app.is_delete_key(key_bind::effective(&app.short_keys, p))
+            }));
+            if delete {
+                if kind == DynKind::Auto {
+                    if let Some(p) = child.pointer_hover_pos() {
+                        app.delete_key_auto_node(p);
+                    }
+                } else if kind != DynKind::Roll {
+                    app.delete_key_hover_target();
+                }
+            }
+        }
+        app.del_hover = root_hover;
+        response
     });
     if dock {
         app.native_panels.remove(&idx);
@@ -89,6 +139,7 @@ pub(super) fn show(ctx: &egui::Context, app: &mut App, idx: usize, host: Host) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
+    response
 }
 
 impl crate::kit::ConfirmAsk {

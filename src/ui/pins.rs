@@ -414,3 +414,4 @@
 #[path = "v3940_drum_channel_tests.rs"] mod v3940_drum_channel_pins;
 
 #[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
+#[path = "v3920_dynamic_host_tests.rs"] mod v3920_dynamic_host_pins;
