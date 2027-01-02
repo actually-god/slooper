@@ -31866,6 +31866,7 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         .clicked()
     {
         app.detach_next = Some(idx);
+        app.status = format!("{}: opening in a separate window", win_title(app, idx));
         *done = true;
         ui.close();
     }
