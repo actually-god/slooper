@@ -289,6 +289,7 @@
 #[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
 // v3730: the curve dropdown of the sampler key map has a search box.
 #[path = "v3730_smap_curve_search_tests.rs"] mod v3730_smap_curve_search_pins;
+#[path = "v3850_sampler_asset_search_tests.rs"] mod v3850_sampler_asset_search_pins;
 // v3090: a stretched curve is heard over its new length.
 #[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.

@@ -21074,27 +21074,32 @@ impl App {
                 egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
                     .width(240.0)
                     .selected_text(format!("#{cur}  {cur_name}"))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         if audio_assets.is_empty() {
                             ui.label(crate::kit::dialog_note(
                                 "no audio assets yet \u{2014} add a rack folder or record",
                             ));
                         }
                         for (k, name) in audio_assets.iter() {
+                            let label = format!("#{k} {name}");
+                            if !find.shows(&label) {
+                                continue;
+                            }
                             // ComboBox's button response never marks
                             // `changed` on a pick — watch the popup rows.
                             if ui
-                                .selectable_label(cur == *k, format!("#{k} {name}"))
+                                .selectable_label(cur == *k, label)
                                 .on_hover_text(format!("switch the {stem} to this sample"))
                                 .clicked()
                             {
-                                picked = Some(*k);
+                                picked = Some((*k, name));
                             }
                         }
-                    });
+                    }));
             });
-            if let Some(k) = picked {
+            if let Some((k, name)) = picked {
                 self.sampler_set_asset(t, k);
+                self.status = format!("{} {stem}: {name}", self.trk_phrase(t));
             }
             ui.label(crate::kit::dialog_note(
                 "or drag an AUDIO asset from the rack \u{2014} or straight from your \
