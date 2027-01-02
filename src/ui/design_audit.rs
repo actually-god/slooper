@@ -581,6 +581,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const SE_WIN_W: f32 = 680.0;", 1), // v596 t_cc74bcbb: Edit-sample window single home - natural outer width (the historical default; a filling ScrollArea replaces the auto-sized window's content-min expand, same recipe as v512 TOOLBAR_NATURAL_W)
     ("ui.rs", "const SE_WIN_H: f32 = 700.0;", 1), // v2010 t_9458ec46: two more rows (bend curve, envelope) now that each number has a slider and a box; was 652 (v1103 t_7f7172cb). Preserves v596's no-scroll default and scrolling on smaller screens.
     ("ui.rs", "const PALETTE_BOTTOM_PAD: f32 = 16.0;", 1), // v1036 t_433f7af3: command-palette list single home - room kept under the scroll list for the window frame (the list clips to the viewport minus this; below the 320 px cap it scrolls on kit::floating_scroll)
+    ("ui.rs", "const PALETTE_LIST_H: f32 = 320.0;", 1), // v4020 t_327450dd: the palette list's existing 320 px cap, named because the window outside reuses it
     ("ui.rs", "const PALETTE_MIN_LIST_H: f32 = 60.0;", 1), // v1036 t_433f7af3: command-palette list floor (also the window-menu max-height floor) - never collapses below ~3 rows
     ("ui.rs", "const WIN_MENU_CHROME_H: f32 = 48.0;", 1), // v1036 t_433f7af3: window-menu single home - title bar + frame subtracted from the viewport for the scroll max-height
     // v1233: diagnostics now use the measured gap between the fixed

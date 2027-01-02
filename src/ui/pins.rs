@@ -380,6 +380,9 @@
 // v4010: the right-click window menu can leave the main window.
 #[path = "v4010_window_menu_outside_tests.rs"] mod v4010_window_menu_outside_pins;
 
+// v4020: the command palette can leave the main window.
+#[path = "v4020_palette_outside_tests.rs"] mod v4020_palette_outside_pins;
+
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 
