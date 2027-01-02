@@ -1,4 +1,5 @@
-//! The drum machine's step surface: one row per kit pad, one column per step.
+//! The drum machine's step surface: one row per kit pad, one column per step,
+//! and the pad controls it shares with the kit in the SYNTHS window (v3940).
 //! `App::drum_win_body` in `ui.rs` owns the config row, commit and saving.
 
 use super::*;
@@ -49,8 +50,9 @@ impl App {
         let steps = self.drum.steps;
         // v30-batch-2: a beat is `sub` steps, never a hardcoded 4.
         let sub = self.drum.sub.max(1) as usize;
+        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
         let (gap, beat_gap) = (2.0, 4.0);
-        let head_w = INSTR_NAME_W + INSTR_PLAY_W + INSTR_KILL_W + 2.0 * gap + beat_gap;
+        let head_w = INSTR_NAME_W + INSTR_PLAY_W + 2.0 * INSTR_KILL_W + 3.0 * gap + beat_gap;
         let gaps = gap * (steps - 1) as f32 + beat_gap * ((steps - 1) / sub) as f32;
         // A toolbar wider than the window must not stretch the steps with it.
         let clip = ui.clip_rect();
@@ -86,34 +88,52 @@ impl App {
         }
         for (p, pad) in pads.iter().enumerate() {
             let at = |x: f32, size: egui::Vec2| egui::Rect::from_min_size(egui::pos2(head_x + x, row_y(p)), size);
-            // v178 (TS-023): 52 px of monospace silently loses a
-            // long pad name — a clipped row hovers its identity
-            // first (v87 law, kit::row_clipped detects).
-            let name = at(0.0, egui::vec2(INSTR_NAME_W, INSTR_ROW_H));
-            let nresp = head
-                .new_child(
+            let mut edited = pad.clone();
+            let mut changed = false;
+            let mut slot = |salt: &str, rect: egui::Rect| {
+                head.new_child(
                     egui::UiBuilder::new()
-                        .id_salt(p)
-                        .max_rect(name)
+                        .id_salt((salt, p))
+                        .max_rect(rect)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 )
-                .add(
-                    egui::Label::new(crate::kit::chip(pad.name.clone()))
-                        .selectable(false)
-                        .truncate()
-                        .show_tooltip_when_elided(false),
-                );
-            let base_tip = format!(
-                "kit pad {} \u{b7} sound, velocity and mute are edited in this track's SYNTHS window",
-                p + 1
-            );
-            let elided = nresp.intrinsic_size().is_some_and(|s| s.x > INSTR_NAME_W);
-            let tip = if elided || crate::kit::row_clipped(&nresp, &head) {
-                format!("pad \u{201c}{}\u{201d}\n{base_tip}", pad.name)
-            } else {
-                base_tip
             };
-            nresp.on_hover_text(tip);
+            // v3940: the name opens the pad. The sound list, the velocity and
+            // the name don't fit beside 16 steps in a narrow dock.
+            let name = at(0.0, egui::vec2(INSTR_NAME_W, INSTR_ROW_H));
+            // The empty right text holds the name at the left edge.
+            let nresp = slot("name", name).add(
+                egui::Button::new(crate::kit::chip(pad.name.clone())).right_text("").truncate().min_size(name.size()),
+            );
+            egui::Popup::menu(&nresp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(crate::kit::scrolled(|ui| {
+                    crate::kit::caption(ui, &format!("pad {}", p + 1), false);
+                    ui.horizontal(|ui| {
+                        changed |= self.pad_name_box(ui, &mut edited);
+                        changed |= self.pad_velocity(ui, &mut edited);
+                    });
+                    let sounds = self.pad_sounds();
+                    let picked = crate::kit::searchable(|ui, find| self.pad_sound_rows(ui, find, &sounds, &mut edited, p))(ui);
+                    if picked {
+                        changed = true;
+                        ui.close();
+                    }
+                }));
+            let sound = if pad.asset_path.is_empty() { "no sound".into() } else { sample_stem_label(&pad.asset_path) };
+            nresp.on_hover_text(format!(
+                "pad {} \u{201c}{}\u{201d} \u{b7} {sound} \u{b7} velocity {}{}\nclick to change its name, velocity or sound",
+                p + 1,
+                pad.name,
+                pad.vel,
+                if pad.muted { " \u{b7} muted" } else { "" },
+            ));
+            let mute = at(INSTR_NAME_W + INSTR_PLAY_W + 2.0 * gap, egui::vec2(INSTR_KILL_W, INSTR_ROW_H));
+            changed |= self.pad_mute(&mut slot("mute", mute), &mut edited, p);
+            if changed {
+                self.kit_mut(trk)[p] = edited;
+                dirty = true;
+            }
             let play = at(INSTR_NAME_W + gap, egui::vec2(INSTR_PLAY_W, INSTR_ROW_H));
             if head
                 .put(play, egui::Button::new(crate::kit::chip("\u{266a}")).min_size(play.size()))
@@ -124,7 +144,7 @@ impl App {
                     self.audition_impulse(k, pad.vel.max(1));
                 }
             }
-            let kill = at(INSTR_NAME_W + INSTR_PLAY_W + 2.0 * gap, egui::vec2(INSTR_KILL_W, INSTR_ROW_H));
+            let kill = at(INSTR_NAME_W + INSTR_PLAY_W + INSTR_KILL_W + 3.0 * gap, egui::vec2(INSTR_KILL_W, INSTR_ROW_H));
             if head
                 .put(kill, egui::Button::new(crate::kit::chip("x")).min_size(kill.size()))
                 .on_hover_text("Clear this pad's row")
@@ -226,5 +246,92 @@ impl App {
             );
         }
         dirty
+    }
+
+    /// Every sound a pad can play: its path, and the name its list shows.
+    pub(super) fn pad_sounds(&self) -> Vec<(String, String)> {
+        let audio = self.assets.iter().filter(|a| !a.is_midi() && !a.is_auto());
+        audio
+            .map(|a| {
+                let path = a.path.to_string_lossy().to_string();
+                let name = sample_stem_label(&path);
+                (path, name)
+            })
+            .collect()
+    }
+
+    /// The pad's rename field. Returns true when the pad changed, like the
+    /// controls below.
+    pub(super) fn pad_name_box(&mut self, ui: &mut egui::Ui, pad: &mut DrumPad) -> bool {
+        ui.add(crate::kit::text_box(&mut pad.name).desired_width(56.0))
+            .on_hover_text("pad name \u{b7} rename here (shows in the drum machine's row and in this track's kit)")
+            .changed()
+    }
+
+    /// The rows of the pad's sound list, inside `kit::searchable`.
+    pub(super) fn pad_sound_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        find: &crate::kit::MenuFilter,
+        sounds: &[(String, String)],
+        pad: &mut DrumPad,
+        p: usize,
+    ) -> bool {
+        let was = pad.asset_path.clone();
+        let mut picked = false;
+        if find.shows("(silent)")
+            && ui
+                .selectable_label(was.is_empty(), "(silent)")
+                .on_hover_text("unassign the sample (pad stays silent)")
+                .clicked()
+        {
+            pad.asset_path.clear();
+            pad.asset = None;
+            picked = true;
+            self.status = format!("drum kit: pad {} \u{b7} silent (sample unassigned)", p + 1);
+        }
+        for (path, nm) in sounds.iter().filter(|(_, nm)| find.shows(nm)) {
+            if ui
+                .selectable_label(&was == path, nm.as_str())
+                .on_hover_text("assign this sample to the pad")
+                .clicked()
+            {
+                pad.asset_path = path.clone();
+                pad.asset = None;
+                picked = true;
+                // v178: a pick on one row of up to 16 is easy to miss.
+                self.status = format!("drum kit: pad {} \u{b7} sample \u{201c}{nm}\u{201d}", p + 1);
+            }
+        }
+        picked
+    }
+
+    /// The velocity a painted step starts at.
+    pub(super) fn pad_velocity(&mut self, ui: &mut egui::Ui, pad: &mut DrumPad) -> bool {
+        let before = pad.vel;
+        let resp = ui
+            .add_sized(
+                [crate::kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H],
+                crate::kit::filled_slider(&mut pad.vel, 1..=127),
+            )
+            .on_hover_text("Default paint velocity");
+        p_changed(&resp, before, &mut pad.vel)
+    }
+
+    pub(super) fn pad_mute(&mut self, ui: &mut egui::Ui, pad: &mut DrumPad, p: usize) -> bool {
+        let clicked = ui
+            .add(
+                egui::Button::new(crate::kit::chip(if pad.muted { "m" } else { "\u{00b7}" }))
+                    .selected(pad.muted)
+                    .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
+            )
+            .on_hover_text("Mute pad")
+            .clicked();
+        if clicked {
+            pad.muted = !pad.muted;
+            self.status =
+                format!("drum kit: pad {} {} \u{b7} {}", p + 1, if pad.muted { "muted" } else { "unmuted" }, pad.name);
+        }
+        clicked
     }
 }

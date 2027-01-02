@@ -88,6 +88,10 @@ auditions show there too. In the grid, each pad has a row and each step a column
 A hit's bar is as tall as its velocity. Steps are grouped and numbered by beat,
 and while the pattern plays an outline marks the current step on every row. In a
 narrow window the pad names stay in place while you scroll the steps sideways.
+Click a pad's name to pick its sound, set the velocity its new steps start at,
+or rename it. The next buttons play the pad, mute it (**m** while muted) and
+clear its row (**x**). All of this edits the drum kit of the **track** chosen
+above, the same kit that track's instrument window shows.
 Click a step to turn it on or off. Drag from an empty step to **paint** every step
 you cross, or from a lit one to **erase**; dragging with the right button always
 erases. Steps that are already on keep their velocity, and crossing a step twice
