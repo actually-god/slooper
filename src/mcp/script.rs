@@ -924,10 +924,18 @@ pub struct Plan {
     pub mode_required: Mode,
 }
 
+impl PlanStep {
+    /// How often a run can make this call: above 1 only in a loop over a live
+    /// result.
+    pub(crate) fn max_runs(&self) -> usize {
+        self.each.iter().map(|l| l.max).product()
+    }
+}
+
 impl Plan {
     /// The most calls a run can make (each `poll` counts once).
     pub(crate) fn max_calls(&self) -> usize {
-        self.steps.iter().map(|s| s.each.iter().map(|l| l.max).product::<usize>()).sum()
+        self.steps.iter().map(PlanStep::max_runs).sum()
     }
 
     /// JSONL plan: header, one record per call, a closing summary line.

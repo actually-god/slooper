@@ -456,6 +456,34 @@ pub(crate) fn text_box(text: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).margin(egui::Margin { left: 4, right: 4, top: 1, bottom: 2 })
 }
 
+/// v3630: a list's search row, pinned above its scroll: caption, text box and
+/// close button (the rack's, v1370). Returns (the text changed, close clicked).
+pub(crate) fn search_row(
+    ui: &mut Ui,
+    id: egui::Id,
+    query: &mut String,
+    focus: bool,
+    hint: &str,
+    tip: &str,
+) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        caption_col(ui, "search");
+        let box_w = (ui.available_width() - 40.0).max(40.0);
+        let edit = ui
+            .add(text_box(query).id(id).desired_width(box_w).hint_text(hint))
+            .on_hover_text(tip);
+        if focus {
+            edit.request_focus();
+        }
+        let close = ui
+            .small_button("\u{d7}")
+            .on_hover_text("Clear and close the search (Esc)")
+            .clicked();
+        (edit.changed(), close)
+    })
+    .inner
+}
+
 /// The ONE top-bar toggle label: small (`TextStyle::Small`) bold caps.
 pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).strong().small()
@@ -1563,6 +1591,11 @@ pub(crate) enum Confirm {
 /// Render one frame of the standard confirmation (see the section doc
 /// for the law). Returns the verdict; `Open` keeps the dialog up.
 pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
+    confirm_with(ui, ask, |_| {})
+}
+
+/// [`confirm`] with `detail` drawn between the body and the note.
+pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, detail: impl FnOnce(&mut Ui)) -> Confirm {
     let mut verdict = Confirm::Open;
     egui::Window::new(ask.title)
         .id(egui::Id::new(("v170-confirm", ask.kind)))
@@ -1575,6 +1608,7 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
                 return;
             }
             ui.label(&ask.body);
+            detail(ui);
             if let Some(note) = &ask.note {
                 ui.label(egui::RichText::new(note.clone()).weak().small());
             }
@@ -1865,7 +1899,8 @@ impl ToolCursor {
 pub enum ModSurface {
     /// The timeline lane area (grid_vis): ctrl/cmd+wheel = time zoom,
     /// shift+wheel = horizontal pan. Alt has NO entry here — the snap
-    /// bypass lives on the curve canvas (Automation). The ruler band above
+    /// bypass lives on the curve canvas (Automation), and a clip edge shows its
+    /// own stretch cursor (`lane_row`, v3710). The ruler band above
     /// keeps its own v35 owner cursor (PointingHand / ResizeHorizontal).
     Arrangement,
     /// The roll canvas (canvas_rect): ctrl/cmd+wheel = time zoom, alt+wheel

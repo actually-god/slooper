@@ -82,6 +82,8 @@ src/            application source (Rust 2021 edition)
                   clip. `cut` counts source samples, every other length
                   timeline samples; convert with `Stretch::to_source` /
                   `to_timeline`, and bound a 1:1 read with `read_end`.
+                  v3710: Alt at the press of an edge drag sets it
+                  (`ClipResize::stretch0`, `apply_clip_edge`).
                   MIDI events get their time from `TickCtx::place` /
                   `place_note` in tempo.rs, never from ticks directly);
                   insert/move/remove, snap, edge-trim math, auto child-lane
@@ -328,6 +330,15 @@ src/            application source (Rust 2021 edition)
                   target picker, config rows, curve canvas and node gestures;
                   the window, focus and saving stay in ui.rs (`auto_pass`,
                   `auto_scrolled`)
+  ui/drum_grid.rs
+                  v3640: the drum machine's step surface (`App::drum_grid`):
+                  pad names, beat groups, velocity bars, step cursor and step
+                  edits; config row, step clock and commit stay in ui.rs
+                  (`drum_win_body`, `drum_commit`)
+  ui/drum_paint.rs
+                  v3750: paint and erase strokes on that grid, and
+                  `App::drum_edit`, the one way to change its steps (records
+                  the undo step; docs/UNDO-DESIGN.md "Drum grid")
   ui/roll_body.rs
                   v2750: the piano roll's body (`App::roll_body`): toolbar,
                   keys, note grid, lanes and their gestures; the window, focus

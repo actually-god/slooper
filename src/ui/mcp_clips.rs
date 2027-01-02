@@ -661,6 +661,7 @@ fn clips_trim(app: &mut App, args: &Value) -> ToolResult {
         cut0: c.cut,
         end0: c.end(alen),
         pre_pad0: c.pre_pad,
+        stretch0: None,
     };
     let mut did: Vec<String> = Vec::new();
     app.cancel_grid_gestures();
