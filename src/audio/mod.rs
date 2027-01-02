@@ -118,6 +118,9 @@ pub const PREVIEW_TRANSIENT: u32 = u32::MAX;
 pub const PREVIEW_ALONE: u32 = u32::MAX - 1;
 /// The drum pattern can stop its own tail without cutting a newer rack audition.
 pub(crate) const PREVIEW_DRUMS: u32 = u32::MAX - 2;
+/// v4090: a single drum pad's preview. Each pad of each track has its own id,
+/// counting down from here, so its button can tell when its voice plays.
+pub(crate) const PREVIEW_PADS: u32 = u32::MAX - 3;
 /// Per-track recording capacity: ~60 s @ 48 kHz (~30 s @ 96 kHz).
 pub const LOOP_CAP: u32 = 2_880_000;
 

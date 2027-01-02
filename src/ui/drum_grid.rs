@@ -128,21 +128,13 @@ impl App {
                 pad.vel,
                 if pad.muted { " \u{b7} muted" } else { "" },
             ));
+            let play = at(INSTR_NAME_W + gap, egui::vec2(INSTR_PLAY_W, INSTR_ROW_H));
+            self.pad_preview(&mut slot("play", play), trk, p);
             let mute = at(INSTR_NAME_W + INSTR_PLAY_W + 2.0 * gap, egui::vec2(INSTR_KILL_W, INSTR_ROW_H));
             changed |= self.pad_mute(&mut slot("mute", mute), &mut edited, p);
             if changed {
                 self.kit_mut(trk)[p] = edited;
                 dirty = true;
-            }
-            let play = at(INSTR_NAME_W + gap, egui::vec2(INSTR_PLAY_W, INSTR_ROW_H));
-            if head
-                .put(play, egui::Button::new(crate::kit::chip("\u{266a}")).min_size(play.size()))
-                .on_hover_text("Audition this pad")
-                .clicked()
-            {
-                if let Some(k) = pad.asset {
-                    self.audition_impulse(k, pad.vel.max(1));
-                }
             }
             let kill = at(INSTR_NAME_W + INSTR_PLAY_W + INSTR_KILL_W + 3.0 * gap, egui::vec2(INSTR_KILL_W, INSTR_ROW_H));
             if head
@@ -316,6 +308,40 @@ impl App {
             )
             .on_hover_text("Default paint velocity");
         p_changed(&resp, before, &mut pad.vel)
+    }
+
+    /// v4090 (card t_1c596059): play one pad at its velocity. The button stays
+    /// lit while the pad sounds; another click starts it again. This never
+    /// touches the pattern or the transport.
+    pub(super) fn pad_preview(&mut self, ui: &mut egui::Ui, t: usize, p: usize) {
+        let voice = crate::audio::PREVIEW_PADS - (t * DRUM_MAX_PADS + p) as u32;
+        let engine = &self.backend.engine;
+        let sounding = engine.preview_active() && engine.preview_snapshot().iter().any(|v| v.1 == voice);
+        let clicked = ui
+            .add(
+                egui::Button::new(crate::kit::chip("\u{266a}"))
+                    .selected(sounding)
+                    .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
+            )
+            .on_hover_text("Play this pad at its velocity, without adding a step or starting playback")
+            .clicked();
+        if !clicked {
+            return;
+        }
+        self.drum_resolve(); // the synth window does not load the kit's sounds
+        let pad = &self.kit(t)[p];
+        let (asset, vel) = (pad.asset, pad.vel.max(1));
+        let sound = sample_stem_label(&pad.asset_path);
+        let said = match asset {
+            _ if pad.asset_path.is_empty() => format!("{} has no sound", pad.name),
+            _ if self.sample_rate == 0 => "wait for the audio engine".into(),
+            None => format!("cannot load \u{201c}{sound}\u{201d}"),
+            Some(_) => format!("playing \u{201c}{sound}\u{201d} \u{b7} velocity {vel}"),
+        };
+        self.status = format!("drum kit: pad {} \u{b7} {said}", p + 1);
+        if let Some(k) = asset {
+            self.audition_impulses(voice, &[(k, vel)]);
+        }
     }
 
     pub(super) fn pad_mute(&mut self, ui: &mut egui::Ui, pad: &mut DrumPad, p: usize) -> bool {

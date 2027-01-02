@@ -21473,23 +21473,7 @@ impl App {
         for p in 0..kit.len() {
             let rowr = ui.horizontal(|ui| {
                 kit_changed |= self.pad_name_box(ui, &mut kit[p]);
-                if ui
-                    .add(
-                        egui::Button::new(crate::kit::chip("\u{266a}"))
-                            .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
-                    )
-                    .on_hover_text("Audition this pad")
-                    .clicked()
-                {
-                    let k = self
-                        .assets
-                        .iter()
-                        .position(|a| a.path.to_string_lossy() == kit[p].asset_path);
-                    if let Some(k) = k {
-                        let v = kit[p].vel.max(1);
-                        self.audition_impulse(k, v);
-                    }
-                }
+                self.pad_preview(ui, t, p);
                 let cur_path = kit[p].asset_path.clone();
                 // v129: separator-safe stem label (was a slash-only
                 // rsplit — full path on Windows scans, card t_b47cb577).
@@ -98203,7 +98187,8 @@ mod tests {
                 .find("end of the !sampler (drum kit) section")
                 .expect("kit section end");
         let kit = &prod[k0..k1];
-        assert!(kit.contains("INSTR_PLAY_W") && kit.contains("INSTR_KILL_W"));
+        // v4090: the play button's width comes with the grid's own button.
+        assert!(kit.contains("self.pad_preview(") && kit.contains("INSTR_KILL_W"));
         for lit in ["vec2(18.0, 18.0)", "vec2(16.0, 18.0)"] {
             assert!(!kit.contains(lit), "kit pad rows still paint {lit} inline");
         }
