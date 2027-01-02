@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -163,6 +164,7 @@ impl WindowSessions {
             plasma,
             placed: false,
             visiting,
+            full_size: (None, None),
         })
     }
 }
@@ -200,6 +202,7 @@ pub struct RestoredWindow {
     placed: bool,
     /// Until when a fullscreen size is our own doing, see `VISITING`.
     visiting: Option<Instant>,
+    full_size: (Option<NonZeroU32>, Option<NonZeroU32>),
 }
 
 /// The displays and where they are. A spot is only good for one layout, so each
@@ -228,9 +231,15 @@ impl RestoredWindow {
     }
 
     /// Keep the window's own size while it is fullscreen for its display's sake.
-    pub fn keep_size(&self, configure: &mut WindowConfigure) {
-        let ours = self.visiting.is_some_and(|until| Instant::now() < until);
-        if ours && !configure.is_maximized() && !configure.is_tiled() {
+    pub fn keep_size(&mut self, configure: &mut WindowConfigure) {
+        if self.visiting.is_none_or(|until| Instant::now() > until) {
+            return;
+        }
+        // Sway says the same size once more when fullscreen ends.
+        if configure.is_fullscreen() {
+            self.full_size = configure.new_size;
+        }
+        if configure.is_fullscreen() || configure.new_size == self.full_size {
             configure.state.remove(WindowState::FULLSCREEN);
             configure.new_size = (None, None);
         }

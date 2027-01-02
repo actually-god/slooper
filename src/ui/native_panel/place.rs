@@ -264,11 +264,16 @@ pub(super) fn track(ctx: &egui::Context, app: &mut App, idx: usize) {
             winit::platform::wayland::set_window_home(&key, &win.wayland_display);
         }
     }
+    let saved = app.native_panels.get(&idx).map(|h| h.size);
     let Some(t) = app.native_track.get_mut(&idx).filter(|_| !away) else { return };
     if now < t.until || (t.restored && t.rest.is_none()) {
         if let Some((want, _)) = t.corner.zip(at).filter(|(w, a)| (*w - *a).abs().max_elem() > 2.0) {
             // In the child's own scale, which changes when it crosses over.
             ctx.send_viewport_cmd_to(id, egui::ViewportCommand::OuterPosition(want / ppp));
+        }
+        // Sway takes its borders off the size of a window we sent to a display.
+        if let Some(want) = saved.filter(|w| t.restored && at.is_none() && (*w - size).abs().max_elem() > 1.0) {
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::InnerSize(want));
         }
         t.rest = t.restored.then_some((at, size));
         ctx.request_repaint_after_secs((t.until - now).max(0.0) as f32);

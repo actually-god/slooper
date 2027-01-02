@@ -31,10 +31,10 @@ mod v2810_wayland_clipboard_tests;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-#[derive(Default)]
 /// Which display an output is.
 static OUTPUTS: Mutex<Vec<(wayland_server::backend::ObjectId, i32)>> = Mutex::new(Vec::new());
 
+#[derive(Default)]
 struct Desktop {
     surface: Option<wl_surface::WlSurface>,
     xdg: Option<(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel)>,

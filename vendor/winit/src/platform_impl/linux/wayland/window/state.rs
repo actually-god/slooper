@@ -273,7 +273,7 @@ impl WindowState {
         subcompositor: &Option<Arc<SubcompositorState>>,
     ) -> bool {
         // SLOOPER PATCH: see `types::xdg_session`.
-        if let Some(restored) = &self.restored {
+        if let Some(restored) = &mut self.restored {
             restored.keep_size(&mut configure);
         }
 
