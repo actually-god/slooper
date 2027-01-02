@@ -158,6 +158,14 @@ strip's right-click menu, type part of a color's name and click the color.
 **Reset** goes back to the built-in colors; `Esc` closes the list and changes
 nothing.
 
+### Track heights
+
+**Alt + wheel over the lanes zooms every track's height**, up for taller and
+down for shorter. The point under the pointer stays where it is, and nothing
+scrolls or zooms in time. Each track stops at 1 px and at 1600 px. Tracks you
+never resized get a fixed height this way, as if you had dragged their
+separators.
+
 ### Scrolling & panning the timeline
 
 The plain wheel over the grid scrolls the tracks up and down (the ruler
@@ -423,6 +431,7 @@ under modifiers.
 |---------|----------|---------|--------|
 | Arrangement timeline | Ctrl/Cmd | wheel | time zoom |
 | Arrangement timeline | Shift | wheel | horizontal pan |
+| Arrangement lanes | Alt | wheel | track height zoom |
 | Clip edge | Alt | drag | stretch the clip — column-resize cursor |
 | Arrangement lane | Shift | drag | paint copies of the selected asset — pencil cell cursor |
 | Arrangement lane | Shift + right button | click or drag | delete clips — delete (not-allowed) cursor |
@@ -440,7 +449,8 @@ Notes: the piano roll's grid keeps its own cursors even under modifiers
 tools above, which take over the whole grid the moment Shift is held (and
 keep their cursor through the stroke): the pencil cell means "a press
 paints", the not-allowed cursor means "dragging deletes". egui ships no
-axis-specific zoom glyph, so time and row zoom share one zoom cursor. Clip
+axis-specific zoom glyph, so time, row and track height zoom share one zoom
+cursor. Clip
 multi-select (Ctrl/Shift+click) and the routing popups' Shift+click
 "turn a run on" carry their affordance in the hover text, not the cursor.
 Hosted plugin GUIs (VST3/CLAP editors) are outside this.
@@ -451,7 +461,7 @@ window stacked underneath: with a synth window over the piano roll, the
 wheel over the synth acts on the synth and the roll stays put, while the
 wheel over the roll's exposed part scrolls the roll. The same rule guards
 the main timeline (a floating window covering the pointer blocks its
-Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
+Ctrl/Shift/Alt+wheel gestures), and raising a window (clicking its title)
 hands the wheel over to it on the next frame.
 
 **Ctrl/Cmd + wheel zooms the surface under the pointer.** Over the arrangement

@@ -3944,8 +3944,11 @@ pub struct App {
     drum_probe: Vec<(usize, usize, egui::Rect)>,
     /// v3750: the held paint or erase stroke on the drum grid.
     drum_stroke: Option<drum_paint::Stroke>,
-    /// A drum step or effect canvas claimed the last wheel; drain egui's smoothed tail.
+    /// A drum step, effect canvas or track zoom claimed the last wheel; drain
+    /// egui's smoothed tail.
     drum_wheel_claimed: bool,
+    /// v3720: zoomed track heights, not yet in the config file.
+    track_zoom_unsaved: bool,
     /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
     /// over, registered by the paint of the surface that owns it (bound-
     /// control rows, drum step cells) and consumed by `handle_shortcuts`
@@ -4981,6 +4984,7 @@ impl App {
             drum_probe: Vec::new(),
             drum_stroke: None,
             drum_wheel_claimed: false,
+            track_zoom_unsaved: false,
             del_hover: None,
             drum_commit_note: None,
             show_drums: cfg.show_drums,
@@ -9954,9 +9958,9 @@ impl App {
     /// User height for track `t`, the separator not included (clamped to
     /// `TRACK_FLOOR_H` and a sane max).
     ///
-    /// AUDIT (v208) — t_f660f6bc: production keeps exactly ONE call site —
-    /// the arrangement separator-resize drag, the only EXPLICIT user
-    /// height gesture. Retired with this law: the lane-grow seam (it
+    /// AUDIT (v208) — t_f660f6bc: production keeps exactly TWO call sites,
+    /// the EXPLICIT user height gestures: the arrangement separator-resize
+    /// drag and the Alt+wheel zoom (`zoom_tracks`, v3720). Retired with this law: the lane-grow seam (it
     /// inflated the row when recording/fan-out added child lanes) and
     /// `do_remove_lane`'s symmetric shrink — a lane-count change now
     /// NEVER moves the user's height; the lanes divide the fixed row
@@ -9967,6 +9971,39 @@ impl App {
         if let Some(s) = self.trk_height.get_mut(t) {
             *s = h.clamp(TRACK_FLOOR_H, 1600.0);
         }
+    }
+
+    /// v3720: Alt+wheel. Scale every track's height by `e^ln` and scroll so
+    /// the point of the track stack at screen `y` stays there. Separators keep
+    /// their size, and each height stops at its own limit.
+    fn zoom_tracks(&mut self, ctx: &egui::Context, ln: f32, y: f32) {
+        let Some(id) = self.grid_scroll_id else {
+            return;
+        };
+        let view_y = y - self.grid_anchor;
+        let offset = ctx.data(|d| d.get_temp::<egui::scroll_area::State>(id)).unwrap_or_default().offset.y;
+        // Old stack above the pointer still to walk; the same stretch and the
+        // whole stack at the new heights.
+        let mut left = offset + view_y;
+        let (mut above, mut total, mut hit) = (0.0, 0.0, 0);
+        for t in 0..self.n_tracks {
+            let h0 = self.track_h(t);
+            self.set_track_h(t, h0 * ln.exp());
+            let h1 = self.track_h(t);
+            if left > 0.0 {
+                hit = t;
+                let (body, sep) = (left.min(h0), (left - h0).clamp(0.0, TRACK_SEP_HIT));
+                above += body * h1 / h0 + sep;
+                left -= body + sep;
+            }
+            total += h1 + TRACK_SEP_HIT;
+        }
+        let to = (above - view_y).clamp(0.0, (total - self.grid_vis.height()).max(0.0));
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<egui::scroll_area::State>(id).offset.y = to);
+        // The docked mixer paints before the grid and reads this mirror.
+        self.vscroll = to;
+        self.track_zoom_unsaved = true;
+        self.status = format!("track heights zoomed \u{b7} {} {:.0} px", self.trk_phrase(hit), self.track_h(hit));
     }
 
     /// v271 (t_e1e33b3c): user height of the velocity-lane view window —
@@ -25787,6 +25824,11 @@ impl App {
                 tail
             });
         }
+        // v3720: one write per run of the wheel, like a separator drag's release.
+        if self.track_zoom_unsaved && ui.input(|i| i.time_since_last_scroll() > 0.4) {
+            self.track_zoom_unsaved = false;
+            self.save_config();
+        }
         // v331 (THEME-7): the T4 anchor registry resets ONCE per frame,
         // before any surface records — every surface pushes exactly once
         // per frame, so a surface that is not painted leaves NOTHING
@@ -26069,7 +26111,9 @@ impl App {
         // events in one frame compose geometrically, and the per-event
         // scale differs by wheel unit: one notch is a LINE, a trackpad
         // flick reports PIXELS.
+        // v3720: Alt+wheel over the lanes zooms the track heights the same way.
         let mut zoom_ln = 0.0f32;
+        let mut tracks_ln: Option<f32> = None;
         let mut pan = 0.0f32;
         // v34 R13: plain wheel over an automation NODE bends its
         // curvature and is consumed HERE (before any panel or scroll
@@ -26218,6 +26262,7 @@ impl App {
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| docked_panel_at(self, p));
+        let over_lanes = roll_hover.filter(|p| self.grid_vis.contains(*p) && !over_docked);
         ui.ctx().input_mut(|i| {
             i.events.retain(|e| match e {
                 egui::Event::PointerButton {
@@ -26270,13 +26315,24 @@ impl App {
                         };
                         pan += (delta.x + delta.y) * s;
                         false
+                    } else if modifiers.alt
+                        && over_lanes.is_some()
+                        && !covered
+                        && !(modifiers.shift || modifiers.command || modifiers.ctrl)
+                    {
+                        let s = match unit {
+                            egui::MouseWheelUnit::Line => ZOOM_WHEEL_LINE,
+                            _ => ZOOM_WHEEL_PX,
+                        };
+                        *tracks_ln.get_or_insert(0.0) += (delta.y * s).clamp(-1.5, 1.5);
+                        false
                     } else {
                         true
                     }
                 }
                 _ => true,
             });
-            if zoom_ln != 0.0 || pan != 0.0 {
+            if zoom_ln != 0.0 || pan != 0.0 || tracks_ln.is_some() {
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             }
         });
@@ -26285,6 +26341,13 @@ impl App {
         }
         if pan != 0.0 {
             self.hscroll = (self.hscroll - pan).max(0.0);
+        }
+        if let (Some(ln), Some(p)) = (tracks_ln, over_lanes) {
+            self.drum_wheel_claimed = true;
+            // A drag in progress measures against the heights it started with.
+            if ln != 0.0 && !ui.input(|i| i.pointer.any_down()) {
+                self.zoom_tracks(ui.ctx(), ln, p.y);
+            }
         }
         if let Some(pos) = rmb_bpm {
             let cur = self
@@ -26601,7 +26664,7 @@ impl App {
                 } else {
                     crate::kit::ModSurface::Mixer
                 }
-            } else if app.grid_vis.contains(hover) {
+            } else if app.grid_vis.contains(hover) && wheel_uncovered(ctx) {
                 crate::kit::ModSurface::Arrangement
             } else {
                 return;
@@ -39710,7 +39773,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             )
             .on_hover_text(
                 "Timeline zoom in pixels per second. Ctrl+wheel over the grid zooms the \
-                 same way; Shift+wheel pans the view.",
+                 same way; Shift+wheel pans the view and Alt+wheel zooms the track heights.",
             );
         let _ = p_changed(&rz, before_z, &mut app.px_per_sec);
         if rz.drag_stopped() {
@@ -63517,12 +63580,12 @@ mod tests {
             ui_src.contains(concat!("wheel_over", "(ui.ctx(), owner, r, hover)")),
             "the roll router's canvas gate goes through the home"
         );
-        // The timeline claims carry the covered test (ctrl zoom + shift
-        // pan — both legs of the pre-pass).
+        // The timeline claims carry the covered test (ctrl zoom, shift
+        // pan, alt track zoom — every leg of the pre-pass).
         assert_eq!(
             ui_src.matches(concat!("&& ", "!covered")).count(),
-            2,
-            "both timeline wheel claims test 'covered'"
+            3,
+            "all three timeline wheel claims test 'covered'"
         );
         // The old raw gates are RETIRED: neither wheel site may read a
         // bare containment of the hover point any more. (Negative
@@ -103785,7 +103848,7 @@ mod tests {
     // ---- v208 (t_f660f6bc): the track height belongs to the user ----
     // LAW: a lane-count change NEVER changes a track's user-set height;
     // the lanes divide the fixed row (lh = track_h / nl). Only the
-    // separator-resize drag may call set_track_h. v3430 retired the 36 px
+    // separator-resize drag and the Alt+wheel zoom may call set_track_h. v3430 retired the 36 px
     // per lane floor, the one growth this law used to allow.
 
     #[test]
@@ -103841,8 +103904,9 @@ mod tests {
 
     #[test]
     fn v208_set_track_h_caller_audit() {
-        // AC4 as a LAW pin: production keeps exactly ONE set_track_h call
-        // site (the separator-resize drag) and grow_for_lanes is gone.
+        // AC4 as a LAW pin: production keeps exactly TWO set_track_h call
+        // sites (the separator-resize drag and v3720's Alt+wheel zoom) and
+        // grow_for_lanes is gone.
         let src = crate::ui::ui_src();
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
         assert!(
@@ -103850,7 +103914,10 @@ mod tests {
             "the lane-grow seam must be gone from production (v208 law)"
         );
         let n = prod.match_indices(".set_track_h(").count();
-        assert_eq!(n, 1, "only the separator-resize drag may set the height, saw {n}");
+        assert_eq!(n, 2, "only the separator drag and the Alt+wheel zoom may set a height, saw {n}");
+        let zoom = &prod[prod.find("fn zoom_tracks(").expect("the zoom")..];
+        assert!(zoom[..zoom.find("\n    }\n").unwrap()].contains(".set_track_h("), "one of them is the zoom");
+        assert_eq!(prod.matches(".zoom_tracks(").count(), 1, "and only the wheel router zooms");
         assert!(prod.contains("AUDIT (v208)"), "the caller audit comment must live above set_track_h");
     }
 
@@ -117475,9 +117542,8 @@ mod tests {
     // =========================================================================
 
     /// v334: the arrangement timeline wears the modifier cursors — ctrl/cmd
-    /// = time zoom (ZoomIn), shift = horizontal pan (AllScroll). Alt has NO
-    /// timeline entry (the snap bypass lives on the curve canvas —
-    /// inventory row 2), and the icon returns to Default on release (the
+    /// = time zoom (ZoomIn), shift = horizontal pan (AllScroll), alt = track
+    /// height zoom (ZoomIn, v3720), and the icon returns to Default on release (the
     /// arbiter is stateless; egui's output resets per frame).
     #[test]
     fn v334_arrangement_mod_cursors() {
@@ -117537,8 +117603,8 @@ mod tests {
                     ..Default::default()
                 }
             ),
-            egui::CursorIcon::Default,
-            "alt does nothing on the timeline: icon unchanged"
+            egui::CursorIcon::ZoomIn,
+            "alt held over the timeline: track-height zoom hint (v3720)"
         );
     }
 
