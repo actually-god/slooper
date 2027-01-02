@@ -10,10 +10,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use wayland_protocols::xdg::activation::v1::server::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-    wl_data_source, wl_keyboard, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_server::{
     backend::ClientData, Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New,
@@ -29,6 +30,9 @@ use winit::window::{Window, WindowId};
 #[path = "v2810_wayland_clipboard_tests.rs"]
 mod v2810_wayland_clipboard_tests;
 
+#[path = "v3960_wayland_focus_tests.rs"]
+mod v3960_wayland_focus_tests;
+
 type Log = Arc<Mutex<Vec<String>>>;
 
 #[derive(Default)]
@@ -36,8 +40,11 @@ struct Desktop {
     surface: Option<wl_surface::WlSurface>,
     xdg: Option<(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel)>,
     configured: bool,
+    /// The surface of each window, oldest first.
+    windows: Vec<wl_surface::WlSurface>,
     seats: Vec<wl_seat::WlSeat>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
     /// The device made last. Like mutter, this desktop serves no other.
     device: Option<wl_data_device::WlDataDevice>,
     /// What the program copied, with the serial it gave.
@@ -45,6 +52,12 @@ struct Desktop {
     /// The pipe the window waits on for the file list.
     pipe: Option<OwnedFd>,
     log: Log,
+}
+
+impl Desktop {
+    fn window_no(&self, surface: &wl_surface::WlSurface) -> usize {
+        self.windows.iter().position(|w| w == surface).expect("surface of a window")
+    }
 }
 
 struct NoData;
@@ -70,7 +83,8 @@ globals!(
     wl_compositor::WlCompositor,
     wl_shm::WlShm,
     xdg_wm_base::XdgWmBase,
-    wl_data_device_manager::WlDataDeviceManager
+    wl_data_device_manager::WlDataDeviceManager,
+    xdg_activation_v1::XdgActivationV1
 );
 
 impl GlobalDispatch<wl_seat::WlSeat, ()> for Desktop {
@@ -107,12 +121,34 @@ requests!(wl_region::WlRegion, |_me, _from, _req, _init| ());
 requests!(wl_buffer::WlBuffer, |_me, _from, _req, _init| ());
 requests!(wl_callback::WlCallback, |_me, _from, _req, _init| ());
 requests!(wl_keyboard::WlKeyboard, |_me, _from, _req, _init| ());
+requests!(wl_pointer::WlPointer, |_me, _from, _req, _init| ());
 requests!(wl_data_source::WlDataSource, |_me, _from, _req, _init| ());
 requests!(xdg_toplevel::XdgToplevel, |_me, _from, _req, _init| ());
-requests!(wl_seat::WlSeat, |me, _from, req, init| {
-    if let wl_seat::Request::GetKeyboard { id } = req {
-        me.keyboards.push(init.init(id, ()));
+requests!(wl_seat::WlSeat, |me, _from, req, init| match req {
+    wl_seat::Request::GetKeyboard { id } => me.keyboards.push(init.init(id, ())),
+    wl_seat::Request::GetPointer { id } => me.pointer = Some(init.init(id, ())),
+    _ => {}
+});
+requests!(xdg_activation_v1::XdgActivationV1, |me, _from, req, init| match req {
+    xdg_activation_v1::Request::GetActivationToken { id } => drop(init.init(id, ())),
+    xdg_activation_v1::Request::Activate { token, surface } => {
+        let line = format!("< activate {} with {token}", me.window_no(&surface));
+        me.log.lock().unwrap().push(line);
     }
+    _ => {}
+});
+requests!(xdg_activation_token_v1::XdgActivationTokenV1, |me, from, req, _init| {
+    use xdg_activation_token_v1::Request;
+    let line = match req {
+        Request::SetSerial { serial, .. } => format!("< serial {serial}"),
+        Request::SetSurface { surface } => format!("< from {}", me.window_no(&surface)),
+        Request::Commit => {
+            from.done("a token".into());
+            return;
+        }
+        _ => return,
+    };
+    me.log.lock().unwrap().push(line);
 });
 requests!(wl_data_device::WlDataDevice, |me, from, req, _init| {
     if let wl_data_device::Request::SetSelection { source: Some(source), serial } = req {
@@ -147,9 +183,11 @@ requests!(wl_shm_pool::WlShmPool, |_me, _from, req, init| {
         init.init(id, ());
     }
 });
-requests!(xdg_wm_base::XdgWmBase, |_me, _from, req, init| {
-    if let xdg_wm_base::Request::GetXdgSurface { id, .. } = req {
+requests!(xdg_wm_base::XdgWmBase, |me, _from, req, init| {
+    if let xdg_wm_base::Request::GetXdgSurface { id, surface } = req {
         init.init(id, ());
+        me.windows.push(surface);
+        me.configured = false;
     }
 });
 requests!(xdg_surface::XdgSurface, |me, from, req, init| {
@@ -199,6 +237,7 @@ impl Script {
         dh.create_global::<Desktop, wl_seat::WlSeat, ()>(5, ());
         dh.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(1, ());
         dh.create_global::<Desktop, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
+        dh.create_global::<Desktop, xdg_activation_v1::XdgActivationV1, ()>(1, ());
         let (ours, theirs) = UnixStream::pair().unwrap();
         dh.insert_client(ours, Arc::new(NoData)).unwrap();
         // winit takes this connection and unsets the variable.
@@ -398,6 +437,28 @@ fn play(
     if let Err(panic) = desktop.join() {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// `true` in the child process that does the work of the running test: winit
+/// allows a single event loop in each, and v2690 has the one here. `false` in
+/// the parent, once the child has passed.
+fn in_child(mark: &str) -> bool {
+    if std::env::var_os(mark).is_some() {
+        return true;
+    }
+    let name = std::thread::current().name().unwrap().to_owned();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(mark, "1")
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(90);
+    while child.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    assert!(child.wait().unwrap().success(), "see the output above");
+    false
 }
 
 /// One test: winit allows a single event loop per process.

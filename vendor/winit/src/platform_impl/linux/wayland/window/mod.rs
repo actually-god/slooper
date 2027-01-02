@@ -31,7 +31,7 @@ use crate::window::{
 use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
 use super::state::WinitState;
-use super::types::xdg_activation::XdgActivationTokenData;
+use super::types::xdg_activation::{LastInput, XdgActivationTokenData};
 use super::{ActiveEventLoop, WaylandError, WindowId};
 
 pub(crate) mod state;
@@ -58,6 +58,9 @@ pub struct Window {
 
     /// Xdg activation to request user attention.
     xdg_activation: Option<XdgActivationV1>,
+
+    /// SLOOPER PATCH: see `focus_window`.
+    last_input: Arc<LastInput>,
 
     /// The state of the requested attention from the `xdg_activation`.
     attention_requested: Arc<AtomicBool>,
@@ -92,6 +95,7 @@ impl Window {
         let compositor = state.compositor_state.clone();
         let xdg_activation =
             state.xdg_activation.as_ref().map(|activation_state| activation_state.global().clone());
+        let last_input = state.last_input.clone();
         let display = event_loop_window_target.connection.display();
 
         let size: Size = attributes.inner_size.unwrap_or(LogicalSize::new(800., 600.).into());
@@ -225,6 +229,7 @@ impl Window {
             window_state,
             queue_handle,
             xdg_activation,
+            last_input,
             attention_requested: Arc::new(AtomicBool::new(false)),
             event_loop_awakener,
             window_requests,
@@ -625,8 +630,20 @@ impl Window {
         self.window_state.lock().unwrap().set_ime_purpose(purpose);
     }
 
-    #[inline]
-    pub fn focus_window(&self) {}
+    /// SLOOPER PATCH: upstream does nothing here. Ask for the focus with the
+    /// user's last input in this program; the compositor decides.
+    pub fn focus_window(&self) {
+        let Some(xdg_activation) = self.xdg_activation.as_ref() else {
+            return;
+        };
+        let data = XdgActivationTokenData::Focus(self.surface().clone());
+        let token = xdg_activation.get_activation_token(&self.queue_handle, data);
+        if self.last_input.describe(&token) {
+            token.commit();
+        } else {
+            token.destroy();
+        }
+    }
 
     #[inline]
     pub fn surface(&self) -> &WlSurface {
