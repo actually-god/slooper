@@ -333,8 +333,9 @@ src/            application source (Rust 2021 edition)
   ui/drum_grid.rs
                   v3640: the drum machine's step surface (`App::drum_grid`):
                   pad names, beat groups, velocity bars, step cursor and step
-                  edits; config row, step clock and commit stay in ui.rs
-                  (`drum_win_body`, `drum_commit`)
+                  edits. The local preview clock (v3870) advances on UI time;
+                  `drum_win_body` in ui.rs reads the edited column and sends
+                  one mixed preview. Only `drum_commit` stamps clips.
   ui/drum_paint.rs
                   v3750: paint and erase strokes on that grid, and
                   `App::drum_edit`, the one way to change its steps (records

@@ -93,6 +93,13 @@ you cross, or from a lit one to **erase**; dragging with the right button always
 erases. Steps that are already on keep their velocity, and crossing a step twice
 changes nothing. The mouse wheel over a step sets its velocity. `Ctrl+Z` takes
 back one click, drag, wheel turn or clear at a time.
+
+Press **play** in the drum machine to loop the pattern from its first step
+at the project tempo. Paint or erase as it plays: the next time the outline
+reaches that step, you hear the edit. **stop** ends the preview. Neither button
+moves the project playhead or writes clips. **commit to track** stamps the hits
+at the playhead and ends the loop.
+
 If the grid toolbar is too wide, drag its own horizontal scrollbar, just
 below the controls and above the ruler. This scrolls the controls, not the
 arrangement.
