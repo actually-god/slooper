@@ -368,6 +368,8 @@
 #[path = "v3960_auto_pick_outside_tests.rs"] mod v3960_auto_pick_outside_pins;
 // v3980: so can the "Load project" chooser.
 #[path = "v3980_load_opts_outside_tests.rs"] mod v3980_load_opts_outside_pins;
+// v4000: and the right-click value menu.
+#[path = "v4000_value_menu_outside_tests.rs"] mod v4000_value_menu_outside_pins;
 
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
