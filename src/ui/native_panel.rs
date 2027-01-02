@@ -31,6 +31,28 @@ impl Host {
     }
 }
 
+fn focus_id() -> egui::Id { egui::Id::new("main_focus_after") }
+
+/// `window` is closing: give the keyboard back to the main window once it is
+/// gone. eframe destroys it only after the commands of the first frame that
+/// does not show it, and KWin can leave no window active if it is asked sooner.
+pub(super) fn return_focus(ctx: &egui::Context, window: egui::ViewportId) {
+    ctx.data_mut(|d| d.insert_temp(focus_id(), window));
+    ctx.request_repaint();
+}
+
+/// At the start of each main-window frame: the one place that answers
+/// [`return_focus`]. eframe lists the windows it still has.
+pub(super) fn focus_pass(ctx: &egui::Context) {
+    let Some(window) = ctx.data(|d| d.get_temp::<egui::ViewportId>(focus_id())) else { return };
+    if ctx.input(|i| i.raw.viewports.contains_key(&window)) {
+        ctx.request_repaint();
+    } else {
+        ctx.data_mut(|d| d.remove::<egui::ViewportId>(focus_id()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
 pub(super) fn available(ctx: &egui::Context, app: &App, idx: usize) -> bool {
     // Embedded plugin containers have their own native detach protocol.
     !ctx.embed_viewports() && (idx == 0 || (idx >= 4 && !matches!(
@@ -142,8 +164,7 @@ pub(super) fn show_body<R>(
         place::leave(app, idx);
         dock_last(app, idx);
         focus_search(app, idx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
+        return_focus(ctx, id);
     }
     response
 }

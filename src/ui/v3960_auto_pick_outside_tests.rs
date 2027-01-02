@@ -14,6 +14,8 @@ struct Child {
     close: bool,
     id: Option<ViewportId>,
     position: Option<Pos2>,
+    /// eframe still has the window: it was in the last frame's output.
+    alive: bool,
     labels: Vec<(String, Pos2)>,
 }
 
@@ -103,13 +105,22 @@ impl Rig {
         };
         input.viewports.entry(ViewportId::ROOT).or_default().inner_rect =
             Some(Rect::from_min_size(pos2(180.0, 60.0), size));
+        let alive = self.child.borrow().alive;
+        if let Some(id) = self.child.borrow().id.filter(|_| alive) {
+            input.viewports.entry(id).or_default();
+        }
         let app = &mut self.app;
         let out = self.ctx.run_ui(input, |ui| { app.handle_shortcuts(ui.ctx()); app.ui_root(ui); });
         let focused = |id: ViewportId| out.viewport_output.get(&id)
             .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Focus));
         let root_focus = focused(ViewportId::ROOT);
         let child_focus = self.child.borrow().id.is_some_and(focused);
-        Seen { root: visible(out), root_focus, child_focus }
+        let listed = self.child.borrow().id.is_some_and(|id| out.viewport_output.contains_key(&id));
+        self.child.borrow_mut().alive = listed;
+        let root = visible(out);
+        // v4110: KWin can drop the focus with a window that is still there.
+        assert!(!root_focus || !alive, "asked for only once the picker is gone");
+        Seen { root, root_focus, child_focus }
     }
 
     fn idle(&mut self) -> Seen {
@@ -163,8 +174,8 @@ impl Rig {
     /// The picker is closed, the main window took the focus once, and no
     /// window is left. `seen` is the frame that closed it.
     fn assert_closed(&mut self, seen: Seen, how: &str) {
-        let next = self.frame(vec![], vec![]);
-        assert!(seen.root_focus || next.root_focus, "{how}: focus returns to the main window");
+        let asked = (0..3).filter(|_| self.frame(vec![], vec![]).root_focus).count() + seen.root_focus as usize;
+        assert_eq!(asked, 1, "{how}: focus returns to the main window");
         assert!(!self.app.auto_pick_open, "{how}: closed");
         assert!(self.child.borrow().labels.is_empty(), "{how}: window gone");
         assert!(!self.idle().root_focus, "{how}: focus is asked for once");

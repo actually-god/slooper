@@ -2013,6 +2013,8 @@ const AUTO_TARGET_ROW_REST_W: f32 = 500.0;
 /// v585: min row width the preset row's `save:` label + name box need.
 const AUTO_SAVE_GROUP_W: f32 = 150.0;
 const AUTO_PICK_ID: &str = "auto_pick";
+const LOAD_OPTS_ID: &str = "v42-load-opts";
+const VALUE_MENU_ID: &str = "value_menu";
 const PICK_WIN_W: f32 = 760.0;
 const PICK_SCROLL_H: f32 = 440.0;
 const PICK_STRIP_W: f32 = 56.0;
@@ -15403,7 +15405,7 @@ impl App {
             // a bind, its close button, Escape, or the editor closing first.
             if self.auto_pick_host.take().is_some() {
                 self.auto_pick_open = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                native_panel::return_focus(&ctx, egui::ViewportId::from_hash_of(egui::Id::new(AUTO_PICK_ID)));
             }
             return;
         }
@@ -24202,7 +24204,7 @@ impl App {
         let Some(pr) = self.pending_proj.as_ref().filter(|_| self.show_load_opts) else {
             // One owner for every way a chooser outside the main window goes.
             if self.load_opts_host.take().is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                native_panel::return_focus(&ctx, egui::ViewportId::from_hash_of(egui::Id::new(LOAD_OPTS_ID)));
             }
             return;
         };
@@ -24211,7 +24213,7 @@ impl App {
         let mut sel = self.load_sel;
         let mut import = false;
         let mut cancel = false;
-        let id = egui::Id::new("v42-load-opts");
+        let id = egui::Id::new(LOAD_OPTS_ID);
         let title = "Load project";
         let body = |ui: &mut egui::Ui| {
                 // v1031: the weak "always load" note moved below the slice
@@ -25899,6 +25901,7 @@ impl App {
 
     /// Draw the main UI; headless tests can call this without an eframe Frame.
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        native_panel::focus_pass(ui.ctx());
         // Release and Escape are reaped by egui, even when no target takes
         // the payload. Do not clear a live payload on its release frame.
         if self.rack_asset_drag_ctx.as_ref().is_some_and(|ctx| {
@@ -25968,7 +25971,7 @@ impl App {
                         // Foreground layer (tooltips are Tooltip).
                         .is_some_and(|l| {
                             l.order == egui::Order::Foreground
-                                || (mini_menu && l.id == egui::Id::new("value_menu"))
+                                || (mini_menu && l.id == egui::Id::new(VALUE_MENU_ID))
                         })
                 });
                 if !over_popup {
@@ -26984,7 +26987,7 @@ impl App {
             // With it, a fresh request re-opens, and X-close clears the
             // field here so state and memory agree.
             let mut open = true;
-            let id = egui::Id::new("value_menu");
+            let id = egui::Id::new(VALUE_MENU_ID);
             let title = crate::automation::describe_target(&target);
             let host = self.value_menu_host;
             // Each time it opens at the pointer: two frames, as egui only
@@ -27054,8 +27057,7 @@ impl App {
         // One owner for every way a menu outside the main window goes: a
         // pick, its close button, Escape in either window, or a click away.
         if self.value_menu.is_none() && self.value_menu_host.take().is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
+            native_panel::return_focus(&ctx, egui::ViewportId::from_hash_of(egui::Id::new(VALUE_MENU_ID)));
         }
         // ---- v29: rack rename dialog (Enter/Apply commits) ----
         if let Some((path, mut draft, focus)) = self.rack_rename.clone() {
@@ -32140,13 +32142,15 @@ pub(crate) fn publish_scroll_extent<R>(
     });
 }
 
+const PALETTE_ID: &str = "slooper_palette";
+
 /// The one owner of every way the palette goes.
 fn palette_close(ctx: &egui::Context, app: &mut App) {
     app.palette = None;
     app.palette_armed = false;
     app.palette_held = 0;
-    if app.palette_host.is_some() {
-        ctx.request_repaint();
+    if app.palette_host.take().is_some() {
+        native_panel::return_focus(ctx, egui::ViewportId::from_hash_of(egui::Id::new(PALETTE_ID)));
     }
 }
 
@@ -32168,12 +32172,6 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         RemoveScript(usize),
     }
     let ctx = ui.ctx().clone();
-    // One outside the main window gives the focus back in the frame after it
-    // closed. While its window is still there, KWin can leave the keyboard
-    // with no window at all.
-    if app.palette_held == 0 && app.palette_host.take().is_some() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    }
     // Modal: Escape in the main window closes it wherever it is.
     let Some((query, _)) = app.palette.clone().filter(|_| !ctx.input(|i| i.key_pressed(egui::Key::Escape))) else {
         palette_close(&ctx, app);
@@ -32283,7 +32281,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     // ---- draw ----
     let armed = app.palette_armed;
     app.palette_armed = true;
-    let id = egui::Id::new("slooper_palette");
+    let id = egui::Id::new(PALETTE_ID);
     let title = "commands \u{b7} Enter run \u{b7} Esc close";
     let host = app.palette_host;
     let vp = ctx.input(|i| i.viewport_rect());
@@ -32502,7 +32500,7 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     app.win_menu_armed = true;
     let mut open = true;
     let mut done = false;
-    let id = egui::Id::new("slooper_win_slot_menu");
+    let id = egui::Id::new(WIN_MENU_ID);
     let title = "window menu";
     let host = app.win_menu_host;
     // Each time it opens at the pointer: two frames, as egui only guesses
@@ -32587,6 +32585,8 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+const WIN_MENU_ID: &str = "slooper_win_slot_menu";
+
 /// The one owner of every way the window menu goes. One outside the main
 /// window gives the focus back, unless its pick opens a window of its own.
 fn win_menu_close(ctx: &egui::Context, app: &mut App) {
@@ -32595,7 +32595,7 @@ fn win_menu_close(ctx: &egui::Context, app: &mut App) {
     app.win_menu_held = 0;
     if app.win_menu_host.take().is_some() {
         if app.detach_next.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            native_panel::return_focus(ctx, egui::ViewportId::from_hash_of(egui::Id::new(WIN_MENU_ID)));
         }
         ctx.request_repaint();
     }

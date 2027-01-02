@@ -18,6 +18,8 @@ struct Child {
     close: bool,
     id: Option<ViewportId>,
     position: Option<Pos2>,
+    /// eframe still has the window: it was in the last frame's output.
+    alive: bool,
     labels: Labels,
 }
 
@@ -102,12 +104,19 @@ impl Rig {
         };
         input.viewports.entry(ViewportId::ROOT).or_default().inner_rect =
             Some(Rect::from_min_size(pos2(180.0, 60.0), self.size));
+        let alive = self.child.borrow().alive;
+        if let Some(id) = self.child.borrow().id.filter(|_| alive) {
+            input.viewports.entry(id).or_default();
+        }
         let app = &mut self.app;
         let out = self.ctx.run_ui(input, |ui| { app.handle_shortcuts(ui.ctx()); app.ui_root(ui); });
         let focus = out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus);
-        // KWin can drop the focus with a window that is still there.
-        assert!(!focus || self.outside().is_empty(), "asked for only once the palette's window is gone");
-        (visible(out), focus)
+        let listed = self.child.borrow().id.is_some_and(|id| out.viewport_output.contains_key(&id));
+        self.child.borrow_mut().alive = listed;
+        let labels = visible(out);
+        // v4110: KWin can drop the focus with a window that is still there.
+        assert!(!focus || !alive, "asked for only once the palette's window is gone");
+        (labels, focus)
     }
 
     fn idle(&mut self) -> (Labels, bool) {
@@ -168,8 +177,8 @@ impl Rig {
     /// The palette is gone and the main window took the focus once. `focus`
     /// is from the frame that closed it.
     fn assert_closed(&mut self, focus: bool, how: &str) {
-        let next = self.frame(vec![], vec![]);
-        assert!(focus || next.1, "{how}: focus returns to the main window");
+        let asked = (0..3).filter(|_| self.frame(vec![], vec![]).1).count() + focus as usize;
+        assert_eq!(asked, 1, "{how}: focus returns to the main window");
         assert!(self.app.palette.is_none(), "{how}: closed");
         let (root, again) = self.idle();
         assert!(self.outside().is_empty(), "{how}: window gone");

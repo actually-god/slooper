@@ -11,6 +11,10 @@ struct Display {
     child: Vec<(String, Pos2)>,
     id: Option<ViewportId>,
     position: Option<Pos2>,
+    /// eframe still has the window: it was in the last frame's output.
+    alive: bool,
+    /// How often the main window was asked to take the focus.
+    focused: usize,
 }
 
 fn visible(mut out: egui::FullOutput) -> Vec<(String, Pos2)> {
@@ -79,7 +83,19 @@ fn round_trip(docked: bool) {
             input.viewports.entry(ViewportId::ROOT).or_default().inner_rect =
                 Some(Rect::from_min_size(pos2(180.0, 60.0), size));
         }
-        visible(ctx.run_ui(input, |ui| { app.handle_shortcuts(ui.ctx()); app.ui_root(ui); }))
+        let alive = display.borrow().alive;
+        if let Some(id) = display.borrow().id.filter(|_| alive) {
+            input.viewports.entry(id).or_default();
+        }
+        let out = ctx.run_ui(input, |ui| { app.handle_shortcuts(ui.ctx()); app.ui_root(ui); });
+        let focus = out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus);
+        let listed = display.borrow().id.is_some_and(|id| out.viewport_output.contains_key(&id));
+        display.borrow_mut().alive = listed;
+        display.borrow_mut().focused += focus as usize;
+        let labels = visible(out);
+        // v4110: KWin can drop the focus with a window that is still there.
+        assert!(!focus || !alive, "asked for only once the panel's window is gone");
+        labels
     };
     for _ in 0..5 { frame(&mut app, vec![], vec![]); }
     let root = frame(&mut app, vec![], vec![]);
@@ -122,7 +138,9 @@ fn round_trip(docked: bool) {
         let dock = display.borrow().child.iter().find(|(t, _)| t == "dock").unwrap().1;
         click(&mut app, dock);
     }
+    for _ in 0..3 { frame(&mut app, vec![], vec![]); }
     let root = frame(&mut app, vec![], vec![]);
+    assert_eq!(display.borrow().focused, 1, "the main window takes the focus once");
     assert!(is_docked(&app, 0) && app.show_rack);
     assert!(display.borrow().child.is_empty());
     assert_eq!(count(&root), 1);
