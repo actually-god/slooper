@@ -2012,6 +2012,7 @@ const AUTO_CANVAS_H: f32 = 240.0;
 const AUTO_TARGET_ROW_REST_W: f32 = 500.0;
 /// v585: min row width the preset row's `save:` label + name box need.
 const AUTO_SAVE_GROUP_W: f32 = 150.0;
+const AUTO_PICK_ID: &str = "auto_pick";
 const PICK_WIN_W: f32 = 760.0;
 const PICK_SCROLL_H: f32 = 440.0;
 const PICK_STRIP_W: f32 = 56.0;
@@ -4004,6 +4005,7 @@ pub struct App {
     auto_mgr_rec: Vec<(usize, MidiBind)>,
     /// v0.15: the "select value" bind popup is open (auto_pick_window).
     auto_pick_open: bool,
+    auto_pick_host: Option<native_panel::Host>,
     piano_roll: Option<Box<PianoRoll>>,
     /// v0.15: desktop-style right-click popup for automatable values whose
     /// widget cannot host an egui context menu (FX-script bridge sliders,
@@ -5000,6 +5002,7 @@ impl App {
             tool_cursor: None,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
+            auto_pick_host: None,
             value_menu: None,
             grid_menu_anchor: None,
             value_dialog: None,
@@ -15339,18 +15342,22 @@ impl App {
     /// the new target's range). The filter box narrows the PARAMETER
     /// cells — the answer to 2.9k-param synths making the old list endless.
     fn auto_pick_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if !self.auto_pick_open || self.auto_edit.is_none() {
+            // One owner for every way a picker outside the main window goes:
+            // a bind, its close button, Escape, or the editor closing first.
+            if self.auto_pick_host.take().is_some() {
+                self.auto_pick_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             return;
         }
         let track = self.selected.min(self.n_tracks.saturating_sub(1));
         let mut pick: Option<(String, String)> = None;
         let mut open = true;
-        egui::Window::new("Select value to automate")
-            .id(egui::Id::new("auto_pick"))
-            .default_pos([240.0, 110.0])
-            .default_width(PICK_WIN_W)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
+        let id = egui::Id::new(AUTO_PICK_ID);
+        let title = "Select value to automate";
+        let mut body = |ui: &mut egui::Ui| {
                 ui.label(
                     RichText::new(format!(
                         "{} \u{b7} bpm {} \u{b7} click the control this curve should drive",
@@ -15657,7 +15664,36 @@ impl App {
                             );
                         }
                     });
+        };
+        if let Some(host) = self.auto_pick_host {
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), host.builder(title), |ui, _| {
+                // The root's shortcut router never sees this window's keys.
+                let child = ui.ctx();
+                open &= !child.input(|i| i.viewport().close_requested())
+                    && (!child.input(|i| i.key_pressed(egui::Key::Escape)) || crate::kit::close_popup(child));
+                egui::CentralPanel::default().show(ui, &mut body);
             });
+        } else if let Some(window) = egui::Window::new(title)
+            .id(id)
+            .default_pos([240.0, 110.0])
+            .default_width(PICK_WIN_W)
+            .open(&mut open)
+            .show(&ctx, body)
+        {
+            // Only egui's own title drag moves the picker out, never a
+            // resize or a scroll drag that ends outside the main window.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                // A folded picker still opens at its full size.
+                let size = window.response.rect.size().max(egui::vec2(PICK_WIN_W, PICK_SCROLL_H));
+                let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                self.auto_pick_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+                self.status = "value picker: moved to a separate window".into();
+                ctx.request_repaint();
+            }
+        }
         if let Some((id, label)) = pick {
             let (tid, label) = (id.clone(), label);
             if let Some(ed) = self.auto_edit.as_mut() {
@@ -15679,6 +15715,9 @@ impl App {
         }
         if !open {
             self.auto_pick_open = false;
+        }
+        if !self.auto_pick_open {
+            ctx.request_repaint();
         }
     }
 
@@ -26519,8 +26558,8 @@ impl App {
         }
         if self.auto_edit.is_some() {
             self.auto_window(ui);
-            self.auto_pick_window(ui);
         }
+        self.auto_pick_window(ui);
         if self.show_drums {
             self.drum_window(ui);
         }
