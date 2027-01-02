@@ -124,11 +124,16 @@ fn hint(app: &App, from: usize, from_out: bool, over: Option<usize>) -> String {
     }
 }
 
+/// The main window's count: a mixer in its own window has another one.
+fn frame_nr(ctx: &egui::Context) -> u64 {
+    ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT)
+}
+
 /// Safety net run once per frame at the top of `ui_root`: a drag or chooser
 /// whose mixer stopped painting (window closed mid-gesture) must not linger
 /// and reappear. Both states are serviced EVERY frame by a live mixer body.
 pub(super) fn cable_drag_stale_guard(app: &mut App, ctx: &egui::Context) {
-    let now = ctx.cumulative_frame_nr();
+    let now = frame_nr(ctx);
     if app.cable_drag.is_some_and(|d| d.frame + 2 < now) {
         app.cable_drag = None;
     }
@@ -149,7 +154,7 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
         return;
     }
     let ctx = ui.ctx().clone();
-    let now = ctx.cumulative_frame_nr();
+    let now = frame_nr(&ctx);
     let view = app.mix_geom.mixer_view;
     let plates: Vec<egui::Rect> = if columns {
         app.mix_geom.column_jack.clone()

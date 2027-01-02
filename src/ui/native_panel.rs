@@ -33,9 +33,9 @@ impl Host {
 
 pub(super) fn available(ctx: &egui::Context, app: &App, idx: usize) -> bool {
     // Embedded plugin containers have their own native detach protocol.
-    !ctx.embed_viewports() && (idx == 0 || (idx >= 4 && !matches!(
+    !ctx.embed_viewports() && (idx < 4 || !matches!(
         app.dyn_wins[idx - 4].kind, DynKind::Vst(_) | DynKind::VstFx(..) | DynKind::Params(None)
-    )))
+    ))
 }
 
 pub(super) fn detach(ctx: &egui::Context, app: &mut App, idx: usize, drop: Option<egui::Pos2>) {
@@ -76,7 +76,7 @@ pub(super) fn viewport(idx: usize) -> egui::ViewportId {
 // The root observes history before each child paints. Keep the previous
 // child pass's drag together until it sees release.
 pub(super) fn editing(ctx: &egui::Context, app: &App) -> bool {
-    app.native_panels.keys().any(|&i| i >= 4 && ctx.input_for(viewport(i), |v| v.pointer.any_down()))
+    app.native_panels.keys().any(|&i| ctx.input_for(viewport(i), |v| v.pointer.any_down()))
 }
 
 // Immediate viewports can repeat a sizing pass. Borrow the owner each time and
@@ -88,6 +88,7 @@ pub(super) fn show_body<R>(
     let id = viewport(idx);
     let builder = host.builder(win_title(app, idx)).with_min_inner_size(win_min_size(app, idx));
     let mut dock = false;
+    let asked = app.asks_in_main();
     place::before_show(app, idx);
     let response = ctx.show_viewport_immediate(id, builder, |ui, _| {
         let child = ui.ctx();
@@ -110,25 +111,42 @@ pub(super) fn show_body<R>(
                 app.picker_search_keys(child, kind);
             }
         }
+        // The wizard and the switch listener swallow this window's keys too.
+        let learning = idx == 1 && app.value_learn_keys(child);
+        // v4140: what it paints is placed in this window, not in the main one.
+        let mut geom = MixGeom::default();
+        geom.protected.enabled = app.mix_geom.protected.enabled;
+        let root_geom = std::mem::replace(&mut app.mix_geom, geom);
         // A child hover must never arm Delete at the same coordinates in the
         // arranger (or another editor). Resolve the child key after painting.
         let root_hover = app.del_hover.take();
         let response = egui::CentralPanel::default().show(ui, |ui| {
-            dock |= ui.small_button("dock").on_hover_text("Dock into the last slot").clicked();
+            ui.horizontal(|ui| {
+                dock |= ui.small_button("dock").on_hover_text("Dock into the last slot").clicked();
+                if idx == 3 {
+                    mixer_link_toggle(ui, app); // in the title bar of a float
+                }
+            });
             ui.push_id(id, |ui| Some(body(app, ui))).inner
         });
+        app.value_menu_popup(ui);
+        app.theme_overlay(ui.ctx());
+        app.mix_geom = root_geom;
+        if idx == 3 {
+            app.mix_panel_rect = egui::Rect::NOTHING;
+        }
         let child = ui.ctx();
-        if idx >= 4 && !app.keys_taken(child) {
-            let kind = app.dyn_wins[idx - 4].kind;
+        if idx > 0 && !learning && !app.keys_taken(child) {
+            let kind = idx.checked_sub(4).map(|n| app.dyn_wins[n].kind);
             let delete = child.input(|i| key_presses(i).any(|p| {
                 app.is_delete_key(key_bind::effective(&app.short_keys, p))
             }));
             if delete {
-                if kind == DynKind::Auto {
+                if kind == Some(DynKind::Auto) {
                     if let Some(p) = child.pointer_hover_pos() {
                         app.delete_key_auto_node(p);
                     }
-                } else if kind != DynKind::Roll {
+                } else if kind != Some(DynKind::Roll) {
                     app.delete_key_hover_target();
                 }
             }
@@ -136,6 +154,10 @@ pub(super) fn show_body<R>(
         app.del_hover = root_hover;
         response
     });
+    // Its dialogs are in the main window: the keyboard goes with them.
+    if !asked && app.asks_in_main() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
     place::after_show(app);
     place::track(ctx, app, idx);
     if dock {

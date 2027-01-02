@@ -8,33 +8,37 @@ use std::{cell::RefCell, rc::Rc};
 type Text = Vec<(String, Pos2)>;
 
 #[derive(Default)]
-struct Desktop {
+pub(super) struct Desktop {
     input: HashMap<ViewportId, Vec<Event>>,
-    windows: HashMap<ViewportId, Text>,
-    close: Option<ViewportId>,
+    pub windows: HashMap<ViewportId, Text>,
+    /// What each window painted, the main one included.
+    pub shapes: HashMap<ViewportId, Vec<egui::epaint::ClippedShape>>,
+    pub close: Option<ViewportId>,
 }
 
-fn visible(mut out: egui::FullOutput) -> Vec<(String, Pos2)> {
-    out.textures_delta.clear();
-    out.shapes.iter().filter_map(|s| {
+fn visible(shapes: &[egui::epaint::ClippedShape]) -> Text {
+    shapes.iter().filter_map(|s| {
         let egui::Shape::Text(t) = &s.shape else { return None };
         let p = t.pos + t.galley.rect.center().to_vec2();
         s.clip_rect.contains(p).then(|| (t.galley.text().into(), p))
     }).collect()
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
+pub(super) fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
-struct Rig {
-    app: App,
+/// Also drives the primary panels (v4140).
+pub(super) struct Rig {
+    pub app: App,
     ctx: egui::Context,
-    desktop: Rc<RefCell<Desktop>>,
-    root: Text,
+    pub desktop: Rc<RefCell<Desktop>>,
+    pub root: Text,
+    /// How often the main window was asked to take the keyboard.
+    pub focused: usize,
 }
 
 impl Rig {
-    fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let mut app = headless_app(tag);
         clear_canvas(&mut app);
         app.n_tracks = 2;
@@ -61,17 +65,20 @@ impl Rig {
             info.parent = Some(vp.ids.parent);
             info.inner_rect = Some(Rect::from_min_size(pos2(-1200.0, 50.0), size));
             if d.close == Some(id) { info.events.push(egui::ViewportEvent::Close); }
-            let text = visible(ctx.run_ui(input, |ui| (vp.viewport_ui_cb)(ui)));
-            d.windows.insert(id, text);
+            let mut out = ctx.run_ui(input, |ui| (vp.viewport_ui_cb)(ui));
+            out.textures_delta.clear();
+            d.windows.insert(id, visible(&out.shapes));
+            d.shapes.insert(id, out.shapes);
         });
-        let mut rig = Self { app, ctx, desktop, root: vec![] };
+        let mut rig = Self { app, ctx, desktop, root: vec![], focused: 0 };
         rig.settle();
         rig
     }
 
-    fn frame(&mut self, id: ViewportId, events: Vec<Event>) {
+    pub fn frame(&mut self, id: ViewportId, events: Vec<Event>) {
         let mut d = self.desktop.borrow_mut();
         d.windows.clear();
+        d.shapes.clear();
         d.input.insert(id, events);
         let size = vec2(1440.0, 853.0);
         let mut input = egui::RawInput {
@@ -81,31 +88,40 @@ impl Rig {
         drop(d);
         input.viewports.entry(ViewportId::ROOT).or_default().inner_rect =
             Some(Rect::from_min_size(pos2(100.0, 50.0), size));
-        self.root = visible(self.ctx.run_ui(input, |ui| {
+        let mut out = self.ctx.run_ui(input, |ui| {
             self.app.handle_shortcuts(ui.ctx());
             self.app.ui_root(ui);
-        }));
+        });
+        out.textures_delta.clear();
+        self.focused += out.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Focus) as usize;
+        self.root = visible(&out.shapes);
+        self.desktop.borrow_mut().shapes.insert(ViewportId::ROOT, out.shapes);
     }
 
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for _ in 0..4 { self.frame(ViewportId::ROOT, vec![]); }
     }
 
     fn detach(&mut self, kind: DynKind) -> ViewportId {
+        self.carry_out(&kind.key())
+    }
+
+    /// Drag the window `key` out of the main one by its title.
+    pub fn carry_out(&mut self, key: &str) -> ViewportId {
         self.settle();
         let before = self.desktop.borrow().windows.keys().copied().collect::<Vec<_>>();
-        let idx = win_slot(&self.app, &kind.key()).expect("registered owner");
+        let idx = win_slot(&self.app, key).expect("registered owner");
         let dock = is_docked(&self.app, idx);
         let [x, y, w, _] = if dock { self.app.dock_rects[idx] } else { win_rect(&self.app, idx) };
         let from = pos2(x + w * 0.4, y + WIN_HEAD_H * 0.5);
         let to = pos2(2200.0, 180.0);
         self.frame(ViewportId::ROOT, vec![moved(from), button(from, true)]);
         self.frame(ViewportId::ROOT, vec![moved(to)]);
-        assert_eq!(self.app.free_drag.map(|d| d.0), Some(idx), "{kind:?} title at {from:?}");
+        assert_eq!(self.app.free_drag.map(|d| d.0), Some(idx), "{key} title at {from:?}");
         self.frame(ViewportId::ROOT, vec![button(to, false)]);
         self.settle();
         let d = self.desktop.borrow();
-        assert_eq!(d.windows.len(), before.len() + 1, "{kind:?}: one new native child");
+        assert_eq!(d.windows.len(), before.len() + 1, "{key}: one new native child");
         assert!(before.iter().all(|id| d.windows.contains_key(id)));
         let id = *d.windows.keys().find(|i| !before.contains(i)).unwrap();
         assert_eq!(d.windows[&id].iter().filter(|(t, _)| t == "dock").count(), 1);
@@ -115,19 +131,19 @@ impl Rig {
         id
     }
 
-    fn at(&self, id: ViewportId, label: &str) -> Pos2 {
+    pub fn at(&self, id: ViewportId, label: &str) -> Pos2 {
         let d = self.desktop.borrow();
         let text = &d.windows[&id];
         text.iter().find(|(t, _)| t.trim() == label).unwrap_or_else(|| panic!("{label} in {text:?}")).1
     }
 
-    fn click(&mut self, id: ViewportId, p: Pos2) {
+    pub fn click(&mut self, id: ViewportId, p: Pos2) {
         self.frame(id, vec![moved(p), button(p, true)]);
         self.frame(id, vec![button(p, false)]);
         self.settle();
     }
 
-    fn key(&mut self, id: ViewportId, key: Key, modifiers: Modifiers) {
+    pub fn key(&mut self, id: ViewportId, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
             self.frame(id, vec![Event::ModifiersChanged(modifiers), Event::Key {
                 key, physical_key: None, pressed, repeat: false, modifiers,
@@ -144,12 +160,12 @@ impl Rig {
 
     fn dock(&mut self, id: ViewportId, kind: DynKind) {
         self.click(id, self.at(id, "dock"));
-        self.returned(id, kind);
+        self.returned(id, &kind.key());
     }
 
-    fn returned(&self, id: ViewportId, kind: DynKind) {
+    pub fn returned(&self, id: ViewportId, key: &str) {
         assert!(!self.desktop.borrow().windows.contains_key(&id));
-        let idx = win_slot(&self.app, &kind.key()).unwrap();
+        let idx = win_slot(&self.app, key).unwrap();
         assert!(is_docked(&self.app, idx) && win_visible(&self.app, idx));
         assert!(self.app.dock_rects[idx][2] > 8.0);
     }
@@ -205,7 +221,7 @@ fn v3920_auto_child_adds_node_and_returns_on_os_close() {
     }]);
     r.desktop.borrow_mut().close = Some(id);
     r.settle();
-    r.returned(id, DynKind::Auto);
+    r.returned(id, &DynKind::Auto.key());
     let ed = r.app.auto_edit.as_ref().unwrap();
     assert!(ed.changed);
     assert_eq!(ed.nodes.len(), n + 1);
