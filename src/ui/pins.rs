@@ -369,3 +369,4 @@
 
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
+#[path = "v3880_smap_layer_search_tests.rs"] mod v3880_smap_layer_search_pins;

@@ -20433,15 +20433,19 @@ impl App {
                     egui::ComboBox::from_id_salt(("smapcombo", t, i))
                         .width(SMAP_HDR_W - 100.0)
                         .selected_text(crate::kit::chip(cur))
-                        .show_ui(&mut ch, |ui| {
+                        .show_ui(&mut ch, crate::kit::searchable(|ui, find| {
                             for (k, nm) in audio_assets.iter() {
-                                if ui.selectable_label(false, format!("#{k} {nm}")).on_hover_text("use this sample as the new layer").clicked() {
+                                let label = format!("#{k} {nm}");
+                                if !find.shows(&label) {
+                                    continue;
+                                }
+                                if ui.selectable_label(false, label).on_hover_text("use this sample as the new layer").clicked() {
                                     new_asset = Some(
                                         self.assets[*k].path.to_string_lossy().into_owned(),
                                     );
                                 }
                             }
-                        });
+                        }));
                     // v52 R2: this slot's LAYER velocity. Several slots
                     // on one key answer different velocity ranges.
                     let mut vv = cur_vel as i32;
