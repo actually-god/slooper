@@ -21,6 +21,29 @@ next to this file). The deviations, every site marked `SLOOPER PATCH`:
   and `CursorLeft` when the drag leaves it.
   The system sends no pointer motion then, so a drop was handled where the
   pointer had been before the drag.
+* `src/platform_impl/linux/x11/monitor.rs` (`select_xrandr_input`) — Xlib
+  throws away events of an extension no one registered with it, so the RandR
+  events asked for through XCB never arrived and the cached monitor list stayed
+  as it was at start. The patch registers a converter that keeps the event
+  type, which is all the event loop reads. To check by hand: two displays on
+  `Xvfb -crtcs 2@1600x1200`, turn one off with `xrandr`, and a slooper window
+  that was on it moves to the other.
+* `src/platform_impl/linux/wayland/types/xdg_session.rs` (new) — a Wayland
+  program can't read or set window positions, so the compositor has to put a
+  window back. `name_next_window` in `platform/wayland.rs` names the next
+  window for `xdg-session-management` (`protocols/`, copied from
+  wayland-protocols 0.32.13, whose crate has no Rust module for it yet). The
+  name includes the display the window belongs to (`set_window_home`) and the
+  layout of the displays, because KWin keeps one position per
+  name and ignores it in any other layout. For a layout without a spot,
+  `org_kde_plasma_shell` puts the window in the middle of the display it was on
+  (`window_display` tells which). A compositor that can't name windows (Sway)
+  gets a fullscreen request for that display, taken back after the first image;
+  `window/state.rs` keeps the window's own size meanwhile. Needs `wayland-scanner`. Hooks:
+  `state.rs`, `window/mod.rs`, `window/state.rs`, `output.rs`. `new_output` in
+  `state.rs` also no longer lists the displays there at start twice.
+  Tests: `src/v3950_wayland_restore_tests.rs`. By hand: `kwin_wayland --virtual
+  --output-count 2` in its own D-Bus session, with `kscreen-doctor` to unplug.
 
 * `src/platform_impl/linux/wayland/` — upstream has no `wl_data_device` code,
   so a native Wayland window got no file drops. `seat/file_drop.rs` (new) sends

@@ -74,6 +74,8 @@ pub mod ui;
 pub mod vstedit;
 pub mod vsthost;
 pub mod wake;
+#[cfg(target_os = "linux")]
+pub mod wayland_swap;
 
 pub use midi::{MidiAction, MidiBind, MidiMsg};
 
@@ -413,6 +415,12 @@ mod hygiene_tests {
         let xdnd = xdnd.split_once("atoms[XdndDrop]").expect("XDND drop").0;
         assert_eq!(sent(xdnd, "WindowEvent::CursorMoved"), 1, "X11 drags lost their pointer");
         assert_eq!(sent(&win, "drop_handler.send_cursor()"), 2, "Windows drags lost their pointer");
+        // v3950: without this, unplugging a display goes unnoticed on X11.
+        let mon = std::fs::read_to_string(
+            root.join("vendor/winit/src/platform_impl/linux/x11/monitor.rs"),
+        )
+        .expect("vendored X11 monitor.rs vanished");
+        assert_eq!(sent(&mon, "XESetWireToEvent)("), 1, "X11 display changes are dropped again");
     }
 
     /// v369: the package manifest must carry the clip-based DAW positioning

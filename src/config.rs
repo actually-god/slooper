@@ -781,6 +781,42 @@ impl DockHist {
     }
 }
 
+/// v3950: where a window last sat outside the main window. `pos` counts from
+/// the corner of `display` and `area` is that display's size, both in its own
+/// points (pixels / scale). `size` is in GUI points. An empty `display`: the
+/// desktop never told us (Wayland, see `window_session`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalWin {
+    pub open: bool,
+    pub display: String,
+    pub pos: [f32; 2],
+    pub area: [f32; 2],
+    pub size: [f32; 2],
+    /// Wayland: the display it was on. The desktop knows the spot.
+    pub wayland_display: String,
+}
+
+/// Keyed like [`DockHist`].
+pub type ExternalWins = std::collections::BTreeMap<String, ExternalWin>;
+
+/// v3950: a hand-edited entry is dropped, never the whole config.
+fn de_external_wins<'de, D>(de: D) -> Result<ExternalWins, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let serde_json::Value::Object(map) = serde_json::Value::deserialize(de)? else {
+        return Ok(ExternalWins::new());
+    };
+    let max = DOCK_HIST_MAX_PX;
+    let sane = |(key, v)| {
+        let mut w: ExternalWin = serde_json::from_value(v).ok()?;
+        w.size = w.size.map(|v| v.clamp(80.0, max));
+        w.pos.iter().chain(&w.area).all(|v| v.abs() <= max).then_some((key, w))
+    };
+    Ok(map.into_iter().filter_map(sane).take(DOCK_HIST_GLOBAL_CAP).collect())
+}
+
 /// v337: the LENIENT loader for `dock_hist`. Config::load quarantines
 /// the WHOLE config on a serde error, so a hand-edited history must
 /// never be able to fail parsing: decode into a Value tree, keep every
@@ -1461,6 +1497,12 @@ pub struct Config {
         skip_serializing_if = "DockHist::is_empty"
     )]
     pub dock_hist: DockHist,
+    /// v3950: windows outside the main window come back where they were.
+    #[serde(default, deserialize_with = "de_external_wins")]
+    pub external_wins: ExternalWins,
+    /// v3950: the name under which a Wayland desktop keeps their positions.
+    #[serde(default)]
+    pub window_session: String,
     /// v25: panel/window theme — "dark" (default) or "light". The
     /// arrangement canvas and piano roll keep their fixed studio palette
     /// either way (contrast for editing is intentional).
@@ -1663,6 +1705,8 @@ impl Default for Config {
             win_layouts: Vec::new(),
             script_actions: Vec::new(),
             dock_hist: DockHist::default(),
+            external_wins: ExternalWins::new(),
+            window_session: String::new(),
             theme: default_theme(),
             ui_theme: String::new(),
             mpe: false,

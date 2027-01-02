@@ -733,6 +733,20 @@ so concurrent additions survive. Do not add new registrations or pin
      config, bounded count-only LRU, NO time expiry). Layout templates
      stay authoritative — a template apply never reads or writes the
      history.
+     (f) windows outside the main window (v3950, `ui/native_panel/place.rs`):
+     `Config.external_wins` keeps the display's name, the offset from its
+     corner in that display's points, and the size. Compute positions in
+     physical pixels; points differ per display. A window we placed keeps its
+     saved spot until the user moves it, so a replugged display gets it back.
+     Wayland tells no positions: there the compositor restores the window by
+     its name (`Config.window_session`, vendor/winit `types/xdg_session.rs`).
+     After displays were rearranged or rescaled KWin has no spot, and the window
+     opens in the middle of `ExternalWin.wayland_display`.
+     Without `xdg_session_manager_v1` (Sway 1.12) the display and the size
+     return, not the position: the window asks for fullscreen on its display
+     and takes that back right after its first image (`VISITING`).
+     A hidden Wayland window gets no frame events, so `wayland_swap.rs` stops
+     waiting for them while more than the main window is open.
 10. **EXPORT IDENTITY (v48)**: offline renders reproduce the live bus — a
    track's clip sum (per-clip gain × fade, post vol × gain trim) feeds ONE
    continuous fresh-chain pass over the whole render span, then the pan

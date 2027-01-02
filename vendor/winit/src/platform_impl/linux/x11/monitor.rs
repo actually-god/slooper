@@ -1,4 +1,4 @@
-use super::{util, X11Error, XConnection};
+use super::{ffi, util, X11Error, XConnection};
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::platform_impl::VideoModeHandle as PlatformVideoModeHandle;
 use x11rb::connection::RequestConnection;
@@ -307,6 +307,23 @@ impl XConnection {
         let event_mask =
             NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_PROPERTY | NotifyMask::SCREEN_CHANGE;
         self.xcb_connection().randr_select_input(root, event_mask)?;
+
+        // SLOOPER PATCH (v3950): Xlib drops the events of an extension nobody
+        // registered with it, so the cached monitor list never noticed a
+        // display being plugged in, unplugged or moved.
+        unsafe extern "C" fn keep(
+            _: *mut ffi::Display,
+            event: *mut ffi::XEvent,
+            wire: *mut ffi::xEvent,
+        ) -> std::os::raw::c_int {
+            // The first byte of every event is its type; the top bit marks a
+            // sent one. The type is all `process_event` looks at.
+            unsafe { (*event).type_ = (*wire.cast::<u8>() & 0x7f).into() };
+            1
+        }
+        unsafe {
+            (self.xlib.XESetWireToEvent)(self.display, info.first_event.into(), Some(keep));
+        }
 
         Ok(info.first_event)
     }
