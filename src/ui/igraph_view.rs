@@ -513,6 +513,7 @@ impl App {
             return;
         }
         self.igraph_open = open;
+        self.igraph_host = None;
         self.backend.cmd(Cmd::SetGraphWatch(open));
         self.igraph_peers_at = None;
         self.status = if open {
@@ -539,16 +540,42 @@ impl App {
 pub(super) fn window(ui: &mut egui::Ui, app: &mut App) {
     let mut open = app.igraph_open;
     let ctx = ui.ctx().clone();
-    egui::Window::new(kit::dialog_title("Instance routing"))
-        .id(egui::Id::new("igraph_window"))
+    let id = egui::Id::new("igraph_window");
+    let title = "Instance routing";
+    let min = vec2(320.0, 200.0);
+    if let Some(host) = app.igraph_host {
+        let builder = host.builder(title).with_min_inner_size(min);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+            open &= !ui.ctx().input(|i| i.viewport().close_requested());
+            egui::CentralPanel::default().show(ui, |ui| body(ui, app));
+        });
+        if !open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    } else if let Some(window) = egui::Window::new(kit::dialog_title(title))
+        .id(id)
         .open(&mut open)
         .resizable(true)
         .default_pos([160.0, 120.0])
         .default_width(640.0)
         .default_height(360.0)
-        .min_width(320.0)
-        .min_height(200.0)
-        .show(&ctx, |ui| body(ui, app));
+        .min_size(min)
+        .show(&ctx, |ui| body(ui, app))
+    {
+        // Use egui's own title gesture, not a second hit box over the graph.
+        // A resize or a scroll drag ending outside must stay in the root.
+        let released = !ctx.embed_viewports()
+            && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+            && ctx.input(|i| i.pointer.primary_released());
+        if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+            let size = window.response.rect.size().max(min);
+            let drop = p - vec2(size.x * 0.5, 0.0);
+            app.igraph_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+            app.status = "routing graph: moved to a separate window".into();
+            ctx.request_repaint();
+        }
+    }
     if !open {
         app.set_igraph_open(false);
     }
