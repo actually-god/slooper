@@ -4,8 +4,62 @@
 
 use super::*;
 
+// The editor is a singleton even when the selected sample changes.
+fn host_id() -> egui::Id { egui::Id::new("sample_editor_host") }
+
+pub(super) fn editing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(host_id().with("gesture")).unwrap_or(false))
+}
+
 impl App {
+    fn native_sample_editor(&mut self, ctx: &egui::Context, host: native_panel::Host) {
+        if let Some(ai) = self.sample_edit_win.as_deref().and_then(|key| self.se_asset(key)) {
+            let title = format!("Edit sample \u{2014} {}", self.assets[ai].name);
+            let id = egui::ViewportId::from_hash_of(host_id());
+            ctx.show_viewport_immediate(id, host.builder(title), |ui, class| {
+                // A backend without an immediate renderer falls back to an
+                // embedded window on the root. Never re-enter the host there.
+                if class != egui::ViewportClass::Immediate {
+                    ui.ctx().data_mut(|d| d.remove::<native_panel::Host>(host_id()));
+                    return;
+                }
+                let child = ui.ctx();
+                // Read the child's keys before taking the edit snapshot. The
+                // root runs history_observe; only the gesture owner can tell
+                // when a continuous edit ends.
+                let active = editing(child) || param_history::user_acted(child);
+                if active && !self.edit_gesture(child) {
+                    self.hist.seal();
+                }
+                if !self.keys_taken(child) {
+                    if let Some(redo) = undo_combo(child, &self.short_keys) {
+                        self.history_step(redo);
+                    }
+                }
+                self.sample_edit_window(ui);
+                let held = active && (ui.input(|i| i.pointer.any_down()) || self.edit_hold.is_some());
+                ui.ctx().data_mut(|d| d.insert_temp(host_id().with("gesture"), held));
+            });
+            if self.sample_edit_win.is_some() {
+                return;
+            }
+        }
+        self.sample_edit_win = None;
+        ctx.data_mut(|d| {
+            d.remove::<native_panel::Host>(host_id());
+            d.remove::<bool>(host_id().with("gesture"));
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     pub(super) fn sample_edit_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.embed_viewports() {
+            if let Some(host) = ctx.data(|d| d.get_temp::<native_panel::Host>(host_id())) {
+                return self.native_sample_editor(ctx, host);
+            }
+        }
         let Some(key) = self.sample_edit_win.clone() else {
             return;
         };
@@ -36,12 +90,8 @@ impl App {
         let n_env_targets = self.env_apply_targets(&key).count();
         let mut env_apply_all = false;
 
-        egui::Window::new(format!("Edit sample \u{2014} {aname}"))
-            .id(egui::Id::new(("sewin", key.clone())))
-            .open(&mut open)
-            // v596: explicit natural size - see SE_WIN_W/SE_WIN_H.
-            .default_size(egui::vec2(SE_WIN_W, SE_WIN_H))
-            .show(ui.ctx(), |ui| {
+        let id = egui::Id::new(("sewin", key.clone()));
+        let contents = |ui: &mut egui::Ui| {
                 // v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): below the
                 // natural content height - a resize drag (egui clamps only the
                 // WIDTH against the content min) or the screen clamp at the
@@ -431,7 +481,32 @@ impl App {
                         (out.content_size, out.inner_rect.size()),
                     )
                 });
-            });
+        };
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            open = !ui.input(|i| i.viewport().close_requested());
+            egui::CentralPanel::default().show(ui, |ui| ui.push_id(id, contents));
+        } else if let Some(window) = egui::Window::new(format!("Edit sample \u{2014} {aname}"))
+            .id(id)
+            .open(&mut open)
+            // v596: explicit natural size - see SE_WIN_W/SE_WIN_H.
+            .default_size(egui::vec2(SE_WIN_W, SE_WIN_H))
+            .show(ctx, contents)
+        {
+            // Only egui's own primary title drag can detach, never a fade,
+            // stretch or resize drag that happens to end outside the root.
+            if open && !ctx.embed_viewports() && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released())
+            {
+                if let Some(p) = ctx.pointer_interact_pos().filter(|p| !ctx.viewport_rect().contains(*p)) {
+                    let size = window.response.rect.size().max(egui::vec2(SE_WIN_W, SE_WIN_H));
+                    let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                    let host = native_panel::Host::at_drop(ctx, Some(drop), size);
+                    ctx.data_mut(|d| d.insert_temp(host_id(), host));
+                    self.status = format!("{aname}: sample editor moved to a separate window");
+                    ctx.request_repaint();
+                }
+            }
+        }
         if !open {
             self.sample_edit_win = None;
             self.se_geom = None;

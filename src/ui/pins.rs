@@ -375,3 +375,5 @@
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
 #[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
+
+#[path = "v3820_native_sample_tests.rs"] mod v3820_native_sample_pins;
