@@ -1,10 +1,40 @@
 //! The drum machine's step surface: one row per kit pad, one column per step.
-//! `App::drum_win_body` in `ui.rs` is its only caller; the config row, step
-//! clock, commit and saving stay there.
+//! `App::drum_win_body` in `ui.rs` owns the config row, commit and saving.
 
 use super::*;
 
+impl DrumMachine {
+    /// v3870: one clock drives both the outline and the hit. Integrate elapsed
+    /// time so a tempo edit doesn't rescale the part already played. A repeated
+    /// pass adds no time; a late frame lands once, even a whole bar later.
+    pub(super) fn advance_preview(&mut self, now: f64, steps_per_second: f64) -> bool {
+        if !self.playing {
+            return false;
+        }
+        let elapsed = (now - self.step_time).max(0.0);
+        self.step_time = now;
+        if self.last_step == usize::MAX {
+            self.last_step = 0;
+            self.step_fraction = 0.0;
+            return true;
+        }
+        self.step_fraction += elapsed * steps_per_second;
+        let crossed = self.step_fraction as usize;
+        self.step_fraction = self.step_fraction.fract();
+        self.last_step = (self.last_step + crossed % self.steps) % self.steps;
+        crossed > 0
+    }
+}
+
 impl App {
+    pub(super) fn stop_drum_preview(&mut self) {
+        if self.drum.playing {
+            self.drum.playing = false;
+            self.drum.last_step = usize::MAX;
+            self.backend.cmd(Cmd::PreviewStop { id: Some(crate::audio::PREVIEW_DRUMS) });
+        }
+    }
+
     /// v3640 (card t_19cbab97): paint the grid and apply its edits; `cur` is
     /// the playing step. Returns true when the pattern changed.
     ///
