@@ -4192,6 +4192,7 @@ pub struct App {
 
     // --- export dialog ---
     show_export: bool,
+    export_host: Option<native_panel::Host>,
     export_whole: bool,
     /// v212: "Every track" batch scope — one file per sounding track into
     /// the destination folder. Third scope bool (with export_sel /
@@ -5080,6 +5081,7 @@ impl App {
             midi_sources: Vec::new(),
             bind_loop_sel: 0,
             show_export: false,
+            export_host: None,
             export_whole: false,
             export_tracks: false,
             export_sel: false,
@@ -26525,9 +26527,7 @@ impl App {
             }
         }
 
-        if self.show_export {
-            export_window(ui, self);
-        }
+        export_window(ui, self);
         if self.igraph_open {
             igraph_view::window(ui, self);
         }
@@ -27786,6 +27786,11 @@ fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
         .clicked()
     {
         app.show_export = true;
+        if app.export_host.is_some() {
+            // Already out: bring that window forward.
+            let window = egui::ViewportId::from_hash_of(egui::Id::new(EXPORT_ID));
+            ui.ctx().send_viewport_cmd_to(window, egui::ViewportCommand::Focus);
+        }
     }
 }
 
@@ -32030,6 +32035,10 @@ const PALETTE_MIN_LIST_H: f32 = 60.0;
 const WIN_MENU_CHROME_H: f32 = 48.0;
 const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
 const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// The export window, in the main window and as a window of its own.
+const EXPORT_ID: &str = "EXPORT";
+/// Its smallest size outside the main window: every note fits.
+const EXPORT_OUTSIDE: egui::Vec2 = egui::vec2(470.0, 320.0);
 /// v1038 (card t_5ee11138): file-dialog scroll extents the v1038 pins read.
 const EXPORT_SCROLL_EXTENT: &str = "export_scroll_extent";
 const LOAD_SCROLL_EXTENT: &str = "load_scroll_extent";
@@ -44292,23 +44301,46 @@ fn key_cell(ui: &mut egui::Ui, app: &mut App, slot: usize, key: Option<KeyBind>)
 /// per sounding track. The scope determines whether Destination is a
 /// file name or a folder.
 fn export_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(EXPORT_ID);
+    let window_id = egui::ViewportId::from_hash_of(id);
+    if !app.show_export {
+        // One owner for every way a window outside the main one goes. eframe
+        // drops it at the end of the first frame without it, after that
+        // frame's commands. Ask for the focus once it is off eframe's list:
+        // sooner, KWin can leave the keyboard with no window at all.
+        if app.export_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.export_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        return;
+    }
     // Local copy so the closure can borrow `app` while `.open()` holds the
     // window's open-state; written back after show.
-    let mut open = app.show_export;
+    let mut open = true;
     let mut done = false;
-    egui::Window::new(crate::kit::dialog_title("EXPORT"))
-        .open(&mut open)
-        // v1038: 430 -> 440 - the solid scrollbar (10 px) takes its width from
-        // the viewport, so the 408.8 px Destination row overflowed by ~3 px and
-        // grew a spurious horizontal bar beside the vertical one.
-        .min_width(440.0)
-        .show(ui, |ui| {
+    // Closing wins over a click on Export in the same frame.
+    let closing = std::cell::Cell::new(false);
+    let host = app.export_host;
+    // v1038: 430 -> 440 - the solid scrollbar (10 px) takes its width from
+    // the viewport, so the 408.8 px Destination row overflowed by ~3 px and
+    // grew a spurious horizontal bar beside the vertical one.
+    let min_w = 440.0;
+    let mut body = |ui: &mut egui::Ui| {
           // v1038 (card t_5ee11138, law 6): the whole body rides the shared
           // `kit::floating_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
           // resizable: dragged smaller than its radios/destination rows the
           // body used to clip with no way to reach it; the bars paint only
           // while the content overflows. max_height keeps the window on screen.
-          let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
+          let max_h = if host.is_some() {
+              ui.available_height()
+          } else {
+              (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H)
+          };
           let sc = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("export_scroll").max_height(max_h).auto_shrink([true, true]),
@@ -44456,19 +44488,72 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label(crate::kit::dialog_note("MP3 / OGG encoding needs ffmpeg on PATH."));
             }
             ui.add_space(8.0);
-            if crate::kit::dialog_primary(ui, "Export", "render the mix to the chosen file").clicked() {
+            if crate::kit::dialog_primary(ui, "Export", "render the mix to the chosen file").clicked() && !closing.get() {
                 app.do_export();
                 done = true;
             }
             },
           );
           publish_scroll_extent(ui.ctx(), EXPORT_SCROLL_EXTENT, &sc);
+    };
+    // Where the title drag began: it opens there again after a stay outside.
+    let home_id = id.with("home");
+    if let Some(host) = host {
+        let builder = host.builder(EXPORT_ID).with_min_inner_size(EXPORT_OUTSIDE);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // The root's shortcut router never sees this window's keys. Like
+            // there, Escape closes an open dropdown first, and only a new
+            // press closes the window.
+            let child = ui.ctx();
+            let escape = child.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } => Some(!repeat),
+                _ => None,
+            }));
+            let escape = escape.is_some_and(|fresh| !crate::kit::close_popup(child) && fresh);
+            closing.set(escape || child.input(|i| i.viewport().close_requested()));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, &mut body);
         });
+        open = !closing.get();
+    } else {
+        let mut window = egui::Window::new(crate::kit::dialog_title(EXPORT_ID)).id(id).open(&mut open).min_width(min_w);
+        if let Some(home) = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(home_id.with("return"))) {
+            window = place_at(window, home);
+        }
+        if let Some(window) = window.show(&ctx, body) {
+            let rect = window.response.rect;
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.data_mut(|d| d.insert_temp(home_id, rect.min));
+            }
+            // Only egui's own title drag moves the window out, never a resize
+            // or a scroll drag that ends outside the main window.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                // Room for every note, also from a folded window.
+                let size = rect.size().max(EXPORT_OUTSIDE);
+                let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                app.export_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+                app.status = "export: moved to a separate window".into();
+                ctx.data_mut(|d| {
+                    let home = d.get_temp::<egui::Pos2>(home_id).unwrap_or(rect.min);
+                    d.insert_temp(home_id.with("return"), home);
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
     if !open && !done {
         // v181 R7: the title-bar X is the dismissal action; keep its echo.
         app.status = "export window closed \u{2014} nothing rendered".into();
     }
     app.show_export = open && !done;
+    if !app.show_export {
+        ctx.request_repaint();
+    }
 }
 
 /// The unified per-track mixer chain window. Scripted effects and hosted
