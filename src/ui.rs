@@ -44849,9 +44849,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             // The combo owns its popup's scroll area; style that area directly.
             .height(240.0)
             .popup_style(egui::style::StyleModifier::new(|s| s.spacing.scroll = crate::kit::scroll_style()))
-            .show_ui(ui, |ui| {
-                chain_windows::plugin_effect_rows(ui, app, loop_i, "");
-            })
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                chain_windows::plugin_effect_menu(ui, app, loop_i, find);
+            }))
             // v86 (TS-008): closed-combo hover — see the addfx combo note.
             .response
             .on_hover_text(

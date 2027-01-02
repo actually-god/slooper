@@ -367,6 +367,8 @@
 #[path = "v3690_effect_find_tests.rs"] mod v3690_effect_find_pins;
 // v3890: the "+ effect" dropdown of that window has a search box.
 #[path = "v3890_effect_combo_search_tests.rs"] mod v3890_effect_combo_search_pins;
+// v4070: so has the "+ VST plugin" dropdown.
+#[path = "v4070_plugin_combo_search_tests.rs"] mod v4070_plugin_combo_search_pins;
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
