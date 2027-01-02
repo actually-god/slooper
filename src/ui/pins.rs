@@ -367,6 +367,8 @@
 #[path = "v3690_effect_find_tests.rs"] mod v3690_effect_find_pins;
 // v3890: the "+ effect" dropdown of that window has a search box.
 #[path = "v3890_effect_combo_search_tests.rs"] mod v3890_effect_combo_search_pins;
+// v4070: so has the "+ VST plugin" dropdown.
+#[path = "v4070_plugin_combo_search_tests.rs"] mod v4070_plugin_combo_search_pins;
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
@@ -377,10 +379,27 @@
 // v3980: so can the "Load project" chooser.
 #[path = "v3980_load_opts_outside_tests.rs"] mod v3980_load_opts_outside_pins;
 
+// v4010: the right-click window menu can leave the main window.
+#[path = "v4010_window_menu_outside_tests.rs"] mod v4010_window_menu_outside_pins;
+
+// v4020: the command palette can leave the main window.
+#[path = "v4020_palette_outside_tests.rs"] mod v4020_palette_outside_pins;
+
+// v4030: the export window can leave the main window.
+#[path = "v4030_export_outside_tests.rs"] mod v4030_export_outside_pins;
+
+// v4050: the project save dialog can leave the main window.
+#[path = "v4050_save_prompt_outside_tests.rs"] mod v4050_save_prompt_outside_pins;
+
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 
 #[path = "v3780_native_panel_tests.rs"] mod v3780_native_panel_pins;
+
+// v4040: the knob wizard can leave the main window.
+#[path = "v4040_knob_learn_outside_tests.rs"] mod v4040_knob_learn_outside_pins;
+// v4060: the track template window can leave the main window.
+#[path = "v4060_track_templates_outside_tests.rs"] mod v4060_track_templates_outside_pins;
 
 // v3640: the drum step grid.
 #[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;

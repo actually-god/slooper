@@ -2442,6 +2442,11 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             name.into_owned()
         };
         app.show_tpl = true;
+        if app.tpl_host.is_some() {
+            // Already out: bring that window forward, now for this track.
+            let window = egui::ViewportId::from_hash_of(egui::Id::new(TPL_TITLE));
+            ui.ctx().send_viewport_cmd_to(window, egui::ViewportCommand::Focus);
+        }
         ui.close();
     }
 }
@@ -3206,6 +3211,9 @@ pub struct App {
     /// merely renders it).
     win_menu: Option<(usize, [f32; 2])>,
     win_menu_armed: bool,
+    win_menu_host: Option<native_panel::Host>,
+    /// Frames the open window menu has been held at the pointer (up to 2).
+    win_menu_held: u8,
     /// v3340: the Escape now held down closed a dropdown or menu.
     escape_spent: bool,
     /// v47 R1: tab rects painted by `docked_head` THIS frame as
@@ -3234,6 +3242,9 @@ pub struct App {
     /// authority, the Window merely renders it).
     palette: Option<(String, usize)>,
     palette_armed: bool,
+    palette_host: Option<native_panel::Host>,
+    /// Frames the open palette has been held at its opening spot (up to 2).
+    palette_held: u8,
     /// v43 R5: SETTINGS search/chip filter (transient — never persisted).
     sett_filter: String,
     show_midi: bool,
@@ -3815,11 +3826,15 @@ pub struct App {
     /// Text override for the projects folder ("" = `~/slooper-projects`).
     project_dir: String,
     show_save_prompt: bool,
+    save_prompt_host: Option<native_panel::Host>,
+    /// Asked for again while it is outside: bring that window forward.
+    save_prompt_raise: bool,
     save_draft: String,
     show_load: bool,
     /// v61 (S12): TRACK TEMPLATES window open + the strip that opened it
     /// (the target track) + the save-name buffer.
     show_tpl: bool,
+    tpl_host: Option<native_panel::Host>,
     tpl_track: usize,
     tpl_name: String,
 
@@ -4174,6 +4189,7 @@ pub struct App {
     learning_slot: Option<usize>,
     midi_learning_slot: Option<usize>,
     knob_learn: Option<KnobLearn>,
+    knob_learn_host: Option<native_panel::Host>,
     knob_cal: Vec<Option<MidiAxisCal>>,
     midi_sources: Vec<String>,
     /// W9 (Windows): WinMM MIDI picker. `win_midi` is the applied selection
@@ -4193,6 +4209,7 @@ pub struct App {
 
     // --- export dialog ---
     show_export: bool,
+    export_host: Option<native_panel::Host>,
     export_whole: bool,
     /// v212: "Every track" batch scope — one file per sounding track into
     /// the destination folder. Third scope bool (with export_sel /
@@ -4673,6 +4690,8 @@ impl App {
             layout_name: String::new(),
             palette: None,
             palette_armed: false,
+            palette_host: None,
+            palette_held: 0,
             side_dirty: false,
             free_drag: None,
             drag_pos: [0.0; 2],
@@ -4691,6 +4710,8 @@ impl App {
             dbl_dock_lock: 0.0,
             win_menu: None,
             win_menu_armed: false,
+            win_menu_host: None,
+            win_menu_held: 0,
             escape_spent: false,
             sett_filter: String::new(),
             show_midi: cfg.show_midi,
@@ -4926,9 +4947,12 @@ impl App {
             export_job: ExportJob::default(),
             project_dir: cfg.project_dir.clone(),
             show_save_prompt: false,
+            save_prompt_host: None,
+            save_prompt_raise: false,
             save_draft: String::new(),
             show_load: false,
             show_tpl: false,
+            tpl_host: None,
             tpl_track: 0,
             tpl_name: String::new(),
             synth_registry,
@@ -5078,10 +5102,12 @@ impl App {
             learning_slot: None,
             midi_learning_slot: None,
             knob_learn: None,
+            knob_learn_host: None,
             knob_cal,
             midi_sources: Vec::new(),
             bind_loop_sel: 0,
             show_export: false,
+            export_host: None,
             export_whole: false,
             export_tracks: false,
             export_sel: false,
@@ -5293,6 +5319,60 @@ impl App {
             kl.locked = true;
             kl.hi = kl.lo;
             self.status = "sweep the control to its MAXIMUM, then Finish".into();
+        }
+    }
+
+    /// Escape cancels the open wizard, Delete also clears its binding. `ctx`
+    /// is the window that has the keyboard: the main one or the wizard's own.
+    fn knob_learn_key(&mut self, ctx: &egui::Context) {
+        let key = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+        });
+        if let Some(k) = key {
+            let kl = match k {
+                egui::Key::Escape => Some(("cancelled knob learn", false)),
+                egui::Key::Delete => Some(("cleared knob binding", true)),
+                _ => None,
+            };
+            if let Some((verb, clear)) = kl {
+                if let Some(kl) = self.knob_learn.take() {
+                    if let Some((idx, _track, target)) = kl.vslot.clone() {
+                        // Delete on an existing bind mirrors the rack's
+                        // ✕ unbind (remove + persist); a draft
+                        // (usize::MAX) or a stale index has nothing to
+                        // remove, so Delete just cancels there.
+                        let mut cleared = false;
+                        if clear && idx != usize::MAX && idx < self.value_binds.len() {
+                            self.value_binds.remove(idx);
+                            self.save_config();
+                            cleared = true;
+                        }
+                        self.status = format!(
+                            "{}: {}",
+                            if cleared { verb } else { "cancelled knob learn" },
+                            crate::automation::describe_target(&target)
+                        );
+                    } else {
+                        if clear {
+                            self.midi_binds[kl.slot] = None;
+                            if let Some(c) = self.knob_cal.get_mut(kl.slot) {
+                                *c = None;
+                            }
+                            self.save_config();
+                        }
+                        self.status =
+                            format!("{verb}: {}", MidiAction::ALL[kl.slot].status_label(&self.arr));
+                    }
+                }
+            }
         }
     }
 
@@ -5509,12 +5589,7 @@ impl App {
         // (the save prompt never grabs focus at all). Same swallow-all
         // idiom as the confirm gate; save and the palette already ran above.
         if self.key_modal_open() {
-            // v2440: loading a template leaves its window open, and the step
-            // to take back is the one just made in it.
-            let learning = self.midi_learning_slot.is_some()
-                || self.knob_learn.is_some()
-                || self.value_learning.is_some();
-            if self.show_tpl && !self.other_key_modal_open() && !learning {
+            if self.tpl_takes_undo() {
                 if let Some(redo) = undo_combo(ctx, &self.short_keys) {
                     self.history_step(redo);
                 }
@@ -5642,55 +5717,7 @@ impl App {
         // field. Delete must leave action slot 0 intact
         // (v124_value_knob_delete_keeps_action0_binding).
         if self.knob_learn.is_some() {
-            let key = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } => Some(*key),
-                    _ => None,
-                })
-            });
-            if let Some(k) = key {
-                let kl = match k {
-                    egui::Key::Escape => Some(("cancelled knob learn", false)),
-                    egui::Key::Delete => Some(("cleared knob binding", true)),
-                    _ => None,
-                };
-                if let Some((verb, clear)) = kl {
-                    if let Some(kl) = self.knob_learn.take() {
-                        if let Some((idx, _track, target)) = kl.vslot.clone() {
-                            // Delete on an existing bind mirrors the rack's
-                            // ✕ unbind (remove + persist); a draft
-                            // (usize::MAX) or a stale index has nothing to
-                            // remove, so Delete just cancels there.
-                            let mut cleared = false;
-                            if clear && idx != usize::MAX && idx < self.value_binds.len() {
-                                self.value_binds.remove(idx);
-                                self.save_config();
-                                cleared = true;
-                            }
-                            self.status = format!(
-                                "{}: {}",
-                                if cleared { verb } else { "cancelled knob learn" },
-                                crate::automation::describe_target(&target)
-                            );
-                        } else {
-                            if clear {
-                                self.midi_binds[kl.slot] = None;
-                                if let Some(c) = self.knob_cal.get_mut(kl.slot) {
-                                    *c = None;
-                                }
-                                self.save_config();
-                            }
-                            self.status =
-                                format!("{verb}: {}", MidiAction::ALL[kl.slot].status_label(&self.arr));
-                        }
-                    }
-                }
-            }
+            self.knob_learn_key(ctx);
             return; // swallow all keys while the knob wizard is open
         }
 
@@ -6242,6 +6269,16 @@ impl App {
     /// focused roll's key block all stand down — see `handle_shortcuts`.
     fn key_modal_open(&self) -> bool {
         self.show_tpl || self.other_key_modal_open()
+    }
+
+    /// v2440: loading a template leaves its window open, and the step to take
+    /// back is the one just made in it.
+    fn tpl_takes_undo(&self) -> bool {
+        self.show_tpl
+            && !self.other_key_modal_open()
+            && self.midi_learning_slot.is_none()
+            && self.knob_learn.is_none()
+            && self.value_learning.is_none()
     }
 
     fn search_key(&self, ctx: &egui::Context) -> bool {
@@ -23124,6 +23161,10 @@ impl App {
     /// project (`force_name`, save as, always asks).
     fn request_save(&mut self, force_name: bool) {
         if self.proj_name.is_empty() || force_name {
+            if self.show_save_prompt && self.save_prompt_host.is_some() {
+                self.save_prompt_raise = true; // and keep the name typed there
+                return;
+            }
             self.save_draft = self.proj_name.clone();
             self.show_save_prompt = true;
         } else {
@@ -26492,9 +26533,7 @@ impl App {
             }
         }
 
-        if self.show_export {
-            export_window(ui, self);
-        }
+        export_window(ui, self);
         if self.igraph_open {
             igraph_view::window(ui, self);
         }
@@ -27753,6 +27792,11 @@ fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
         .clicked()
     {
         app.show_export = true;
+        if app.export_host.is_some() {
+            // Already out: bring that window forward.
+            let window = egui::ViewportId::from_hash_of(egui::Id::new(EXPORT_ID));
+            ui.ctx().send_viewport_cmd_to(window, egui::ViewportCommand::Focus);
+        }
     }
 }
 
@@ -31195,8 +31239,11 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     let press_pos = pos.unwrap_or_default();
     if rpressed {
         if let Some(idx) = pos.and_then(|p| header_hit(app, ui.ctx(), p, true)) {
+            // Replaces one that is already open, here or outside.
             app.win_menu = Some((idx, [press_pos.x, press_pos.y]));
             app.win_menu_armed = false;
+            app.win_menu_host = None;
+            app.win_menu_held = 0;
         }
     }
     if dbl {
@@ -32007,11 +32054,16 @@ fn native_member_container(app: &App, idx: usize) -> Option<u64> {
 /// pad for the window frame) and never shorter than the floor.
 const PALETTE_BOTTOM_PAD: f32 = 16.0;
 const PALETTE_MIN_LIST_H: f32 = 60.0;
+const PALETTE_LIST_H: f32 = 320.0;
 /// Window menu: the body scrolls once it outgrows the viewport minus the
 /// title bar + frame.
 const WIN_MENU_CHROME_H: f32 = 48.0;
 const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
 const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// The export window, in the main window and as a window of its own.
+const EXPORT_ID: &str = "EXPORT";
+/// Its smallest size outside the main window: every note fits.
+const EXPORT_OUTSIDE: egui::Vec2 = egui::vec2(470.0, 320.0);
 /// v1038 (card t_5ee11138): file-dialog scroll extents the v1038 pins read.
 const EXPORT_SCROLL_EXTENT: &str = "export_scroll_extent";
 const LOAD_SCROLL_EXTENT: &str = "load_scroll_extent";
@@ -32028,6 +32080,16 @@ pub(crate) fn publish_scroll_extent<R>(
         // far it has scrolled (proves the area is SCROLLABLE, not merely clipped)
         d.insert_temp(egui::Id::new((key, "probe")), (o.inner_rect.center(), o.state.offset));
     });
+}
+
+/// The one owner of every way the palette goes.
+fn palette_close(ctx: &egui::Context, app: &mut App) {
+    app.palette = None;
+    app.palette_armed = false;
+    app.palette_held = 0;
+    if app.palette_host.is_some() {
+        ctx.request_repaint();
+    }
 }
 
 fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
@@ -32047,8 +32109,16 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         AddScript,
         RemoveScript(usize),
     }
-    let Some((query, sel)) = app.palette.clone() else {
-        app.palette_armed = false;
+    let ctx = ui.ctx().clone();
+    // One outside the main window gives the focus back in the frame after it
+    // closed. While its window is still there, KWin can leave the keyboard
+    // with no window at all.
+    if app.palette_held == 0 && app.palette_host.take().is_some() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+    // Modal: Escape in the main window closes it wherever it is.
+    let Some((query, _)) = app.palette.clone().filter(|_| !ctx.input(|i| i.key_pressed(egui::Key::Escape))) else {
+        palette_close(&ctx, app);
         return;
     };
     // ---- command list (rebuilt every frame — the window inventory moves) ----
@@ -32150,48 +32220,51 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             toks.iter().all(|t| ll.contains(t) || hint.contains(t))
         })
         .collect();
-    let nsel = sel.min(rows.len().saturating_sub(1));
-
-    // ---- global keys while open (modal: the query box owns typing) ----
-    let (up, down, enter, esc) = ui.ctx().input(|i| {
-        (
-            i.key_pressed(egui::Key::ArrowUp),
-            i.key_pressed(egui::Key::ArrowDown),
-            i.key_pressed(egui::Key::Enter),
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
-    let mut nsel = nsel;
-    if up {
-        nsel = nsel.saturating_sub(1);
-    }
-    if down {
-        nsel = (nsel + 1).min(rows.len().saturating_sub(1));
-    }
-    let run = if enter && !rows.is_empty() {
-        Some(nsel)
-    } else {
-        None
-    };
-    if esc {
-        app.palette = None;
-        app.palette_armed = false;
-        return;
-    }
+    let last = rows.len().saturating_sub(1);
 
     // ---- draw ----
     let armed = app.palette_armed;
     app.palette_armed = true;
-    let vp = ui.ctx().input(|i| i.viewport_rect());
+    let id = egui::Id::new("slooper_palette");
+    let title = "commands \u{b7} Enter run \u{b7} Esc close";
+    let host = app.palette_host;
+    let vp = ctx.input(|i| i.viewport_rect());
+    let home = egui::pos2(((vp.width() - 470.0) * 0.5).max(8.0), 80.0);
+    // Each time it opens at the same spot: two frames, as egui only guesses
+    // its size in the first. Not `current_pos`, which egui undoes on a
+    // window its title bar can move.
+    let hold = app.palette_held < 2;
+    app.palette_held += hold as u8;
+    if hold {
+        ctx.request_repaint();
+    }
     let mut open = true;
+    let mut own_key = false;
+    let mut run: Option<usize> = None;
     let mut click_run: Option<usize> = None;
-    let resp = egui::Window::new(crate::kit::dialog_title("commands \u{b7} Enter run \u{b7} Esc close"))
-        .id(egui::Id::new("slooper_palette"))
-        .open(&mut open)
-        .fixed_pos(egui::pos2(((vp.width() - 470.0) * 0.5).max(8.0), 80.0))
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    let mut list_h = PALETTE_LIST_H;
+    let mut body = |ui: &mut egui::Ui| {
+            // ---- global keys while open (modal: the query box owns typing),
+            // read in the window the palette is in. The root's shortcut
+            // router never sees the palette's own key pressed outside.
+            let (up, down, enter) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            own_key |= host.is_some() && app.command_key(ui.ctx(), MidiAction::CommandPalette);
+            let mut nsel = app.palette.as_ref().map_or(0, |(_, s)| (*s).min(last));
+            if up {
+                nsel = nsel.saturating_sub(1);
+            }
+            if down {
+                nsel = (nsel + 1).min(last);
+            }
+            if enter {
+                run = Some(nsel);
+            }
             ui.set_width(440.0);
             // The query box keeps keyboard focus for its whole life (modal
             // search); `rows`/`cmds` were built BEFORE the closure, so the
@@ -32209,8 +32282,15 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             // height is capped by the room BELOW the cursor as well as the
             // old 320 px: at the 780x480 window floor the fixed 320 ended
             // at 482 px - the last rows sat off-screen with no bar.
-            let list_h = (ui.ctx().content_rect().max.y - ui.cursor().min.y - PALETTE_BOTTOM_PAD)
-                .clamp(PALETTE_MIN_LIST_H, 320.0);
+            // v4020: the room it has where it opens, so that moving it down
+            // does not squash the list.
+            list_h = if host.is_some() {
+                ui.available_height()
+            } else {
+                let top = ui.stack().iter().find(|s| s.is_area_ui()).map_or(home.y, |s| s.max_rect.top());
+                (ui.ctx().content_rect().max.y - (ui.cursor().min.y - top + home.y) - PALETTE_BOTTOM_PAD)
+                    .clamp(PALETTE_MIN_LIST_H, PALETTE_LIST_H)
+            };
             let out = crate::kit::floating_scroll(
                 ui,
                 |a| {
@@ -32239,23 +32319,51 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 },
             );
             publish_scroll_extent(ui.ctx(), PALETTE_SCROLL_EXTENT, &out);
+    };
+    let rect = if let Some(host) = host {
+        let builder = host.builder(title).with_resizable(false);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+            open &= !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, &mut body);
         });
-    if let Some(r) = resp {
-        let rect = r.response.rect;
-        // v152 single seam (kit::armed_outside_click). escape=false is the
-        // documented palette fork: its Escape is the unconditional global
-        // close above (modal — the query box owns typing), pad 6.0 forgives
-        // the wider window border.
-        let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 6.0, false);
-        if click_elsewhere || !open {
-            app.palette = None;
-            app.palette_armed = false;
-            return;
-        }
+        // Any click in the main window is a click away from it.
+        Some(egui::Rect::NOTHING)
     } else {
-        app.palette = None;
-        app.palette_armed = false;
+        let mut window = egui::Window::new(crate::kit::dialog_title(title))
+            .id(id)
+            .open(&mut open)
+            .default_pos(home)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .resizable(false);
+        if hold {
+            window = window.fixed_pos(home);
+        }
+        window.show(&ctx, body).map(|r| r.response.rect)
+    };
+    // v152 single seam (kit::armed_outside_click). escape=false is the
+    // documented palette fork: its Escape is the unconditional global
+    // close above (modal — the query box owns typing), pad 6.0 forgives
+    // the wider window border. Closing wins over a pick in the same frame.
+    let Some(rect) = rect.filter(|&rect| open && !own_key && !crate::kit::armed_outside_click(ui, armed, rect, 6.0, false)) else {
+        palette_close(&ctx, app);
         return;
+    };
+    // Only egui's own title drag moves the palette out.
+    let released = host.is_none()
+        && !ctx.embed_viewports()
+        && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+        && ctx.input(|i| i.pointer.primary_released());
+    if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+        // A list cut short by a small main window gets its full height back.
+        let size = rect.size() + egui::vec2(0.0, PALETTE_LIST_H - list_h);
+        let drop = p - egui::vec2(size.x * 0.5, 0.0);
+        app.palette_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+        app.status = "command palette: moved to a separate window".into();
+        ctx.request_repaint();
     }
     if let Some(n) = run.or(click_run).filter(|n| *n < rows.len()) {
         match &rows[n].2 {
@@ -32317,8 +32425,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             Act::AddScript => app.add_user_script(),
             Act::RemoveScript(i) => app.remove_user_script(*i),
         }
-        app.palette = None;
-        app.palette_armed = false;
+        palette_close(&ctx, app);
     }
 }
 
@@ -32328,55 +32435,111 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
 /// closed-forever trap), and armed click-away for either button. The
 /// opening right-click releases inside; Escape is routed centrally.
 fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
-    let Some((idx, pos)) = app.win_menu else {
-        app.win_menu_armed = false;
+    let ctx = ui.ctx().clone();
+    let Some((idx, pos)) = app.win_menu.filter(|m| win_visible(app, m.0)) else {
+        win_menu_close(&ctx, app);
         return;
     };
-    if !win_visible(app, idx) {
-        app.win_menu = None;
-        return;
-    }
     let armed = app.win_menu_armed;
     app.win_menu_armed = true;
     let mut open = true;
     let mut done = false;
-    let resp = egui::Window::new(crate::kit::dialog_title("window menu"))
-        .id(egui::Id::new("slooper_win_slot_menu"))
-        .open(&mut open)
-        .fixed_pos(egui::pos2(pos[0], pos[1]))
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
-            // v1036 (card t_433f7af3, law 6): the entries scroll on the
-            // shared `kit::floating_scroll` once they outgrow the viewport
-            // (dock edges + tab-merge rows grow with the window count);
-            // no bar while they fit.
-            let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
-            let out = crate::kit::floating_scroll(
-                ui,
-                |a| {
-                    a.id_salt("win_menu_scroll")
-                        .max_height(max_h)
-                        .hscroll(false)
-                        .auto_shrink([true, true])
-                },
-                |ui| window_slot_menu(ui, app, idx, &mut done),
-            );
-            publish_scroll_extent(ui.ctx(), WIN_MENU_SCROLL_EXTENT, &out);
+    let id = egui::Id::new("slooper_win_slot_menu");
+    let title = "window menu";
+    let host = app.win_menu_host;
+    // Each time it opens at the pointer: two frames, as egui only guesses
+    // its size in the first. Not `current_pos`, which egui undoes on a
+    // window its title bar can move.
+    let hold = app.win_menu_held < 2;
+    app.win_menu_held += hold as u8;
+    if hold {
+        // The right-click also raises the window it is for, and egui keeps
+        // the old order of two it raises in one frame.
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
+        ctx.request_repaint();
+    }
+    let mut body = |ui: &mut egui::Ui| {
+        // v1036 (card t_433f7af3, law 6): the entries scroll on the
+        // shared `kit::floating_scroll` once they outgrow the viewport
+        // (dock edges + tab-merge rows grow with the window count);
+        // no bar while they fit.
+        let max_h = if host.is_some() {
+            ui.available_height()
+        } else {
+            (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H)
+        };
+        let out = crate::kit::floating_scroll(
+            ui,
+            |a| {
+                a.id_salt("win_menu_scroll")
+                    .max_height(max_h)
+                    .hscroll(false)
+                    .auto_shrink([true, true])
+            },
+            |ui| window_slot_menu(ui, app, idx, &mut done),
+        );
+        publish_scroll_extent(ui.ctx(), WIN_MENU_SCROLL_EXTENT, &out);
+    };
+    let rect = if let Some(host) = host {
+        let builder = host.builder(title).with_resizable(false);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+            // The root's shortcut router never sees this window's keys.
+            open &= !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                // Closing wins over a click on an entry in the same frame.
+                if open {
+                    body(ui);
+                }
+            });
         });
-    if let Some(r) = resp {
-        let rect = r.response.rect;
-        // v152 single seam (kit::armed_outside_click): same click-away law
-        // as the value menu — press either button outside to dismiss.
-        let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, false);
-        if done || click_elsewhere || !open {
-            app.win_menu = None;
-            app.win_menu_armed = false;
-        }
+        // Any click in the main window is a click away from it.
+        Some(egui::Rect::NOTHING)
     } else {
-        // Window could not draw at all — never keep stale state.
-        app.win_menu = None;
-        app.win_menu_armed = false;
+        let mut window = egui::Window::new(crate::kit::dialog_title(title))
+            .id(id)
+            .open(&mut open)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .resizable(false);
+        if hold {
+            window = window.fixed_pos(egui::pos2(pos[0], pos[1]));
+        }
+        window.show(&ctx, body).map(|r| r.response.rect)
+    };
+    // `None`: the window could not draw at all — never keep stale state.
+    // v152 single seam (kit::armed_outside_click): same click-away law
+    // as the value menu — press either button outside to dismiss.
+    let Some(rect) = rect.filter(|&rect| !done && open && !crate::kit::armed_outside_click(ui, armed, rect, 4.0, false)) else {
+        win_menu_close(&ctx, app);
+        return;
+    };
+    // Only egui's own title drag moves the menu out.
+    let released = host.is_none()
+        && !ctx.embed_viewports()
+        && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+        && ctx.input(|i| i.pointer.primary_released());
+    if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+        let drop = p - egui::vec2(rect.width() * 0.5, 0.0);
+        app.win_menu_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), rect.size()));
+        app.status = "window menu: moved to a separate window".into();
+        ctx.request_repaint();
+    }
+}
+
+/// The one owner of every way the window menu goes. One outside the main
+/// window gives the focus back, unless its pick opens a window of its own.
+fn win_menu_close(ctx: &egui::Context, app: &mut App) {
+    app.win_menu = None;
+    app.win_menu_armed = false;
+    app.win_menu_held = 0;
+    if app.win_menu_host.take().is_some() {
+        if app.detach_next.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -43997,6 +44160,11 @@ fn wave_cols(buf: &[f32], cols: usize) -> Vec<[f32; 2]> {
     out
 }
 
+/// The knob wizard, in the main window and as a window of its own.
+const KNOB_LEARN_TITLE: &str = "Learn knob";
+/// Its size outside the main window: every step fits.
+const KNOB_LEARN_OUTSIDE: egui::Vec2 = egui::vec2(410.0, 200.0);
+
 /// Three-step knob-learn sub-window (opened by the knob buttons in
 /// `bind_row`).
 ///
@@ -44014,14 +44182,26 @@ fn wave_cols(buf: &[f32], cols: usize) -> Vec<[f32; 2]> {
 /// `scale_axis`, so a knob wired to a partial range (or inverted) still
 /// covers the full program travel.
 fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(KNOB_LEARN_TITLE);
+    let window_id = egui::ViewportId::from_hash_of(id);
     if app.knob_learn.is_none() {
+        // One owner for every way a wizard outside the main window goes. Ask
+        // for the focus once eframe has dropped it: sooner, KWin can leave
+        // the keyboard with no window at all (see `export_window`).
+        if app.knob_learn_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.knob_learn_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         return;
     }
-    egui::Window::new(crate::kit::dialog_title("Learn knob"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ui, |ui| {
+    // `closing` is the outside window's close button. It is a Cancel, also
+    // when a button of the wizard was clicked in the same frame.
+    let body = |ui: &mut egui::Ui, app: &mut App, closing: bool| {
             ui.set_width(380.0);
             enum Act {
                 None,
@@ -44116,7 +44296,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             }
-            match act {
+            match if closing { Act::Cancel } else { act } {
                 Act::None => {}
                 Act::LockAxis => app.knob_lock_axis(),
                 Act::LockMin => app.knob_lock_min(),
@@ -44159,7 +44339,54 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     };
                 }
             }
+    };
+    if let Some(host) = app.knob_learn_host {
+        let builder = host.builder(KNOB_LEARN_TITLE).with_resizable(false);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // egui can run this twice in one frame.
+            if app.knob_learn.is_none() {
+                return;
+            }
+            let child = ui.ctx().clone();
+            let closing = child.input(|i| i.viewport().close_requested());
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                // Only a very long target name needs the scrolling.
+                crate::kit::floating_scroll(ui, |a| a, |ui| body(ui, app, closing));
+            });
+            // The main window's shortcut router never sees these keys.
+            app.knob_learn_key(&child);
         });
+    } else {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut window = egui::Window::new(crate::kit::dialog_title(KNOB_LEARN_TITLE))
+            .id(id)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .resizable(false);
+        // Opens centered each time, as `kit::confirm` does.
+        if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        }
+        let shown = window.show(&ctx, |ui| body(ui, app, false));
+        // Only egui's own title drag moves it out.
+        let released = !ctx.embed_viewports()
+            && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+            && ctx.input(|i| i.pointer.primary_released());
+        let drop = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p));
+        if let (Some(p), true, true) = (drop, shown.is_some(), app.knob_learn.is_some()) {
+            let at = p - egui::vec2(KNOB_LEARN_OUTSIDE.x * 0.5, 0.0);
+            app.knob_learn_host = Some(native_panel::Host::at_drop(&ctx, Some(at), KNOB_LEARN_OUTSIDE));
+            app.status = "knob learn: moved to a separate window".into();
+            ctx.request_repaint();
+        }
+    }
+    if app.knob_learn.is_none() {
+        ctx.request_repaint();
+    }
 }
 
 /// One row of the bindings table: action label + MIDI capture button +
@@ -44275,23 +44502,46 @@ fn key_cell(ui: &mut egui::Ui, app: &mut App, slot: usize, key: Option<KeyBind>)
 /// per sounding track. The scope determines whether Destination is a
 /// file name or a folder.
 fn export_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(EXPORT_ID);
+    let window_id = egui::ViewportId::from_hash_of(id);
+    if !app.show_export {
+        // One owner for every way a window outside the main one goes. eframe
+        // drops it at the end of the first frame without it, after that
+        // frame's commands. Ask for the focus once it is off eframe's list:
+        // sooner, KWin can leave the keyboard with no window at all.
+        if app.export_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.export_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        return;
+    }
     // Local copy so the closure can borrow `app` while `.open()` holds the
     // window's open-state; written back after show.
-    let mut open = app.show_export;
+    let mut open = true;
     let mut done = false;
-    egui::Window::new(crate::kit::dialog_title("EXPORT"))
-        .open(&mut open)
-        // v1038: 430 -> 440 - the solid scrollbar (10 px) takes its width from
-        // the viewport, so the 408.8 px Destination row overflowed by ~3 px and
-        // grew a spurious horizontal bar beside the vertical one.
-        .min_width(440.0)
-        .show(ui, |ui| {
+    // Closing wins over a click on Export in the same frame.
+    let closing = std::cell::Cell::new(false);
+    let host = app.export_host;
+    // v1038: 430 -> 440 - the solid scrollbar (10 px) takes its width from
+    // the viewport, so the 408.8 px Destination row overflowed by ~3 px and
+    // grew a spurious horizontal bar beside the vertical one.
+    let min_w = 440.0;
+    let mut body = |ui: &mut egui::Ui| {
           // v1038 (card t_5ee11138, law 6): the whole body rides the shared
           // `kit::floating_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
           // resizable: dragged smaller than its radios/destination rows the
           // body used to clip with no way to reach it; the bars paint only
           // while the content overflows. max_height keeps the window on screen.
-          let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
+          let max_h = if host.is_some() {
+              ui.available_height()
+          } else {
+              (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H)
+          };
           let sc = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("export_scroll").max_height(max_h).auto_shrink([true, true]),
@@ -44439,19 +44689,72 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label(crate::kit::dialog_note("MP3 / OGG encoding needs ffmpeg on PATH."));
             }
             ui.add_space(8.0);
-            if crate::kit::dialog_primary(ui, "Export", "render the mix to the chosen file").clicked() {
+            if crate::kit::dialog_primary(ui, "Export", "render the mix to the chosen file").clicked() && !closing.get() {
                 app.do_export();
                 done = true;
             }
             },
           );
           publish_scroll_extent(ui.ctx(), EXPORT_SCROLL_EXTENT, &sc);
+    };
+    // Where the title drag began: it opens there again after a stay outside.
+    let home_id = id.with("home");
+    if let Some(host) = host {
+        let builder = host.builder(EXPORT_ID).with_min_inner_size(EXPORT_OUTSIDE);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // The root's shortcut router never sees this window's keys. Like
+            // there, Escape closes an open dropdown first, and only a new
+            // press closes the window.
+            let child = ui.ctx();
+            let escape = child.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } => Some(!repeat),
+                _ => None,
+            }));
+            let escape = escape.is_some_and(|fresh| !crate::kit::close_popup(child) && fresh);
+            closing.set(escape || child.input(|i| i.viewport().close_requested()));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, &mut body);
         });
+        open = !closing.get();
+    } else {
+        let mut window = egui::Window::new(crate::kit::dialog_title(EXPORT_ID)).id(id).open(&mut open).min_width(min_w);
+        if let Some(home) = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(home_id.with("return"))) {
+            window = place_at(window, home);
+        }
+        if let Some(window) = window.show(&ctx, body) {
+            let rect = window.response.rect;
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.data_mut(|d| d.insert_temp(home_id, rect.min));
+            }
+            // Only egui's own title drag moves the window out, never a resize
+            // or a scroll drag that ends outside the main window.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                // Room for every note, also from a folded window.
+                let size = rect.size().max(EXPORT_OUTSIDE);
+                let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                app.export_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+                app.status = "export: moved to a separate window".into();
+                ctx.data_mut(|d| {
+                    let home = d.get_temp::<egui::Pos2>(home_id).unwrap_or(rect.min);
+                    d.insert_temp(home_id.with("return"), home);
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
     if !open && !done {
         // v181 R7: the title-bar X is the dismissal action; keep its echo.
         app.status = "export window closed \u{2014} nothing rendered".into();
     }
     app.show_export = open && !done;
+    if !app.show_export {
+        ctx.request_repaint();
+    }
 }
 
 /// The unified per-track mixer chain window. Scripted effects and hosted
@@ -44870,9 +45173,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             // The combo owns its popup's scroll area; style that area directly.
             .height(240.0)
             .popup_style(egui::style::StyleModifier::new(|s| s.spacing.scroll = crate::kit::scroll_style()))
-            .show_ui(ui, |ui| {
-                chain_windows::plugin_effect_rows(ui, app, loop_i, "");
-            })
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                chain_windows::plugin_effect_menu(ui, app, loop_i, find);
+            }))
             // v86 (TS-008): closed-combo hover — see the addfx combo note.
             .response
             .on_hover_text(
@@ -46932,21 +47235,34 @@ fn per_track_binding_home(a: MidiAction) -> bool {
     )
 }
 
+/// The save dialog, in the main window and as a window of its own.
+const SAVE_PROMPT_TITLE: &str = "SAVE PROJECT";
+
 /// First-save (or Save As) name prompt.
 fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(SAVE_PROMPT_TITLE);
+    let window_id = egui::ViewportId::from_hash_of(id);
     if !app.show_save_prompt {
+        // One owner for every way a dialog outside the main window goes. Ask
+        // for the focus once eframe has dropped it: sooner, KWin can leave
+        // the keyboard with no window at all.
+        if app.save_prompt_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.save_prompt_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         return;
     }
     let mut open = true;
     let dir = app.projects_dir();
     let mut do_save = false;
     let mut enter_hit = false;
-    egui::Window::new(crate::kit::dialog_title("SAVE PROJECT"))
-        .open(&mut open)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ui, |ui| {
+    let asking = app.pending_confirm.is_some();
+    let mut body = |ui: &mut egui::Ui| {
             ui.set_width(360.0);
             // v1031: the caption and its name box share ONE row (the label
             // used to stack above the box as a second header row).
@@ -46956,7 +47272,7 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
                     crate::kit::dialog_field(ui, &mut app.save_draft, 240.0, false, None)
                 })
                 .inner;
-            enter_hit = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            enter_hit |= re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.label(
                 crate::kit::dialog_note(format!("as {}/<name>.{}", dir.display(), project::EXT)),
             );
@@ -46975,7 +47291,48 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
             {
                 do_save = true;
             }
+    };
+    if let Some(host) = app.save_prompt_host {
+        if std::mem::take(&mut app.save_prompt_raise) {
+            ctx.send_viewport_cmd_to(window_id, egui::ViewportCommand::Focus);
+        }
+        let builder = host.builder(SAVE_PROMPT_TITLE).with_resizable(false);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // The main window's shortcut router never sees these keys. Like
+            // there, Escape leaves the dialog alone under an open question.
+            open &= !ui.input(|i| i.viewport().close_requested() || (!asking && i.key_pressed(egui::Key::Escape)));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, &mut body);
         });
+    } else {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut window = egui::Window::new(crate::kit::dialog_title(SAVE_PROMPT_TITLE))
+            .id(id)
+            .open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .resizable(false)
+            .collapsible(false);
+        // Opens centered each time, as `kit::confirm` does.
+        if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
+        }
+        let shown = window.show(&ctx, body);
+        // Only egui's own title drag moves it out.
+        let released = !ctx.embed_viewports()
+            && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+            && ctx.input(|i| i.pointer.primary_released());
+        let drop = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p));
+        if let (Some(p), Some(shown)) = (drop, shown) {
+            let size = shown.response.rect.size();
+            let drop = p - egui::vec2(size.x * 0.5, 0.0);
+            app.save_prompt_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+            app.status = "save dialog: moved to a separate window".into();
+            ctx.request_repaint();
+        }
+    }
     if !open {
         // Closing wins over Enter in the same frame: X never saves.
         app.show_save_prompt = false;
@@ -46983,14 +47340,41 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
     } else if do_save || enter_hit {
         let n = app.save_draft.clone();
         app.do_save(&n);
+        if app.save_prompt_host.is_some() && !asking && app.pending_confirm.is_some() {
+            // "Overwrite?" is asked in the main window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+    if !app.show_save_prompt {
+        ctx.request_repaint();
     }
 }
+
+/// The track template window, in the main window and as a window of its own.
+const TPL_TITLE: &str = "TRACK TEMPLATES";
+/// Its size outside the main window. A list cannot leave its window there, so
+/// this has room for the open one.
+const TPL_OUTSIDE: egui::Vec2 = egui::vec2(470.0, 320.0);
 
 /// v61 (S12): TRACK TEMPLATES — browse, re-apply, save and delete named
 /// per-track instrument setups. Opened from a mixer strip's RMB menu;
 /// the window targets that strip's track (`App::tpl_track`).
 fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(TPL_TITLE);
+    let window_id = egui::ViewportId::from_hash_of(id);
     if !app.show_tpl {
+        // One owner for every way a window outside the main one goes. Ask for
+        // the focus once eframe has dropped it: sooner, KWin can leave the
+        // keyboard with no window at all.
+        if app.tpl_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.tpl_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         return;
     }
     let t = app.tpl_track.min(MAX_LOOPS - 1);
@@ -46998,11 +47382,12 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
     let mut apply: Option<String> = None;
     let mut del: Option<String> = None;
     let mut save_now = false;
-    egui::Window::new(crate::kit::dialog_title("TRACK TEMPLATES"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    let mut step: Option<bool> = None;
+    // A question in the main window keeps the keys to itself.
+    let asking = app.pending_confirm.is_some();
+    let takes_undo = app.tpl_takes_undo() && !asking;
+    let host = app.tpl_host;
+    let mut body = |ui: &mut egui::Ui, app: &mut App| {
             // v1031: the description line used to stack above the preset
             // bar as a second header row; it now trails the bar as a weak
             // footnote (below), so the title bar + the bar are the header.
@@ -47059,9 +47444,65 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
                     "{short} - a template keeps the instrument, effects chain, mixer and clip color"
                 )),
             );
+    };
+    // Where the title drag began: it opens there again after a stay outside.
+    let home_id = id.with("home");
+    if let Some(host) = host {
+        let builder = host.builder(TPL_TITLE).with_min_inner_size(TPL_OUTSIDE);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // The main window's shortcut router never sees these keys. Like
+            // there, Escape closes the open list first, and only a new press
+            // closes the window.
+            let child = ui.ctx();
+            let escape = child.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } => Some(!repeat),
+                _ => None,
+            }));
+            let escape = escape.is_some_and(|fresh| !crate::kit::close_popup(child) && fresh && !asking);
+            open &= !escape && !child.input(|i| i.viewport().close_requested());
+            if takes_undo && !child.text_edit_focused() {
+                step = step.or(undo_combo(child, &app.short_keys));
+            }
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| body(ui, app));
         });
+    } else {
+        let mut window = egui::Window::new(crate::kit::dialog_title(TPL_TITLE))
+            .id(id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false);
+        if let Some(home) = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(home_id.with("return"))) {
+            window = place_at(window, home);
+        }
+        if let Some(window) = window.show(&ctx, |ui| body(ui, app)) {
+            let rect = window.response.rect;
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.data_mut(|d| d.insert_temp(home_id, rect.min));
+            }
+            // Only egui's own title drag moves the window out.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                let drop = p - egui::vec2(TPL_OUTSIDE.x * 0.5, 0.0);
+                app.tpl_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), TPL_OUTSIDE));
+                app.status = "track templates: moved to a separate window".into();
+                ctx.data_mut(|d| {
+                    let home = d.get_temp::<egui::Pos2>(home_id).unwrap_or(rect.min);
+                    d.insert_temp(home_id.with("return"), home);
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
     // Actions fire OUTSIDE the pass (rows read a snapshot of the list;
     // mutating mid-list would desync it).
+    if let Some(redo) = step {
+        app.history_step(redo);
+    }
     if save_now {
         app.track_template_save(t);
     }
@@ -47073,6 +47514,7 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
     }
     if !open {
         app.show_tpl = false;
+        ctx.request_repaint();
     }
 }
 
