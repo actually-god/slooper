@@ -135,6 +135,7 @@ reports values. See "Plugin state" for whole-patch changes.
 | Piano roll (done, v2240) | `Roll(session)` | `Arc<Pattern>` | `roll_hist_observe` sees a finished edit | write the saved asset, the open buffer, or both ("Piano roll" below) |
 | Automation curve (built, v2490) | `Automation(session)` | `Arc<Automation>`: target, length, nodes | the curve changed since the last look | write the saved asset, the open editor, or both ("Automation curves" below) |
 | Clips, in a step that also changes a curve (built, v3500) | `Clips` | `Arrangement` | an automation clip's edge passes the end of its curve; MCP `clips.trim` | put the clips back |
+| Drum grid (built, v3750) | `DrumGrid` | every step's velocity | `App::drum_edit` changed a step | put the grid back, see "Drum grid" |
 | Sample settings (built, v2560) | `Sample(asset)` | `SampleEdit` | a setting changes | store it and render from the source, see "Sample settings" |
 
 Rolls and automation editors use a session number because a new roll has no
@@ -289,6 +290,16 @@ and nodes. Name and snap settings are not part of it.
   setting steps stay valid. After a save in between, undo leaves the asset
   unsaved.
 
+### Drum grid (v3750)
+
+`src/ui/drum_paint.rs`. Every change to the steps goes through `App::drum_edit`:
+a click or stroke, the wheel (`hold_edit`), **x**, **clear all**, Delete over a
+step, and MCP `settings.set` with `drum`. An edit holds the whole grid, which is
+small. Nothing but the user writes it: playback, MIDI and automation do not.
+
+* The kit, the target track and the subdivision are not part of it. Undo fits the
+  grid to the pads and steps per bar of today.
+
 ### Plugin state
 
 `vsthost/presets.rs` (v2420) keeps a journal per live instance. The factory
@@ -340,6 +351,8 @@ automation playback add nothing.
 Plugin parameters: see "Built-in effects and instruments" and "Hosted plugins"
 above.
 
+Drum grid (v3750): every step and its velocity.
+
 Sample settings: fades, pitch, bend, stretch, reverse, ping-pong, loop, seam
 curve, attack skip, tail cut, envelope, reset, apply to all, and Trim and
 Quantize on a rack asset.
@@ -383,7 +396,7 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   enum and the same `match`. An apply function keeps each kind in its own file.
 
 Pins: `v377_*`, `v406_*`, `v2060_*`, `v2170_*`, `v2180_*`, `v2200_*`,
-`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*`, `v2450_*`, `v2490_*` and `v2560_*` in `ui::tests`, `ui::v2060_change_log_pins`,
+`v2240_*`, `v2270_hosted_*`, `v2430_*`, `v2440_*`, `v2450_*`, `v2490_*`, `v2560_*` and `v3750_*` in `ui::tests`, `ui::v2060_change_log_pins`,
 `ui::v2170_chain_undo_pins`, `ui::v2180_param_undo_pins`,
 `ui::v2200_mixer_undo_pins`, `ui::v2270_hosted_undo_pins`, `ui::v2430_instrument_undo_pins`,
 `ui::v2440_template_undo_pins`, `ui::v2450_tempo_undo_pins`,
