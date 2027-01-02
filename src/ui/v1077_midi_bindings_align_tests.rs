@@ -2,10 +2,10 @@
 // label / control alignment, measured on the painted frames.
 //
 // MEASURED (default 780x460 float; offsets in px):
-//   A. captions: note / "search" / "bound controls" / row labels / relearn
+//   A. note / target combo / "bound controls" / row labels / relearn
 //      frames all start on ONE left edge (0.0 spread).
-//   B. config row: search box, target combo and bind button share ONE centre
-//      line (spread <=0.5), the 9 px "search" caption sits on it (<=1).
+//   B. config row: target combo and bind button share ONE centre line
+//      (spread <=0.5). v3740: the search box moved into the open combo.
 //   C. bound rows: constant 39 px pitch, relearn + x on one centre line,
 //      equal frame height, x frames on ONE column (spread 0.0).
 // The window already satisfied the axis after v1070/v594/v597/v1028, so this
@@ -104,25 +104,12 @@ fn v1077_bindings_labels_and_controls_align() {
                 .1
         };
         let note = g("project value bindings \u{b7} always linked to the main GUI");
-        let search = g("search");
         let caption = g("bound controls");
-        let hint = g("filter binding target");
-        let bx = v1077_frame(&v, &hint);
         let combo_g = v.iter().find(|(s, _)| s.starts_with("bind to > ")).unwrap().1;
         let combo = v1077_frame(&v, &combo_g);
         let bind = v1077_frame(&v, &g("bind knob\u{2026}"));
 
         // ---- B: config row
-        assert!(
-            (bx.center().y - combo.center().y).abs() <= 1.001,
-            "{case}: box/combo centre line"
-        );
-        assert!(
-            (search.center().y - bx.center().y).abs() <= 1.001,
-            "{case}: search caption {} vs box {}",
-            search.center().y,
-            bx.center().y
-        );
         if (bind.center().y - combo.center().y).abs() < 4.0 {
             assert!(
                 (bind.center().y - combo.center().y).abs() <= 1.001,
@@ -199,8 +186,8 @@ fn v1077_bindings_labels_and_controls_align() {
 
         // ---- A: left edge of the captions / the wrapped bind button
         assert!(
-            (search.min.x - note.min.x).abs() <= 1.001,
-            "{case}: search caption left edge"
+            (combo.min.x - note.min.x).abs() <= 1.001,
+            "{case}: target combo left edge"
         );
         assert!(
             (caption.min.x - note.min.x).abs() <= 1.001,
@@ -216,7 +203,7 @@ fn v1077_bindings_labels_and_controls_align() {
         }
 
         // ---- no overlap: every control frame is pairwise disjoint
-        let mut all = vec![bx, combo, bind];
+        let mut all = vec![combo, bind];
         all.extend(frames);
         for a in 0..all.len() {
             for b in (a + 1)..all.len() {
