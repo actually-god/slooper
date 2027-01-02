@@ -32428,7 +32428,7 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     // `None`: the window could not draw at all — never keep stale state.
     // v152 single seam (kit::armed_outside_click): same click-away law
     // as the value menu — press either button outside to dismiss.
-    let Some(rect) = rect.filter(|r| !done && open && !crate::kit::armed_outside_click(ui, armed, *r, 4.0, false)) else {
+    let Some(rect) = rect.filter(|&rect| !done && open && !crate::kit::armed_outside_click(ui, armed, rect, 4.0, false)) else {
         win_menu_close(&ctx, app);
         return;
     };
