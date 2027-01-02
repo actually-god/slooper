@@ -26,7 +26,7 @@ fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
 
-fn round_trip(docked: bool) {
+fn native_display() -> (egui::Context, Rc<RefCell<Display>>) {
     let ctx = egui::Context::default();
     ctx.set_embed_viewports(false);
     ctx.global_style_mut(|s| s.animation_time = 0.0);
@@ -40,7 +40,7 @@ fn round_trip(docked: bool) {
         assert_ne!(vp.ids.this, ViewportId::ROOT);
         assert_eq!(*d.id.get_or_insert(vp.ids.this), vp.ids.this);
         d.position = vp.builder.position;
-        let size = vec2(540.0, 640.0);
+        let size = vp.builder.inner_size.unwrap();
         let mut input = egui::RawInput {
             viewport_id: vp.ids.this,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -54,6 +54,11 @@ fn round_trip(docked: bool) {
         if d.close { info.events.push(egui::ViewportEvent::Close); }
         d.child = visible(ctx.run_ui(input, |ui| (vp.viewport_ui_cb)(ui)));
     });
+    (ctx, display)
+}
+
+fn round_trip(docked: bool) {
+    let (ctx, display) = native_display();
     let mut app = headless_app(if docked { "v3780dock" } else { "v3780float" });
     app.show_rack = true;
     app.show_mixer = false;
@@ -133,6 +138,85 @@ fn round_trip(docked: bool) {
     assert!(!is_docked(&app, 0));
     let root = frame(&mut app, vec![], vec![]);
     assert_eq!(count(&root), 1);
+}
+
+fn graph_item(items: &[(String, Pos2)], name: &str) -> Pos2 {
+    let mut hits = items.iter().filter(|(t, _)| t == name);
+    let p = hits.next().unwrap_or_else(|| panic!("missing {name}")).1;
+    assert!(hits.next().is_none(), "duplicate {name}");
+    p
+}
+
+#[test]
+fn v3840_igraph_outside_tracks_edits_and_closes_once() {
+    let (ctx, display) = native_display();
+    let mut app = headless_app("v3840graph");
+    app.igraph_os_windows = false; // live view even on WASAPI hosts
+    super::tests::dock_settings(&mut app);
+    app.sett_filter = "audio ports".into();
+    app.avail_in = vec![PortInfo { name: "peer:send3".into(), client: "peer".into() }];
+    app.handle_evt(crate::audio::Evt::Graph(igraph_view::tests::mock_snapshot()));
+    let frame = |app: &mut App, events, child| {
+        display.borrow_mut().child.clear();
+        display.borrow_mut().events = child;
+        let size = vec2(1440.0, 853.0);
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events, time: Some(test_time()), ..Default::default()
+        };
+        input.viewports.entry(ViewportId::ROOT).or_default().inner_rect =
+            Some(Rect::from_min_size(pos2(180.0, 60.0), size));
+        let out = ctx.run_ui(input, |ui| { app.handle_shortcuts(ui.ctx()); app.ui_root(ui); });
+        let focus = out.viewport_output[&ViewportId::ROOT].commands.iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Focus));
+        (visible(out), focus)
+    };
+    let click = |app: &mut App, name: &str, child: bool| {
+        let (root, _) = frame(app, vec![], vec![]);
+        let p = if child { graph_item(&display.borrow().child, name) } else { graph_item(&root, name) };
+        for events in [vec![moved(p), button(p, true)], vec![button(p, false)]] {
+            if child { frame(app, vec![], events); } else { frame(app, events, vec![]); }
+        }
+    };
+    for _ in 0..4 { frame(&mut app, vec![], vec![]); }
+    click(&mut app, "Routing Graph", false);
+    for _ in 0..3 { frame(&mut app, vec![], vec![]); }
+    let from = graph_item(&frame(&mut app, vec![], vec![]).0, "Instance routing");
+    let to = pos2(1960.0, 250.0);
+    frame(&mut app, vec![moved(from), button(from, true)], vec![]);
+    frame(&mut app, vec![moved(to)], vec![]);
+    frame(&mut app, vec![button(to, false)], vec![]);
+    let (root, _) = frame(&mut app, vec![], vec![]);
+    assert!(display.borrow().position.is_some_and(|p| p.x > 1620.0), "expected external graph");
+    assert!(!root.iter().any(|(t, _)| t == "MIDI wires"));
+    graph_item(&display.borrow().child, "slooper-115");
+    click(&mut app, "MIDI wires", true);
+    assert!(app.igraph_show_midi);
+    // Graph is a monitor: patching stays in Settings (INTER-INSTANCE §3).
+    click(&mut app, "send3", false);
+    click(&mut app, "Apply Selection", false);
+    assert!(app.applied_ports.as_ref().unwrap().0.iter().any(|p| p == "peer:send3"));
+    click(&mut app, "Refresh", true);
+    assert!(app.status.contains("re-reading"));
+    let mut next = igraph_view::tests::mock_snapshot();
+    next.nodes[1].client = "peer".into();
+    app.handle_evt(crate::audio::Evt::Graph(next));
+    frame(&mut app, vec![], vec![]);
+    graph_item(&display.borrow().child, "peer");
+    graph_item(&display.borrow().child, "MIDI wires");
+    assert!(display.borrow().child.iter().any(|(t, _)| t == "midi_in"));
+    display.borrow_mut().close = true;
+    assert!(frame(&mut app, vec![], vec![]).1, "return focus to root");
+    assert!(!app.igraph_open && app.status.contains("graph reads stopped"));
+    display.borrow_mut().close = false;
+    frame(&mut app, vec![], vec![]);
+    assert!(display.borrow().child.is_empty());
+    click(&mut app, "Routing Graph", false);
+    for _ in 0..3 { frame(&mut app, vec![], vec![]); }
+    let (root, _) = frame(&mut app, vec![], vec![]);
+    graph_item(&root, "MIDI wires");
+    graph_item(&root, "peer");
+    assert!(app.igraph_show_midi && display.borrow().child.is_empty());
 }
 
 #[test]
