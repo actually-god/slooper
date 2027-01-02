@@ -15,6 +15,8 @@ struct Rig {
     ctx: egui::Context,
     screen: egui::Vec2,
     texts: Vec<String>,
+    #[cfg(windows)]
+    back: Option<egui::Pos2>,
 }
 
 impl Rig {
@@ -40,7 +42,11 @@ impl Rig {
         app.fx_vst_editors.insert(KEY, window);
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(ppp);
-        Self { app, ctx, screen: egui::vec2(1440.0, 853.0), texts: Vec::new() }
+        Self {
+            app, ctx, screen: egui::vec2(1440.0, 853.0), texts: Vec::new(),
+            #[cfg(windows)]
+            back: None,
+        }
     }
 
     /// The plugin's thread reports; then the app paints.
@@ -67,6 +73,10 @@ impl Rig {
             for s in &out.shapes {
                 if let egui::Shape::Text(t) = &s.shape {
                     self.texts.push(t.galley.text().to_string());
+                    #[cfg(windows)]
+                    if t.galley.text() == "dock back into slooper" {
+                        self.back = Some(t.pos + t.galley.rect.center().to_vec2());
+                    }
                 }
             }
         }
@@ -179,5 +189,96 @@ fn v3410_a_slot_that_is_too_small_scrolls() {
             rig.plugin((480, 256));
             rig.wraps((480, 256), &what);
         }
+    }
+}
+
+/// Carry the real chrome across the root boundary, not just to its dock strip.
+/// The original slot must stay usable for the return trip, even if the HWND
+/// handoff hasn't run yet (on Linux the platform seam is inert).
+#[test]
+fn v3910_editor_drag_out_keeps_the_return_slot() {
+    use egui::{Event, PointerButton, pos2};
+    for scale in [1.0, 1.5] {
+        let mut rig = Rig::new("v3910drag", scale);
+        let idx = rig.app.dyn_reg(DynKind::VstFx(0, 0), "editor".into());
+        rig.app.dyn_wins[idx - 4].rect = [420.0, 200.0, 480.0, 256.0];
+        rig.plugin((480, 256));
+        let home = rig.container();
+        let [x, y, ..] = win_rect(&rig.app, idx);
+        let from = pos2(x + 100.0, y + 12.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        rig.frames(vec![Event::PointerMoved(from), button(from, true)]);
+        let to = pos2(rig.screen.x + 350.0, 280.0);
+        rig.frames(vec![Event::PointerGone, Event::PointerMoved(to)]);
+        assert_eq!(rig.app.free_drag.map(|g| g.0), Some(idx), "carried the editor");
+        assert!(!rig.app.embed_vis[&ID], "hidden during the carry");
+        rig.frames(vec![button(to, false)]);
+        assert!(rig.app.free_drag.is_none());
+        assert_eq!(rig.container(), home, "return slot must not follow the drop off screen");
+        assert_eq!(rig.app.fx_vst_editors[&KEY].xid(), ID);
+        assert!(!rig.app.fx_vst_editors[&KEY].is_closed());
+    }
+}
+
+/// Complete gesture -> posted job -> real HWND -> placeholder -> same HWND.
+/// The host is off-screen. Only the plugin itself is a stand-in.
+#[cfg(windows)]
+#[test]
+fn v3910_title_drop_reparents_and_placeholder_returns_the_same_window() {
+    use egui::{pos2, Event, PointerButton};
+    use crate::vsthost::on_gui_thread;
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsChild};
+    let button = |pos, pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+    };
+    for docked in [true, false] {
+        let (parent, id, _guard) = crate::vstedit::embedded_pair();
+        let mut rig = Rig::new("v3910native", 1.5);
+        rig.app.embed_hwnd = Some(parent);
+        rig.app.show_master = false;
+        rig.app.show_mixer = false;
+        rig.app.show_rack = false;
+        rig.app.show_midi = false;
+        rig.app.show_binds = false;
+        let idx = rig.app.dyn_reg(DynKind::VstFx(0, 0), "editor".into());
+        rig.app.dyn_wins[idx - 4].dock = [i16::from(docked), 1, 0];
+        rig.app.dyn_wins[idx - 4].rect = [420.0, 200.0, 480.0, 256.0];
+        rig.app.fx_vst_editors[&KEY].stand_in_reports(id, (480, 256));
+        let snapshot = move || on_gui_thread(move || unsafe {
+            let (p, c) = (HWND(parent as *mut _), HWND(id as *mut _));
+            let mut r = RECT::default();
+            let mut o = POINT::default();
+            GetWindowRect(c, &mut r).unwrap();
+            assert!(ClientToScreen(p, &mut o).as_bool());
+            (IsChild(p, c).as_bool(), (r.left - o.x, r.top - o.y), (r.right - r.left, r.bottom - r.top))
+        }).unwrap();
+        rig.frames(vec![]);
+        let home = snapshot();
+        assert!(home.0);
+        let [x, y, ..] = if docked { rig.app.dock_rects[idx] } else { win_rect(&rig.app, idx) };
+        let from = pos2(x + 80.0, y + 12.0);
+        let to = pos2(1850.0, 180.0);
+        assert!(rig.app.embed_sync.contains_key(&id), "no slot: {:?}", rig.app.dock_rects);
+        eprintln!("v3910 docked={docked} home={home:?} grip={from:?} rects={:?}", rig.app.dock_rects);
+        rig.frames(vec![Event::PointerMoved(from), button(from, true)]);
+        rig.frames(vec![Event::PointerMoved(to)]);
+        assert_eq!(rig.app.free_drag.map(|g| g.0), Some(idx));
+        rig.frames(vec![button(to, false)]);
+        let native = snapshot();
+        assert!(!native.0, "the native frame must leave its parent");
+        assert_eq!(native.1, (2655, 252), "drop minus grip, at 150%");
+        rig.frames(vec![]);
+        assert!(!rig.app.embed_sync.contains_key(&id));
+        let back = rig.back.expect("return button");
+        rig.frames(vec![Event::PointerMoved(back), button(back, true)]);
+        rig.frames(vec![button(back, false)]);
+        assert!(snapshot().0, "returned to the original parent");
+        rig.frames(vec![]);
+        assert_eq!(snapshot(), home);
+        assert_eq!(rig.app.fx_vst_editors[&KEY].xid(), id);
     }
 }
