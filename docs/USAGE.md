@@ -381,7 +381,8 @@ what it shows is removed or replaced:
 **Custom themes** sit in the same GUI section: the **ui theme** combo picks
 the active theme (a `<id>.theme.jsonc` file in `~/.local/share/slooper/themes`,
 Windows `%LOCALAPPDATA%\slooper\themes`; `built-in` is the compiled-in look,
-and the bundled `minimal` theme ships with slooper). **reload** rescans the
+and the bundled `minimal` theme ships with slooper). It opens with a search
+box: type part of a name, then click it. **reload** rescans the
 folder; a theme that fails validation is rejected with a stated reason and the
 built-in look stays active. An agent can trigger the same rescan with the
 MCP tool `settings.reload_themes` ([docs/MCP.md](MCP.md)). Writing one:
