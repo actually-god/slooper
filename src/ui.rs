@@ -4173,6 +4173,7 @@ pub struct App {
     learning_slot: Option<usize>,
     midi_learning_slot: Option<usize>,
     knob_learn: Option<KnobLearn>,
+    knob_learn_host: Option<native_panel::Host>,
     knob_cal: Vec<Option<MidiAxisCal>>,
     midi_sources: Vec<String>,
     /// W9 (Windows): WinMM MIDI picker. `win_midi` is the applied selection
@@ -5076,6 +5077,7 @@ impl App {
             learning_slot: None,
             midi_learning_slot: None,
             knob_learn: None,
+            knob_learn_host: None,
             knob_cal,
             midi_sources: Vec::new(),
             bind_loop_sel: 0,
@@ -5291,6 +5293,60 @@ impl App {
             kl.locked = true;
             kl.hi = kl.lo;
             self.status = "sweep the control to its MAXIMUM, then Finish".into();
+        }
+    }
+
+    /// Escape cancels the open wizard, Delete also clears its binding. `ctx`
+    /// is the window that has the keyboard: the main one or the wizard's own.
+    fn knob_learn_key(&mut self, ctx: &egui::Context) {
+        let key = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => Some(*key),
+                _ => None,
+            })
+        });
+        if let Some(k) = key {
+            let kl = match k {
+                egui::Key::Escape => Some(("cancelled knob learn", false)),
+                egui::Key::Delete => Some(("cleared knob binding", true)),
+                _ => None,
+            };
+            if let Some((verb, clear)) = kl {
+                if let Some(kl) = self.knob_learn.take() {
+                    if let Some((idx, _track, target)) = kl.vslot.clone() {
+                        // Delete on an existing bind mirrors the rack's
+                        // ✕ unbind (remove + persist); a draft
+                        // (usize::MAX) or a stale index has nothing to
+                        // remove, so Delete just cancels there.
+                        let mut cleared = false;
+                        if clear && idx != usize::MAX && idx < self.value_binds.len() {
+                            self.value_binds.remove(idx);
+                            self.save_config();
+                            cleared = true;
+                        }
+                        self.status = format!(
+                            "{}: {}",
+                            if cleared { verb } else { "cancelled knob learn" },
+                            crate::automation::describe_target(&target)
+                        );
+                    } else {
+                        if clear {
+                            self.midi_binds[kl.slot] = None;
+                            if let Some(c) = self.knob_cal.get_mut(kl.slot) {
+                                *c = None;
+                            }
+                            self.save_config();
+                        }
+                        self.status =
+                            format!("{verb}: {}", MidiAction::ALL[kl.slot].status_label(&self.arr));
+                    }
+                }
+            }
         }
     }
 
@@ -5640,55 +5696,7 @@ impl App {
         // field. Delete must leave action slot 0 intact
         // (v124_value_knob_delete_keeps_action0_binding).
         if self.knob_learn.is_some() {
-            let key = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    } => Some(*key),
-                    _ => None,
-                })
-            });
-            if let Some(k) = key {
-                let kl = match k {
-                    egui::Key::Escape => Some(("cancelled knob learn", false)),
-                    egui::Key::Delete => Some(("cleared knob binding", true)),
-                    _ => None,
-                };
-                if let Some((verb, clear)) = kl {
-                    if let Some(kl) = self.knob_learn.take() {
-                        if let Some((idx, _track, target)) = kl.vslot.clone() {
-                            // Delete on an existing bind mirrors the rack's
-                            // ✕ unbind (remove + persist); a draft
-                            // (usize::MAX) or a stale index has nothing to
-                            // remove, so Delete just cancels there.
-                            let mut cleared = false;
-                            if clear && idx != usize::MAX && idx < self.value_binds.len() {
-                                self.value_binds.remove(idx);
-                                self.save_config();
-                                cleared = true;
-                            }
-                            self.status = format!(
-                                "{}: {}",
-                                if cleared { verb } else { "cancelled knob learn" },
-                                crate::automation::describe_target(&target)
-                            );
-                        } else {
-                            if clear {
-                                self.midi_binds[kl.slot] = None;
-                                if let Some(c) = self.knob_cal.get_mut(kl.slot) {
-                                    *c = None;
-                                }
-                                self.save_config();
-                            }
-                            self.status =
-                                format!("{verb}: {}", MidiAction::ALL[kl.slot].status_label(&self.arr));
-                        }
-                    }
-                }
-            }
+            self.knob_learn_key(ctx);
             return; // swallow all keys while the knob wizard is open
         }
 
@@ -32030,6 +32038,10 @@ const PALETTE_MIN_LIST_H: f32 = 60.0;
 const WIN_MENU_CHROME_H: f32 = 48.0;
 const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
 const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// The knob wizard, in the main window and as a window of its own.
+const KNOB_LEARN_TITLE: &str = "Learn knob";
+/// Its size outside the main window: every step fits.
+const KNOB_LEARN_OUTSIDE: egui::Vec2 = egui::vec2(410.0, 200.0);
 /// v1038 (card t_5ee11138): file-dialog scroll extents the v1038 pins read.
 const EXPORT_SCROLL_EXTENT: &str = "export_scroll_extent";
 const LOAD_SCROLL_EXTENT: &str = "load_scroll_extent";
@@ -44031,14 +44043,26 @@ fn wave_cols(buf: &[f32], cols: usize) -> Vec<[f32; 2]> {
 /// `scale_axis`, so a knob wired to a partial range (or inverted) still
 /// covers the full program travel.
 fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(KNOB_LEARN_TITLE);
+    let window_id = egui::ViewportId::from_hash_of(id);
     if app.knob_learn.is_none() {
+        // One owner for every way a wizard outside the main window goes. Ask
+        // for the focus once eframe has dropped it: sooner, KWin can leave
+        // the keyboard with no window at all (see `export_window`).
+        if app.knob_learn_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.knob_learn_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         return;
     }
-    egui::Window::new(crate::kit::dialog_title("Learn knob"))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ui, |ui| {
+    // `closing` is the outside window's close button. It is a Cancel, also
+    // when a button of the wizard was clicked in the same frame.
+    let body = |ui: &mut egui::Ui, app: &mut App, closing: bool| {
             ui.set_width(380.0);
             enum Act {
                 None,
@@ -44133,7 +44157,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             }
-            match act {
+            match if closing { Act::Cancel } else { act } {
                 Act::None => {}
                 Act::LockAxis => app.knob_lock_axis(),
                 Act::LockMin => app.knob_lock_min(),
@@ -44176,7 +44200,54 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     };
                 }
             }
+    };
+    if let Some(host) = app.knob_learn_host {
+        let builder = host.builder(KNOB_LEARN_TITLE).with_resizable(false);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // egui can run this twice in one frame.
+            if app.knob_learn.is_none() {
+                return;
+            }
+            let child = ui.ctx().clone();
+            let closing = child.input(|i| i.viewport().close_requested());
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                // Only a very long target name needs the scrolling.
+                crate::kit::floating_scroll(ui, |a| a, |ui| body(ui, app, closing));
+            });
+            // The main window's shortcut router never sees these keys.
+            app.knob_learn_key(&child);
         });
+    } else {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut window = egui::Window::new(crate::kit::dialog_title(KNOB_LEARN_TITLE))
+            .id(id)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .resizable(false);
+        // Opens centered each time, as `kit::confirm` does.
+        if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        }
+        let shown = window.show(&ctx, |ui| body(ui, app, false));
+        // Only egui's own title drag moves it out.
+        let released = !ctx.embed_viewports()
+            && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+            && ctx.input(|i| i.pointer.primary_released());
+        let drop = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p));
+        if let (Some(p), true, true) = (drop, shown.is_some(), app.knob_learn.is_some()) {
+            let at = p - egui::vec2(KNOB_LEARN_OUTSIDE.x * 0.5, 0.0);
+            app.knob_learn_host = Some(native_panel::Host::at_drop(&ctx, Some(at), KNOB_LEARN_OUTSIDE));
+            app.status = "knob learn: moved to a separate window".into();
+            ctx.request_repaint();
+        }
+    }
+    if app.knob_learn.is_none() {
+        ctx.request_repaint();
+    }
 }
 
 /// One row of the bindings table: action label + MIDI capture button +

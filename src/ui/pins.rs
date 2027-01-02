@@ -372,6 +372,9 @@
 
 #[path = "v3780_native_panel_tests.rs"] mod v3780_native_panel_pins;
 
+// v4040: the knob wizard can leave the main window.
+#[path = "v4040_knob_learn_outside_tests.rs"] mod v4040_knob_learn_outside_pins;
+
 // v3640: the drum step grid.
 #[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;
 
