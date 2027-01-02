@@ -1546,31 +1546,6 @@ pub(crate) fn armed_outside_click(ui: &Ui, armed: bool, rect: Rect, pad: f32, es
 //     persists) the pending request as soon as `confirm()` resolves.
 // ---------------------------------------------------------------------------
 
-/// Initial native geometry for both panels and dialogs. Don't follow the
-/// root after handoff; on Wayland leave placement to the compositor.
-#[derive(Clone, Copy)]
-pub(crate) struct NativeHost {
-    position: Option<egui::Pos2>,
-    size: egui::Vec2,
-}
-
-impl NativeHost {
-    pub(crate) fn new(ctx: &egui::Context, drop: Option<egui::Pos2>, size: egui::Vec2) -> Self {
-        let position = drop.and_then(|p| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min + p.to_vec2())));
-        Self { position, size }
-    }
-
-    pub(crate) fn builder(self, title: impl Into<String>) -> egui::ViewportBuilder {
-        let builder = egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_active(true)
-            .with_inner_size(self.size);
-        match self.position {
-            Some(p) => builder.with_position(p),
-            None => builder,
-        }
-    }
-}
 
 /// One pending standard confirmation. `kind` is the stable window-id
 /// source — one stable value per popup KIND, not per open.
@@ -1678,13 +1653,13 @@ pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut
         .frame(egui::Frame::NONE)
         .show(ctx, |_| {});
     let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-    if let Some(host) = ctx.data(|d| d.get_temp::<NativeHost>(id)) {
+    if let Some(builder) = ctx.data(|d| d.get_temp::<egui::ViewportBuilder>(id)) {
         let child = egui::ViewportId::from_hash_of(id);
         if backdrop.backdrop_response.clicked() {
             ctx.send_viewport_cmd_to(child, egui::ViewportCommand::Focus);
         }
         let mut cancel = escape;
-        ctx.show_viewport_immediate(child, host.builder(title).with_resizable(false), |ui, _| {
+        ctx.show_viewport_immediate(child, builder, |ui, _| {
             cancel |= ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
             if !cancel {
                 let frame = egui::Frame::central_panel(ui.style())
@@ -1696,7 +1671,7 @@ pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut
             verdict = Confirm::No;
         }
         if !matches!(verdict, Confirm::Open) {
-            ctx.data_mut(|d| d.remove::<NativeHost>(id));
+            ctx.data_mut(|d| d.remove::<egui::ViewportBuilder>(id));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
@@ -1712,17 +1687,24 @@ pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut
         if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
             window = window.current_pos(ctx.content_rect().center());
         }
-        let shown = window.show(ctx, body);
+        let Some(shown) = window.show(ctx, body) else { return verdict };
+        if ctx.embed_viewports() || !matches!(verdict, Confirm::Open) {
+            return verdict;
+        }
         // Use egui's actual title hit, not a second overlapping drag widget.
-        let drop = ctx.pointer_interact_pos().filter(|&p| !ctx.input(|i| i.viewport_rect().contains(p)));
-        let bar = ctx.read_response(id.with("__title_click"))
-            .filter(|r| r.drag_stopped_by(PointerButton::Primary));
-        if let (false, Confirm::Open, Some(shown), Some(bar), Some(pt)) =
-            (ctx.embed_viewports(), &verdict, shown, bar, drop)
-        {
-            let rect = shown.response.rect;
-            let host = NativeHost::new(ctx, Some(pt - (bar.rect.center() - rect.min)), rect.size());
-            ctx.data_mut(|d| d.insert_temp(id, host));
+        // Keep the grab point even when the window stops at the root edge.
+        let title_id = id.with("__title_click");
+        let rect = shown.response.rect;
+        if let Some(p) = ctx.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_pressed())) {
+            ctx.data_mut(|d| d.insert_temp(title_id, p - rect.min));
+        }
+        let drop = ctx.input(|i| i.pointer.interact_pos().filter(|p| {
+            i.pointer.primary_released() && !i.viewport_rect().contains(*p)
+        }));
+        if let Some(pt) = drop.filter(|_| ctx.drag_stopped_id() == Some(title_id)) {
+            let grab = ctx.data(|d| d.get_temp::<egui::Vec2>(title_id)).unwrap_or_default();
+            let builder = ask.native_builder(ctx, Rect::from_min_size(pt - grab, rect.size()));
+            ctx.data_mut(|d| d.insert_temp(id, builder));
             ctx.request_repaint();
         }
     }
