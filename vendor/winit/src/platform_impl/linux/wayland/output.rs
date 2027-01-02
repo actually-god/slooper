@@ -40,12 +40,17 @@ impl MonitorHandle {
 
     /// SLOOPER PATCH: name, position and size, for `types::xdg_session`.
     pub(crate) fn place(&self) -> String {
+        let ((x, y), (w, h)) = self.logical_area();
+        format!("{}:{x},{y},{w}x{h}", self.name().unwrap_or_default())
+    }
+
+    /// SLOOPER PATCH: position and size.
+    pub(crate) fn logical_area(&self) -> ((i32, i32), (i32, i32)) {
         let output_data = self.proxy.data::<OutputData>().unwrap();
         output_data.with_output_info(|info| {
-            let (x, y) = info.logical_position.unwrap_or(info.location);
             let mode = info.modes.iter().find(|mode| mode.current).map(|mode| mode.dimensions);
-            let (w, h) = info.logical_size.or(mode).unwrap_or_default();
-            format!("{}:{x},{y},{w}x{h}", info.name.as_deref().unwrap_or_default())
+            let size = info.logical_size.or(mode).unwrap_or_default();
+            (info.logical_position.unwrap_or(info.location), size)
         })
     }
 

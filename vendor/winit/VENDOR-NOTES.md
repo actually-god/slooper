@@ -34,7 +34,9 @@ next to this file). Every deviation is marked `SLOOPER PATCH`:
   window for `xdg-session-management` (`protocols/`, copied from
   wayland-protocols 0.32.13, whose crate has no Rust module for it yet). The
   name includes the layout of the displays, because KWin keeps one position per
-  name and ignores it in any other layout. Needs `wayland-scanner`. Hooks:
+  name and ignores it in any other layout. For a layout without a spot,
+  `org_kde_plasma_shell` puts the window in the middle of the display it was on
+  (`window_display` tells which). Needs `wayland-scanner`. Hooks:
   `state.rs`, `window/mod.rs`, `window/state.rs`, `output.rs`. `new_output` in
   `state.rs` also no longer lists the displays there at start twice.
   Tests: `src/v3950_wayland_restore_tests.rs`. By hand: `kwin_wayland --virtual

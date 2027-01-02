@@ -793,6 +793,8 @@ pub struct ExternalWin {
     pub pos: [f32; 2],
     pub area: [f32; 2],
     pub size: [f32; 2],
+    /// Wayland: the display it was on. The desktop knows the spot.
+    pub wayland_display: String,
 }
 
 /// Keyed like [`DockHist`].

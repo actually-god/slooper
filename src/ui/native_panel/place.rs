@@ -22,7 +22,7 @@ pub(in crate::ui) struct Display {
 
 type Spot = (Option<Pos2>, Vec2);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::ui) struct Track {
     corner: Option<Pos2>,
     until: f64,
@@ -31,6 +31,10 @@ pub(in crate::ui) struct Track {
     restored: bool,
     rest: Option<Spot>,
     moved: Option<f64>,
+    /// Wayland: the display it is on. Another one later is the user's choice,
+    /// if the displays didn't change.
+    on: Option<String>,
+    on_moved: Option<f64>,
 }
 
 /// None without an OS window (tests).
@@ -56,8 +60,8 @@ pub(in crate::ui) fn set_displays(ctx: &egui::Context, app: &mut App, now: Vec<D
     for idx in open {
         let Some(win) = app.external_wins.get(&dock_hist_key(app, idx)) else { continue };
         let (corner, size) = place(win, &app.displays, home(ctx), ctx.zoom_factor());
+        start(ctx, app, idx, corner, true);
         if corner.is_some() {
-            start(ctx, app, idx, corner, true);
             if let Some(h) = app.native_panels.get_mut(&idx) {
                 h.size = size;
             }
@@ -99,7 +103,7 @@ fn place(win: &ExternalWin, displays: &[Display], home: Option<Pos2>, zoom: f32)
 
 fn start(ctx: &egui::Context, app: &mut App, idx: usize, corner: Option<Pos2>, restored: bool) {
     let until = ctx.input(|i| i.time) + SETTLE_S;
-    app.native_track.insert(idx, Track { corner, until, restored, rest: None, moved: None });
+    app.native_track.insert(idx, Track { corner, until, restored, rest: None, moved: None, on: None, on_moved: None });
 }
 
 /// A window just went outside. Dropped: that is its new spot. Otherwise (the
@@ -112,6 +116,8 @@ pub(super) fn opened(ctx: &egui::Context, app: &mut App, idx: usize, dropped: bo
     let ppp = ctx.pixels_per_point();
     let corner = position.map(|p| p * ppp);
     remember(app, idx, corner, size, ppp);
+    let key = dock_hist_key(app, idx);
+    app.external_wins.entry(key).or_default().wayland_display.clear();
     app.side_dirty = true;
     start(ctx, app, idx, corner, false);
 }
@@ -175,7 +181,8 @@ pub(super) fn before_show(app: &App, idx: usize) {
     #[cfg(target_os = "linux")]
     {
         let name = dock_hist_key(app, idx);
-        winit::platform::wayland::name_next_window(Some((app.window_session.clone(), name)));
+        let display = app.external_wins.get(&name).map(|w| w.wayland_display.clone()).unwrap_or_default();
+        winit::platform::wayland::name_next_window(Some((app.window_session.clone(), name, display)));
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (app, idx);
@@ -194,6 +201,52 @@ pub(super) fn after_show(app: &mut App) {
     let _ = app;
 }
 
+/// The display a window is on, which is all Wayland tells.
+fn wayland_display(key: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(on) = TEST_DISPLAY.with(|d| d.borrow().clone()) {
+        return Some(on);
+    }
+    #[cfg(target_os = "linux")]
+    return winit::platform::wayland::window_display(key);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = key;
+        None
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::ui) static TEST_DISPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Save the display a Wayland window is on once the user took it there. Where
+/// the desktop put it for want of its own display doesn't count.
+fn track_display(ctx: &egui::Context, app: &mut App, idx: usize, now: f64) {
+    let key = dock_hist_key(app, idx);
+    let Some(on) = wayland_display(&key) else { return };
+    let (Some(t), Some(win)) = (app.native_track.get_mut(&idx), app.external_wins.get_mut(&key)) else { return };
+    if now < t.until || t.on.is_none() {
+        t.on = Some(on);
+        t.on_moved = None;
+    } else if t.on.as_ref() == Some(&on) {
+        t.on_moved = None;
+    } else if now - *t.on_moved.get_or_insert(now) < SETTLE_S {
+        ctx.request_repaint_after_secs(SETTLE_S as f32);
+        return;
+    } else {
+        t.on = Some(on);
+        t.on_moved = None;
+        win.wayland_display.clear();
+    }
+    if now < t.until || !win.wayland_display.is_empty() {
+        return;
+    }
+    win.wayland_display = t.on.clone().unwrap_or_default();
+    app.side_dirty = true;
+}
+
 /// After the child painted: bring it to its spot, then follow the user.
 pub(super) fn track(ctx: &egui::Context, app: &mut App, idx: usize) {
     let id = viewport(idx);
@@ -203,6 +256,7 @@ pub(super) fn track(ctx: &egui::Context, app: &mut App, idx: usize) {
         (v.outer_rect.map(|r| r.min * ppp), i.viewport_rect().size(), ppp, away)
     });
     let now = ctx.input(|i| i.time);
+    track_display(ctx, app, idx, now);
     let Some(t) = app.native_track.get_mut(&idx).filter(|_| !away) else { return };
     if now < t.until || (t.restored && t.rest.is_none()) {
         if let Some((want, _)) = t.corner.zip(at).filter(|(w, a)| (*w - *a).abs().max_elem() > 2.0) {

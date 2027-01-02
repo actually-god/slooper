@@ -2,16 +2,27 @@
 //!
 //! A Wayland program can't read or set the position of a window. It can name
 //! the window, and the compositor puts it back where the one of that name last
-//! was (`xdg-session-management`).
+//! was (`xdg-session-management`). KWin knows no spot after the displays were
+//! rearranged or rescaled. Then `org_kde_plasma_shell` at least puts the window
+//! on the display it was on.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sctk::globals::GlobalData;
 use sctk::reexports::client::globals::{BindError, GlobalList};
+use sctk::compositor::SurfaceData;
+use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle};
 use sctk::shell::xdg::window::Window;
+use sctk::shell::WaylandSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
+use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_surface::OrgKdePlasmaSurface;
+
+use crate::dpi::LogicalSize;
 
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::state::WinitState;
@@ -36,13 +47,16 @@ mod protocol {
 }
 
 thread_local! {
-    /// Session id (may be empty) and name for the next window of this thread.
-    static NEXT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    /// Session id (may be empty), name, and display (may be empty) for the next
+    /// window of this thread.
+    static NEXT: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
+    /// The display each named window is on.
+    static ON: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// The id the compositor gave our session.
     static ID: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-pub fn name_next_window(window: Option<(String, String)>) {
+pub fn name_next_window(window: Option<(String, String, String)>) {
     NEXT.with(|next| *next.borrow_mut() = window);
 }
 
@@ -50,9 +64,14 @@ pub fn session_id() -> Option<String> {
     ID.with(|id| id.borrow().clone())
 }
 
+pub fn display_of(name: &str) -> Option<String> {
+    ON.with(|on| on.borrow().get(name).cloned())
+}
+
 #[derive(Debug)]
 pub struct WindowSessions {
     manager: XdgSessionManagerV1,
+    plasma: Option<OrgKdePlasmaShell>,
     session: Option<XdgSessionV1>,
     /// Another running copy of the program took the session over.
     replaced: bool,
@@ -66,7 +85,8 @@ impl WindowSessions {
         queue_handle: &QueueHandle<WinitState>,
     ) -> Result<Self, BindError> {
         let manager = globals.bind(queue_handle, 1..=1, GlobalData)?;
-        Ok(Self { manager, session: None, replaced: false, open: Default::default() })
+        let plasma = globals.bind(queue_handle, 1..=1, GlobalData).ok();
+        Ok(Self { manager, plasma, session: None, replaced: false, open: Default::default() })
     }
 
     /// Call before the first commit of `window`.
@@ -76,7 +96,7 @@ impl WindowSessions {
         monitors: Arc<Mutex<Vec<MonitorHandle>>>,
         queue_handle: &QueueHandle<WinitState>,
     ) -> Option<RestoredWindow> {
-        let (id, name) = NEXT.with(|next| next.borrow_mut().take())?;
+        let (id, name, display) = NEXT.with(|next| next.borrow_mut().take())?;
         if self.replaced || self.open.lock().unwrap().contains(&name) {
             return None;
         }
@@ -87,17 +107,26 @@ impl WindowSessions {
         let displays = layout(&monitors);
         let toplevel = window.xdg_toplevel().clone();
         let full = format!("{name}@{displays}");
-        let handle = session.restore_toplevel(&toplevel, full, queue_handle, GlobalData);
+        let known = Arc::new(AtomicBool::new(false));
+        let handle = session.restore_toplevel(&toplevel, full, queue_handle, known.clone());
+        let plasma = self.plasma.as_ref().filter(|_| !display.is_empty());
+        let plasma =
+            plasma.map(|p| p.get_surface(window.wl_surface(), queue_handle, GlobalData));
         self.open.lock().unwrap().push(name.clone());
         Some(RestoredWindow {
             handle,
             session: session.clone(),
             toplevel,
+            surface: window.wl_surface().clone(),
             queue_handle: queue_handle.clone(),
             name,
             open: self.open.clone(),
             monitors,
             displays,
+            display,
+            known,
+            plasma,
+            placed: false,
         })
     }
 }
@@ -118,12 +147,19 @@ pub struct RestoredWindow {
     handle: XdgToplevelSessionV1,
     session: XdgSessionV1,
     toplevel: XdgToplevel,
+    surface: WlSurface,
     queue_handle: QueueHandle<WinitState>,
     name: String,
     open: Arc<Mutex<Vec<String>>>,
     monitors: Arc<Mutex<Vec<MonitorHandle>>>,
     /// The layout when the window opened.
     displays: String,
+    /// The display it was on last time.
+    display: String,
+    /// The compositor knew a spot for this layout.
+    known: Arc<AtomicBool>,
+    plasma: Option<OrgKdePlasmaSurface>,
+    placed: bool,
 }
 
 /// The displays and where they are. A spot is only good for one layout, so each
@@ -136,6 +172,31 @@ fn layout(monitors: &Mutex<Vec<MonitorHandle>>) -> String {
 }
 
 impl RestoredWindow {
+    /// Call after the first configure: by then the compositor has said whether
+    /// it knew a spot. If not, the middle of the window's display.
+    pub fn place(&mut self, size: LogicalSize<u32>) {
+        if std::mem::replace(&mut self.placed, true) || self.known.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(plasma) = &self.plasma else { return };
+        let monitors = self.monitors.lock().unwrap();
+        let own = monitors.iter().find(|m| m.name().as_deref() == Some(self.display.as_str()));
+        if let Some(((x, y), (w, h))) = own.map(MonitorHandle::logical_area) {
+            let room = |display: i32, window: u32| (display - window as i32).max(0) / 2;
+            plasma.set_position(x + room(w, size.width), y + room(h, size.height));
+        }
+    }
+
+    /// The window entered or left a display. While it is on two, the one it was
+    /// on first counts.
+    pub fn moved(&self) {
+        let data = self.surface.data::<SurfaceData>();
+        let on = data.and_then(|d| d.outputs().next()).and_then(|o| MonitorHandle::new(o).name());
+        if let Some(on) = on {
+            ON.with(|map| map.borrow_mut().insert(self.name.clone(), on));
+        }
+    }
+
     /// Call before the window goes away. If the layout changed since it opened,
     /// its position belongs to the new one.
     pub fn closing(&mut self) {
@@ -144,7 +205,10 @@ impl RestoredWindow {
             self.handle.destroy();
             let name = format!("{}@{now}", self.name);
             self.handle =
-                self.session.add_toplevel(&self.toplevel, name, &self.queue_handle, GlobalData);
+                self.session.add_toplevel(&self.toplevel, name, &self.queue_handle, self.known.clone());
+        }
+        if let Some(plasma) = self.plasma.take() {
+            plasma.destroy();
         }
     }
 }
@@ -153,6 +217,7 @@ impl Drop for RestoredWindow {
     fn drop(&mut self) {
         self.handle.destroy();
         self.open.lock().unwrap().retain(|name| *name != self.name);
+        ON.with(|on| on.borrow_mut().remove(&self.name));
     }
 }
 
@@ -189,11 +254,37 @@ impl Dispatch<XdgSessionManagerV1, GlobalData, WinitState> for WindowSessions {
     }
 }
 
-impl Dispatch<XdgToplevelSessionV1, GlobalData, WinitState> for WindowSessions {
+impl Dispatch<XdgToplevelSessionV1, Arc<AtomicBool>, WinitState> for WindowSessions {
     fn event(
         _: &mut WinitState,
         _: &XdgToplevelSessionV1,
         _: <XdgToplevelSessionV1 as Proxy>::Event,
+        known: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<WinitState>,
+    ) {
+        // The only event there is: `restored`.
+        known.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Dispatch<OrgKdePlasmaShell, GlobalData, WinitState> for WindowSessions {
+    fn event(
+        _: &mut WinitState,
+        _: &OrgKdePlasmaShell,
+        _: <OrgKdePlasmaShell as Proxy>::Event,
+        _: &GlobalData,
+        _: &Connection,
+        _: &QueueHandle<WinitState>,
+    ) {
+    }
+}
+
+impl Dispatch<OrgKdePlasmaSurface, GlobalData, WinitState> for WindowSessions {
+    fn event(
+        _: &mut WinitState,
+        _: &OrgKdePlasmaSurface,
+        _: <OrgKdePlasmaSurface as Proxy>::Event,
         _: &GlobalData,
         _: &Connection,
         _: &QueueHandle<WinitState>,
@@ -203,4 +294,6 @@ impl Dispatch<XdgToplevelSessionV1, GlobalData, WinitState> for WindowSessions {
 
 delegate_dispatch!(WinitState: [XdgSessionManagerV1: GlobalData] => WindowSessions);
 delegate_dispatch!(WinitState: [XdgSessionV1: GlobalData] => WindowSessions);
-delegate_dispatch!(WinitState: [XdgToplevelSessionV1: GlobalData] => WindowSessions);
+delegate_dispatch!(WinitState: [XdgToplevelSessionV1: Arc<AtomicBool>] => WindowSessions);
+delegate_dispatch!(WinitState: [OrgKdePlasmaShell: GlobalData] => WindowSessions);
+delegate_dispatch!(WinitState: [OrgKdePlasmaSurface: GlobalData] => WindowSessions);

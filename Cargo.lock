@@ -3443,6 +3443,7 @@ dependencies = [
  "vst2",
  "vst3-host",
  "wayland-protocols",
+ "wayland-protocols-plasma",
  "wayland-scanner",
  "wayland-server",
  "wgpu",
@@ -4249,6 +4250,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]

@@ -308,6 +308,15 @@ impl WindowHandler for WinitState {
             .unwrap()
             .configure(configure, &self.shm, &self.subcompositor_state);
 
+        // SLOOPER PATCH: see `types::xdg_session`.
+        if let Some(window) = self.windows.get_mut().get(&window_id) {
+            let mut window = window.lock().unwrap();
+            let size = window.inner_size();
+            if let Some(restored) = &mut window.restored {
+                restored.place(size);
+            }
+        }
+
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
         self.window_requests
@@ -319,6 +328,21 @@ impl WindowHandler for WinitState {
 
         // Manually mark that we've got an event, since configure may not generate a resize.
         self.dispatched_events = true;
+    }
+}
+
+impl WinitState {
+    /// SLOOPER PATCH: redraws, so that the program can ask where the window is.
+    fn window_changed_display(&mut self, surface: &WlSurface) {
+        let id = super::make_wid(surface);
+        let Some(window) = self.windows.get_mut().get(&id) else { return };
+        let window = window.lock().unwrap();
+        let Some(restored) = &window.restored else { return };
+        restored.moved();
+        if let Some(requests) = self.window_requests.get_mut().get(&id) {
+            requests.redraw_requested.store(true, Ordering::Relaxed);
+            self.dispatched_events = true;
+        }
     }
 }
 
@@ -370,18 +394,20 @@ impl CompositorHandler for WinitState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
+        surface: &WlSurface,
         _: &WlOutput,
     ) {
+        self.window_changed_display(surface);
     }
 
     fn surface_leave(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
+        surface: &WlSurface,
         _: &WlOutput,
     ) {
+        self.window_changed_display(surface);
     }
 
     fn scale_factor_changed(

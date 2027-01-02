@@ -1,6 +1,7 @@
 //! v3950: a Wayland desktop puts a named window back where it was. The desktop
 //! here writes down what it is asked; a real one does the rest.
 
+use wayland_protocols_plasma::plasma_shell::server::{org_kde_plasma_shell, org_kde_plasma_surface};
 use wayland_server::protocol::wl_output;
 
 use super::*;
@@ -23,7 +24,20 @@ mod protocol {
 
 const CHILD: &str = "SLOOPER_V3950_CHILD";
 
-globals!(xdg_session_manager_v1::XdgSessionManagerV1);
+/// Names this desktop has a spot for.
+static KNOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+globals!(xdg_session_manager_v1::XdgSessionManagerV1, org_kde_plasma_shell::OrgKdePlasmaShell);
+requests!(org_kde_plasma_shell::OrgKdePlasmaShell, |_me, _from, req, init| {
+    if let org_kde_plasma_shell::Request::GetSurface { id, .. } = req {
+        init.init(id, ());
+    }
+});
+requests!(org_kde_plasma_surface::OrgKdePlasmaSurface, |me, _from, req, _init| {
+    if let org_kde_plasma_surface::Request::SetPosition { x, y } = req {
+        me.log.lock().unwrap().push(format!("< put at {x},{y}"));
+    }
+});
 requests!(wl_output::WlOutput, |_me, _from, _req, _init| ());
 requests!(xdg_toplevel_session_v1::XdgToplevelSessionV1, |me, _from, req, _init| {
     if let xdg_toplevel_session_v1::Request::Destroy = req {
@@ -39,7 +53,13 @@ requests!(xdg_session_manager_v1::XdgSessionManagerV1, |me, _from, req, init| {
 requests!(xdg_session_v1::XdgSessionV1, |me, _from, req, init| {
     let line = match req {
         xdg_session_v1::Request::RestoreToplevel { id, name, .. } => {
-            init.init(id, ());
+            let handle = init.init(id, ());
+            let mut known = KNOWN.lock().unwrap();
+            if known.contains(&name) {
+                handle.restored();
+            } else {
+                known.push(name.clone());
+            }
             // After the first configure it is a protocol error.
             format!("< restore {name}{}", if me.configured { " too late" } else { "" })
         }
@@ -87,9 +107,12 @@ impl ApplicationHandler for Windows {
         let Some(next) = self.todo.lock().unwrap().first().cloned() else { return };
         self.app.window = None;
         if let Some(name) = next.strip_prefix("open ") {
-            let named = (!name.is_empty()).then(|| ("old id".to_string(), name.to_string()));
+            let (name, display) = name.split_once(" on ").unwrap_or((name, ""));
+            let named = (!name.is_empty()).then(|| ("old id".into(), name.into(), display.into()));
             name_next_window(named);
-            self.app.window = Some(el.create_window(Window::default_attributes()).unwrap());
+            let size = winit::dpi::LogicalSize::new(400, 200);
+            let look = Window::default_attributes().with_inner_size(size);
+            self.app.window = Some(el.create_window(look).unwrap());
             assert_eq!(window_session_id().as_deref(), Some("new id"));
         }
         self.todo.lock().unwrap().remove(0);
@@ -111,6 +134,19 @@ fn restore_script(s: &mut Script, todo: Log, second: wayland_server::backend::Gl
     // The desktop notes the position when the window goes, so that is first.
     step(s, "close", &["< window gone", "< handle gone"]);
     // The name is free again, and there is still the one session.
+    step(s, "open rack", &[both]);
+
+    step(s, "close", &["< window gone", "< handle gone"]);
+
+    // No spot for this layout: the middle of the display it was on.
+    let new = both.replace("rack", "roll");
+    step(s, "open roll on out1", &[&new, "< put at 2200,500"]);
+    step(s, "close", &["< window gone", "< handle gone"]);
+    step(s, "open roll on out1", &[&new]);
+    step(s, "close", &["< window gone", "< handle gone"]);
+    // That display isn't there: the desktop chooses.
+    step(s, "open drums on out7", &[&both.replace("rack", "drums")]);
+    step(s, "close", &["< window gone", "< handle gone"]);
     step(s, "open rack", &[both]);
 
     // Unplugged while open: the spot with both displays stays as it was.
@@ -147,6 +183,7 @@ fn v3950_wayland_names_the_window_for_the_desktop() {
     let script = Script::new();
     let dh = script.display.handle();
     dh.create_global::<Desktop, xdg_session_manager_v1::XdgSessionManagerV1, ()>(1, ());
+    dh.create_global::<Desktop, org_kde_plasma_shell::OrgKdePlasmaShell, ()>(1, ());
     dh.create_global::<Desktop, wl_output::WlOutput, i32>(4, 0);
     let second = dh.create_global::<Desktop, wl_output::WlOutput, i32>(4, 1);
     let todo = Log::default();

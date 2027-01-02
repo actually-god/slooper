@@ -13,7 +13,7 @@ pub use crate::platform_impl::platform::{OsError, WindowId};
 pub use event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 pub use output::{MonitorHandle, VideoModeHandle};
 pub use seat::SeatClipboard;
-pub use types::xdg_session::{name_next_window, session_id};
+pub use types::xdg_session::{display_of, name_next_window, session_id};
 pub use window::Window;
 
 mod event_loop;

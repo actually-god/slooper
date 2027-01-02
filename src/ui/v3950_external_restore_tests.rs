@@ -299,3 +299,29 @@ fn v3950_bad_entries_never_cost_the_config() {
     assert_eq!(cfg.external_wins.keys().collect::<Vec<_>>(), ["drums"]);
     assert_eq!(cfg.external_wins["drums"].size, [80.0, crate::config::DOCK_HIST_MAX_PX]);
 }
+
+/// Wayland tells only the display. What the user chose is saved; where the
+/// desktop put the window while that display was away is not.
+#[test]
+fn v3950_wayland_remembers_the_display_the_user_chose() {
+    use super::native_panel::place::TEST_DISPLAY;
+    let on = |d: Option<&str>| TEST_DISPLAY.with(|t| *t.borrow_mut() = d.map(String::from));
+    let saved = |r: &Rig| r.app.external_wins["rack"].wayland_display.clone();
+    on(Some("main"));
+    let mut r = parked("v3950wl");
+    r.settle();
+    assert_eq!(saved(&r), "main");
+    on(Some("left"));
+    r.settle();
+    assert_eq!(saved(&r), "left", "the user moved it");
+
+    r.desktop.borrow_mut().displays.truncate(1);
+    on(Some("main"));
+    r.settle();
+    assert_eq!(saved(&r), "left", "unplugged");
+    r.app.save_config();
+    let mut r = r.restart();
+    r.settle();
+    assert_eq!(saved(&r), "left", "restarted without it");
+    on(None);
+}

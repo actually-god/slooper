@@ -738,6 +738,8 @@ so concurrent additions survive. Do not add new registrations or pin
      saved spot until the user moves it, so a replugged display gets it back.
      Wayland tells no positions: there the compositor restores the window by
      its name (`Config.window_session`, vendor/winit `types/xdg_session.rs`).
+     After displays were rearranged or rescaled KWin has no spot, and the window
+     opens in the middle of `ExternalWin.wayland_display`.
      Without `xdg_session_manager_v1` only "outside" and the size return.
 10. **EXPORT IDENTITY (v48)**: offline renders reproduce the live bus — a
    track's clip sum (per-clip gain × fade, post vol × gain trim) feeds ONE
