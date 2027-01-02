@@ -355,6 +355,8 @@
 #[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
 // v3930: the dark / light dropdown in Settings has a search box.
 #[path = "v3930_theme_variant_search_tests.rs"] mod v3930_theme_variant_search_pins;
+// v4130: and so has the ui theme dropdown beside it.
+#[path = "v4130_ui_theme_search_tests.rs"] mod v4130_ui_theme_search_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
