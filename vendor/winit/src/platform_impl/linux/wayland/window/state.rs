@@ -1155,7 +1155,9 @@ impl WindowState {
 impl Drop for WindowState {
     fn drop(&mut self) {
         // SLOOPER PATCH: has to come before the window goes away.
-        self.restored.take_if(|restored| !restored.same_displays());
+        if let Some(restored) = &mut self.restored {
+            restored.closing();
+        }
 
         if let Some(blur) = self.blur.take() {
             blur.release();

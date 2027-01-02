@@ -182,7 +182,11 @@ const SIZE: Vec2 = vec2(620.0, 540.0);
 
 #[test]
 fn v3950_restart_returns_to_its_display_with_negative_origin() {
-    let mut r = parked("v3950home").restart();
+    let mut r = parked("v3950home");
+    r.app.window_session = "from the desktop".into();
+    r.app.save_config();
+    let mut r = r.restart();
+    assert_eq!(r.app.window_session, "from the desktop");
     r.settle();
     r.near(SPOT, SIZE);
     assert!(!is_docked(&r.app, 0));

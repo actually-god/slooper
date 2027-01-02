@@ -784,7 +784,7 @@ impl DockHist {
 /// v3950: where a window last sat outside the main window. `pos` counts from
 /// the corner of `display` and `area` is that display's size, both in its own
 /// points (pixels / scale). `size` is in GUI points. An empty `display`: the
-/// desktop never told us (Wayland).
+/// desktop never told us (Wayland, see `window_session`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalWin {

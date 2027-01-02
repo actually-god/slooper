@@ -11,6 +11,7 @@ use sctk::globals::GlobalData;
 use sctk::reexports::client::globals::{BindError, GlobalList};
 use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle};
 use sctk::shell::xdg::window::Window;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::state::WinitState;
@@ -83,11 +84,21 @@ impl WindowSessions {
             let id = Some(id).filter(|id| !id.is_empty());
             self.manager.get_session(Reason::Launch, id, queue_handle, GlobalData)
         });
-        let toplevel = window.xdg_toplevel();
-        let handle = session.restore_toplevel(toplevel, name.clone(), queue_handle, GlobalData);
+        let displays = layout(&monitors);
+        let toplevel = window.xdg_toplevel().clone();
+        let full = format!("{name}@{displays}");
+        let handle = session.restore_toplevel(&toplevel, full, queue_handle, GlobalData);
         self.open.lock().unwrap().push(name.clone());
-        let displays = names(&monitors);
-        Some(RestoredWindow { handle, name, open: self.open.clone(), monitors, displays })
+        Some(RestoredWindow {
+            handle,
+            session: session.clone(),
+            toplevel,
+            queue_handle: queue_handle.clone(),
+            name,
+            open: self.open.clone(),
+            monitors,
+            displays,
+        })
     }
 }
 
@@ -105,25 +116,36 @@ impl Drop for WindowSessions {
 #[derive(Debug)]
 pub struct RestoredWindow {
     handle: XdgToplevelSessionV1,
+    session: XdgSessionV1,
+    toplevel: XdgToplevel,
+    queue_handle: QueueHandle<WinitState>,
     name: String,
     open: Arc<Mutex<Vec<String>>>,
     monitors: Arc<Mutex<Vec<MonitorHandle>>>,
-    /// The displays there were when the window opened.
-    displays: Vec<String>,
+    /// The layout when the window opened.
+    displays: String,
 }
 
-fn names(monitors: &Mutex<Vec<MonitorHandle>>) -> Vec<String> {
-    let mut names: Vec<_> =
-        monitors.lock().unwrap().iter().filter_map(MonitorHandle::name).collect();
-    names.sort_unstable();
-    names
+/// The displays and where they are. A spot is only good for one layout, so each
+/// has its own name. Otherwise a run with a display unplugged would overwrite
+/// the spot on it.
+fn layout(monitors: &Mutex<Vec<MonitorHandle>>) -> String {
+    let mut displays: Vec<_> = monitors.lock().unwrap().iter().map(MonitorHandle::place).collect();
+    displays.sort_unstable();
+    displays.join("+")
 }
 
 impl RestoredWindow {
-    /// False once a display was plugged in or unplugged. A spot noted now
-    /// would overwrite the one that belongs to the displays there were.
-    pub fn same_displays(&self) -> bool {
-        names(&self.monitors) == self.displays
+    /// Call before the window goes away. If the layout changed since it opened,
+    /// its position belongs to the new one.
+    pub fn closing(&mut self) {
+        let now = layout(&self.monitors);
+        if now != self.displays {
+            self.handle.destroy();
+            let name = format!("{}@{now}", self.name);
+            self.handle =
+                self.session.add_toplevel(&self.toplevel, name, &self.queue_handle, GlobalData);
+        }
     }
 }
 

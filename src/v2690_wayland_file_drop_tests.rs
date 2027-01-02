@@ -108,7 +108,11 @@ requests!(wl_buffer::WlBuffer, |_me, _from, _req, _init| ());
 requests!(wl_callback::WlCallback, |_me, _from, _req, _init| ());
 requests!(wl_keyboard::WlKeyboard, |_me, _from, _req, _init| ());
 requests!(wl_data_source::WlDataSource, |_me, _from, _req, _init| ());
-requests!(xdg_toplevel::XdgToplevel, |_me, _from, _req, _init| ());
+requests!(xdg_toplevel::XdgToplevel, |me, _from, req, _init| {
+    if let xdg_toplevel::Request::Destroy = req {
+        me.log.lock().unwrap().push("< window gone".into());
+    }
+});
 requests!(wl_seat::WlSeat, |me, _from, req, init| {
     if let wl_seat::Request::GetKeyboard { id } = req {
         me.keyboards.push(init.init(id, ()));
@@ -155,6 +159,7 @@ requests!(xdg_wm_base::XdgWmBase, |_me, _from, req, init| {
 requests!(xdg_surface::XdgSurface, |me, from, req, init| {
     if let xdg_surface::Request::GetToplevel { id } = req {
         me.xdg = Some((from.clone(), init.init(id, ())));
+        me.configured = false;
     }
 });
 requests!(wl_data_device_manager::WlDataDeviceManager, |me, _from, req, init| match req {
@@ -181,6 +186,10 @@ requests!(wl_data_offer::WlDataOffer, |me, _from, req, _init| {
     };
     me.log.lock().unwrap().push(line);
 });
+
+/// Uses the macros above.
+#[path = "v3950_wayland_restore_tests.rs"]
+mod v3950_wayland_restore_tests;
 
 /// The desktop side of the test: one step at a time, each waiting for the
 /// window to have seen the one before.

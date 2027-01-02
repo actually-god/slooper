@@ -170,15 +170,11 @@ fn remember(app: &mut App, idx: usize, corner: Option<Pos2>, size: Vec2, ppp: f3
     }
 }
 
-/// On Wayland only the desktop knows positions. It restores a window by its
-/// name; each set of displays has its own, so that a start without one of them
-/// doesn't overwrite the spot on it.
+/// On Wayland only the desktop knows positions. It puts a window back by name.
 pub(super) fn before_show(app: &App, idx: usize) {
     #[cfg(target_os = "linux")]
     {
-        let mut on: Vec<&str> = app.displays.iter().map(|d| d.name.as_str()).collect();
-        on.sort_unstable();
-        let name = format!("{}@{}", dock_hist_key(app, idx), on.join("+"));
+        let name = dock_hist_key(app, idx);
         winit::platform::wayland::name_next_window(Some((app.window_session.clone(), name)));
     }
     #[cfg(not(target_os = "linux"))]

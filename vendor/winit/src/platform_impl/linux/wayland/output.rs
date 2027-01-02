@@ -38,6 +38,17 @@ impl MonitorHandle {
         output_data.with_output_info(|info| info.name.clone())
     }
 
+    /// SLOOPER PATCH: name, position and size, for `types::xdg_session`.
+    pub(crate) fn place(&self) -> String {
+        let output_data = self.proxy.data::<OutputData>().unwrap();
+        output_data.with_output_info(|info| {
+            let (x, y) = info.logical_position.unwrap_or(info.location);
+            let mode = info.modes.iter().find(|mode| mode.current).map(|mode| mode.dimensions);
+            let (w, h) = info.logical_size.or(mode).unwrap_or_default();
+            format!("{}:{x},{y},{w}x{h}", info.name.as_deref().unwrap_or_default())
+        })
+    }
+
     #[inline]
     pub fn native_identifier(&self) -> u32 {
         let output_data = self.proxy.data::<OutputData>().unwrap();

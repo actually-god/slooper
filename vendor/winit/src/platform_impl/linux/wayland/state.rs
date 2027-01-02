@@ -328,7 +328,12 @@ impl OutputHandler for WinitState {
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.monitors.lock().unwrap().push(MonitorHandle::new(output));
+        // SLOOPER PATCH: the displays there at start come here a second time,
+        // and the copy stayed when the display was unplugged.
+        let (output, mut monitors) = (MonitorHandle::new(output), self.monitors.lock().unwrap());
+        if !monitors.contains(&output) {
+            monitors.push(output);
+        }
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {

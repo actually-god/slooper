@@ -3443,6 +3443,7 @@ dependencies = [
  "vst2",
  "vst3-host",
  "wayland-protocols",
+ "wayland-scanner",
  "wayland-server",
  "wgpu",
  "windows",

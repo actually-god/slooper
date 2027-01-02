@@ -28,6 +28,17 @@ next to this file). Every deviation is marked `SLOOPER PATCH`:
   type, which is all the event loop reads. To check by hand: two displays on
   `Xvfb -crtcs 2@1600x1200`, turn one off with `xrandr`, and a slooper window
   that was on it moves to the other.
+* `src/platform_impl/linux/wayland/types/xdg_session.rs` (new) — a Wayland
+  program can't read or set window positions, so the compositor has to put a
+  window back. `name_next_window` in `platform/wayland.rs` names the next
+  window for `xdg-session-management` (`protocols/`, copied from
+  wayland-protocols 0.32.13, whose crate has no Rust module for it yet). The
+  name includes the layout of the displays, because KWin keeps one position per
+  name and ignores it in any other layout. Needs `wayland-scanner`. Hooks:
+  `state.rs`, `window/mod.rs`, `window/state.rs`, `output.rs`. `new_output` in
+  `state.rs` also no longer lists the displays there at start twice.
+  Tests: `src/v3950_wayland_restore_tests.rs`. By hand: `kwin_wayland --virtual
+  --output-count 2` in its own D-Bus session, with `kscreen-doctor` to unplug.
 
 * `src/platform_impl/linux/wayland/` — upstream has no `wl_data_device` code,
   so a native Wayland window got no file drops. `seat/file_drop.rs` (new) sends
