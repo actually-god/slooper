@@ -978,6 +978,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\twindow_slot_menu\tapp.dock_just_floated = Some(idx);", n: 1, why: "skip:window-chrome — float bookkeeping for window menus (v76 R3)" },
     Ex { kind: "fn", site: "ui.rs\tcapture_midi_msg\tcapture_midi_msg", n: 1, why: "skip:same-view — per-message RT capture; the armed indicator and MIDI monitor show it live; echoing each message floods the strip (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tdelete_clips\tdelete_clips", n: 1, why: "skip:helper-owned — v291 shared body of the Delete key and MCP clips.delete; each CALLER echoes in its own voice (delete_selection status line / the MCP ack), v186 set_track_route precedent" },
+    Ex { kind: "fn", site: "ui.rs\topen_value_menu\topen_value_menu", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "fn", site: "ui.rs\tdock_at\tdock_at", n: 1, why: "skip:window-chrome — dock/float visibly rearranges windows; echo would be noise (v76 R3)" },
     Ex { kind: "fn", site: "ui.rs\tdock_last\tdock_last", n: 1, why: "skip:window-chrome — dock/float visibly rearranges windows; echo would be noise (v76 R3)" },
     Ex { kind: "fn", site: "ui.rs\tdock_tab_into\tdock_tab_into", n: 1, why: "skip:window-chrome — tabbing visibly merges windows (v76 R3)" },

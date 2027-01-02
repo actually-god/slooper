@@ -4028,6 +4028,9 @@ pub struct App {
     /// widget cannot host an egui context menu (FX-script bridge sliders,
     /// the bpm text box): (track, target, current value, screen pos).
     value_menu: Option<(usize, String, f32, egui::Pos2)>,
+    value_menu_host: Option<native_panel::Host>,
+    /// Frames the open value menu has been held at the pointer (up to 2).
+    value_menu_held: u8,
     /// v20 R4: where a grid right-press LANDED — the menu's clip-vs-grid
     /// content is computed from this frozen point, never from wherever
     /// the pointer drifts while the overlay is open (the drifting hit-test
@@ -5032,6 +5035,8 @@ impl App {
             auto_pick_open: false,
             auto_pick_host: None,
             value_menu: None,
+            value_menu_host: None,
+            value_menu_held: 0,
             grid_menu_anchor: None,
             value_dialog: None,
             value_dialog_focus: false,
@@ -9391,7 +9396,7 @@ impl App {
                 .ctx()
                 .input(|i| i.pointer.interact_pos())
                 .unwrap_or_default();
-            self.value_menu = Some((loop_i, target, v, pos));
+            self.open_value_menu(loop_i, target, v, pos);
         }
         if let Some((loop_i, target, v)) = dbl_req {
             self.value_dialog = Some((loop_i, target.clone(), value_user_display(&target, v)));
@@ -21325,7 +21330,7 @@ impl App {
                     .inner;
                 if r.secondary_clicked() {
                     let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| r.rect.center());
-                    self.value_menu = Some((t, pd.target(k), pd.norm(nv), pos));
+                    self.open_value_menu(t, pd.target(k), pd.norm(nv), pos);
                 }
                 r.on_hover_text(format!("{}: {}\n{}", pd.label, c.names[shown], crate::fxgui::PICKER_TIP));
                 if idx != shown {
@@ -25952,7 +25957,8 @@ impl App {
             // v541: the mini 'Set value' menu is a plain egui Window, not a
             // Popup, so any_popup_open() is false while it is up — cover it
             // via its own state, and keep the wheel live over its layer.
-            let mini_menu = self.value_menu.is_some();
+            // One in its own window covers nothing here.
+            let mini_menu = self.value_menu.is_some() && self.value_menu_host.is_none();
             // Check both the current pass's visible popups and egui's
             // open-popup memory. The Set value window is tracked separately.
             if ctx.any_popup_open() || egui::Popup::is_any_open(&ctx) || mini_menu {
@@ -26389,12 +26395,12 @@ impl App {
                 .trim()
                 .parse::<f32>()
                 .unwrap_or(self.bpm() as f32);
-            self.value_menu = Some((
+            self.open_value_menu(
                 self.selected,
                 crate::automation::TARGET_MASTER_TEMPO.to_string(),
                 cur,
                 pos,
-            ));
+            );
         }
 
         // v35 R1: the engine atomics are the REAL controls. Push on user
@@ -26950,11 +26956,21 @@ impl App {
         (open, resp)
     }
 
+    /// The one way to open the value menu: at the pointer in the main window,
+    /// replacing one that is already open there or outside.
+    fn open_value_menu(&mut self, track: usize, target: String, current: f32, pos: egui::Pos2) {
+        self.value_menu = Some((track, target, current, pos));
+        self.value_menu_armed = false;
+        self.value_menu_held = 0;
+        self.value_menu_host = None;
+    }
+
     /// v0.15: the two right-click popups every automatable value answers
     /// with — the desktop-style mini menu (for widgets that cannot host an
     /// egui context menu: the bpm box, FX-script bridge sliders) and the
     /// "Set value" dialog (1:1 user units).
     fn value_popups(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         // ---- mini menu at the click point ----
         if let Some((track, target, current, pos)) = self.value_menu.clone() {
             // One frame after opening: the right-click that OPENED it must
@@ -26969,25 +26985,63 @@ impl App {
             // With it, a fresh request re-opens, and X-close clears the
             // field here so state and memory agree.
             let mut open = true;
-            let resp = egui::Window::new(crate::kit::dialog_title(crate::automation::describe_target(&target)))
-                .id(egui::Id::new("value_menu"))
-                .open(&mut open)
-                .fixed_pos(pos)
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    let tgt = target.clone();
-                    done = value_menu_items(ui, self, track, &tgt, current);
+            let id = egui::Id::new("value_menu");
+            let title = crate::automation::describe_target(&target);
+            let host = self.value_menu_host;
+            // Each time it opens at the pointer: two frames, as egui only
+            // guesses its size in the first. Not `current_pos`, which egui
+            // undoes on a window its title bar can move.
+            let hold = self.value_menu_held < 2;
+            self.value_menu_held += hold as u8;
+            let body = |ui: &mut egui::Ui| done = value_menu_items(ui, self, track, &target, current);
+            let rect = if let Some(host) = host {
+                let mut body = body;
+                let builder = host.builder(title).with_resizable(false);
+                ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+                    // The root's shortcut router never sees this window's keys.
+                    open &= !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+                    let frame = egui::Frame::central_panel(ui.style())
+                        .inner_margin(ui.spacing().window_margin)
+                        .fill(ui.visuals().window_fill());
+                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                        // Closing wins over a click on an item in the same frame.
+                        if open {
+                            body(ui);
+                        }
+                    });
                 });
-            if let Some(r) = resp {
-                let rect = r.response.rect;
+                // Any click in the main window is a click away from it.
+                Some(egui::Rect::NOTHING)
+            } else {
+                let mut window = egui::Window::new(crate::kit::dialog_title(title))
+                    .id(id)
+                    .open(&mut open)
+                    .drag_area(egui::WindowDrag::TitleBar)
+                    .collapsible(false)
+                    .resizable(false);
+                if hold {
+                    window = window.fixed_pos(pos);
+                }
+                window.show(&ctx, body).map(|r| r.response.rect)
+            };
+            if let Some(rect) = rect {
                 // v18 click-away law, v152 single seam (kit::armed_outside_click):
                 // A fresh click outside dismisses; the opening right-click
                 // releases inside. Escape is owned by the shortcut router.
                 let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, false);
+                // Only egui's own title drag moves the menu out.
+                let released = host.is_none()
+                    && !ctx.embed_viewports()
+                    && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                    && ctx.input(|i| i.pointer.primary_released());
                 if done || click_elsewhere || !open {
                     self.value_menu = None;
                     self.value_menu_armed = false;
+                } else if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                    let drop = p - egui::vec2(rect.width() * 0.5, 0.0);
+                    self.value_menu_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), rect.size()));
+                    self.status = "value menu: moved to a separate window".into();
+                    ctx.request_repaint();
                 }
             } else {
                 // Window could not draw at all — never keep stale state.
@@ -26996,6 +27050,13 @@ impl App {
             }
         } else {
             self.value_menu_armed = false;
+            self.value_menu_held = 0;
+        }
+        // One owner for every way a menu outside the main window goes: a
+        // pick, its close button, Escape in either window, or a click away.
+        if self.value_menu.is_none() && self.value_menu_host.take().is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         }
         // ---- v29: rack rename dialog (Enter/Apply commits) ----
         if let Some((path, mut draft, focus)) = self.rack_rename.clone() {
@@ -28640,7 +28701,7 @@ fn bind_value_controls(
             .input(|i| i.pointer.interact_pos())
             .unwrap_or_else(|| resp.rect.center());
         let t = owner.unwrap_or(app.selected);
-        app.value_menu = Some((t, target.to_string(), current, pos));
+        app.open_value_menu(t, target.to_string(), current, pos);
     }
     if resp.double_clicked() || sl_dbl {
         let t = owner.unwrap_or(app.selected);
