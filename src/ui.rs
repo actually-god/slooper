@@ -135,6 +135,7 @@ mod grain_view;
 mod tri_view;
 mod topbar_fit;
 mod win_find;
+mod native_panel;
 
 /// One row in the MIDI monitor log.
 #[derive(Clone)]
@@ -3218,6 +3219,8 @@ pub struct App {
     /// docked/hidden slots are cleared every frame by `free_drag_pass`, so
     /// a stale layer can never win a press. `None` = no float painted.
     win_float_layers: Vec<Option<egui::LayerId>>,
+    native_panels: HashMap<usize, native_panel::Host>,
+    detach_next: Option<usize>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
     win_layouts: Vec<crate::config::WinLayout>,
@@ -4657,6 +4660,8 @@ impl App {
             dyn_seed: dyn_seed_for(&cfg.dyn_docks),
             tab_rects: Vec::new(),
             win_float_layers: Vec::new(),
+            native_panels: HashMap::new(),
+            detach_next: None,
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
             palette: None,
@@ -5458,13 +5463,7 @@ impl App {
         // v1370: the rack search. Like the palette it runs before the
         // text-focus guard; dialogs and learn modes keep their keys.
         // v3630: a picker window in use searches its own list instead.
-        if self.command_key(ctx, MidiAction::SearchRack)
-            && !self.key_modal_open()
-            && self.learning_slot.is_none()
-            && self.midi_learning_slot.is_none()
-            && self.knob_learn.is_none()
-            && self.value_learning.is_none()
-        {
+        if self.search_key(ctx) {
             self.open_search(ctx);
             return;
         }
@@ -6234,6 +6233,16 @@ impl App {
     /// focused roll's key block all stand down — see `handle_shortcuts`.
     fn key_modal_open(&self) -> bool {
         self.show_tpl || self.other_key_modal_open()
+    }
+
+    fn search_key(&self, ctx: &egui::Context) -> bool {
+        self.command_key(ctx, MidiAction::SearchRack)
+            && !self.key_modal_open()
+            && self.learning_slot.is_none()
+            && self.midi_learning_slot.is_none()
+            && self.knob_learn.is_none()
+            && self.value_learning.is_none()
+            && self.pending_confirm.is_none()
     }
 
     /// [`Self::key_modal_open`] for every dialog but the track templates.
@@ -26755,6 +26764,7 @@ impl App {
     /// Runtime-only — a restart re-applies the store rect through the
     /// fresh-state `default_*` path, so nothing here needs persisting.
     fn request_float_rect(&mut self, idx: usize, r: [f32; 4]) {
+        self.native_panels.remove(&idx);
         let n = 4 + self.dyn_wins.len();
         if self.float_rect_req.len() < n {
             self.float_rect_req.resize(n, None);
@@ -28993,6 +29003,7 @@ fn over_side_window(app: &App, pt: egui::Pos2) -> bool {
     let hits = |idx: usize, a: [f32; 4]| {
         a[2] > 80.0
             && app.side_wins.dock[idx][0] != 1
+            && !app.native_panels.contains_key(&idx)
             && egui::Rect::from_min_size(egui::pos2(a[0], a[1]), egui::vec2(a[2], a[3]))
                 .contains(pt)
     };
@@ -29962,6 +29973,9 @@ fn note_float_layer(app: &mut App, idx: usize, layer: Option<egui::LayerId>) {
 /// canvas) register no area, so `layer_id_at` never names them; a popup or
 /// menu does, and it keeps the gesture (v3560).
 fn gesture_layer_owns(ctx: &egui::Context, app: &App, idx: usize, p: egui::Pos2) -> bool {
+    if app.native_panels.contains_key(&idx) {
+        return false;
+    }
     let top = ctx.layer_id_at(p);
     match top.map(|t| t.order) {
         Some(egui::Order::Middle) => {}
@@ -30975,6 +30989,7 @@ fn apply_win_layout(app: &mut App, name: &str) {
     let Some(lay) = app.win_layouts.iter().find(|l| l.name == name).cloned() else {
         return;
     };
+    app.native_panels.clear();
     app.side_wins = lay.side;
     app.dock_thick = Default::default(); // v3020: the layout brings its own
     // Visibility first: an opened window REGISTERS while drawing and the
@@ -31099,7 +31114,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     for idx in 0..n {
         if is_docked(app, idx) || !win_visible(app, idx) {
             app.win_float_layers[idx] = None;
+            app.native_panels.remove(&idx);
         }
+    }
+    // Slot menus can run mid-dock paint. Change owners before layout instead.
+    if let Some(idx) = app.detach_next.take().filter(|&i| i < n && win_visible(app, i)) {
+        native_panel::detach(ui.ctx(), app, idx, None);
     }
     // v3560: only the carry below moves a floating window. egui's own drag
     // moved it on a long press, from the painted title-bar buttons and, on
@@ -31355,6 +31375,8 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 }
+            } else if native_panel::available(ui.ctx(), idx) && pos.is_some() && !vp.contains(pt) {
+                native_panel::detach(ui.ctx(), app, idx, Some(pt - egui::vec2(grab[0], grab[1])));
             } else {
                 match drop_target(app, vp, pt, idx) {
                     // v47 R1: released over another docked window's header —
@@ -31895,6 +31917,14 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         undock_to(app, idx, [r[0], r[1]]);
         app.dock_just_floated = Some(idx);
         app.save_config();
+        *done = true;
+        ui.close();
+    }
+    if native_panel::available(ui.ctx(), idx) && ui.button("open in separate window")
+        .on_hover_text("Move to another display, just like dragging the title outside the main window")
+        .clicked()
+    {
+        app.detach_next = Some(idx);
         *done = true;
         ui.close();
     }
@@ -32600,6 +32630,12 @@ fn docked_window(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     let mut slot = ui.max_rect();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(*ui.layout()));
     docked_head(&mut child, app, idx);
+    // A primary floated by the header paints below in draw_float. Don't
+    // submit its body twice (the rack search would change layers mid-pass).
+    if idx < 4 && !is_docked(app, idx) {
+        ui.advance_cursor_after_rect(slot);
+        return;
+    }
     if app.dock_collapsed[idx] {
         slot.max.y = child.min_rect().max.y.min(slot.max.y);
     } else {
@@ -32730,6 +32766,9 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
 }
 
 fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
+    if let Some(&host) = app.native_panels.get(&idx) {
+        return native_panel::show(ui.ctx(), app, idx, host);
+    }
     let old = win_rect(app, idx);
     let known = old[2] > 80.0 && old[3] > 60.0;
     let fb = float_footprint(app, idx);
