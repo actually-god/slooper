@@ -367,6 +367,8 @@
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 
+#[path = "v3780_native_panel_tests.rs"] mod v3780_native_panel_pins;
+
 // v3640: the drum step grid.
 #[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;
 
