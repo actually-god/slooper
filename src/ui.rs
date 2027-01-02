@@ -45757,20 +45757,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 } else {
                     egui::ComboBox::from_id_salt("theme_cb")
                         .selected_text(variant_text)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut app.light_theme, false, "dark")
-                                .changed()
-                            {
-                                app.save_config();
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            for (light, name) in [(false, "dark"), (true, "light")] {
+                                if find.shows(name)
+                                    && ui.selectable_value(&mut app.light_theme, light, name).changed()
+                                {
+                                    app.save_config();
+                                }
                             }
-                            if ui
-                                .selectable_value(&mut app.light_theme, true, "light")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                        });
+                        }));
                 }
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()
