@@ -338,6 +338,9 @@ either **docked** into a screen edge or a **free-floating** window:
   *hide window SETTINGS* in **Ctrl+K**. It reopens where you left it.
   Its search box and category chips filter the list: type (e.g. `theme`) or
   tap a chip; click **all** to clear the filter.
+- The **theme** dropdown in the GUI section switches between dark and light. It
+  opens with a search box: type part of a name, then click it. While a custom
+  theme is active, that theme sets the variant and the dropdown is greyed out.
 
 #### Synth, effect and chain windows
 
@@ -1439,7 +1442,8 @@ checkbox. On the grid toolbar:
   marks every snap step (ruler and lanes) — line brightness runs
   **measure → beat → subdivision**; the tier vanishes when snap is the
   plain quarter note (the beat line already is the grid), when snap is off,
-  or when zoomed out so far the steps would crowd.
+  or when zoomed out so far the steps would crowd. The dropdown opens with a
+  search box: type part of a name, such as `trip` or `1/7`, then click a match.
 - **Custom fractions** — below the list, both the **quantize** and the
   **snap** dropdowns carry an entry row: a fixed **1**, a **/**, a small
   text field and **save**. Type the denominator N (a whole number, 1 to

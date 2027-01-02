@@ -39719,10 +39719,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .selected_text(app.snap_label())
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .height(snap_popup_h())
-                .show_ui(ui, |ui| {
+                // v3900: the open list has a search box.
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     s_changed = snap_selector_body(
                         ui,
-                        &Default::default(),
+                        find,
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39732,7 +39733,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                         &|l| format!("snap grid: {l}"),
                         &mut del,
                     );
-                });
+                }));
             if s_changed {
                 app.save_config();
             }
@@ -45756,20 +45757,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 } else {
                     egui::ComboBox::from_id_salt("theme_cb")
                         .selected_text(variant_text)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut app.light_theme, false, "dark")
-                                .changed()
-                            {
-                                app.save_config();
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            for (light, name) in [(false, "dark"), (true, "light")] {
+                                if find.shows(name)
+                                    && ui.selectable_value(&mut app.light_theme, light, name).changed()
+                                {
+                                    app.save_config();
+                                }
                             }
-                            if ui
-                                .selectable_value(&mut app.light_theme, true, "light")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                        });
+                        }));
                 }
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()

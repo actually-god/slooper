@@ -135,6 +135,8 @@
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
 // v3250: the snap dropdown of the roll has a search box.
 #[path = "v3250_roll_snap_search_tests.rs"] mod v3250_roll_snap_search_pins;
+// v3900: so has the one of the grid toolbar.
+#[path = "v3900_arranger_snap_search_tests.rs"] mod v3900_arranger_snap_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
@@ -347,6 +349,8 @@
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
 // v3680: the global crossfade switch and curve in Settings.
 #[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
+// v3930: the dark / light dropdown in Settings has a search box.
+#[path = "v3930_theme_variant_search_tests.rs"] mod v3930_theme_variant_search_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
