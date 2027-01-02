@@ -223,6 +223,8 @@ pub const RESTART: &[&str] = &[
     "sampler_maps",
     "side_wins",
     "dyn_docks",
+    "external_wins",
+    "window_session",
     "win_layouts",
     // v3600: read at boot. Listing a script never runs it.
     "script_actions",

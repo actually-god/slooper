@@ -163,7 +163,11 @@ fn main() -> eframe::Result {
                 let a = rs.adapter.get_info();
                 eprintln!("[slooper] adapter: {} ({:?}, {:?})", a.name, a.backend, a.device_type);
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some() {
+                slooper::wayland_swap::install(&cc.egui_ctx);
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             let _ = cc;
             let backend = slot.take().ok_or("slooper: the app was already created")?;
             Ok(Box::new(slooper::ui::Startup::new(backend)))

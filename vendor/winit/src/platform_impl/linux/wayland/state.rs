@@ -34,6 +34,7 @@ use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
 use crate::platform_impl::wayland::types::xdg_activation::{LastInput, XdgActivationState};
+use crate::platform_impl::wayland::types::xdg_session::WindowSessions;
 use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
 use crate::platform_impl::wayland::{WaylandError, WindowId};
 use crate::platform_impl::OsError;
@@ -116,6 +117,9 @@ pub struct WinitState {
     /// KWin blur manager.
     pub kwin_blur_manager: Option<KWinBlurManager>,
 
+    /// SLOOPER PATCH: puts windows back where they were.
+    pub window_sessions: Option<WindowSessions>,
+
     /// Loop handle to re-register event sources, such as keyboard repeat.
     pub loop_handle: LoopHandle<'static, Self>,
 
@@ -191,6 +195,7 @@ impl WinitState {
             viewporter_state,
             fractional_scaling_manager,
             kwin_blur_manager: KWinBlurManager::new(globals, queue_handle).ok(),
+            window_sessions: Some(WindowSessions::new(globals, queue_handle)),
 
             seats,
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
@@ -307,6 +312,15 @@ impl WindowHandler for WinitState {
             .unwrap()
             .configure(configure, &self.shm, &self.subcompositor_state);
 
+        // SLOOPER PATCH: see `types::xdg_session`.
+        if let Some(window) = self.windows.get_mut().get(&window_id) {
+            let mut window = window.lock().unwrap();
+            let size = window.inner_size();
+            if let Some(restored) = &mut window.restored {
+                restored.place(size);
+            }
+        }
+
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
         self.window_requests
@@ -321,13 +335,33 @@ impl WindowHandler for WinitState {
     }
 }
 
+impl WinitState {
+    /// SLOOPER PATCH: redraws, so that the program can ask where the window is.
+    fn window_changed_display(&mut self, surface: &WlSurface) {
+        let id = super::make_wid(surface);
+        let Some(window) = self.windows.get_mut().get(&id) else { return };
+        let window = window.lock().unwrap();
+        let Some(restored) = &window.restored else { return };
+        restored.moved();
+        if let Some(requests) = self.window_requests.get_mut().get(&id) {
+            requests.redraw_requested.store(true, Ordering::Relaxed);
+            self.dispatched_events = true;
+        }
+    }
+}
+
 impl OutputHandler for WinitState {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.monitors.lock().unwrap().push(MonitorHandle::new(output));
+        // SLOOPER PATCH: the displays there at start come here a second time,
+        // and the copy stayed when the display was unplugged.
+        let (output, mut monitors) = (MonitorHandle::new(output), self.monitors.lock().unwrap());
+        if !monitors.contains(&output) {
+            monitors.push(output);
+        }
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, updated: WlOutput) {
@@ -364,18 +398,20 @@ impl CompositorHandler for WinitState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
+        surface: &WlSurface,
         _: &WlOutput,
     ) {
+        self.window_changed_display(surface);
     }
 
     fn surface_leave(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
+        surface: &WlSurface,
         _: &WlOutput,
     ) {
+        self.window_changed_display(surface);
     }
 
     fn scale_factor_changed(

@@ -39,6 +39,9 @@ mod v3970_wayland_device_gone_tests;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
+/// Which display an output is.
+static OUTPUTS: Mutex<Vec<(wayland_server::backend::ObjectId, i32)>> = Mutex::new(Vec::new());
+
 #[derive(Default)]
 struct Desktop {
     surface: Option<wl_surface::WlSurface>,
@@ -129,7 +132,18 @@ requests!(wl_keyboard::WlKeyboard, |_me, _from, _req, _init| ());
 requests!(wl_pointer::WlPointer, |_me, _from, _req, _init| ());
 requests!(wl_touch::WlTouch, |_me, _from, _req, _init| ());
 requests!(wl_data_source::WlDataSource, |_me, _from, _req, _init| ());
-requests!(xdg_toplevel::XdgToplevel, |_me, _from, _req, _init| ());
+requests!(xdg_toplevel::XdgToplevel, |me, _from, req, _init| {
+    let line = match req {
+        xdg_toplevel::Request::Destroy => "< window gone".into(),
+        xdg_toplevel::Request::SetFullscreen { output: Some(o) } => {
+            let all = OUTPUTS.lock().unwrap();
+            format!("< fullscreen on out{}", all.iter().find(|(id, _)| *id == o.id()).unwrap().1)
+        }
+        xdg_toplevel::Request::UnsetFullscreen => "< fullscreen off".into(),
+        _ => return,
+    };
+    me.log.lock().unwrap().push(line);
+});
 requests!(wl_seat::WlSeat, |me, _from, req, init| match req {
     wl_seat::Request::GetKeyboard { id } => me.keyboards.push(init.init(id, ())),
     wl_seat::Request::GetPointer { id } => me.pointers.push(init.init(id, ())),
@@ -200,6 +214,7 @@ requests!(xdg_wm_base::XdgWmBase, |me, _from, req, init| {
 requests!(xdg_surface::XdgSurface, |me, from, req, init| {
     if let xdg_surface::Request::GetToplevel { id } = req {
         me.xdg = Some((from.clone(), init.init(id, ())));
+        me.configured = false;
     }
 });
 requests!(wl_data_device_manager::WlDataDeviceManager, |me, _from, req, init| match req {
@@ -226,6 +241,10 @@ requests!(wl_data_offer::WlDataOffer, |me, _from, req, _init| {
     };
     me.log.lock().unwrap().push(line);
 });
+
+/// Uses the macros above.
+#[path = "v3950_wayland_restore_tests.rs"]
+mod v3950_wayland_restore_tests;
 
 /// The desktop side of the test: one step at a time, each waiting for the
 /// window to have seen the one before.

@@ -36,6 +36,7 @@ use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+use crate::platform_impl::wayland::types::xdg_session::RestoredWindow;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -154,6 +155,9 @@ pub struct WindowState {
     /// The underlying SCTK window.
     pub window: Window,
 
+    /// SLOOPER PATCH: dropped after `window`, see `RestoredWindow`.
+    pub restored: Option<RestoredWindow>,
+
     // NOTE: The spec says that destroying parent(`window` in our case), will unmap the
     // subsurfaces. Thus to achieve atomic unmap of the client, drop the decorations
     // frame after the `window` is dropped. To achieve that we rely on rust's struct
@@ -220,6 +224,7 @@ impl WindowState {
             transparent: false,
             viewport,
             window,
+            restored: None,
         }
     }
 
@@ -263,10 +268,15 @@ impl WindowState {
 
     pub fn configure(
         &mut self,
-        configure: WindowConfigure,
+        mut configure: WindowConfigure,
         shm: &Shm,
         subcompositor: &Option<Arc<SubcompositorState>>,
     ) -> bool {
+        // SLOOPER PATCH: see `types::xdg_session`.
+        if let Some(restored) = &mut self.restored {
+            restored.keep_size(&mut configure);
+        }
+
         // NOTE: when using fractional scaling or wl_compositor@v6 the scaling
         // should be delivered before the first configure, thus apply it to
         // properly scale the physical sizes provided by the users.
@@ -1149,6 +1159,11 @@ impl WindowState {
 
 impl Drop for WindowState {
     fn drop(&mut self) {
+        // SLOOPER PATCH: has to come before the window goes away.
+        if let Some(restored) = &mut self.restored {
+            restored.closing();
+        }
+
         if let Some(blur) = self.blur.take() {
             blur.release();
         }
