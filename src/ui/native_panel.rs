@@ -1,6 +1,8 @@
-//! Session-only native hosts. The root owns window layout and the app;
-//! eframe lends each child a Ui synchronously, with its own input and clip.
+//! Native hosts. The root owns window layout and the app; eframe lends each
+//! child a Ui synchronously, with its own input and clip.
 use super::*;
+
+pub(super) mod place;
 
 #[derive(Clone, Copy)]
 pub(super) struct Host {
@@ -52,6 +54,7 @@ pub(super) fn detach(ctx: &egui::Context, app: &mut App, idx: usize, drop: Optio
     app.native_panels.insert(idx, Host::at_drop(ctx, drop, size));
     app.win_float_layers[idx] = None;
     focus_search(app, idx);
+    place::opened(ctx, app, idx, drop.is_some());
     ctx.request_repaint();
 }
 
@@ -85,6 +88,7 @@ pub(super) fn show_body<R>(
     let id = viewport(idx);
     let builder = host.builder(win_title(app, idx)).with_min_inner_size(win_min_size(app, idx));
     let mut dock = false;
+    place::before_show(app, idx);
     let response = ctx.show_viewport_immediate(id, builder, |ui, _| {
         let child = ui.ctx();
         dock |= child.input(|i| i.viewport().close_requested());
@@ -132,8 +136,10 @@ pub(super) fn show_body<R>(
         app.del_hover = root_hover;
         response
     });
+    place::after_show(app);
+    place::track(ctx, app, idx);
     if dock {
-        app.native_panels.remove(&idx);
+        place::leave(app, idx);
         dock_last(app, idx);
         focus_search(app, idx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

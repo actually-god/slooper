@@ -25,6 +25,30 @@ use crate::window::{Window, WindowAttributes};
 pub use crate::platform_impl::wayland::SeatClipboard;
 pub use crate::window::Theme;
 
+/// SLOOPER PATCH: the next window this thread makes goes back to where the
+/// last one with this name was. `session` is an earlier [`window_session_id`],
+/// or empty. `display`, from [`window_display`] or empty, is where it goes if the
+/// compositor knows no spot. Does nothing if the compositor can't.
+pub fn name_next_window(session_name_display: Option<(String, String, String)>) {
+    crate::platform_impl::wayland::name_next_window(session_name_display);
+}
+
+/// SLOOPER PATCH: the display the open window with this name belongs to. Its spot
+/// is kept for the next time it is opened with that display.
+pub fn set_window_home(name: &str, display: &str) {
+    crate::platform_impl::wayland::set_home(name, display);
+}
+
+/// SLOOPER PATCH: the display the open window with this name is on.
+pub fn window_display(name: &str) -> Option<String> {
+    crate::platform_impl::wayland::display_of(name)
+}
+
+/// SLOOPER PATCH: a new id to save for later runs, if the compositor gave one.
+pub fn window_session_id() -> Option<String> {
+    crate::platform_impl::wayland::session_id()
+}
+
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
 pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.

@@ -3232,6 +3232,12 @@ pub struct App {
     /// a stale layer can never win a press. `None` = no float painted.
     win_float_layers: Vec<Option<egui::LayerId>>,
     native_panels: HashMap<usize, native_panel::Host>,
+    /// v3950: each window's last spot outside (persisted), the displays
+    /// there are, and the native windows being placed or followed.
+    external_wins: crate::config::ExternalWins,
+    window_session: String,
+    displays: Vec<native_panel::place::Display>,
+    native_track: HashMap<usize, native_panel::place::Track>,
     detach_next: Option<usize>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
@@ -4688,6 +4694,10 @@ impl App {
             tab_rects: Vec::new(),
             win_float_layers: Vec::new(),
             native_panels: HashMap::new(),
+            external_wins: cfg.external_wins.clone(),
+            window_session: cfg.window_session.clone(),
+            displays: Vec::new(),
+            native_track: HashMap::new(),
             detach_next: None,
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
@@ -11754,6 +11764,8 @@ impl App {
             show_binds: self.show_binds,
             side_wins: self.side_wins,
             dock_hist: self.dock_hist.clone(),
+            external_wins: self.external_wins.clone(),
+            window_session: self.window_session.clone(),
             dyn_docks: {
                 // Merge, never clobber: a startup-time save runs BEFORE
                 // any dynamic window registers its slot, and must not
@@ -21461,23 +21473,7 @@ impl App {
         for p in 0..kit.len() {
             let rowr = ui.horizontal(|ui| {
                 kit_changed |= self.pad_name_box(ui, &mut kit[p]);
-                if ui
-                    .add(
-                        egui::Button::new(crate::kit::chip("\u{266a}"))
-                            .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
-                    )
-                    .on_hover_text("Audition this pad")
-                    .clicked()
-                {
-                    let k = self
-                        .assets
-                        .iter()
-                        .position(|a| a.path.to_string_lossy() == kit[p].asset_path);
-                    if let Some(k) = k {
-                        let v = kit[p].vel.max(1);
-                        self.audition_impulse(k, v);
-                    }
-                }
+                self.pad_preview(ui, t, p);
                 let cur_path = kit[p].asset_path.clone();
                 // v129: separator-safe stem label (was a slash-only
                 // rsplit — full path on Windows scans, card t_b47cb577).
@@ -25555,9 +25551,12 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         // v258: ui-hook duration stamp for the frame recorder.
         let _m = crate::frametime::ui_mark_pair();
+        if let Some(displays) = native_panel::place::displays(frame) {
+            native_panel::place::set_displays(ui.ctx(), self, displays);
+        }
         self.ui_root(ui);
     }
 }
@@ -26801,7 +26800,7 @@ impl App {
     /// Runtime-only — a restart re-applies the store rect through the
     /// fresh-state `default_*` path, so nothing here needs persisting.
     fn request_float_rect(&mut self, idx: usize, r: [f32; 4]) {
-        self.native_panels.remove(&idx);
+        native_panel::place::leave(self, idx);
         let n = 4 + self.dyn_wins.len();
         if self.float_rect_req.len() < n {
             self.float_rect_req.resize(n, None);
@@ -31087,6 +31086,7 @@ fn apply_win_layout(app: &mut App, name: &str) {
         return;
     };
     app.native_panels.clear();
+    app.external_wins.values_mut().for_each(|w| w.open = false);
     app.side_wins = lay.side;
     app.dock_thick = Default::default(); // v3020: the layout brings its own
     // Visibility first: an opened window REGISTERS while drawing and the
@@ -31212,6 +31212,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         if is_docked(app, idx) || !win_visible(app, idx) {
             app.win_float_layers[idx] = None;
             app.native_panels.remove(&idx);
+            if is_docked(app, idx) {
+                native_panel::place::leave(app, idx);
+            }
+        } else if native_panel::place::waiting(app, idx) && native_panel::available(ui.ctx(), app, idx) {
+            // v3950: it was outside when it was last open.
+            native_panel::place::reopen(ui.ctx(), app, idx);
         }
     }
     // Slot menus can run mid-dock paint. Change owners before layout instead.
@@ -98181,7 +98187,8 @@ mod tests {
                 .find("end of the !sampler (drum kit) section")
                 .expect("kit section end");
         let kit = &prod[k0..k1];
-        assert!(kit.contains("INSTR_PLAY_W") && kit.contains("INSTR_KILL_W"));
+        // v4090: the play button's width comes with the grid's own button.
+        assert!(kit.contains("self.pad_preview(") && kit.contains("INSTR_KILL_W"));
         for lit in ["vec2(18.0, 18.0)", "vec2(16.0, 18.0)"] {
             assert!(!kit.contains(lit), "kit pad rows still paint {lit} inline");
         }

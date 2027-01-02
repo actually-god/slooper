@@ -180,7 +180,7 @@ fn v1098_native_controls_style_inventory() {
         ("drums", drums, 1, 4, 1, 0), // v3940: the pad controls it shares with the kit
         ("key map", sampler, 5, 5, 0, 1),
         ("synth/asset picker", synth, 3, 0, 1, 1),
-        ("kit pads", pads, 2, 2, 0, 1),
+        ("kit pads", pads, 2, 1, 0, 1),
     ] {
         for (needle, count) in [("kit::dialog_note(", notes), ("kit::chip(", chips),
             ("kit::filled_slider(", sliders), ("presetbar::render(", bars)] {
@@ -192,7 +192,7 @@ fn v1098_native_controls_style_inventory() {
     assert!(drums.contains("kit::transport_label("));
     assert!(synth.contains("kit::section_title(\"sample:\")"));
     assert!(drums.contains("kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H"));
-    for shared in ["pad_name_box(", "pad_sound_rows(", "pad_velocity(", "pad_mute("] {
+    for shared in ["pad_name_box(", "pad_sound_rows(", "pad_velocity(", "pad_mute(", "pad_preview("] {
         assert_eq!(pads.matches(shared).count(), 1, "kit pads: {shared}");
     }
     let clip = body("// gain, in dB (the house convention:", "{name}: {label} {}\", sample_header_tools::fade_length(");
