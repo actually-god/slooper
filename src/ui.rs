@@ -5412,7 +5412,7 @@ impl App {
         // v377 (card t_ab112cd0): the history detector runs FIRST every
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
-        let down = self.edit_gesture(ctx);
+        let down = self.edit_gesture(ctx) || native_panel::editing(ctx, self);
         // v1252: a paint stroke is one undo step, so it commits only once ended
         // (v1275: so is a sweep delete).
         // v3500: so is an edge drag, which may still make a curve longer.
@@ -5805,7 +5805,7 @@ impl App {
         if delete {
             let hover = ctx.pointer_hover_pos();
             if self.delete_key_hover_target()
-                || hover.is_some_and(|h| self.delete_key_auto_node(h))
+                || (!self.external_editor(DynKind::Auto) && hover.is_some_and(|h| self.delete_key_auto_node(h)))
             {
                 return; // swallow the key
             }
@@ -6295,11 +6295,7 @@ impl App {
     /// roll, else the grid's selected clips (Left/Right only — Up/Down
     /// have no grid meaning and stay inert).
     fn nudge_selection(&mut self, dx: i32, dy: i32, coarse: bool, hover: Option<egui::Pos2>) {
-        if self.auto_edit.is_some()
-            && hover
-                .zip(self.auto_canvas_rect)
-                .is_some_and(|(h, r)| r.contains(h))
-        {
+        if hover.is_some_and(|h| self.auto_canvas_has(h)) {
             self.auto_nudge(dx, dy, coarse);
         } else if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
             if let Some(mut r) = self.piano_roll.take() {
@@ -6522,7 +6518,8 @@ impl App {
     /// v630 (card t_1b939db9): is `hover` on the automation manager's curve
     /// canvas? (the v406 undo / v363 nudge routing predicate.)
     fn auto_canvas_has(&self, hover: egui::Pos2) -> bool {
-        self.auto_edit.is_some() && self.auto_canvas_rect.is_some_and(|r| r.contains(hover))
+        self.auto_edit.is_some() && !self.external_editor(DynKind::Auto)
+            && self.auto_canvas_rect.is_some_and(|r| r.contains(hover))
     }
 
     /// v630: copy on the automation canvas - the SELECTED node goes to the
@@ -10158,7 +10155,7 @@ impl App {
             let canvas = roll.and_then(|r| r.canvas_rect);
             canvas.is_some_and(|r| r.contains(p))
         });
-        if on_roll && self.escape_roll_tool() {
+        if on_roll && !self.external_editor(DynKind::Roll) && self.escape_roll_tool() {
             return true;
         }
         match self.del_hover {
@@ -16755,6 +16752,33 @@ impl App {
         true
     }
 
+    // Consume last frame's dots only in the viewport that painted them, before
+    // its scroll area sees the wheel.
+    fn auto_node_wheel(&mut self, ui: &egui::Ui, owner: egui::LayerId) {
+        let points = std::mem::take(&mut self.auto_edit_pts);
+        let Some(pos) = ui.ctx().pointer_hover_pos() else { return };
+        if !wheel_layer_owns(ui.ctx(), owner, Some(pos)) { return; }
+        let Some(ed) = self.auto_edit.as_mut() else { return };
+        let Some((idx, _)) = points.into_iter().find(|(i, p)| ed.drag == Some(*i) || p.distance(pos) <= 8.0) else {
+            return;
+        };
+        let Some(n) = ed.nodes.get_mut(idx) else { return };
+        let dy = ui.input_mut(|i| {
+            let mut d = 0.0f32;
+            i.events.retain(|e| match e {
+                egui::Event::MouseWheel { delta, .. } => { d += delta.y; false }
+                _ => true,
+            });
+            d
+        });
+        if dy != 0.0 {
+            n.c = (n.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
+            ed.sel = idx;
+            ed.changed = true;
+            self.status = format!("{AUTO_SEG_ECHO}{} bent (wheel) > {:+.2} \u{b7} {}", idx + 1, n.c, ed.target);
+        }
+    }
+
     fn auto_window(&mut self, ui: &mut egui::Ui) {
         // v35: AUTOMATION manager joins the dock system — the floating
         // chrome is owned here; the dock paints the body via auto_pass.
@@ -16762,7 +16786,12 @@ impl App {
         if self.dyn_dock_skip(idx) {
             return;
         }
-        self.auto_pass(ui, idx, false);
+        if let Some(&host) = self.native_panels.get(&idx) {
+            // Take and restore inside the viewport, not around its callback.
+            native_panel::show(ui.ctx(), self, idx, host);
+        } else {
+            self.auto_pass(ui, idx, false);
+        }
     }
 
     /// v35: the automation manager's take→paint→restore pass.
@@ -16770,6 +16799,9 @@ impl App {
     /// header owns close/carry); otherwise paint the classic floating
     /// chrome, tracking the dock carry like every other dockable.
     fn auto_pass(&mut self, ui: &mut egui::Ui, idx: usize, docked: bool) {
+        if self.native_panels.contains_key(&idx) {
+            self.auto_node_wheel(ui, ui.layer_id());
+        }
         let Some(mut ed) = self.auto_edit.take() else {
             return;
         };
@@ -17833,7 +17865,13 @@ impl App {
         if self.dyn_dock_skip(idx) {
             return;
         }
-        self.roll_pass(ui, idx, false);
+        if let Some(&host) = self.native_panels.get(&idx) {
+            // Wheel, keyboard, held notes and the release watchdog must all
+            // see the child's input, not just the inner canvas.
+            native_panel::show(ui.ctx(), self, idx, host);
+        } else {
+            self.roll_pass(ui, idx, false);
+        }
     }
 
     /// v296 (card t_4b38360f): start (or RE-start) the roll's pattern
@@ -18055,7 +18093,7 @@ impl App {
         // v356: the roll's own key block honours the same confirm-modal
         // swallow (a focused roll owns Delete/Space/Ctrl+C even though
         // `handle_shortcuts` returned early for it).
-        if roll.focused
+        if (roll.focused || self.native_panels.contains_key(&idx))
             && !ui.ctx().text_edit_focused()
             && self.pending_confirm.is_none()
             && !self.key_modal_open()
@@ -18125,7 +18163,9 @@ impl App {
         // window (the reported "roll under the synth selector" bug).
         // Docked: the dock paints the body in the panel tree = egui's
         // background layer.
-        let owner = dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID));
+        let owner = if docked { ui.layer_id() } else {
+            dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID))
+        };
         let over_canvas = roll.canvas_rect.is_some_and(|r| wheel_over(ui.ctx(), owner, r, hover));
         let mut wheel_dx = 0.0f32;
         let mut wheel_points_y = 0.0f32;
@@ -18466,6 +18506,10 @@ impl App {
                     roll.focused = rect.contains(click);
                 }
             }
+        } else if self.native_panels.contains_key(&idx) {
+            // Child coordinates are not a hit target for root clicks.
+            roll.win_rect = None;
+            roll.focused = false;
         } else if docked {
             // Same focus rule against the dock panel's recorded rect.
             let d = self.dock_rects[idx];
@@ -25947,10 +25991,6 @@ impl App {
             self.status = crate::theme::echo(&crate::theme::registry());
         }
         self.mix_geom.protected.enabled = crate::theme::overlay_has_canvas();
-        // v23: the stand-in parameter window (plugins whose own window is
-        // banned by the crash guard). Painted here, with every other
-        // window, so it exists on the same frame the guard decides.
-        self.params_windows(ui.ctx());
         // ---- v18: OS file drops (drain exactly once per frame) ----
         // winit delivers file-manager drops through raw input. Folders
         // become rack folders on the spot; audio/midi files queue for
@@ -26113,62 +26153,9 @@ impl App {
         let mut zoom_ln = 0.0f32;
         let mut tracks_ln: Option<f32> = None;
         let mut pan = 0.0f32;
-        // v34 R13: plain wheel over an automation NODE bends its
-        // curvature and is consumed HERE (before any panel or scroll
-        // area can claim it). Node dots were registered last frame.
-        // v264 (card t_0dc36e26): the manager window gets the SAME law
-        // (it had no wheel at all — the wheel just scrolled its body):
-        // hover over a node, or HOLD one mid-drag, wheel = amount.
-        // Checked FIRST — the window floats over the arranger.
-        let edit_pts = std::mem::take(&mut self.auto_edit_pts);
-        // v385: the bend fires only while the manager OWNS the wheel at
-        // the pointer — a window stacked on top of it (or the roll
-        // raised over it) wins the gesture instead.
-        let edit_owned = wheel_layer_owns(
-            ui.ctx(),
-            dyn_wheel_layer(self, DynKind::Auto, egui::Id::new(AUTO_WIN_ID)),
-            ui.ctx().pointer_hover_pos(),
-        );
-        if edit_owned && !edit_pts.is_empty() {
-            if let Some(hp) = ui.ctx().pointer_hover_pos() {
-                let hit = if let Some(ed) = self.auto_edit.as_ref() {
-                    let held = ed.drag;
-                    edit_pts
-                        .iter()
-                        .find(|(i, p)| held == Some(*i) || p.distance(hp) <= 8.0)
-                        .map(|(i, _)| *i)
-                } else {
-                    None
-                };
-                if let Some(idx) = hit {
-                    let dy = ui.ctx().input_mut(|i| {
-                        let mut d = 0.0f32;
-                        i.events.retain(|e| match e {
-                            egui::Event::MouseWheel { delta, .. } => {
-                                d += delta.y;
-                                false
-                            }
-                            _ => true,
-                        });
-                        d
-                    });
-                    if dy != 0.0 {
-                        if let Some(ed) = self.auto_edit.as_mut() {
-                            if let Some(n) = ed.nodes.get_mut(idx) {
-                                n.c = (n.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
-                                ed.sel = idx;
-                                ed.changed = true;
-                                self.status = format!(
-                                    "{AUTO_SEG_ECHO}{} bent (wheel) > {:+.2} \u{b7} {id}",
-                                    idx + 1,
-                                    n.c,
-                                    id = ed.target
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        if !self.external_editor(DynKind::Auto) {
+            let owner = dyn_wheel_layer(self, DynKind::Auto, egui::Id::new(AUTO_WIN_ID));
+            self.auto_node_wheel(ui, owner);
         }
         let npoints = std::mem::take(&mut self.auto_node_pts);
         // v385: the node dots paint on the grid's automation lane — a
@@ -26498,6 +26485,8 @@ impl App {
         self.load_opts_window(ui);
         self.sample_edit_window(ui);
         knob_learn_window(ui, self);
+        // Like other dynamic owners, decide placement after the carry pass.
+        self.params_windows(ui.ctx());
         let open: Vec<_> = self.chain_wins.iter().map(|w| w.track).collect();
         for t in open {
             effects_window(ui, self, t);
@@ -26638,16 +26627,14 @@ impl App {
             None => return,
         };
         let surface = {
-            if app
+            if !app.external_editor(DynKind::Roll) && app
                 .piano_roll
                 .as_ref()
                 .and_then(|r| r.canvas_rect)
                 .is_some_and(|r| r.contains(hover))
             {
                 crate::kit::ModSurface::PianoRoll
-            } else if app.auto_edit.is_some()
-                && app.auto_canvas_rect.is_some_and(|r| r.contains(hover))
-            {
+            } else if app.auto_canvas_has(hover) {
                 crate::kit::ModSurface::Automation
             } else if app.mix_panel_rect.contains(hover) {
                 // v335: the panel rect covers BOTH mixer layouts — the
@@ -26695,6 +26682,10 @@ impl App {
         if ctx.output(|o| o.cursor_icon) == stock {
             ctx.set_cursor_image(Some(tool.image()));
         }
+    }
+
+    fn external_editor(&self, kind: DynKind) -> bool {
+        self.native_panels.keys().any(|&i| i >= 4 && self.dyn_wins[i - 4].kind == kind)
     }
 
     /// v35 R5: get-or-create the dock registry slot for a dynamic window.
@@ -26884,10 +26875,16 @@ impl App {
         id: egui::Id,
         shape: impl for<'o> FnOnce(egui::Window<'o>) -> egui::Window<'o>,
         clip: bool,
-        body: impl FnOnce(&mut App, &mut egui::Ui) -> R,
+        mut body: impl FnMut(&mut App, &mut egui::Ui) -> R,
     ) -> (bool, Option<egui::InnerResponse<Option<R>>>) {
         if self.dyn_dock_skip(idx) {
             return (open0, None);
+        }
+        let mut paint = |app: &mut App, ui: &mut egui::Ui| {
+            if clip { body_clipped(ui, |ui| body(app, ui)) } else { body(app, ui) }
+        };
+        if let Some(&host) = self.native_panels.get(&idx) {
+            return (open0, Some(native_panel::show_body(ctx, self, idx, host, paint)));
         }
         let mut open = open0;
         let ms = win_min_size(self, idx);
@@ -26896,13 +26893,7 @@ impl App {
             .min_height(ms[1]);
         let (w, holding) = self.dyn_float_prep(idx, w, true);
         let resp = w.show(ctx, |ui| {
-            forced_body(holding, ui, |ui| {
-                if clip {
-                    body_clipped(ui, |ui| body(self, ui))
-                } else {
-                    body(self, ui)
-                }
-            })
+            forced_body(holding, ui, |ui| paint(self, ui))
         });
         // v422: the layer egui gave THIS float — the occlusion gate's truth.
         note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
@@ -31368,7 +31359,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 }
-            } else if native_panel::available(ui.ctx(), idx) && pos.is_some() && !vp.contains(pt) {
+            } else if native_panel::available(ui.ctx(), app, idx) && pos.is_some() && !vp.contains(pt) {
                 native_panel::detach(ui.ctx(), app, idx, Some(pt - egui::vec2(grab[0], grab[1])));
             } else {
                 match drop_target(app, vp, pt, idx) {
@@ -31913,7 +31904,7 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         *done = true;
         ui.close();
     }
-    if native_panel::available(ui.ctx(), idx) && ui.button("open in separate window")
+    if native_panel::available(ui.ctx(), app, idx) && ui.button("open in separate window")
         .on_hover_text("Move to another display, just like dragging the title outside the main window")
         .clicked()
     {
