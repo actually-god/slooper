@@ -32038,10 +32038,6 @@ const PALETTE_MIN_LIST_H: f32 = 60.0;
 const WIN_MENU_CHROME_H: f32 = 48.0;
 const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
 const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
-/// The knob wizard, in the main window and as a window of its own.
-const KNOB_LEARN_TITLE: &str = "Learn knob";
-/// Its size outside the main window: every step fits.
-const KNOB_LEARN_OUTSIDE: egui::Vec2 = egui::vec2(410.0, 200.0);
 /// v1038 (card t_5ee11138): file-dialog scroll extents the v1038 pins read.
 const EXPORT_SCROLL_EXTENT: &str = "export_scroll_extent";
 const LOAD_SCROLL_EXTENT: &str = "load_scroll_extent";
@@ -44025,6 +44021,11 @@ fn wave_cols(buf: &[f32], cols: usize) -> Vec<[f32; 2]> {
     }
     out
 }
+
+/// The knob wizard, in the main window and as a window of its own.
+const KNOB_LEARN_TITLE: &str = "Learn knob";
+/// Its size outside the main window: every step fits.
+const KNOB_LEARN_OUTSIDE: egui::Vec2 = egui::vec2(410.0, 200.0);
 
 /// Three-step knob-learn sub-window (opened by the knob buttons in
 /// `bind_row`).
