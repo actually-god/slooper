@@ -26,6 +26,8 @@ struct Desktop {
     window: Option<(Pos2, Vec2)>,
     /// The builder only speaks up when its size changes, like eframe's.
     asked: Option<Vec2>,
+    /// Tells no positions.
+    wayland: bool,
     /// The GUI scale (1 when unset).
     zoom: f32,
 }
@@ -71,7 +73,7 @@ impl Rig {
             let info = input.viewports.entry(id).or_default();
             info.parent = Some(vp.ids.parent);
             info.native_pixels_per_point = Some(scale);
-            info.outer_rect = Some(Rect::from_min_size(at / ppp, size));
+            info.outer_rect = (!d.wayland).then(|| Rect::from_min_size(at / ppp, size));
             info.inner_rect = info.outer_rect;
             drop(d);
             let mut out = ctx.run_ui(input, |ui| (vp.viewport_ui_cb)(ui));
@@ -309,6 +311,9 @@ fn v3950_wayland_remembers_the_display_the_user_chose() {
     let saved = |r: &Rig| r.app.external_wins["rack"].wayland_display.clone();
     on(Some("main"));
     let mut r = parked("v3950wl");
+    r.desktop.borrow_mut().wayland = true;
+    let win = r.app.external_wins.get_mut("rack").unwrap();
+    (win.display, win.wayland_display) = Default::default();
     r.settle();
     assert_eq!(saved(&r), "main");
     on(Some("left"));
