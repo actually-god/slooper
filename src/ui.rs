@@ -3058,6 +3058,7 @@ pub struct App {
     /// v301 (IGRAPH-2): the routing-graph window's open flag — written ONLY
     /// through `set_igraph_open` (it also arms/disarms the manager's reads).
     igraph_open: bool,
+    igraph_host: Option<native_panel::Host>,
     /// v301: "MIDI wires" toggle (doc § 6.3 — DEFAULT OFF) and "all slots".
     igraph_show_midi: bool,
     igraph_show_all: bool,
@@ -4622,6 +4623,7 @@ impl App {
             enable_runner: std::sync::Arc::new(crate::ports::run_enable),
             igraph: None,
             igraph_open: false,
+            igraph_host: None,
             igraph_show_midi: false,
             igraph_show_all: false,
             igraph_peers: Vec::new(),
@@ -31918,6 +31920,7 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         .clicked()
     {
         app.detach_next = Some(idx);
+        app.status = format!("{}: opening in a separate window", win_title(app, idx));
         *done = true;
         ui.close();
     }
