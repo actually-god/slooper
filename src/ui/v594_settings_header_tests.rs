@@ -7,10 +7,11 @@
 //             (caption top -> 'bound controls' top = 95 px; header = 5 rows);
 //   MONITOR:  status row + a lone Clear row (2 rows).
 // AFTER: SETTINGS search row + chip rows (v3490: the heading is the window
-// header); BINDINGS search+combo+bind share ONE wrapped row
+// header); BINDINGS combo+bind share ONE wrapped row (v3740: the search is in
+// the open combo)
 // (caption top -> 'bound controls' top = 44 px); MONITOR Clear rides the status row (wrapped).
-// Laws 3 (config controls in the top row), 6 (same widgets:
-// target_search_inline), 10 (pin in the same commit).
+// Laws 3 (config controls in the top row), 6 (same widgets), 10 (pin in the
+// same commit).
 
 /// One painted frame -> every text galley (trimmed string, absolute rect).
 fn v594_texts(app: &mut App, ctx: &egui::Context, screen: egui::Vec2) -> Vec<(String, egui::Rect)> {
@@ -133,11 +134,11 @@ fn v594_monitor_clear_rides_status_row() {
     }
 }
 
-/// MIDI BINDINGS: search + target combo + bind button share ONE wrapped row
+/// MIDI BINDINGS: target combo + bind button share ONE wrapped row
 /// under the caption (no separator, no per-control rows); wraps without
 /// overlap when narrow.
 #[test]
-fn v594_bindings_search_combo_bind_share_one_row() {
+fn v594_bindings_combo_bind_share_one_row() {
     let mut app = headless_app("v594bnd");
     let ctx = egui::Context::default();
     app.show_binds = true;
@@ -148,8 +149,6 @@ fn v594_bindings_search_combo_bind_share_one_row() {
     let t = v594_settle(&mut app, &ctx, sz);
     let cap = v594_find(&t, "project value bindings \u{b7} always linked to the main GUI", 540.0, 1400.0)
         .expect("caption");
-    let search = v594_find(&t, "search", 540.0, 1400.0).expect("search label");
-    let hint = v594_find(&t, "filter binding target", 540.0, 1400.0).expect("search hint");
     let combo = t
         .iter()
         .find(|(s, _)| s.starts_with("bind to > "))
@@ -157,16 +156,10 @@ fn v594_bindings_search_combo_bind_share_one_row() {
         .expect("target combo");
     let bind = v594_find(&t, "bind knob\u{2026}", 540.0, 1400.0).expect("bind button");
     let bound = v594_find(&t, "bound controls", 540.0, 1400.0).expect("bound controls caption");
-    eprintln!("v594 binds: cap {cap:?} search {search:?} combo {combo:?} bind {bind:?} bound {bound:?}");
-    let y0 = search.center().y;
-    for r in [search, hint, combo, bind] {
-        assert!((r.center().y - y0).abs() < 8.0, "search/combo/bind share one row: {r:?} vs y {y0}");
-    }
-    assert!(
-        hint.max.x <= combo.min.x && combo.max.x <= bind.min.x + 1.0,
-        "no overlap in the row: {hint:?} {combo:?} {bind:?}"
-    );
-    assert!(cap.max.y <= search.min.y + 1.0, "caption above the row");
+    eprintln!("v594 binds: cap {cap:?} combo {combo:?} bind {bind:?} bound {bound:?}");
+    assert!((bind.center().y - combo.center().y).abs() < 8.0, "combo/bind share one row: {combo:?} {bind:?}");
+    assert!(combo.max.x <= bind.min.x + 1.0, "no overlap in the row: {combo:?} {bind:?}");
+    assert!(cap.max.y <= combo.min.y + 1.0, "caption above the row");
     assert!(bound.min.y >= bind.max.y - 1.0, "bound-controls caption under the row");
     // header height: caption top -> bound-controls caption top.
     assert!(
@@ -176,12 +169,11 @@ fn v594_bindings_search_combo_bind_share_one_row() {
     );
     // narrow: wraps, never overlaps.
     app.side_wins.binds = [560.0, 60.0, 300.0, 330.0];
+    app.request_float_rect(1, [560.0, 60.0, 300.0, 330.0]);
     let t = v594_settle(&mut app, &ctx, sz);
-    let hdr: Vec<egui::Rect> = ["search", "filter binding target", "bind knob\u{2026}"]
-        .iter()
-        .filter_map(|n| v594_find(&t, n, 540.0, 1400.0))
-        .collect();
-    assert!(hdr.len() >= 2, "narrow: header controls still painted: {hdr:?}");
+    let hdr: Vec<egui::Rect> =
+        t.iter().filter(|(s, _)| s.starts_with("bind to > ") || s == "bind knob\u{2026}").map(|(_, r)| *r).collect();
+    assert_eq!(hdr.len(), 2, "narrow: header controls still painted: {hdr:?}");
     for (i, a) in hdr.iter().enumerate() {
         for b in hdr.iter().skip(i + 1) {
             assert!(!a.shrink(1.0).intersects(b.shrink(1.0)), "narrow: {a:?} overlaps {b:?}");
@@ -189,8 +181,8 @@ fn v594_bindings_search_combo_bind_share_one_row() {
     }
 }
 
-/// Source pin (concat-split needles): the binds body uses the row-less search
-/// (law 6, same widget as the automation manager).
+/// Source pin (concat-split needles): the binds body has the shared search in
+/// its target dropdown (law 6, as in the automation manager), none beside it.
 #[test]
 fn v594_header_source_shape() {
     let src = crate::ui::ui_src();
@@ -200,6 +192,6 @@ fn v594_header_source_shape() {
     // t_940aba7f); the search-shape contract is asserted on the inner body.
     let b0 = prod.find(concat!("fn value_binds_", "inner(")).expect("binds inner");
     let binds = &prod[b0..b0 + 2500];
-    assert!(binds.contains(concat!("target_search_", "inline(ui, \"filter binding target\")")));
-    assert!(!binds.contains(concat!("target_search_", "box(")), "no own search row");
+    assert!(binds.contains(concat!("show_ui(ui, crate::kit::", "searchable(")));
+    assert!(!binds.contains(concat!("target_", "search_")), "no search beside the dropdown");
 }

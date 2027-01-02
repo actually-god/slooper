@@ -116,6 +116,8 @@ pub const PREVIEW_TRANSIENT: u32 = u32::MAX;
 /// v3470: preview voice id of a clip audition. While it plays, it is the only
 /// thing in the output; the transport and every recorder run on unheard.
 pub const PREVIEW_ALONE: u32 = u32::MAX - 1;
+/// The drum pattern can stop its own tail without cutting a newer rack audition.
+pub(crate) const PREVIEW_DRUMS: u32 = u32::MAX - 2;
 /// Per-track recording capacity: ~60 s @ 48 kHz (~30 s @ 96 kHz).
 pub const LOOP_CAP: u32 = 2_880_000;
 

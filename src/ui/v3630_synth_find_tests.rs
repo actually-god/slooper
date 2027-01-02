@@ -9,8 +9,6 @@ const BOX: &str = "name or type";
 const PIANO: &str = "[rust]  piano";
 const SAMPLER: &str = "[rust]  sampler";
 const HOSTED: &str = "[vst3]  FakeSynth";
-/// A free spot of the arranger.
-const ELSEWHERE: egui::Pos2 = egui::pos2(900.0, 700.0);
 
 struct Rig {
     app: App,
@@ -112,6 +110,16 @@ impl Rig {
         self.settle();
     }
 
+    /// A click on a free spot of the grid. Where the docks end depends on the
+    /// layout, so the spot comes from the grid as painted.
+    fn click_elsewhere(&mut self) {
+        let grid = self.app.grid_vis;
+        let pos = egui::pos2(grid.right() - 100.0, grid.bottom() - 20.0);
+        assert!(grid.contains(pos) && !self.app.dyn_win_under(&self.ctx, DynKind::Synths(1), pos), "{grid:?}");
+        self.click(pos);
+        assert!(self.app.knob_learn.is_none(), "the click hit a control of another window");
+    }
+
     fn at(&self, label: &str) -> Option<egui::Rect> {
         self.texts.iter().rev().find(|(t, _)| t.starts_with(label)).map(|(_, r)| *r)
     }
@@ -172,7 +180,7 @@ fn v3630_ctrl_f_filters_the_picker_and_picks_for_its_track() {
 fn v3630_the_key_goes_to_the_window_used_last() {
     for docked in [false, true] {
         let mut rig = Rig::new("v3630route", docked);
-        rig.click(ELSEWHERE);
+        rig.click_elsewhere();
         rig.find();
         assert!(rig.rack_searching(), "docked {docked}: away from the picker the rack is searched");
         assert!(!rig.shows(BOX), "docked {docked}");
@@ -204,7 +212,7 @@ fn v3630_the_synth_button_hands_the_key_to_an_open_picker() {
     let mut rig = Rig::new("v3630chip", false);
     rig.app.show_mixer = true;
     rig.settle();
-    rig.click(ELSEWHERE);
+    rig.click_elsewhere();
     let chip = |(t, r): &(String, egui::Rect)| t.starts_with("\u{266a} piano").then_some(*r);
     let chips: Vec<_> = rig.texts.iter().filter_map(chip).collect();
     assert_eq!(chips.len(), 2, "one synth button per track: {:?}", rig.texts);
