@@ -367,8 +367,11 @@
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 
+#[path = "v3780_native_panel_tests.rs"] mod v3780_native_panel_pins;
+
 // v3640: the drum step grid.
 #[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;
 
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
+#[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;

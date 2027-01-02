@@ -131,17 +131,14 @@ fn v3640_one_step_cursor_spans_the_column() {
     let (mut app, ctx, _) = rig("v3640-cursor", Kind::Drums);
     seed(&mut app);
     assert!(cursors(&run(&mut app, &ctx, vec![])).is_empty(), "stopped: no cursor");
+    app.metro_bpm = "120".into(); // 8 ticks of the 64 Hz UI clock per step
     app.drum.playing = true;
-    let step = app.drum.step_samples(app.bar_samples(), app.beats());
-    assert!(step > 0);
-    let pos = app.backend.engine.pos();
-    for at in [0u64, 5, 15] {
-        app.backend.engine.seek_to(pos + at * step);
-        app.drum.step_start = pos;
+    for (at, ticks) in [(0usize, 1), (5, 40), (15, 80)] {
+        for _ in 1..ticks { super::tests::test_time(); }
         let shapes = run(&mut app, &ctx, vec![]);
         let found = cursors(&shapes);
         assert_eq!(found.len(), 1, "step {at}: {found:?}");
-        let (top, last) = (cell(&app, 0, at as usize), cell(&app, app.kit(0).len() - 1, at as usize));
+        let (top, last) = (cell(&app, 0, at), cell(&app, app.kit(0).len() - 1, at));
         let want = top.union(last);
         assert!(found[0].contains_rect(want) && found[0].width() < want.width() + 5.0, "{:?} around {want:?}", found[0]);
         let visuals = ctx.global_style().visuals.clone();
