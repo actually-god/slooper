@@ -21074,27 +21074,32 @@ impl App {
                 egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
                     .width(240.0)
                     .selected_text(format!("#{cur}  {cur_name}"))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         if audio_assets.is_empty() {
                             ui.label(crate::kit::dialog_note(
                                 "no audio assets yet \u{2014} add a rack folder or record",
                             ));
                         }
                         for (k, name) in audio_assets.iter() {
+                            let label = format!("#{k} {name}");
+                            if !find.shows(&label) {
+                                continue;
+                            }
                             // ComboBox's button response never marks
                             // `changed` on a pick — watch the popup rows.
                             if ui
-                                .selectable_label(cur == *k, format!("#{k} {name}"))
+                                .selectable_label(cur == *k, label)
                                 .on_hover_text(format!("switch the {stem} to this sample"))
                                 .clicked()
                             {
-                                picked = Some(*k);
+                                picked = Some((*k, name));
                             }
                         }
-                    });
+                    }));
             });
-            if let Some(k) = picked {
+            if let Some((k, name)) = picked {
                 self.sampler_set_asset(t, k);
+                self.status = format!("{} {stem}: {name}", self.trk_phrase(t));
             }
             ui.label(crate::kit::dialog_note(
                 "or drag an AUDIO asset from the rack \u{2014} or straight from your \
@@ -32033,7 +32038,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     }
     cmds.push(("open settings".into(), "settings", Act::Settings(None)));
     cmds.extend(hide_settings);
-    for (name, q) in SETTINGS_CHIPS {
+    // v3680: crossfade has no chip, as a tenth would take another row.
+    for (name, q) in SETTINGS_CHIPS.into_iter().chain([("crossfade", "crossfade")]) {
         cmds.push((
             format!("settings \u{b7} {name}"),
             "settings",
@@ -46169,8 +46175,56 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ),
             );
 
-            // ---- audio ports -------------------------------------------------
+            // ---- v3680: automatic crossfades ---------------------------------
+            // Below the bindings: their reset button must show without
+            // scrolling (v1087_mixer_scroll_setting_preserves_bindings_reset_fold).
             }
+            if settings_sect(
+                ui,
+                &app.sett_filter,
+                "CROSSFADE",
+                "crossfade auto automatic fade curve overlap overlapping clips root equal power linear sine cosine exp log",
+            ) {
+                any = true;
+                let (mut on, mut curve) = (app.auto_xf, app.auto_xf_curve);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut on, "Auto crossfade").on_hover_text(
+                        "On (default): where two audio clips on a track overlap, the earlier \
+                         one fades out and the later one fades in. Off: they play on top of \
+                         each other. Fades you set by hand always play.",
+                    );
+                    ui.label("curve:");
+                    ui.add_enabled_ui(app.auto_xf, |ui| {
+                        egui::ComboBox::from_id_salt("auto_xf_curve")
+                            .selected_text(curve.label())
+                            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                                for c in crate::xfcurve::XfCurve::BUILTINS {
+                                    if find.shows(c.label()) {
+                                        ui.selectable_value(&mut curve, c, c.label());
+                                    }
+                                }
+                            }))
+                            .response
+                            .on_hover_text(
+                                "Shape of the automatic fades. root (default) keeps the volume \
+                                 even through the overlap. A track with its own Clip crossfade \
+                                 curve keeps that one.",
+                            )
+                            .on_disabled_hover_text("Turn on Auto crossfade to choose a curve.");
+                    });
+                });
+                if (on, curve) != (app.auto_xf, app.auto_xf_curve) {
+                    app.set_auto_xf(on, curve);
+                    app.save_config();
+                    app.status = if on {
+                        format!("auto crossfade: on \u{b7} {}", curve.label())
+                    } else {
+                        "auto crossfade: off".into()
+                    };
+                }
+            }
+
+            // ---- audio ports -------------------------------------------------
             if settings_sect(
                 ui,
                 &app.sett_filter,
@@ -61793,6 +61847,24 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // The unfiltered Windows panel can outgrow even a 2600 px viewport.
+    // Wheel the left dock as in v1028 and require the whole footer in its clip.
+    fn v3810_assert_settings_footer(app: &mut App, ctx: &egui::Context) {
+        assert!(app.sett_filter.is_empty());
+        let screen = egui::vec2(1440.0, 853.0);
+        let want = format!("version: v{} · build {}", env!("CARGO_PKG_VERSION"), crate::BUILD_STAMP);
+        for _ in 0..40 {
+            let wheel = v598_wheel(egui::pos2(200.0, screen.y * 0.5), -60.0);
+            let (texts, _) = v1028_frame(app, ctx, screen, wheel);
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("dev chain:")), "retired footer painted");
+            if v1028_shown(&texts, &want) {
+                assert_eq!(texts.iter().filter(|(t, _, _)| t.starts_with("version: v")).count(), 1);
+                return;
+            }
+        }
+        panic!("Settings footer {want:?} unreachable in theme {:?}", app.ui_theme);
+    }
+
     /// v304 (AC3/R2): the T2 surface hooks change ONLY paint/visibility —
     /// each hidden surface's galley is absent with the flag set, present
     /// without; the protected keys are refused (warning) and still paint.
@@ -61855,8 +61927,7 @@ mod tests {
         // RETIRED (the frozen "v130" stamp under a "dev chain:" label read
         // as "the app is old" — third report after v91/v217/v262). It must
         // never paint in ANY theme state, and the primary footer row (the
-        // sole version row) always stays. The footer sits BELOW the 853 px
-        // fold — probe with the tall-viewport galley_centers.
+        // sole version row) always stays.
         dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
@@ -61864,10 +61935,7 @@ mod tests {
             galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
             "v325: the retired dev-chain row never paints (baseline theme)"
         );
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "v325: the primary footer row is the sole version row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // PROTECTED keys: the resolver warns and the surfaces still paint.
         // The idle strip only shows the engine state past the status TTL —
         // age status_at so the protected strip's idle summary paints.
@@ -61941,11 +62009,7 @@ mod tests {
             found
         };
         assert!(!topbar_copy, "version_row folded: no topbar copy");
-        // The footer sits below the 853 px fold — tall-viewport probe.
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "reachable via the Settings footer version row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // 2) applied_label folded -> the status strip idle summary carries it.
         app.ui_theme = "applied".to_string();
         app.applied = Some((3, 4));
@@ -61969,10 +62033,7 @@ mod tests {
             galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
             "v325: retired dev-chain row never paints"
         );
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "reachable via the primary footer row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // 4) tier fold -> the More… hub carries the same render fns.
         app.ui_theme = "tier".to_string();
         frame(&mut app, &ctx, vec![]);
