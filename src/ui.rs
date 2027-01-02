@@ -4035,6 +4035,8 @@ pub struct App {
     /// the bpm text box): (track, target, current value, screen pos).
     value_menu: Option<(usize, String, f32, egui::Pos2)>,
     value_menu_host: Option<native_panel::Host>,
+    /// The window it was asked for in, unless it has one of its own.
+    value_menu_in: egui::ViewportId,
     /// Frames the open value menu has been held at the pointer (up to 2).
     value_menu_held: u8,
     /// v20 R4: where a grid right-press LANDED — the menu's clip-vs-grid
@@ -5046,6 +5048,7 @@ impl App {
             auto_pick_host: None,
             value_menu: None,
             value_menu_host: None,
+            value_menu_in: egui::ViewportId::ROOT,
             value_menu_held: 0,
             grid_menu_anchor: None,
             value_dialog: None,
@@ -5731,18 +5734,7 @@ impl App {
         // Value-knob learn uses its target rather than the action-slot
         // field. Delete must leave action slot 0 intact
         // (v124_value_knob_delete_keeps_action0_binding).
-        if self.knob_learn.is_some() {
-            self.knob_learn_key(ctx);
-            return; // swallow all keys while the knob wizard is open
-        }
-
-        // v29 R7: a switch-binding listener swallows keys too (Escape
-        // cancels; the next MIDI message commits).
-        if self.value_learning.is_some() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.value_learning = None;
-                self.status = "switch binding cancelled".into();
-            }
+        if self.value_learn_keys(ctx) {
             return;
         }
 
@@ -5913,6 +5905,29 @@ impl App {
         for (dx, dy, coarse) in self.nudge_presses(ctx) {
             self.nudge_selection(dx, dy, coarse, hover);
         }
+    }
+
+    /// The knob wizard or a listening switch binding has this window's keys.
+    fn value_learn_keys(&mut self, ctx: &egui::Context) -> bool {
+        if self.knob_learn.is_some() {
+            self.knob_learn_key(ctx);
+            return true; // swallow all keys while the knob wizard is open
+        }
+        // v29 R7: a switch-binding listener swallows keys too (Escape
+        // cancels; the next MIDI message commits).
+        if self.value_learning.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.value_learning = None;
+                self.status = "switch binding cancelled".into();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Is a dialog open that the main window draws and that takes keys?
+    fn asks_in_main(&self) -> bool {
+        self.key_modal_open() || self.pending_confirm.is_some() || self.knob_learn.is_some()
     }
 
     /// A copy, cut or paste key outside the roll. With the pointer on the
@@ -9406,7 +9421,7 @@ impl App {
                 .ctx()
                 .input(|i| i.pointer.interact_pos())
                 .unwrap_or_default();
-            self.open_value_menu(loop_i, target, v, pos);
+            self.open_value_menu(ui.ctx(), loop_i, target, v, pos);
         }
         if let Some((loop_i, target, v)) = dbl_req {
             self.value_dialog = Some((loop_i, target.clone(), value_user_display(&target, v)));
@@ -21342,7 +21357,7 @@ impl App {
                     .inner;
                 if r.secondary_clicked() {
                     let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or_else(|| r.rect.center());
-                    self.open_value_menu(t, pd.target(k), pd.norm(nv), pos);
+                    self.open_value_menu(ui.ctx(), t, pd.target(k), pd.norm(nv), pos);
                 }
                 r.on_hover_text(format!("{}: {}\n{}", pd.label, c.names[shown], crate::fxgui::PICKER_TIP));
                 if idx != shown {
@@ -25957,7 +25972,8 @@ impl App {
             // Popup, so any_popup_open() is false while it is up — cover it
             // via its own state, and keep the wheel live over its layer.
             // One in its own window covers nothing here.
-            let mini_menu = self.value_menu.is_some() && self.value_menu_host.is_none();
+            let mini_menu = self.value_menu.is_some() && self.value_menu_host.is_none()
+                && self.value_menu_in == ctx.viewport_id();
             // Check both the current pass's visible popups and egui's
             // open-popup memory. The Set value window is tracked separately.
             if ctx.any_popup_open() || egui::Popup::is_any_open(&ctx) || mini_menu {
@@ -26395,6 +26411,7 @@ impl App {
                 .parse::<f32>()
                 .unwrap_or(self.bpm() as f32);
             self.open_value_menu(
+                ui.ctx(),
                 self.selected,
                 crate::automation::TARGET_MASTER_TEMPO.to_string(),
                 cur,
@@ -26955,9 +26972,10 @@ impl App {
         (open, resp)
     }
 
-    /// The one way to open the value menu: at the pointer in the main window,
-    /// replacing one that is already open there or outside.
-    fn open_value_menu(&mut self, track: usize, target: String, current: f32, pos: egui::Pos2) {
+    /// The one way to open the value menu: at the pointer in the window `ctx`
+    /// is drawing, replacing one that is already open there or elsewhere.
+    fn open_value_menu(&mut self, ctx: &egui::Context, track: usize, target: String, current: f32, pos: egui::Pos2) {
+        self.value_menu_in = ctx.viewport_id();
         self.value_menu = Some((track, target, current, pos));
         self.value_menu_armed = false;
         self.value_menu_held = 0;
@@ -26969,7 +26987,24 @@ impl App {
     /// egui context menu: the bpm box, FX-script bridge sliders) and the
     /// "Set value" dialog (1:1 user units).
     fn value_popups(&mut self, ui: &mut egui::Ui) {
+        self.value_menu_popup(ui);
+        self.value_dialogs(ui);
+    }
+
+    /// Every window calls this last; the one the menu belongs to draws it.
+    fn value_menu_popup(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let (here, root) = (ctx.viewport_id(), egui::ViewportId::ROOT);
+        let owner = if self.value_menu_host.is_some() { root } else { self.value_menu_in };
+        if self.value_menu.is_some() && owner != here {
+            // A click in the main window is a click away from it, and it goes
+            // when its panel docks or closes.
+            let gone = !self.native_panels.keys().any(|&i| native_panel::viewport(i) == owner);
+            if here == root && (gone || crate::kit::armed_outside_click(ui, true, egui::Rect::NOTHING, 0.0, false)) {
+                self.value_menu = None;
+            }
+            return;
+        }
         // ---- mini menu at the click point ----
         if let Some((track, target, current, pos)) = self.value_menu.clone() {
             // One frame after opening: the right-click that OPENED it must
@@ -26992,6 +27027,8 @@ impl App {
             // undoes on a window its title bar can move.
             let hold = self.value_menu_held < 2;
             self.value_menu_held += hold as u8;
+            // Only the main window has the shortcut router that takes Escape.
+            open &= here == root || !ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let body = |ui: &mut egui::Ui| done = value_menu_items(ui, self, track, &target, current);
             let rect = if let Some(host) = host {
                 let mut body = body;
@@ -27057,6 +27094,9 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
+    }
+
+    fn value_dialogs(&mut self, ui: &mut egui::Ui) {
         // ---- v29: rack rename dialog (Enter/Apply commits) ----
         if let Some((path, mut draft, focus)) = self.rack_rename.clone() {
             let mut apply = false;
@@ -27193,6 +27233,12 @@ impl App {
                 self.value_dialog = None;
             }
         }
+        self.theme_overlay(ui.ctx());
+    }
+
+    /// The theme's overlay for the window `ctx` is drawing, from the
+    /// geometry that window recorded in `mix_geom`.
+    fn theme_overlay(&mut self, ctx: &egui::Context) {
         // v331 (THEME-7): the T4 custom-element pass — the LAST thing
         // every frame, paint-tier only (v251/v269 law: this pass NEVER
         // calls request_repaint; the source pin owns it).
@@ -27203,7 +27249,7 @@ impl App {
             let skins_need = crate::theme::active_skins().is_some_and(|s| s.needs_vm);
             let built = if doc.needs_vm || skins_need {
                 self.theme_vm_builds += 1;
-                Some(self.overlay_vm_at(ui.ctx().pointer_hover_pos()))
+                Some(self.overlay_vm_at(ctx.pointer_hover_pos()))
             } else {
                 None
             };
@@ -27230,7 +27276,7 @@ impl App {
                 }
             }
             let stats = crate::theme::overlay::paint_guarded(&crate::theme::overlay::OverlayFrame {
-                ctx: ui.ctx(),
+                ctx,
                 doc: &doc,
                 vm,
                 geom: crate::theme::overlay::AnchorGeom {
@@ -28700,7 +28746,7 @@ fn bind_value_controls(
             .input(|i| i.pointer.interact_pos())
             .unwrap_or_else(|| resp.rect.center());
         let t = owner.unwrap_or(app.selected);
-        app.open_value_menu(t, target.to_string(), current, pos);
+        app.open_value_menu(&resp.ctx, t, target.to_string(), current, pos);
     }
     if resp.double_clicked() || sl_dbl {
         let t = owner.unwrap_or(app.selected);

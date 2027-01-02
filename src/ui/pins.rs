@@ -424,3 +424,5 @@
 #[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
 #[path = "v3920_dynamic_host_tests.rs"] mod v3920_dynamic_host_pins;
 #[path = "v3950_external_restore_tests.rs"] mod v3950_external_restore_pins;
+// v4140: so can the bindings, the MIDI monitor and the mixer.
+#[path = "v4140_primary_outside_tests.rs"] mod v4140_primary_outside_pins;
