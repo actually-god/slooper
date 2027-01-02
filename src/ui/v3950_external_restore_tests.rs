@@ -269,6 +269,12 @@ fn v3950_hide_and_menu_return_outside_but_dock_stays_inside() {
     let mut r = r.restart();
     r.settle();
     assert!(r.desktop.borrow().window.is_none() && is_docked(&r.app, 0), "docked stays docked");
+    // Floating inside the main window is not "outside" either.
+    float_out(&mut r.app, 0);
+    r.settle();
+    let mut r = r.restart();
+    r.settle();
+    assert!(r.desktop.borrow().window.is_none() && !is_docked(&r.app, 0), "floats inside");
     r.app.detach_next = Some(0);
     r.settle();
     r.near(SPOT, SIZE);
