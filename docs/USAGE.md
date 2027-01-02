@@ -1439,7 +1439,8 @@ checkbox. On the grid toolbar:
   marks every snap step (ruler and lanes) — line brightness runs
   **measure → beat → subdivision**; the tier vanishes when snap is the
   plain quarter note (the beat line already is the grid), when snap is off,
-  or when zoomed out so far the steps would crowd.
+  or when zoomed out so far the steps would crowd. The dropdown opens with a
+  search box: type part of a name, such as `trip` or `1/7`, then click a match.
 - **Custom fractions** — below the list, both the **quantize** and the
   **snap** dropdowns carry an entry row: a fixed **1**, a **/**, a small
   text field and **save**. Type the denominator N (a whole number, 1 to
