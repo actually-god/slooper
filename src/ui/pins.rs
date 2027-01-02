@@ -367,6 +367,9 @@
 // v3960: the automation value picker can leave the main window.
 #[path = "v3960_auto_pick_outside_tests.rs"] mod v3960_auto_pick_outside_pins;
 
+// v4020: the command palette can leave the main window.
+#[path = "v4020_palette_outside_tests.rs"] mod v4020_palette_outside_pins;
+
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
 

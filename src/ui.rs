@@ -3233,6 +3233,9 @@ pub struct App {
     /// authority, the Window merely renders it).
     palette: Option<(String, usize)>,
     palette_armed: bool,
+    palette_host: Option<native_panel::Host>,
+    /// Frames the open palette has been held at its opening spot (up to 2).
+    palette_held: u8,
     /// v43 R5: SETTINGS search/chip filter (transient — never persisted).
     sett_filter: String,
     show_midi: bool,
@@ -4670,6 +4673,8 @@ impl App {
             layout_name: String::new(),
             palette: None,
             palette_armed: false,
+            palette_host: None,
+            palette_held: 0,
             side_dirty: false,
             free_drag: None,
             drag_pos: [0.0; 2],
@@ -32022,6 +32027,7 @@ fn native_member_container(app: &App, idx: usize) -> Option<u64> {
 /// pad for the window frame) and never shorter than the floor.
 const PALETTE_BOTTOM_PAD: f32 = 16.0;
 const PALETTE_MIN_LIST_H: f32 = 60.0;
+const PALETTE_LIST_H: f32 = 320.0;
 /// Window menu: the body scrolls once it outgrows the viewport minus the
 /// title bar + frame.
 const WIN_MENU_CHROME_H: f32 = 48.0;
@@ -32045,6 +32051,16 @@ pub(crate) fn publish_scroll_extent<R>(
     });
 }
 
+/// The one owner of every way the palette goes.
+fn palette_close(ctx: &egui::Context, app: &mut App) {
+    app.palette = None;
+    app.palette_armed = false;
+    app.palette_held = 0;
+    if app.palette_host.is_some() {
+        ctx.request_repaint();
+    }
+}
+
 fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     enum Act {
         ToggleWin(usize),
@@ -32062,8 +32078,16 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         AddScript,
         RemoveScript(usize),
     }
-    let Some((query, sel)) = app.palette.clone() else {
-        app.palette_armed = false;
+    let ctx = ui.ctx().clone();
+    // One outside the main window gives the focus back in the frame after it
+    // closed. While its window is still there, KWin can leave the keyboard
+    // with no window at all.
+    if app.palette_held == 0 && app.palette_host.take().is_some() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+    // Modal: Escape in the main window closes it wherever it is.
+    let Some((query, _)) = app.palette.clone().filter(|_| !ctx.input(|i| i.key_pressed(egui::Key::Escape))) else {
+        palette_close(&ctx, app);
         return;
     };
     // ---- command list (rebuilt every frame — the window inventory moves) ----
@@ -32165,48 +32189,51 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             toks.iter().all(|t| ll.contains(t) || hint.contains(t))
         })
         .collect();
-    let nsel = sel.min(rows.len().saturating_sub(1));
-
-    // ---- global keys while open (modal: the query box owns typing) ----
-    let (up, down, enter, esc) = ui.ctx().input(|i| {
-        (
-            i.key_pressed(egui::Key::ArrowUp),
-            i.key_pressed(egui::Key::ArrowDown),
-            i.key_pressed(egui::Key::Enter),
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
-    let mut nsel = nsel;
-    if up {
-        nsel = nsel.saturating_sub(1);
-    }
-    if down {
-        nsel = (nsel + 1).min(rows.len().saturating_sub(1));
-    }
-    let run = if enter && !rows.is_empty() {
-        Some(nsel)
-    } else {
-        None
-    };
-    if esc {
-        app.palette = None;
-        app.palette_armed = false;
-        return;
-    }
+    let last = rows.len().saturating_sub(1);
 
     // ---- draw ----
     let armed = app.palette_armed;
     app.palette_armed = true;
-    let vp = ui.ctx().input(|i| i.viewport_rect());
+    let id = egui::Id::new("slooper_palette");
+    let title = "commands \u{b7} Enter run \u{b7} Esc close";
+    let host = app.palette_host;
+    let vp = ctx.input(|i| i.viewport_rect());
+    let home = egui::pos2(((vp.width() - 470.0) * 0.5).max(8.0), 80.0);
+    // Each time it opens at the same spot: two frames, as egui only guesses
+    // its size in the first. Not `current_pos`, which egui undoes on a
+    // window its title bar can move.
+    let hold = app.palette_held < 2;
+    app.palette_held += hold as u8;
+    if hold {
+        ctx.request_repaint();
+    }
     let mut open = true;
+    let mut own_key = false;
+    let mut run: Option<usize> = None;
     let mut click_run: Option<usize> = None;
-    let resp = egui::Window::new(crate::kit::dialog_title("commands \u{b7} Enter run \u{b7} Esc close"))
-        .id(egui::Id::new("slooper_palette"))
-        .open(&mut open)
-        .fixed_pos(egui::pos2(((vp.width() - 470.0) * 0.5).max(8.0), 80.0))
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    let mut list_h = PALETTE_LIST_H;
+    let mut body = |ui: &mut egui::Ui| {
+            // ---- global keys while open (modal: the query box owns typing),
+            // read in the window the palette is in. The root's shortcut
+            // router never sees the palette's own key pressed outside.
+            let (up, down, enter) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            own_key |= host.is_some() && app.command_key(ui.ctx(), MidiAction::CommandPalette);
+            let mut nsel = app.palette.as_ref().map_or(0, |(_, s)| (*s).min(last));
+            if up {
+                nsel = nsel.saturating_sub(1);
+            }
+            if down {
+                nsel = (nsel + 1).min(last);
+            }
+            if enter {
+                run = Some(nsel);
+            }
             ui.set_width(440.0);
             // The query box keeps keyboard focus for its whole life (modal
             // search); `rows`/`cmds` were built BEFORE the closure, so the
@@ -32224,8 +32251,15 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             // height is capped by the room BELOW the cursor as well as the
             // old 320 px: at the 780x480 window floor the fixed 320 ended
             // at 482 px - the last rows sat off-screen with no bar.
-            let list_h = (ui.ctx().content_rect().max.y - ui.cursor().min.y - PALETTE_BOTTOM_PAD)
-                .clamp(PALETTE_MIN_LIST_H, 320.0);
+            // v4020: the room it has where it opens, so that moving it down
+            // does not squash the list.
+            list_h = if host.is_some() {
+                ui.available_height()
+            } else {
+                let top = ui.stack().iter().find(|s| s.is_area_ui()).map_or(home.y, |s| s.max_rect.top());
+                (ui.ctx().content_rect().max.y - (ui.cursor().min.y - top + home.y) - PALETTE_BOTTOM_PAD)
+                    .clamp(PALETTE_MIN_LIST_H, PALETTE_LIST_H)
+            };
             let out = crate::kit::floating_scroll(
                 ui,
                 |a| {
@@ -32254,23 +32288,51 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 },
             );
             publish_scroll_extent(ui.ctx(), PALETTE_SCROLL_EXTENT, &out);
+    };
+    let rect = if let Some(host) = host {
+        let builder = host.builder(title).with_resizable(false);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+            open &= !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, &mut body);
         });
-    if let Some(r) = resp {
-        let rect = r.response.rect;
-        // v152 single seam (kit::armed_outside_click). escape=false is the
-        // documented palette fork: its Escape is the unconditional global
-        // close above (modal — the query box owns typing), pad 6.0 forgives
-        // the wider window border.
-        let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 6.0, false);
-        if click_elsewhere || !open {
-            app.palette = None;
-            app.palette_armed = false;
-            return;
-        }
+        // Any click in the main window is a click away from it.
+        Some(egui::Rect::NOTHING)
     } else {
-        app.palette = None;
-        app.palette_armed = false;
+        let mut window = egui::Window::new(crate::kit::dialog_title(title))
+            .id(id)
+            .open(&mut open)
+            .default_pos(home)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .resizable(false);
+        if hold {
+            window = window.fixed_pos(home);
+        }
+        window.show(&ctx, body).map(|r| r.response.rect)
+    };
+    // v152 single seam (kit::armed_outside_click). escape=false is the
+    // documented palette fork: its Escape is the unconditional global
+    // close above (modal — the query box owns typing), pad 6.0 forgives
+    // the wider window border. Closing wins over a pick in the same frame.
+    let Some(rect) = rect.filter(|&rect| open && !own_key && !crate::kit::armed_outside_click(ui, armed, rect, 6.0, false)) else {
+        palette_close(&ctx, app);
         return;
+    };
+    // Only egui's own title drag moves the palette out.
+    let released = host.is_none()
+        && !ctx.embed_viewports()
+        && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+        && ctx.input(|i| i.pointer.primary_released());
+    if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+        // A list cut short by a small main window gets its full height back.
+        let size = rect.size() + egui::vec2(0.0, PALETTE_LIST_H - list_h);
+        let drop = p - egui::vec2(size.x * 0.5, 0.0);
+        app.palette_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+        app.status = "command palette: moved to a separate window".into();
+        ctx.request_repaint();
     }
     if let Some(n) = run.or(click_run).filter(|n| *n < rows.len()) {
         match &rows[n].2 {
@@ -32332,8 +32394,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             Act::AddScript => app.add_user_script(),
             Act::RemoveScript(i) => app.remove_user_script(*i),
         }
-        app.palette = None;
-        app.palette_armed = false;
+        palette_close(&ctx, app);
     }
 }
 
