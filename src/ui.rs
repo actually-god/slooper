@@ -39719,10 +39719,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .selected_text(app.snap_label())
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .height(snap_popup_h())
-                .show_ui(ui, |ui| {
+                // v3900: the open list has a search box.
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     s_changed = snap_selector_body(
                         ui,
-                        &Default::default(),
+                        find,
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39732,7 +39733,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                         &|l| format!("snap grid: {l}"),
                         &mut del,
                     );
-                });
+                }));
             if s_changed {
                 app.save_config();
             }
