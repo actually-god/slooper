@@ -1440,7 +1440,9 @@ checkbox. On the grid toolbar:
 
 - **quantize** dropdown — the subdivision the *content* snaps to (quarter,
   eighth, triplet, sixteenth, triplet-eighths, thirty-second), plus any
-  **custom fractions** you have saved (see below).
+  **custom fractions** you have saved (see below). It opens with a search box:
+  type part of a name, such as `trip` or `1/7`, then click a match. Choosing one
+  moves nothing by itself.
 - **snap** checkbox + dropdown — the grid *clip placement*, drags, and
   piano-roll note editing follow. Untick the checkbox and snapping turns off
   completely: everything lands on **any single sample** (the dropdown

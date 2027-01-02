@@ -139,6 +139,8 @@
 #[path = "v3900_arranger_snap_search_tests.rs"] mod v3900_arranger_snap_search_pins;
 // v4080: and its loop mode dropdown.
 #[path = "v4080_loop_mode_search_tests.rs"] mod v4080_loop_mode_search_pins;
+// v4120: and its quantize dropdown.
+#[path = "v4120_quantize_sub_search_tests.rs"] mod v4120_quantize_sub_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;

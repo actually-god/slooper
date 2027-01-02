@@ -40074,10 +40074,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             .selected_text(app.q_label())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .height(snap_popup_h())
-            .show_ui(ui, |ui| {
+            // v4120: the open list has a search box.
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
                 q_changed = snap_selector_body(
                     ui,
-                    &Default::default(),
+                    find,
                     &mut app.q_sub,
                     &mut app.q_custom,
                     &mut app.snap_custom_presets,
@@ -40087,7 +40088,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                     &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
                     &mut del,
                 );
-            });
+            }));
         if q_changed {
             app.save_config();
         }
