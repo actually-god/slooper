@@ -38,7 +38,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 return;
             },
         };
-        let keyboard_state = match seat_state.keyboard_state.as_mut() {
+        // SLOOPER PATCH: not the events of a keyboard that is gone. The one that
+        // replaced it may have no keymap yet, and upstream panics.
+        let keyboard_state = seat_state.keyboard_state.as_mut();
+        let keyboard_state = match keyboard_state.filter(|k| k.keyboard == *wl_keyboard) {
             Some(keyboard_state) => keyboard_state,
             None => {
                 warn!("Received keyboard event {event:?} without keyboard");
@@ -62,8 +65,9 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     warn!("unknown keymap format 0x{:x}", value)
                 },
             },
-            WlKeyboardEvent::Enter { surface, .. } => {
+            WlKeyboardEvent::Enter { serial, surface, .. } => {
                 let window_id = wayland::make_wid(&surface);
+                state.last_input.set(&data.seat, serial, &surface);
 
                 // SLOOPER PATCH: copying and pasting need the keyboard focus, and
                 // the name of the seat is known by now.
@@ -139,7 +143,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             },
-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+            WlKeyboardEvent::Key { serial, key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+                state.last_input.set_serial(&data.seat, serial);
                 let key = key + 8;
 
                 key_input(

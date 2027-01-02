@@ -2012,6 +2012,7 @@ const AUTO_CANVAS_H: f32 = 240.0;
 const AUTO_TARGET_ROW_REST_W: f32 = 500.0;
 /// v585: min row width the preset row's `save:` label + name box need.
 const AUTO_SAVE_GROUP_W: f32 = 150.0;
+const AUTO_PICK_ID: &str = "auto_pick";
 const PICK_WIN_W: f32 = 760.0;
 const PICK_SCROLL_H: f32 = 440.0;
 const PICK_STRIP_W: f32 = 56.0;
@@ -3808,6 +3809,7 @@ pub struct App {
     pending_proj_dir: Option<PathBuf>,
     load_sel: LoadSel,
     show_load_opts: bool,
+    load_opts_host: Option<native_panel::Host>,
     /// v34 R10: status lines from the OFF-THREAD export worker (rendering
     /// a whole project on the manager thread used to starve RT while it
     /// ran, and the queued snapshot could lag the GUI state on screen).
@@ -4011,6 +4013,7 @@ pub struct App {
     auto_mgr_rec: Vec<(usize, MidiBind)>,
     /// v0.15: the "select value" bind popup is open (auto_pick_window).
     auto_pick_open: bool,
+    auto_pick_host: Option<native_panel::Host>,
     piano_roll: Option<Box<PianoRoll>>,
     /// v0.15: desktop-style right-click popup for automatable values whose
     /// widget cannot host an egui context menu (FX-script bridge sliders,
@@ -4927,6 +4930,7 @@ impl App {
             pending_proj_dir: None,
             load_sel: LoadSel::all(),
             show_load_opts: false,
+            load_opts_host: None,
             export_tx: __se_tx,
             export_rx: __se_rx,
             export_job: ExportJob::default(),
@@ -5012,6 +5016,7 @@ impl App {
             tool_cursor: None,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
+            auto_pick_host: None,
             value_menu: None,
             grid_menu_anchor: None,
             value_dialog: None,
@@ -14988,8 +14993,8 @@ impl App {
             } else {
                 format!(
                     "{painted} hit(s) sit on pads with no sound assigned (or muted).\n\
-                     Pick the pad sounds in this track's SYNTHS window \
-                     (drum kit), then press commit again."
+                     Click a pad's name to pick its sound, or its m button \
+                     to unmute it, then press commit again."
                 )
             });
             return;
@@ -15350,18 +15355,22 @@ impl App {
     /// the new target's range). The filter box narrows the PARAMETER
     /// cells — the answer to 2.9k-param synths making the old list endless.
     fn auto_pick_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if !self.auto_pick_open || self.auto_edit.is_none() {
+            // One owner for every way a picker outside the main window goes:
+            // a bind, its close button, Escape, or the editor closing first.
+            if self.auto_pick_host.take().is_some() {
+                self.auto_pick_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             return;
         }
         let track = self.selected.min(self.n_tracks.saturating_sub(1));
         let mut pick: Option<(String, String)> = None;
         let mut open = true;
-        egui::Window::new("Select value to automate")
-            .id(egui::Id::new("auto_pick"))
-            .default_pos([240.0, 110.0])
-            .default_width(PICK_WIN_W)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
+        let id = egui::Id::new(AUTO_PICK_ID);
+        let title = "Select value to automate";
+        let mut body = |ui: &mut egui::Ui| {
                 ui.label(
                     RichText::new(format!(
                         "{} \u{b7} bpm {} \u{b7} click the control this curve should drive",
@@ -15668,7 +15677,36 @@ impl App {
                             );
                         }
                     });
+        };
+        if let Some(host) = self.auto_pick_host {
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), host.builder(title), |ui, _| {
+                // The root's shortcut router never sees this window's keys.
+                let child = ui.ctx();
+                open &= !child.input(|i| i.viewport().close_requested())
+                    && (!child.input(|i| i.key_pressed(egui::Key::Escape)) || crate::kit::close_popup(child));
+                egui::CentralPanel::default().show(ui, &mut body);
             });
+        } else if let Some(window) = egui::Window::new(title)
+            .id(id)
+            .default_pos([240.0, 110.0])
+            .default_width(PICK_WIN_W)
+            .open(&mut open)
+            .show(&ctx, body)
+        {
+            // Only egui's own title drag moves the picker out, never a
+            // resize or a scroll drag that ends outside the main window.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                // A folded picker still opens at its full size.
+                let size = window.response.rect.size().max(egui::vec2(PICK_WIN_W, PICK_SCROLL_H));
+                let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                self.auto_pick_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+                self.status = "value picker: moved to a separate window".into();
+                ctx.request_repaint();
+            }
+        }
         if let Some((id, label)) = pick {
             let (tid, label) = (id.clone(), label);
             if let Some(ed) = self.auto_edit.as_mut() {
@@ -15691,14 +15729,19 @@ impl App {
         if !open {
             self.auto_pick_open = false;
         }
+        if !self.auto_pick_open {
+            ctx.request_repaint();
+        }
     }
 
     /// v29 R5 / v30 R1: the drum machine window (Windows ▸ drum machine) = the
-    /// PATTERN BUILDER. Pad sounds, velocities and mutes live in the
-    /// TARGET track's drum kit (its SYNTHS window), so every synth can
-    /// carry a different patch. This window owns: the target track, the
-    /// subdivision selector (16th notes by default), one row per kit pad
-    /// (name, audition, row clear) and the velocity grid — click toggles
+    /// PATTERN BUILDER. Pad sounds, velocities and mutes belong to the
+    /// TARGET track's drum kit, so every synth can carry a different patch.
+    /// v3940: each row edits its own pad here. The SYNTHS window shows the
+    /// same kit, and adds, removes and saves pads. This window owns: the
+    /// target track, the subdivision selector (16th notes by default), one
+    /// row per kit pad (name, audition, mute, row clear) and the velocity
+    /// grid — click toggles
     /// a hit, a drag paints or erases, the mouse wheel sets velocity.
     /// Play loops the pattern independently; commit writes the arrangement.
     fn drum_window(&mut self, ui: &mut egui::Ui) {
@@ -16647,8 +16690,8 @@ impl App {
             self.audition_impulses(crate::audio::PREVIEW_DRUMS, &fired);
         }
         ui.label(crate::kit::dialog_note(format!(
-            "kit of {} \u{b7} sounds, velocities and mute: \
-                     this track's SYNTHS window (drum kit)",
+            "kit of {} \u{b7} click a pad's name for its sound and velocity \u{b7} \
+                     add or remove pads in this track's SYNTHS window",
             self.trk_phrase(trk)
         )));
         if self.drum.playing {
@@ -20493,15 +20536,19 @@ impl App {
                     egui::ComboBox::from_id_salt(("smapcombo", t, i))
                         .width(SMAP_HDR_W - 100.0)
                         .selected_text(crate::kit::chip(cur))
-                        .show_ui(&mut ch, |ui| {
+                        .show_ui(&mut ch, crate::kit::searchable(|ui, find| {
                             for (k, nm) in audio_assets.iter() {
-                                if ui.selectable_label(false, format!("#{k} {nm}")).on_hover_text("use this sample as the new layer").clicked() {
+                                let label = format!("#{k} {nm}");
+                                if !find.shows(&label) {
+                                    continue;
+                                }
+                                if ui.selectable_label(false, label).on_hover_text("use this sample as the new layer").clicked() {
                                     new_asset = Some(
                                         self.assets[*k].path.to_string_lossy().into_owned(),
                                     );
                                 }
                             }
-                        });
+                        }));
                     // v52 R2: this slot's LAYER velocity. Several slots
                     // on one key answer different velocity ranges.
                     let mut vv = cur_vel as i32;
@@ -21375,18 +21422,7 @@ impl App {
                 crate::presetbar::PresetBarAction::Reset => self.kit_preset_stock(t),
             }
         }
-        let audio_rows: Vec<(String, String)> = self
-            .assets
-            .iter()
-            .filter(|a| !a.is_midi() && !a.is_auto())
-            .map(|a| {
-                let path = a.path.to_string_lossy().to_string();
-                // v129: stem label via the shared separator-safe law
-                // (a slash-only rsplit showed full backslash paths on Windows).
-                let nm = sample_stem_label(&path);
-                (path, nm)
-            })
-            .collect();
+        let audio_rows = self.pad_sounds();
         let mut kit = self.kit(t).to_vec();
         let mut kit_changed = false;
         let mut remove_pad: Option<usize> = None;
@@ -21394,21 +21430,7 @@ impl App {
         // Pad rows extend the body rather than opening a second viewport.
         for p in 0..kit.len() {
             let rowr = ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        crate::kit::text_box(&mut kit[p].name)
-                            .desired_width(56.0),
-                    )
-                    // v178 (TS-023): the box is the pad's rename
-                    // field — say so (and where the name shows up).
-                    .on_hover_text(
-                        "pad name \u{b7} rename here (shows in the \
-                         DRUMS window row and the audition echo)",
-                    )
-                    .changed()
-                {
-                    kit_changed = true;
-                }
+                kit_changed |= self.pad_name_box(ui, &mut kit[p]);
                 if ui
                     .add(
                         egui::Button::new(crate::kit::chip("\u{266a}"))
@@ -21478,75 +21500,15 @@ impl App {
                             .width(combo_w)
                             .truncate()
                             .show_ui(ui, crate::kit::searchable(|ui, find| {
-                                if find.shows("(silent)") && ui
-                                    .selectable_label(cur_path.is_empty(), "(silent)")
-                                    .on_hover_text("unassign the sample (pad stays silent)")
-                                    .clicked()
-                                {
-                                    kit[p].asset_path.clear();
-                                    kit[p].asset = None;
-                                    kit_changed = true;
-                                    // v178 (TS-023): "silent" is only one
-                                    // combo label — name the pad it hit.
-                                    self.status = format!(
-                                        "drum kit: pad {} \u{b7} silent (sample unassigned)",
-                                        p + 1
-                                    );
-                                }
-                                for (path, nm) in audio_rows.iter().filter(|(_, nm)| find.shows(nm)) {
-                                    if ui
-                                        .selectable_label(&cur_path == path, nm.as_str())
-                                        .on_hover_text("assign this sample to the pad")
-                                        .clicked()
-                                    {
-                                        kit[p].asset_path = path.clone();
-                                        kit[p].asset = None;
-                                        kit_changed = true;
-                                        // v178 (TS-023): the combo picks up
-                                        // the new label, but a pick on row
-                                        // 12 read from row 2 shows nothing —
-                                        // the echo names pad and sample.
-                                        self.status = format!(
-                                            "drum kit: pad {} \u{b7} sample \u{201c}{nm}\u{201d}",
-                                            p + 1
-                                        );
-                                    }
-                                }
+                                kit_changed |= self.pad_sound_rows(ui, find, &audio_rows, &mut kit[p], p);
                             }))
                             .response
                             .on_hover_text(kit_hover);
                     },
                 );
 
-                let before_v = kit[p].vel;
-                let rv = ui
-                    .add_sized(
-                        [crate::kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H],
-                        crate::kit::filled_slider(&mut kit[p].vel, 1..=127),
-                    )
-                    .on_hover_text("Default paint velocity");
-                if p_changed(&rv, before_v, &mut kit[p].vel) {
-                    kit_changed = true;
-                }
-                if ui
-                    .add(
-                        egui::Button::new(crate::kit::chip(if kit[p].muted { "m" } else { "\u{00b7}" }))
-                            .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
-                    )
-                    .on_hover_text("Mute pad")
-                    .clicked()
-                {
-                    kit[p].muted = !kit[p].muted;
-                    kit_changed = true;
-                    // v178 (TS-023): a ·→m flip on one row of up to
-                    // 16 is easy to miss — echo which pad changed.
-                    self.status = format!(
-                        "drum kit: pad {} {} \u{b7} {}",
-                        p + 1,
-                        if kit[p].muted { "muted" } else { "unmuted" },
-                        kit[p].name
-                    );
-                }
+                kit_changed |= self.pad_velocity(ui, &mut kit[p]);
+                kit_changed |= self.pad_mute(ui, &mut kit[p], p);
                 if ui
                     .add_enabled(
                         kit.len() > 1,
@@ -24205,11 +24167,13 @@ impl App {
     /// picking a .slooper file. The arrangement rides along with the
     /// import itself; these toggles pick the setup slices.
     fn load_opts_window(&mut self, ui: &mut egui::Ui) {
-        if !self.show_load_opts {
-            return;
-        }
-        let Some(pr) = self.pending_proj.as_ref() else {
-            self.show_load_opts = false;
+        let ctx = ui.ctx().clone();
+        self.show_load_opts &= self.pending_proj.is_some();
+        let Some(pr) = self.pending_proj.as_ref().filter(|_| self.show_load_opts) else {
+            // One owner for every way a chooser outside the main window goes.
+            if self.load_opts_host.take().is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             return;
         };
         let name = pr.name.clone();
@@ -24217,12 +24181,9 @@ impl App {
         let mut sel = self.load_sel;
         let mut import = false;
         let mut cancel = false;
-        egui::Window::new(crate::kit::dialog_title("Load project"))
-            .id(egui::Id::new("v42-load-opts"))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
+        let id = egui::Id::new("v42-load-opts");
+        let title = "Load project";
+        let body = |ui: &mut egui::Ui| {
                 // v1031: the weak "always load" note moved below the slice
                 // checkboxes (footnote) so the header is title + ONE question
                 // row; the two stacked text rows wrapped to 2 lines anyway.
@@ -24265,7 +24226,52 @@ impl App {
                         cancel = true;
                     }
                 });
+        };
+        if let Some(host) = self.load_opts_host {
+            let mut body = body;
+            let mut closed = false;
+            let builder = host.builder(title).with_resizable(false);
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(id), builder, |ui, _| {
+                // The root's shortcut router never sees this window's keys.
+                closed |= ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape));
+                // The dialog's own margins, so its lines break where they did.
+                let frame = egui::Frame::central_panel(ui.style())
+                    .inner_margin(ui.spacing().window_margin)
+                    .fill(ui.visuals().window_fill());
+                egui::CentralPanel::default().frame(frame).show(ui, &mut body);
             });
+            // Closing wins over a click on Import in the same frame.
+            import &= !closed;
+            cancel |= closed;
+        } else {
+            let mut window = egui::Window::new(crate::kit::dialog_title(title))
+                .id(id)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .drag_area(egui::WindowDrag::TitleBar)
+                .collapsible(false)
+                .resizable(false);
+            // Each time it opens in the middle; an anchored window can't be dragged.
+            let layer = egui::LayerId::new(egui::Order::Middle, id);
+            if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+                window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]);
+            }
+            let shown = window.show(&ctx, body);
+            // Only egui's own title drag moves the chooser out.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            let drop = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p));
+            if let (Some(p), Some(shown)) = (drop, shown) {
+                let size = shown.response.rect.size();
+                let drop = p - egui::vec2(size.x * 0.5, 0.0);
+                self.load_opts_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), size));
+                self.status = "load options: moved to a separate window".into();
+                ctx.request_repaint();
+            }
+        }
+        if import || cancel {
+            ctx.request_repaint();
+        }
         if import {
             self.show_load_opts = false;
             self.load_sel = sel;
@@ -26525,8 +26531,8 @@ impl App {
         }
         if self.auto_edit.is_some() {
             self.auto_window(ui);
-            self.auto_pick_window(ui);
         }
+        self.auto_pick_window(ui);
         if self.show_drums {
             self.drum_window(ui);
         }
@@ -31383,6 +31389,21 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 }
+            } else if let Some(xid) = pos.filter(|p| !vp.contains(*p))
+                .and_then(|_| native_member_container(app, idx))
+            {
+                // Keep the placeholder in the original slot. A float has
+                // already followed the pointer; reuse Escape's one-frame return.
+                if !app.carry_was_docked {
+                    let [x, y] = app.drag_press_pt;
+                    app.carry_back = Some((idx, [x - grab[0], y - grab[1]]));
+                }
+                let at = (pt - egui::vec2(grab[0], grab[1])) * ui.ctx().pixels_per_point();
+                let origin = (at.x.round() as i32, at.y.round() as i32);
+                crate::vsthost::post(move || {
+                    crate::vstedit::detach_at(xid, origin);
+                });
+                ui.ctx().request_repaint();
             } else if native_panel::available(ui.ctx(), app, idx) && pos.is_some() && !vp.contains(pt) {
                 native_panel::detach(ui.ctx(), app, idx, Some(pt - egui::vec2(grab[0], grab[1])));
             } else {
@@ -39732,10 +39753,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .selected_text(app.snap_label())
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .height(snap_popup_h())
-                .show_ui(ui, |ui| {
+                // v3900: the open list has a search box.
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     s_changed = snap_selector_body(
                         ui,
-                        &Default::default(),
+                        find,
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39745,7 +39767,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                         &|l| format!("snap grid: {l}"),
                         &mut del,
                     );
-                });
+                }));
             if s_changed {
                 app.save_config();
             }
@@ -44844,9 +44866,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         let stems = app.fx_registry.pickable_stems();
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
-            .show_ui(ui, |ui| {
-                chain_windows::script_effect_rows(ui, app, loop_i, &stems, "");
-            })
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                chain_windows::script_effect_rows(ui, app, loop_i, &stems, |row| find.shows(row));
+            }))
             // v86 (TS-008): the CLOSED combo explains itself too — the
             // popup items carrying hovers is not enough (the line scans
             // joined their hovers onto the combo statement: false green).
@@ -45769,20 +45791,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 } else {
                     egui::ComboBox::from_id_salt("theme_cb")
                         .selected_text(variant_text)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut app.light_theme, false, "dark")
-                                .changed()
-                            {
-                                app.save_config();
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            for (light, name) in [(false, "dark"), (true, "light")] {
+                                if find.shows(name)
+                                    && ui.selectable_value(&mut app.light_theme, light, name).changed()
+                                {
+                                    app.save_config();
+                                }
                             }
-                            if ui
-                                .selectable_value(&mut app.light_theme, true, "light")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                        });
+                        }));
                 }
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()
@@ -47389,6 +47406,7 @@ impl App {
                 self.pending_proj_dir = path.parent().map(|d| d.to_path_buf());
                 self.load_sel = LoadSel::all();
                 self.show_load_opts = true;
+                self.load_opts_host = None; // a new question opens in the app
             }
             Err(e) => self.status = format!("load: {e}"),
         }
@@ -81054,7 +81072,7 @@ mod tests {
             .find("v69: named kit presets")
             .expect("kit bar present");
         let end = srcs[start..]
-            .find("let audio_rows: Vec<(String, String)>")
+            .find("let audio_rows = self.pad_sounds();")
             .map(|i| start + i)
             .expect("kit bar block ends");
         let bar = &srcs[start..end];
@@ -84635,8 +84653,9 @@ mod tests {
         };
         assert_eq!(
             prod.matches("kit::row_clipped(").count(),
-            2,
-            "the chain row + the drum grid pad-name label detect right-overflow via kit"
+            1,
+            "the chain row detects right-overflow via kit (v3940: a drum pad's hover always \
+             names the pad, with its sound, velocity and mute)"
         );
         // v3690: one row renderer for both add dropdowns and the search results.
         let chain = include_str!("ui/chain_windows.rs");
@@ -98018,13 +98037,16 @@ mod tests {
                 .find("end of the !sampler (drum kit) section")
                 .expect("kit end");
         let kit = &prod[k0..k1];
+        // v3940: the sound rows are shared with the drum machine.
+        assert!(kit.contains("self.pad_sound_rows("), "the combo left the shared sound rows");
+        let rows = v86_fn_region(prod, "fn pad_sound_rows(");
         assert!(
-            kit.contains("kit[p].asset_path.clear();")
-                && kit[kit.find("kit[p].asset_path.clear();").unwrap()..].contains("silent (sample unassigned)"),
+            rows.contains("pad.asset_path.clear();")
+                && rows[rows.find("pad.asset_path.clear();").unwrap()..].contains("silent (sample unassigned)"),
             "unassign lost its echo"
         );
         assert!(
-            kit.contains("sample \\u{201c}{nm}\\u{201d}\""),
+            rows.contains("sample \\u{201c}{nm}\\u{201d}\""),
             "combo assign lost its echo"
         );
         assert!(

@@ -9,6 +9,8 @@ marked `SLOOPER PATCH`:
   `vendor/winit` hands out as `winit::platform::wayland::SeatClipboard`. Mutter
   (GNOME) serves only the data device a program made last, so with two of them
   either pasting or dragged files stopped working.
+* `src/state.rs` — events of a pointer or seat that is gone are dropped.
+  Upstream panics, which ended the program.
 * `Cargo.toml` — depends on `winit`; the dev-dependencies are gone.
 
 The primary selection (middle click) is unchanged.

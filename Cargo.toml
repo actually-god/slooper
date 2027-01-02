@@ -141,8 +141,9 @@ members = ["vendor/vst2"]
 smithay-clipboard = "0.7.3"
 wayland-server = "0.31"
 wayland-scanner = "0.31"
-wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
 wayland-protocols-plasma = { version = "0.3", features = ["server"] }
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
 
 [build-dependencies]
 # v42: compiles the C++ exception-firewall shim (src/ffiguard/ffiguard.cpp).

@@ -908,6 +908,7 @@ mod seam_tests {
             // W8b p2-c: detach/re-dock toggle (win32 = the SetParent dance,
             // x11 = documented inert; the live window style is the state).
             "detach_to_toplevel",
+            "detach_at",
             "redock_to_embed",
             "container_is_detached",
         ]
@@ -1059,6 +1060,7 @@ mod seam_tests {
         // machinery here, so nothing detaches, nothing re-docks, and
         // nothing ever reads as detached.
         assert!(!crate::vstedit::detach_to_toplevel(0x1234));
+        assert!(!crate::vstedit::detach_at(0x1234, (-120, 80)));
         assert!(!crate::vstedit::redock_to_embed(0x1234));
         assert!(!crate::vstedit::container_is_detached(0x1234));
         match had {
@@ -1119,29 +1121,17 @@ mod seam_tests {
     #[test]
     fn w8b_embed_wiring_is_seamed() {
         let w = code_lines(&twin_path("win32"));
-        assert!(
-            w.contains("fn create_container"),
-            "win32 lost create_container"
-        );
         assert!(w.contains("WS_CHILD"), "child mode lost WS_CHILD");
-        assert!(
-            w.matches("create_container(").count() >= 3,
-            "create_container must serve both generations + its definition"
-        );
-        // v270 (card t_36d000e8): the production open paths no longer
-        // block — the embed parent is CAPTURED on the UI lane at open
-        // time and carried into the queued creation job through the
-        // explicit-parent helper (a job-time global read would race the
-        // set_embed_parent(0) clear). Definition + both VST generations
-        // + the CLAP twin = 4 call shapes; the test wrapper adds one.
-        assert!(
-            w.contains("fn create_container_at"),
-            "win32 lost the explicit-parent container helper (v270 law)"
-        );
-        assert!(
-            w.matches("create_container_at(").count() >= 4,
-            "create_container_at must serve both VST generations + CLAP (v270 law)"
-        );
+        // v270: create_container is now only a test wrapper. Inspect each
+        // production opener instead: even a dozen test calls must not mask
+        // a missing captured parent on one of the three plugin paths.
+        for maker in ["make_editor", "make_editor3", "make_editor_clap"] {
+            let (_, body) = w.split_once(&format!("unsafe fn {maker}("))
+                .unwrap_or_else(|| panic!("lost {maker}"));
+            let body = body.split("\n\x7d\n").next().unwrap();
+            assert!(body.lines().any(|l| l.contains("create_container_at(") && l.contains(", parent)")),
+                "{maker} must use the captured embed parent");
+        }
         assert!(
             w.matches("embed_parent().map(").count() >= 3,
             "every production open path must CAPTURE the embed parent at open time (v270 law)"

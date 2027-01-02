@@ -33,7 +33,7 @@ use crate::platform_impl::wayland::seat::{
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
-use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
+use crate::platform_impl::wayland::types::xdg_activation::{LastInput, XdgActivationState};
 use crate::platform_impl::wayland::types::xdg_session::WindowSessions;
 use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
 use crate::platform_impl::wayland::{WaylandError, WindowId};
@@ -98,6 +98,9 @@ pub struct WinitState {
 
     /// Xdg activation.
     pub xdg_activation: Option<XdgActivationState>,
+
+    /// SLOOPER PATCH: what `Window::focus_window` shows the compositor.
+    pub last_input: Arc<LastInput>,
 
     /// Relative pointer.
     pub relative_pointer: Option<RelativePointerState>,
@@ -183,6 +186,7 @@ impl WinitState {
 
             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
+            last_input: Default::default(),
 
             windows: Default::default(),
             window_requests: Default::default(),
