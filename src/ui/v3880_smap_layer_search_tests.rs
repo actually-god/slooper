@@ -10,6 +10,9 @@ fn v3880_smap_search_replaces_only_the_clicked_layer() {
     }
     let mut rig = Rig::synth("v3880-layer", "sampler");
     rig.app.assets.clear();
+    // The sandbox rack holds "kick.wav". Where file names ignore case, the map
+    // would find it for "Kick.wav" and load it as one more sample.
+    rig.app.rack.clear();
     rig.app.mcp05_test_add_audio_asset("Kick", "Kick.wav".into());
     rig.app.mcp05_test_add_audio_asset("Hat", "Hat.wav".into());
     // Leave a gap in the audio indices, so even the unfiltered row number is wrong.
