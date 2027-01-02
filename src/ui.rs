@@ -2442,6 +2442,11 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             name.into_owned()
         };
         app.show_tpl = true;
+        if app.tpl_host.is_some() {
+            // Already out: bring that window forward, now for this track.
+            let window = egui::ViewportId::from_hash_of(egui::Id::new(TPL_TITLE));
+            ui.ctx().send_viewport_cmd_to(window, egui::ViewportCommand::Focus);
+        }
         ui.close();
     }
 }
@@ -3829,6 +3834,7 @@ pub struct App {
     /// v61 (S12): TRACK TEMPLATES window open + the strip that opened it
     /// (the target track) + the save-name buffer.
     show_tpl: bool,
+    tpl_host: Option<native_panel::Host>,
     tpl_track: usize,
     tpl_name: String,
 
@@ -4946,6 +4952,7 @@ impl App {
             save_draft: String::new(),
             show_load: false,
             show_tpl: false,
+            tpl_host: None,
             tpl_track: 0,
             tpl_name: String::new(),
             synth_registry,
@@ -5582,12 +5589,7 @@ impl App {
         // (the save prompt never grabs focus at all). Same swallow-all
         // idiom as the confirm gate; save and the palette already ran above.
         if self.key_modal_open() {
-            // v2440: loading a template leaves its window open, and the step
-            // to take back is the one just made in it.
-            let learning = self.midi_learning_slot.is_some()
-                || self.knob_learn.is_some()
-                || self.value_learning.is_some();
-            if self.show_tpl && !self.other_key_modal_open() && !learning {
+            if self.tpl_takes_undo() {
                 if let Some(redo) = undo_combo(ctx, &self.short_keys) {
                     self.history_step(redo);
                 }
@@ -6267,6 +6269,16 @@ impl App {
     /// focused roll's key block all stand down — see `handle_shortcuts`.
     fn key_modal_open(&self) -> bool {
         self.show_tpl || self.other_key_modal_open()
+    }
+
+    /// v2440: loading a template leaves its window open, and the step to take
+    /// back is the one just made in it.
+    fn tpl_takes_undo(&self) -> bool {
+        self.show_tpl
+            && !self.other_key_modal_open()
+            && self.midi_learning_slot.is_none()
+            && self.knob_learn.is_none()
+            && self.value_learning.is_none()
     }
 
     fn search_key(&self, ctx: &egui::Context) -> bool {
@@ -47338,11 +47350,31 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// The track template window, in the main window and as a window of its own.
+const TPL_TITLE: &str = "TRACK TEMPLATES";
+/// Its size outside the main window. A list cannot leave its window there, so
+/// this has room for the open one.
+const TPL_OUTSIDE: egui::Vec2 = egui::vec2(470.0, 320.0);
+
 /// v61 (S12): TRACK TEMPLATES — browse, re-apply, save and delete named
 /// per-track instrument setups. Opened from a mixer strip's RMB menu;
 /// the window targets that strip's track (`App::tpl_track`).
 fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new(TPL_TITLE);
+    let window_id = egui::ViewportId::from_hash_of(id);
     if !app.show_tpl {
+        // One owner for every way a window outside the main one goes. Ask for
+        // the focus once eframe has dropped it: sooner, KWin can leave the
+        // keyboard with no window at all.
+        if app.tpl_host.is_some() {
+            if ctx.input(|i| i.raw.viewports.contains_key(&window_id)) {
+                ctx.request_repaint();
+            } else {
+                app.tpl_host = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         return;
     }
     let t = app.tpl_track.min(MAX_LOOPS - 1);
@@ -47350,11 +47382,12 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
     let mut apply: Option<String> = None;
     let mut del: Option<String> = None;
     let mut save_now = false;
-    egui::Window::new(crate::kit::dialog_title("TRACK TEMPLATES"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
+    let mut step: Option<bool> = None;
+    // A question in the main window keeps the keys to itself.
+    let asking = app.pending_confirm.is_some();
+    let takes_undo = app.tpl_takes_undo() && !asking;
+    let host = app.tpl_host;
+    let mut body = |ui: &mut egui::Ui, app: &mut App| {
             // v1031: the description line used to stack above the preset
             // bar as a second header row; it now trails the bar as a weak
             // footnote (below), so the title bar + the bar are the header.
@@ -47411,9 +47444,65 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
                     "{short} - a template keeps the instrument, effects chain, mixer and clip color"
                 )),
             );
+    };
+    // Where the title drag began: it opens there again after a stay outside.
+    let home_id = id.with("home");
+    if let Some(host) = host {
+        let builder = host.builder(TPL_TITLE).with_min_inner_size(TPL_OUTSIDE);
+        ctx.show_viewport_immediate(window_id, builder, |ui, _| {
+            // The main window's shortcut router never sees these keys. Like
+            // there, Escape closes the open list first, and only a new press
+            // closes the window.
+            let child = ui.ctx();
+            let escape = child.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, .. } => Some(!repeat),
+                _ => None,
+            }));
+            let escape = escape.is_some_and(|fresh| !crate::kit::close_popup(child) && fresh && !asking);
+            open &= !escape && !child.input(|i| i.viewport().close_requested());
+            if takes_undo && !child.text_edit_focused() {
+                step = step.or(undo_combo(child, &app.short_keys));
+            }
+            let frame = egui::Frame::central_panel(ui.style())
+                .inner_margin(ui.spacing().window_margin)
+                .fill(ui.visuals().window_fill());
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| body(ui, app));
         });
+    } else {
+        let mut window = egui::Window::new(crate::kit::dialog_title(TPL_TITLE))
+            .id(id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false);
+        if let Some(home) = ctx.data_mut(|d| d.remove_temp::<egui::Pos2>(home_id.with("return"))) {
+            window = place_at(window, home);
+        }
+        if let Some(window) = window.show(&ctx, |ui| body(ui, app)) {
+            let rect = window.response.rect;
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.data_mut(|d| d.insert_temp(home_id, rect.min));
+            }
+            // Only egui's own title drag moves the window out.
+            let released = !ctx.embed_viewports()
+                && ctx.drag_stopped_id() == Some(id.with("__title_click"))
+                && ctx.input(|i| i.pointer.primary_released());
+            if let Some(p) = ctx.pointer_interact_pos().filter(|p| released && !ctx.viewport_rect().contains(*p)) {
+                let drop = p - egui::vec2(TPL_OUTSIDE.x * 0.5, 0.0);
+                app.tpl_host = Some(native_panel::Host::at_drop(&ctx, Some(drop), TPL_OUTSIDE));
+                app.status = "track templates: moved to a separate window".into();
+                ctx.data_mut(|d| {
+                    let home = d.get_temp::<egui::Pos2>(home_id).unwrap_or(rect.min);
+                    d.insert_temp(home_id.with("return"), home);
+                });
+                ctx.request_repaint();
+            }
+        }
+    }
     // Actions fire OUTSIDE the pass (rows read a snapshot of the list;
     // mutating mid-list would desync it).
+    if let Some(redo) = step {
+        app.history_step(redo);
+    }
     if save_now {
         app.track_template_save(t);
     }
@@ -47425,6 +47514,7 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
     }
     if !open {
         app.show_tpl = false;
+        ctx.request_repaint();
     }
 }
 
