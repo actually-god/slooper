@@ -34,7 +34,9 @@ impl App {
 
     /// Bring window `idx` to the front: it was just opened, or asked for again.
     pub(super) fn reveal_window(&mut self, ctx: &egui::Context, idx: usize, id: egui::Id) {
-        if is_docked(self, idx) {
+        if self.native_panels.contains_key(&idx) {
+            ctx.send_viewport_cmd_to(native_panel::viewport(idx), egui::ViewportCommand::Focus);
+        } else if is_docked(self, idx) {
             self.dock_collapsed[idx] = false;
             if is_tabbed(self, idx) {
                 set_group_active(self, idx);
@@ -58,7 +60,7 @@ impl App {
             return;
         }
         let taken: Vec<[f32; 4]> = (0..win_count(self))
-            .filter(|&i| i != idx && win_visible(self, i) && !is_docked(self, i))
+            .filter(|&i| i != idx && win_visible(self, i) && !is_docked(self, i) && !self.native_panels.contains_key(&i))
             .map(|i| win_rect(self, i))
             .filter(|o| o[2] > 8.0)
             .collect();
