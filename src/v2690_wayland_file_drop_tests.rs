@@ -15,9 +15,10 @@ use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_server::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_touch,
 };
 use wayland_server::{
-    backend::ClientData, Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New,
+    backend::{ClientData, GlobalId}, Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New,
     Resource,
 };
 use winit::application::ApplicationHandler;
@@ -33,6 +34,9 @@ mod v2810_wayland_clipboard_tests;
 #[path = "v3960_wayland_focus_tests.rs"]
 mod v3960_wayland_focus_tests;
 
+#[path = "v3970_wayland_device_gone_tests.rs"]
+mod v3970_wayland_device_gone_tests;
+
 type Log = Arc<Mutex<Vec<String>>>;
 
 #[derive(Default)]
@@ -44,7 +48,8 @@ struct Desktop {
     windows: Vec<wl_surface::WlSurface>,
     seats: Vec<wl_seat::WlSeat>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
-    pointer: Option<wl_pointer::WlPointer>,
+    pointers: Vec<wl_pointer::WlPointer>,
+    touches: Vec<wl_touch::WlTouch>,
     /// The device made last. Like mutter, this desktop serves no other.
     device: Option<wl_data_device::WlDataDevice>,
     /// What the program copied, with the serial it gave.
@@ -122,11 +127,13 @@ requests!(wl_buffer::WlBuffer, |_me, _from, _req, _init| ());
 requests!(wl_callback::WlCallback, |_me, _from, _req, _init| ());
 requests!(wl_keyboard::WlKeyboard, |_me, _from, _req, _init| ());
 requests!(wl_pointer::WlPointer, |_me, _from, _req, _init| ());
+requests!(wl_touch::WlTouch, |_me, _from, _req, _init| ());
 requests!(wl_data_source::WlDataSource, |_me, _from, _req, _init| ());
 requests!(xdg_toplevel::XdgToplevel, |_me, _from, _req, _init| ());
 requests!(wl_seat::WlSeat, |me, _from, req, init| match req {
     wl_seat::Request::GetKeyboard { id } => me.keyboards.push(init.init(id, ())),
-    wl_seat::Request::GetPointer { id } => me.pointer = Some(init.init(id, ())),
+    wl_seat::Request::GetPointer { id } => me.pointers.push(init.init(id, ())),
+    wl_seat::Request::GetTouch { id } => me.touches.push(init.init(id, ())),
     _ => {}
 });
 requests!(xdg_activation_v1::XdgActivationV1, |me, _from, req, init| match req {
@@ -224,6 +231,8 @@ requests!(wl_data_offer::WlDataOffer, |me, _from, req, _init| {
 /// window to have seen the one before.
 struct Script {
     display: Display<Desktop>,
+    /// The seat on offer.
+    seat: GlobalId,
     desk: Desktop,
 }
 
@@ -234,7 +243,7 @@ impl Script {
         let mut dh = display.handle();
         dh.create_global::<Desktop, wl_compositor::WlCompositor, ()>(4, ());
         dh.create_global::<Desktop, wl_shm::WlShm, ()>(1, ());
-        dh.create_global::<Desktop, wl_seat::WlSeat, ()>(5, ());
+        let seat = dh.create_global::<Desktop, wl_seat::WlSeat, ()>(5, ());
         dh.create_global::<Desktop, xdg_wm_base::XdgWmBase, ()>(1, ());
         dh.create_global::<Desktop, wl_data_device_manager::WlDataDeviceManager, ()>(3, ());
         dh.create_global::<Desktop, xdg_activation_v1::XdgActivationV1, ()>(1, ());
@@ -242,7 +251,7 @@ impl Script {
         dh.insert_client(ours, Arc::new(NoData)).unwrap();
         // winit takes this connection and unsets the variable.
         std::env::set_var("WAYLAND_SOCKET", theirs.into_raw_fd().to_string());
-        Self { display, desk: Desktop::default() }
+        Self { display, seat, desk: Desktop::default() }
     }
 
     fn wait(&mut self, what: &str, done: impl Fn(&Desktop) -> bool) {
@@ -327,6 +336,11 @@ impl ApplicationHandler for App {
                 format!("moved {} {}", position.x, position.y)
             }
             WindowEvent::CursorLeft { .. } => "left".into(),
+            WindowEvent::MouseInput { state, button, .. } => format!("{button:?} {state:?}"),
+            WindowEvent::Touch(t) => {
+                format!("touch {:?} {} {}", t.phase, t.location.x, t.location.y)
+            }
+            WindowEvent::Focused(on) => format!("focused {on}"),
             WindowEvent::HoveredFile(p) => format!("hovered {}", name(p)),
             WindowEvent::HoveredFileCancelled => "cancelled".into(),
             WindowEvent::DroppedFile(p) => format!("dropped {}", name(p)),

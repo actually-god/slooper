@@ -139,8 +139,9 @@ impl WinitState {
     }
 }
 
-fn seat_of(device: &WlDataDevice) -> ObjectId {
-    device.data::<DataDeviceData>().expect("failed to get data device data.").seat().id()
+/// `None` for events that were queued when the seat went away.
+fn seat_of(device: &WlDataDevice) -> Option<ObjectId> {
+    device.data::<DataDeviceData>().map(|data| data.seat().id())
 }
 
 impl DataDeviceHandler for WinitState {
@@ -153,7 +154,7 @@ impl DataDeviceHandler for WinitState {
         y: f64,
         surface: &WlSurface,
     ) {
-        let seat = seat_of(device);
+        let Some(seat) = seat_of(device) else { return };
         let _ = self.take_file_drag(&seat);
 
         let Some(offer) = device.data::<DataDeviceData>().and_then(|data| data.drag_offer()) else {
@@ -226,7 +227,9 @@ impl DataDeviceHandler for WinitState {
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, device: &WlDataDevice) {
-        self.cancel_file_drag(&seat_of(device));
+        if let Some(seat) = seat_of(device) {
+            self.cancel_file_drag(&seat);
+        }
     }
 
     fn motion(
@@ -237,7 +240,7 @@ impl DataDeviceHandler for WinitState {
         x: f64,
         y: f64,
     ) {
-        let seat = seat_of(device);
+        let Some(seat) = seat_of(device) else { return };
         let Some(window_id) = self.file_drag(&seat).map(|drag| drag.window_id) else { return };
         let position = self.drag_position(window_id, x, y);
         if let Some(drag) = self.file_drag(&seat) {
@@ -249,7 +252,7 @@ impl DataDeviceHandler for WinitState {
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
     fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, device: &WlDataDevice) {
-        let seat = seat_of(device);
+        let Some(seat) = seat_of(device) else { return };
         let Some(drag) = self.file_drag(&seat) else { return };
         drag.dropped = true;
         if drag.reading.is_none() {

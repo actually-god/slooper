@@ -44,6 +44,14 @@ next to this file). The deviations, every site marked `SLOOPER PATCH`:
   `types/xdg_activation.rs`, filled in `seat/keyboard` and `seat/pointer`).
   Without such an input nothing is asked. Test: `src/v3960_wayland_focus_tests.rs`.
 
+* `src/platform_impl/linux/wayland/seat/` — when the compositor takes a device
+  away (a mouse is unplugged, a remote-desktop client leaves), events that were
+  already queued still come after its release. wayland-client has no data for
+  the device then, and upstream's `.expect()` ended the program. `pointer`,
+  `touch` and `file_drop` now drop such events. `keyboard` drops those of a
+  keyboard that was replaced: the new one may have no keymap yet.
+  Test: `src/v3970_wayland_device_gone_tests.rs`.
+
 `tests/` and `images/` trimmed from the vendored copy. Re-derive by copying
 a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the
 `SLOOPER PATCH` sites.
