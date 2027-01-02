@@ -3225,6 +3225,7 @@ pub struct App {
     /// v3950: each window's last spot outside (persisted), the displays
     /// there are, and the native windows being placed or followed.
     external_wins: crate::config::ExternalWins,
+    window_session: String,
     displays: Vec<native_panel::place::Display>,
     native_track: HashMap<usize, native_panel::place::Track>,
     detach_next: Option<usize>,
@@ -4669,6 +4670,7 @@ impl App {
             win_float_layers: Vec::new(),
             native_panels: HashMap::new(),
             external_wins: cfg.external_wins.clone(),
+            window_session: cfg.window_session.clone(),
             displays: Vec::new(),
             native_track: HashMap::new(),
             detach_next: None,
@@ -11714,6 +11716,7 @@ impl App {
             side_wins: self.side_wins,
             dock_hist: self.dock_hist.clone(),
             external_wins: self.external_wins.clone(),
+            window_session: self.window_session.clone(),
             dyn_docks: {
                 // Merge, never clobber: a startup-time save runs BEFORE
                 // any dynamic window registers its slot, and must not

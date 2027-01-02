@@ -1498,6 +1498,9 @@ pub struct Config {
     /// v3950: windows outside the main window come back where they were.
     #[serde(default, deserialize_with = "de_external_wins")]
     pub external_wins: ExternalWins,
+    /// v3950: the name under which a Wayland desktop keeps their positions.
+    #[serde(default)]
+    pub window_session: String,
     /// v25: panel/window theme — "dark" (default) or "light". The
     /// arrangement canvas and piano roll keep their fixed studio palette
     /// either way (contrast for editing is intentional).
@@ -1701,6 +1704,7 @@ impl Default for Config {
             script_actions: Vec::new(),
             dock_hist: DockHist::default(),
             external_wins: ExternalWins::new(),
+            window_session: String::new(),
             theme: default_theme(),
             ui_theme: String::new(),
             mpe: false,

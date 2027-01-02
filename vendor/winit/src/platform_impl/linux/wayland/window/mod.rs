@@ -179,6 +179,11 @@ impl Window {
             xdg_activation.activate(token.token, &surface);
         }
 
+        // SLOOPER PATCH: has to come before the first commit.
+        if let Some(sessions) = &mut state.window_sessions {
+            window_state.restored = sessions.restore(&window, monitors.clone(), &queue_handle);
+        }
+
         // XXX Do initial commit.
         window.commit();
 

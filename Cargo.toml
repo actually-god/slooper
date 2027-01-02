@@ -82,6 +82,10 @@ vst2 = { path = "vendor/vst2" }
 [target.'cfg(not(windows))'.dependencies]
 jack = "0.13.5"
 
+# v3950: eframe's own winit, for the Wayland window positions.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
 midir = "0.11"
 # Windows-only renderer fallback (src/main.rs). Without a GPU driver (VMs,
@@ -137,7 +141,6 @@ members = ["vendor/vst2"]
 smithay-clipboard = "0.7.3"
 wayland-server = "0.31"
 wayland-protocols = { version = "0.32", features = ["server"] }
-winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
 
 [build-dependencies]
 # v42: compiles the C++ exception-firewall shim (src/ffiguard/ffiguard.cpp).

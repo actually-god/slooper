@@ -72,7 +72,7 @@ fn home(ctx: &egui::Context) -> Option<Pos2> {
 }
 
 /// The corner (pixels) and size (GUI points) for a saved window. No corner:
-/// the spot was never known (Wayland), so the compositor chooses.
+/// the spot was never known (Wayland, see [`before_show`]).
 fn place(win: &ExternalWin, displays: &[Display], home: Option<Pos2>, zoom: f32) -> Spot {
     let size = Vec2::from(win.size);
     let own = displays.iter().find(|d| !d.name.is_empty() && d.name == win.display);
@@ -168,6 +168,34 @@ fn remember(app: &mut App, idx: usize, corner: Option<Pos2>, size: Vec2, ppp: f3
         win.pos = ((c - d.area.min) / d.scale).into();
         win.area = (d.area.size() / d.scale).into();
     }
+}
+
+/// On Wayland only the desktop knows positions. It restores a window by its
+/// name; each set of displays has its own, so that a start without one of them
+/// doesn't overwrite the spot on it.
+pub(super) fn before_show(app: &App, idx: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut on: Vec<&str> = app.displays.iter().map(|d| d.name.as_str()).collect();
+        on.sort_unstable();
+        let name = format!("{}@{}", dock_hist_key(app, idx), on.join("+"));
+        winit::platform::wayland::name_next_window(Some((app.window_session.clone(), name)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, idx);
+}
+
+pub(super) fn after_show(app: &mut App) {
+    #[cfg(target_os = "linux")]
+    {
+        winit::platform::wayland::name_next_window(None);
+        if let Some(id) = winit::platform::wayland::window_session_id().filter(|id| *id != app.window_session) {
+            app.window_session = id;
+            app.side_dirty = true;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
 }
 
 /// After the child painted: bring it to its spot, then follow the user.

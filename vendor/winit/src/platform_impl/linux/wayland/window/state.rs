@@ -36,6 +36,7 @@ use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+use crate::platform_impl::wayland::types::xdg_session::RestoredWindow;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -154,6 +155,9 @@ pub struct WindowState {
     /// The underlying SCTK window.
     pub window: Window,
 
+    /// SLOOPER PATCH: dropped after `window`, see `RestoredWindow`.
+    pub restored: Option<RestoredWindow>,
+
     // NOTE: The spec says that destroying parent(`window` in our case), will unmap the
     // subsurfaces. Thus to achieve atomic unmap of the client, drop the decorations
     // frame after the `window` is dropped. To achieve that we rely on rust's struct
@@ -220,6 +224,7 @@ impl WindowState {
             transparent: false,
             viewport,
             window,
+            restored: None,
         }
     }
 
@@ -1149,6 +1154,9 @@ impl WindowState {
 
 impl Drop for WindowState {
     fn drop(&mut self) {
+        // SLOOPER PATCH: has to come before the window goes away.
+        self.restored.take_if(|restored| !restored.same_displays());
+
         if let Some(blur) = self.blur.take() {
             blur.release();
         }

@@ -78,6 +78,7 @@ pub(super) fn show_body<R>(
         builder = builder.with_position(p);
     }
     let mut dock = false;
+    place::before_show(app, idx);
     let response = ctx.show_viewport_immediate(id, builder, |ui, _| {
         let child = ui.ctx();
         dock |= child.input(|i| i.viewport().close_requested());
@@ -125,6 +126,7 @@ pub(super) fn show_body<R>(
         app.del_hover = root_hover;
         response
     });
+    place::after_show(app);
     place::track(ctx, app, idx);
     if dock {
         place::leave(app, idx);
