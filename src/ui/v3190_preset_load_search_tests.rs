@@ -31,6 +31,9 @@ pub(super) struct Rig {
     pub(super) list: Vec<(String, egui::Rect)>,
     /// Filled boxes of the last frame.
     boxes: Vec<egui::Rect>,
+    /// Label and centre of the buttons of the last frame, after `click_icon`
+    /// turned accessibility on.
+    buttons: Vec<(String, egui::Pos2)>,
 }
 
 impl Rig {
@@ -41,7 +44,7 @@ impl Rig {
         app.show_master = false;
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
-        let mut rig = Self { app, ctx, plain: 100.0, texts: vec![], list: vec![], boxes: vec![] };
+        let mut rig = Self { app, ctx, plain: 100.0, texts: vec![], list: vec![], boxes: vec![], buttons: vec![] };
         rig.step(vec![]);
         rig
     }
@@ -90,6 +93,13 @@ impl Rig {
             });
         });
         out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.take();
+        let buttons = tree.iter().flat_map(|t| &t.nodes).filter_map(|(_, n)| {
+            let (label, b) = (n.label()?, n.bounds()?);
+            let at = egui::pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0);
+            (n.role() == egui::accesskit::Role::Button).then(|| (label.to_string(), at))
+        });
+        self.buttons = buttons.collect();
         self.texts = out.shapes.iter().filter_map(text).collect();
         let boxes = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) => Some(r.rect),
@@ -105,7 +115,24 @@ impl Rig {
     }
 
     pub(super) fn click(&mut self, label: &str) {
-        let pos = self.at(label).center();
+        self.click_at(self.at(label).center());
+    }
+
+    /// Click the open list's text number `n`, the search box being 0.
+    pub(super) fn pick(&mut self, n: usize) {
+        self.click_at(self.list[n].1.center());
+    }
+
+    /// Click the one button with this accessibility label.
+    pub(super) fn click_icon(&mut self, label: &str) {
+        self.ctx.enable_accesskit();
+        self.settle();
+        let hits: Vec<_> = self.buttons.iter().filter(|(l, _)| l == label).map(|(_, p)| *p).collect();
+        assert_eq!(hits.len(), 1, "one {label:?} in {:?}", self.buttons);
+        self.click_at(hits[0]);
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) {
         self.step(vec![moved(pos)]);
         for pressed in [true, false] {
             let (button, modifiers) = (egui::PointerButton::Primary, Default::default());
