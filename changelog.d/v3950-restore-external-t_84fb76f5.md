@@ -5,7 +5,8 @@
   size. If that display is unplugged or its scaling changed, the window opens
   where you can reach it, and returns when the display is back. On Wayland
   this needs a desktop that can restore windows, such as KDE Plasma 6.8;
-  elsewhere the window and its size come back, but not its position.
+  elsewhere, such as Sway, the window and its size come back, but the desktop
+  picks the display and the position.
 
 ### Fixed
 

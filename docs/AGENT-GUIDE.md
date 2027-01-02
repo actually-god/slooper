@@ -740,7 +740,9 @@ so concurrent additions survive. Do not add new registrations or pin
      its name (`Config.window_session`, vendor/winit `types/xdg_session.rs`).
      After displays were rearranged or rescaled KWin has no spot, and the window
      opens in the middle of `ExternalWin.wayland_display`.
-     Without `xdg_session_manager_v1` only "outside" and the size return.
+     Without `xdg_session_manager_v1` (Sway 1.12) only "outside" and the size
+     return; the desktop picks the display. Asking for one there means opening
+     fullscreen on it first, which would flash on every start.
      A hidden Wayland window gets no frame events, so `wayland_swap.rs` stops
      waiting for them while more than the main window is open.
 10. **EXPORT IDENTITY (v48)**: offline renders reproduce the live bus — a
