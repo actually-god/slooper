@@ -1350,7 +1350,8 @@ click its volume fader in the picker.
 - **FOLLOW** (top bar) scrolls the timeline to keep the playhead in view
   during playback. Turn it off to pan freely.
 - **Looping** (grid toolbar): the **loop** toggle plus a mode dropdown,
-  greyed while looping is off:
+  greyed while looping is off. The dropdown opens with a search box: type part
+  of a mode's name, then click the match.
 
   | Mode | Behaviour |
   | --- | --- |

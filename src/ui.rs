@@ -39949,13 +39949,14 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         ui.add_enabled_ui(app.loop_tl, |ui| {
             let lresp = egui::ComboBox::from_id_salt("loop_mode_cb")
                 .selected_text(LOOP_MODES[app.loop_mode.min(2)])
-                .show_ui(ui, |ui| {
+                // v4080: the open list has a search box.
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     for (n, s) in LOOP_MODES.iter().enumerate() {
-                        if ui.selectable_value(&mut app.loop_mode, n, *s).changed() {
+                        if find.shows(s) && ui.selectable_value(&mut app.loop_mode, n, *s).changed() {
                             mch = true;
                         }
                     }
-                });
+                }));
             lresp.response.on_hover_text(
                 "What the loop wraps: the area you drag on the ruler, the current longest \
                  clip, or the whole song",
