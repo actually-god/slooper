@@ -280,7 +280,8 @@ impl SeatHandler for State {
         seat: WlSeat,
         capability: Capability,
     ) {
-        let seat_state = self.seats.get_mut(&seat.id()).unwrap();
+        // SLOOPER PATCH: the seat may be gone.
+        let Some(seat_state) = self.seats.get_mut(&seat.id()) else { return };
 
         match capability {
             Capability::Keyboard => {
@@ -314,7 +315,8 @@ impl SeatHandler for State {
         seat: WlSeat,
         capability: Capability,
     ) {
-        let seat_state = self.seats.get_mut(&seat.id()).unwrap();
+        // SLOOPER PATCH: the seat may be gone.
+        let Some(seat_state) = self.seats.get_mut(&seat.id()) else { return };
         match capability {
             Capability::Keyboard => {
                 seat_state.primary_device = None;
@@ -349,7 +351,9 @@ impl PointerHandler for State {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
-        let seat = pointer.data::<PointerData>().unwrap().seat();
+        // SLOOPER PATCH: no data if the pointer went away with events queued.
+        let Some(data) = pointer.data::<PointerData>() else { return };
+        let seat = data.seat();
         let seat_id = seat.id();
         let seat_state = match self.seats.get_mut(&seat_id) {
             Some(seat_state) => seat_state,
