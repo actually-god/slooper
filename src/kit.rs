@@ -1535,8 +1535,8 @@ pub(crate) fn armed_outside_click(ui: &Ui, armed: bool, rect: Rect, pad: f32, es
 // (App::request_lane_removal in ui.rs).
 //
 // Contract:
-//   - CENTER-anchored, non-collapsible, non-resizable — the user can
-//     never lose the dialog to a drag (ad-hoc windows could wander off).
+//   - Opens centered, non-collapsible, non-resizable. Only an outside
+//     title-bar drop transfers the question to its own native window.
 //   - Cancel is the safe default: the Cancel button OR an Escape key
 //     press anywhere returns `No`; nothing else is touched.
 //   - `never_warn_label = Some(..)` paints the checkbox UNCHECKED by
@@ -1595,60 +1595,119 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
 }
 
 /// [`confirm`] with `detail` drawn between the body and the note.
-pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, detail: impl FnOnce(&mut Ui)) -> Confirm {
+pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut(&mut Ui)) -> Confirm {
+    let ctx = ui.ctx();
+    let id = egui::Id::new(("v170-confirm", ask.kind));
+    let title = ask.title;
     let mut verdict = Confirm::Open;
-    egui::Window::new(ask.title)
-        .id(egui::Id::new(("v170-confirm", ask.kind)))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                verdict = Confirm::No;
-                return;
+    let mut body = |ui: &mut Ui| {
+        ui.label(&ask.body);
+        detail(ui);
+        if let Some(note) = &ask.note {
+            ui.label(egui::RichText::new(note.clone()).weak().small());
+        }
+        if let Some(label) = ask.never_warn_label {
+            ui.checkbox(&mut ask.never_warn, label);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            // These are in the undo history.
+            let hover = match ask.kind {
+                "sample_reset" | "env_apply_all" | "bindings_reset" | "lane_rm" => "do it now",
+                "script_run" => "run it on the open project",
+                _ => "do it now \u{2014} this cannot be undone",
+            };
+            if dialog_primary(ui, ask.confirm_label, hover)
+                .clicked()
+            {
+                verdict = Confirm::Yes;
             }
-            ui.label(&ask.body);
-            detail(ui);
-            if let Some(note) = &ask.note {
-                ui.label(egui::RichText::new(note.clone()).weak().small());
-            }
-            if let Some(label) = ask.never_warn_label {
-                ui.checkbox(&mut ask.never_warn, label);
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                // These are in the undo history.
-                let hover = match ask.kind {
-                    "sample_reset" | "env_apply_all" | "bindings_reset" | "lane_rm" => "do it now",
-                    "script_run" => "run it on the open project",
-                    _ => "do it now \u{2014} this cannot be undone",
+            // v181: optional escape hatch between the destructive
+            // button and Cancel — same slot law, same chrome.
+            if let Some(alt) = ask.alt_label {
+                let resp = ui.button(alt);
+                let resp = match ask.alt_hover.as_deref() {
+                    Some(h) => resp.on_hover_text(h),
+                    None => resp,
                 };
-                if dialog_primary(ui, ask.confirm_label, hover)
-                    .clicked()
-                {
-                    verdict = Confirm::Yes;
+                if resp.clicked() {
+                    verdict = Confirm::Alt;
                 }
-                // v181: optional escape hatch between the destructive
-                // button and Cancel — same slot law, same chrome.
-                if let Some(alt) = ask.alt_label {
-                    let resp = ui.button(alt);
-                    let resp = match ask.alt_hover.as_deref() {
-                        Some(h) => resp.on_hover_text(h),
-                        None => resp,
-                    };
-                    if resp.clicked() {
-                        verdict = Confirm::Alt;
-                    }
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("go back \u{2014} nothing changes")
-                    .clicked()
-                {
-                    verdict = Confirm::No;
-                }
-            });
+            }
+            if ui
+                .button("Cancel")
+                .on_hover_text("go back \u{2014} nothing changes")
+                .clicked()
+            {
+                verdict = Confirm::No;
+            }
         });
+    };
+
+    let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+    if let Some(builder) = ctx.data(|d| d.get_temp::<egui::ViewportBuilder>(id)) {
+        let child = egui::ViewportId::from_hash_of(id);
+        // Keep a modal hit target in the owner while the only copy of the
+        // question is on another display. No extra chrome or dimming. In
+        // the app the question shows itself, and menus still open (v3340).
+        let backdrop = egui::Modal::new(id.with("backdrop"))
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(egui::Frame::NONE)
+            .show(ctx, |_| {});
+        if backdrop.backdrop_response.clicked() {
+            ctx.send_viewport_cmd_to(child, egui::ViewportCommand::Focus);
+        }
+        let mut cancel = escape;
+        ctx.show_viewport_immediate(child, builder, |ui, _| {
+            cancel |= ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
+            if !cancel {
+                let frame = egui::Frame::central_panel(ui.style())
+                    .inner_margin(ui.spacing().window_margin).fill(ui.visuals().window_fill());
+                egui::CentralPanel::default().frame(frame).show(ui, &mut body);
+            }
+        });
+        if cancel {
+            verdict = Confirm::No;
+        }
+        if !matches!(verdict, Confirm::Open) {
+            ctx.data_mut(|d| d.remove::<egui::ViewportBuilder>(id));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    } else if escape {
+        return Confirm::No;
+    } else {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        let mut window = egui::Window::new(title).id(id)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false).resizable(false);
+        // egui restores a title-draggable window's previous pivot even over
+        // current_pos. Anchor just the opening pass to reset a prior drop.
+        if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+        }
+        let Some(shown) = window.show(ctx, body) else { return verdict };
+        if ctx.embed_viewports() || !matches!(verdict, Confirm::Open) {
+            return verdict;
+        }
+        // Use egui's actual title hit, not a second overlapping drag widget.
+        // Keep the grab point even when the window stops at the root edge.
+        let title_id = id.with("__title_click");
+        let rect = shown.response.rect;
+        if let Some(p) = ctx.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_pressed())) {
+            ctx.data_mut(|d| d.insert_temp(title_id, p - rect.min));
+        }
+        let drop = ctx.input(|i| i.pointer.interact_pos().filter(|p| {
+            i.pointer.primary_released() && !i.viewport_rect().contains(*p)
+        }));
+        if let Some(pt) = drop.filter(|_| ctx.drag_stopped_id() == Some(title_id)) {
+            let grab = ctx.data(|d| d.get_temp::<egui::Vec2>(title_id)).unwrap_or_default();
+            let builder = ask.native_builder(ctx, Rect::from_min_size(pt - grab, rect.size()));
+            ctx.data_mut(|d| d.insert_temp(id, builder));
+            ctx.request_repaint();
+        }
+    }
     verdict
 }
 

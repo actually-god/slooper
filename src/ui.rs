@@ -299,9 +299,10 @@ struct DrumMachine {
     grid: Vec<Vec<u8>>,
     track: usize,
     playing: bool,
-    /// Engine position when playback was armed (step clock base).
-    step_start: u64,
-    /// Last step fired (audition edge detector).
+    /// Local preview time and progress within the current step (not saved).
+    step_time: f64,
+    step_fraction: f64,
+    /// Last step fired, or usize::MAX before the first hit.
     last_step: usize,
 }
 
@@ -398,7 +399,8 @@ impl DrumMachine {
             grid: vec![vec![0u8; 16]; 8],
             track: 0,
             playing: false,
-            step_start: 0,
+            step_time: 0.0,
+            step_fraction: 0.0,
             last_step: usize::MAX,
         }
     }
@@ -3056,6 +3058,7 @@ pub struct App {
     /// v301 (IGRAPH-2): the routing-graph window's open flag — written ONLY
     /// through `set_igraph_open` (it also arms/disarms the manager's reads).
     igraph_open: bool,
+    igraph_host: Option<native_panel::Host>,
     /// v301: "MIDI wires" toggle (doc § 6.3 — DEFAULT OFF) and "all slots".
     igraph_show_midi: bool,
     igraph_show_all: bool,
@@ -4620,6 +4623,7 @@ impl App {
             enable_runner: std::sync::Arc::new(crate::ports::run_enable),
             igraph: None,
             igraph_open: false,
+            igraph_host: None,
             igraph_show_midi: false,
             igraph_show_all: false,
             igraph_peers: Vec::new(),
@@ -14877,34 +14881,32 @@ impl App {
     /// v29 R5: audition a pad impulse at velocity (scaled copy — the
     /// preview engine has no gain parameter, and impulses are short).
     fn audition_impulse(&mut self, k: usize, vel: u8) {
-        self.audition_impulses(&[(k, vel)]);
+        self.audition_impulses(k as u32, &[(k, vel)]);
     }
 
     /// v1280: the preview engine plays ONE voice, so pads that fire on the
-    /// same step go out as one summed buffer. The last pad tags the voice.
-    fn audition_impulses(&mut self, hits: &[(usize, u8)]) {
+    /// same step go out as one summed buffer.
+    fn audition_impulses(&mut self, id: u32, hits: &[(usize, u8)]) {
         if self.sample_rate == 0 {
             return;
         }
-        let audible: Vec<(usize, f32, Arc<[f32]>)> = hits
+        let audible: Vec<(f32, Arc<[f32]>)> = hits
             .iter()
             .filter_map(|&(k, vel)| {
                 let a = self.assets.get(k)?;
                 if vel == 0 || a.is_auto() || a.is_midi() {
                     return None;
                 }
-                Some((k, (vel as f32 / 127.0).powi(2), a.data.clone()))
+                Some(((vel as f32 / 127.0).powi(2), a.data.clone()))
             })
             .collect();
-        let Some(&(k, ..)) = audible.last() else {
-            return;
-        };
         let data: Arc<[f32]> = match &audible[..] {
-            [(_, g, d)] if *g >= 0.995 => d.clone(),
+            [] => return,
+            [(g, d)] if *g >= 0.995 => d.clone(),
             _ => {
-                let len = audible.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
+                let len = audible.iter().map(|(_, d)| d.len()).max().unwrap_or(0);
                 let mut mix = vec![0.0f32; len];
-                for (_, g, d) in &audible {
+                for (g, d) in &audible {
                     for (m, s) in mix.iter_mut().zip(d.iter()) {
                         *m += *s * *g;
                     }
@@ -14913,7 +14915,7 @@ impl App {
             }
         };
         self.backend.cmd(Cmd::PreviewPlay {
-            id: k as u32,
+            id,
             samples: data,
         });
     }
@@ -14981,6 +14983,7 @@ impl App {
             return;
         }
         self.drum_commit_note = None;
+        self.stop_drum_preview();
         self.push_project();
         // v52 R3: make the result impossible to miss — the target track
         // becomes the selected track and every freshly stamped clip is
@@ -15684,9 +15687,8 @@ impl App {
     /// carry a different patch. This window owns: the target track, the
     /// subdivision selector (16th notes by default), one row per kit pad
     /// (name, audition, row clear) and the velocity grid — click toggles
-    /// a hit, a drag paints or erases, the mouse wheel sets velocity, "play" runs the pattern
-    /// off the transport (auditioning hits), and "commit" bounces it to
-    /// the arrangement.
+    /// a hit, a drag paints or erases, the mouse wheel sets velocity.
+    /// Play loops the pattern independently; commit writes the arrangement.
     fn drum_window(&mut self, ui: &mut egui::Ui) {
         // v35: DRUM MACHINE joins the dock system — registry slot, one
         // shared body, floating chrome (with carry tracking) owned here.
@@ -16498,17 +16500,6 @@ impl App {
         let mut commit_now = false;
         let ctx = ui.ctx().clone();
         self.drum_probe.clear();
-        // v30 R1: ONE grid = ONE bar of the chosen subdivision
-        // (steps per bar = metronome beats x steps per beat).
-        let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
-        if want != self.drum.steps {
-            self.drum.resize(want);
-            dirty = true;
-        }
-        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
-        self.drum.ensure_rows(self.kit(trk).len());
-        // Snapshot: the body needs &mut self for audition clicks.
-        let pads: Vec<DrumPad> = self.kit(trk).to_vec();
         ui.horizontal(|ui| {
             ui.label("track");
             egui::ComboBox::from_id_salt("drum_track")
@@ -16564,12 +16555,19 @@ impl App {
                 .min_size(egui::vec2(crate::kit::DRUM_TRANSPORT_W, 0.0));
             if ui
                 .add(pp_btn)
-                .on_hover_text(if playing { "stop the pattern loop" } else { "play the kit in a loop" })
+                .on_hover_text(if playing {
+                    "Stop the pattern loop"
+                } else {
+                    "Loop this pattern at project tempo without starting the transport or writing clips"
+                })
                 .clicked()
             {
-                self.drum.playing = !self.drum.playing;
-                self.drum.step_start = self.backend.engine.pos();
-                self.drum.last_step = usize::MAX;
+                if playing {
+                    self.stop_drum_preview();
+                } else {
+                    self.drum.playing = true;
+                    self.drum.last_step = usize::MAX;
+                }
                 // v178 (TS-023): the step clock starts/stops with no other
                 // feedback than a moving outline — echo the transport verb.
                 self.status = if self.drum.playing {
@@ -16599,27 +16597,29 @@ impl App {
                 commit_now = true;
             }
         });
+        // v30 R1: ONE grid = ONE bar of the chosen subdivision
+        // (steps per bar = metronome beats x steps per beat).
+        let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
+        if want != self.drum.steps {
+            self.drum.resize(want);
+            dirty = true;
+        }
+        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
+        self.drum.ensure_rows(self.kit(trk).len());
+        // Snapshot: the body needs &mut self for audition clicks.
+        let pads: Vec<DrumPad> = self.kit(trk).to_vec();
         // v1279: hits show between the config row and the pad grid.
         self.drum_output.show_preview(ui, &self.backend.engine);
-        // Step clock: while playing, the pattern runs off the
-        // transport position; fired steps audition their hits.
-        let step_s = self
-            .drum
-            .step_samples(self.bar_samples(), self.beats())
-            .max(1);
-        let cur = if self.drum.playing {
-            (self
-                .backend
-                .engine
-                .pos()
-                .saturating_sub(self.drum.step_start)
-                / step_s) as usize
-                % self.drum.steps.max(1)
-        } else {
-            usize::MAX
-        };
-        if self.drum.playing && cur != self.drum.last_step {
-            self.drum.last_step = cur;
+        if commit_now {
+            self.drum_commit();
+            dirty = true;
+        }
+        let rate = f64::from(self.bpm()) * f64::from(self.drum.sub) / (60.0 * self.beat_q());
+        let fire = self.drum.advance_preview(ui.input(|i| i.time), rate);
+        let cur = if self.drum.playing { self.drum.last_step } else { usize::MAX };
+        dirty |= self.drum_grid(ui, &pads, cur);
+        // Read after grid input: even edits on the boundary count, exactly once.
+        if fire {
             let fired: Vec<(usize, u8)> = pads
                 .iter()
                 .enumerate()
@@ -16632,9 +16632,8 @@ impl App {
                     }
                 })
                 .collect();
-            self.audition_impulses(&fired);
+            self.audition_impulses(crate::audio::PREVIEW_DRUMS, &fired);
         }
-        dirty |= self.drum_grid(ui, &pads, cur);
         ui.label(crate::kit::dialog_note(format!(
             "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16642,10 +16641,6 @@ impl App {
         )));
         if self.drum.playing {
             ctx.request_repaint();
-        }
-        if commit_now {
-            self.drum_commit();
-            dirty = true;
         }
         // v52 R3: an empty/silent commit gets a popup, not a whisper: the
         // one-line status at the bottom of a fullscreen DAW was missed, and
@@ -31916,6 +31911,7 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         .clicked()
     {
         app.detach_next = Some(idx);
+        app.status = format!("{}: opening in a separate window", win_title(app, idx));
         *done = true;
         ui.close();
     }
@@ -39714,10 +39710,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 .selected_text(app.snap_label())
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .height(snap_popup_h())
-                .show_ui(ui, |ui| {
+                // v3900: the open list has a search box.
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     s_changed = snap_selector_body(
                         ui,
-                        &Default::default(),
+                        find,
                         &mut app.snap_sub,
                         &mut app.snap_custom,
                         &mut app.snap_custom_presets,
@@ -39727,7 +39724,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                         &|l| format!("snap grid: {l}"),
                         &mut del,
                     );
-                });
+                }));
             if s_changed {
                 app.save_config();
             }
@@ -44826,9 +44823,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         let stems = app.fx_registry.pickable_stems();
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
-            .show_ui(ui, |ui| {
-                chain_windows::script_effect_rows(ui, app, loop_i, &stems, "");
-            })
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                chain_windows::script_effect_rows(ui, app, loop_i, &stems, |row| find.shows(row));
+            }))
             // v86 (TS-008): the CLOSED combo explains itself too — the
             // popup items carrying hovers is not enough (the line scans
             // joined their hovers onto the combo statement: false green).
@@ -45751,20 +45748,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 } else {
                     egui::ComboBox::from_id_salt("theme_cb")
                         .selected_text(variant_text)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(&mut app.light_theme, false, "dark")
-                                .changed()
-                            {
-                                app.save_config();
+                        .show_ui(ui, crate::kit::searchable(|ui, find| {
+                            for (light, name) in [(false, "dark"), (true, "light")] {
+                                if find.shows(name)
+                                    && ui.selectable_value(&mut app.light_theme, light, name).changed()
+                                {
+                                    app.save_config();
+                                }
                             }
-                            if ui
-                                .selectable_value(&mut app.light_theme, true, "light")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                        });
+                        }));
                 }
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()

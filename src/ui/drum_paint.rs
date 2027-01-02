@@ -63,7 +63,8 @@ impl App {
         let Some(button) = held.or(tapped) else { return false };
         let erase = button == Secondary || self.drum.grid[p][s] > 0;
         let changed = self.drum_step_set(p, s, pad, erase);
-        if let Some(k) = pad.asset.filter(|_| !erase) {
+        // During playback only the step clock sounds the edit.
+        if let Some(k) = pad.asset.filter(|_| !erase && !self.drum.playing) {
             self.audition_impulse(k, pad.vel.max(1));
         }
         if let Some(at) = held.and_then(|_| resp.ctx.input(|i| i.pointer.press_origin())) {

@@ -9,6 +9,26 @@ pub(super) struct Host {
     size: egui::Vec2,
 }
 
+impl Host {
+    pub(super) fn at_drop(ctx: &egui::Context, drop: Option<egui::Pos2>, size: egui::Vec2) -> Self {
+        // X11/Windows expose the root's desktop origin. Wayland doesn't:
+        // leave placement to the compositor and keep OS decorations for moving.
+        let position = drop.and_then(|p| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min + p.to_vec2())));
+        Self { position, size }
+    }
+
+    pub(super) fn builder(self, title: impl Into<String>) -> egui::ViewportBuilder {
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_active(true)
+            .with_inner_size(self.size);
+        if let Some(p) = self.position {
+            builder = builder.with_position(p);
+        }
+        builder
+    }
+}
+
 pub(super) fn available(ctx: &egui::Context, app: &App, idx: usize) -> bool {
     // Embedded plugin containers have their own native detach protocol.
     !ctx.embed_viewports() && (idx == 0 || (idx >= 4 && !matches!(
@@ -29,10 +49,7 @@ pub(super) fn detach(ctx: &egui::Context, app: &mut App, idx: usize, drop: Optio
     }
     let [_, _, w, h] = win_rect(app, idx);
     let size = egui::vec2(w.max(def_w(idx)), h.max(def_h(idx)));
-    // X11/Windows expose the root's desktop origin. Wayland doesn't:
-    // leave placement to the compositor and keep OS decorations for moving.
-    let position = drop.and_then(|p| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min + p.to_vec2())));
-    app.native_panels.insert(idx, Host { position, size });
+    app.native_panels.insert(idx, Host::at_drop(ctx, drop, size));
     app.win_float_layers[idx] = None;
     focus_search(app, idx);
     ctx.request_repaint();
@@ -66,14 +83,7 @@ pub(super) fn show_body<R>(
     mut body: impl FnMut(&mut App, &mut egui::Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
     let id = viewport(idx);
-    let mut builder = egui::ViewportBuilder::default()
-        .with_title(win_title(app, idx))
-        .with_active(true)
-        .with_inner_size(host.size)
-        .with_min_inner_size(win_min_size(app, idx));
-    if let Some(p) = host.position {
-        builder = builder.with_position(p);
-    }
+    let builder = host.builder(win_title(app, idx)).with_min_inner_size(win_min_size(app, idx));
     let mut dock = false;
     let response = ctx.show_viewport_immediate(id, builder, |ui, _| {
         let child = ui.ctx();
@@ -130,4 +140,12 @@ pub(super) fn show_body<R>(
         ctx.request_repaint();
     }
     response
+}
+
+impl crate::kit::ConfirmAsk {
+    /// Like a panel, place once in desktop coordinates; unlike a panel,
+    /// the confirmation is fixed to its measured size and never docks.
+    pub(crate) fn native_builder(&self, ctx: &egui::Context, rect: egui::Rect) -> egui::ViewportBuilder {
+        Host::at_drop(ctx, Some(rect.min), rect.size()).builder(self.title).with_resizable(false)
+    }
 }

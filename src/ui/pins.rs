@@ -135,6 +135,8 @@
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
 // v3250: the snap dropdown of the roll has a search box.
 #[path = "v3250_roll_snap_search_tests.rs"] mod v3250_roll_snap_search_pins;
+// v3900: so has the one of the grid toolbar.
+#[path = "v3900_arranger_snap_search_tests.rs"] mod v3900_arranger_snap_search_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
@@ -347,6 +349,8 @@
 #[path = "v3600_user_scripts_tests.rs"] mod v3600_user_scripts_pins;
 // v3680: the global crossfade switch and curve in Settings.
 #[path = "v3680_auto_xf_settings_tests.rs"] mod v3680_auto_xf_settings_pins;
+// v3930: the dark / light dropdown in Settings has a search box.
+#[path = "v3930_theme_variant_search_tests.rs"] mod v3930_theme_variant_search_pins;
 // v3610: scripts are added, previewed, run and removed from the palette.
 #[path = "v3610_palette_scripts_tests.rs"] mod v3610_palette_scripts_pins;
 
@@ -361,6 +365,8 @@
 #[path = "v3630_synth_find_tests.rs"] mod v3630_synth_find_pins;
 // v3690: the same key finds effects to add in an FX chain window.
 #[path = "v3690_effect_find_tests.rs"] mod v3690_effect_find_pins;
+// v3890: the "+ effect" dropdown of that window has a search box.
+#[path = "v3890_effect_combo_search_tests.rs"] mod v3890_effect_combo_search_pins;
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
@@ -374,4 +380,5 @@
 
 // v3750: drum steps are painted and erased with a drag, one undo each.
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
+#[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
 #[path = "v3920_dynamic_host_tests.rs"] mod v3920_dynamic_host_pins;

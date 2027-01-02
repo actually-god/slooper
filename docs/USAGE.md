@@ -93,6 +93,13 @@ you cross, or from a lit one to **erase**; dragging with the right button always
 erases. Steps that are already on keep their velocity, and crossing a step twice
 changes nothing. The mouse wheel over a step sets its velocity. `Ctrl+Z` takes
 back one click, drag, wheel turn or clear at a time.
+
+Press **play** in the drum machine to loop the pattern from its first step
+at the project tempo. Paint or erase as it plays: the next time the outline
+reaches that step, you hear the edit. **stop** ends the preview. Neither button
+moves the project playhead or writes clips. **commit to track** stamps the hits
+at the playhead and ends the loop.
+
 If the grid toolbar is too wide, drag its own horizontal scrollbar, just
 below the controls and above the ruler. This scrolls the controls, not the
 arrangement.
@@ -331,6 +338,9 @@ either **docked** into a screen edge or a **free-floating** window:
   *hide window SETTINGS* in **Ctrl+K**. It reopens where you left it.
   Its search box and category chips filter the list: type (e.g. `theme`) or
   tap a chip; click **all** to clear the filter.
+- The **theme** dropdown in the GUI section switches between dark and light. It
+  opens with a search box: type part of a name, then click it. While a custom
+  theme is active, that theme sets the variant and the dropdown is greyed out.
 
 #### Synth, effect and chain windows
 
@@ -1432,7 +1442,8 @@ checkbox. On the grid toolbar:
   marks every snap step (ruler and lanes) — line brightness runs
   **measure → beat → subdivision**; the tier vanishes when snap is the
   plain quarter note (the beat line already is the grid), when snap is off,
-  or when zoomed out so far the steps would crowd.
+  or when zoomed out so far the steps would crowd. The dropdown opens with a
+  search box: type part of a name, such as `trip` or `1/7`, then click a match.
 - **Custom fractions** — below the list, both the **quantize** and the
   **snap** dropdowns carry an entry row: a fixed **1**, a **/**, a small
   text field and **save**. Type the denominator N (a whole number, 1 to
@@ -1824,7 +1835,8 @@ once ([what closes one](#synth-effect-and-chain-windows)). In each window:
   remove. A slot whose file vanished or failed to load stays visible as
   *× not loaded* until the next rescan. Clicking a loaded slot opens its
   editor.
-- **+ effect** adds a scripted effect; **+ VST plugin** adds a scanned
+- **+ effect** adds a scripted effect: its dropdown opens with a search box,
+  so type part of the name and click the effect. **+ VST plugin** adds a scanned
   binary plugin. `Ctrl+F` searches both lists at once. **Effects folder** / **Rescan effects** manage script
   location (default: `share/slooper/effects` next to the installed program,
   else `~/.local/share/slooper/effects` — Windows

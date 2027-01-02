@@ -89,20 +89,20 @@ fn effect_row(ui: &mut egui::Ui, label: &str, file: &std::path::Path, tip: &str)
     resp.on_hover_text(tip).clicked()
 }
 
-/// The scripts among `stems` whose row matches `query`. A click adds one to
-/// the chain of `t`. Returns how many there are.
+/// The scripts among `stems` whose row text passes `shows`. A click adds one
+/// to the chain of `t`. Returns how many there are.
 pub(super) fn script_effect_rows(
     ui: &mut egui::Ui,
     app: &mut App,
     t: usize,
     stems: &[String],
-    query: &str,
+    shows: impl Fn(&str) -> bool,
 ) -> usize {
     let mut hits = 0;
     for s in stems {
         let name = app.fx_registry.desc(s).map_or_else(|| s.clone(), |d| d.name.clone());
         let label = format!("{name}  ({s})");
-        if !search_words_hit(query, &label) {
+        if !shows(&label) {
             continue;
         }
         hits += 1;
@@ -114,7 +114,7 @@ pub(super) fn script_effect_rows(
     hits
 }
 
-/// The same for the scanned effect plugins. Files that failed to open are
+/// The same for the scanned effect plugins that match `query`. Files that failed to open are
 /// listed too, dimmed, with the reason on hover.
 pub(super) fn plugin_effect_rows(ui: &mut egui::Ui, app: &mut App, t: usize, query: &str) -> usize {
     // v76 R1a: a rescan is never silent, even while the last list is shown.
@@ -158,7 +158,7 @@ pub(super) fn effect_find_rows(ui: &mut egui::Ui, app: &mut App, t: usize, find:
         return;
     }
     let stems = app.fx_registry.pickable_stems();
-    let mut hits = script_effect_rows(ui, app, t, &stems, &find.query);
+    let mut hits = script_effect_rows(ui, app, t, &stems, |row| search_words_hit(&find.query, row));
     if t != FX_MASTER {
         hits += plugin_effect_rows(ui, app, t, &find.query); // MASTER hosts scripts only
     }
