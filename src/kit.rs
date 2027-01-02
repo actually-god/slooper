@@ -1546,7 +1546,6 @@ pub(crate) fn armed_outside_click(ui: &Ui, armed: bool, rect: Rect, pad: f32, es
 //     persists) the pending request as soon as `confirm()` resolves.
 // ---------------------------------------------------------------------------
 
-
 /// One pending standard confirmation. `kind` is the stable window-id
 /// source — one stable value per popup KIND, not per open.
 pub(crate) struct ConfirmAsk {
@@ -1684,8 +1683,10 @@ pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut
             .pivot(egui::Align2::CENTER_CENTER)
             .drag_area(egui::WindowDrag::TitleBar)
             .collapsible(false).resizable(false);
-        if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
-            window = window.current_pos(ctx.content_rect().center());
+        // egui restores a title-draggable window's previous pivot even over
+        // current_pos. Anchor just the opening pass to reset a prior drop.
+        if ctx.embed_viewports() || !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
         }
         let Some(shown) = window.show(ctx, body) else { return verdict };
         if ctx.embed_viewports() || !matches!(verdict, Confirm::Open) {

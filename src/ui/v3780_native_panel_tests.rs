@@ -190,6 +190,7 @@ fn v3830_external_confirmation_is_one_modal_decision() {
         assert_eq!(count(&root), 1);
         assert!(display.borrow().child.is_empty());
         let from = at(&root, "Remove child track?");
+        assert!((from.x - 720.0).abs() < 2.0, "open centered, not at the last drop: {from:?}");
         let to = pos2(1910.0, 280.0);
         frame(&mut app, vec![moved(from), button(from, true)], vec![]);
         frame(&mut app, vec![moved(to)], vec![]);
