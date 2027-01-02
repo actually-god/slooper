@@ -90,6 +90,7 @@ impl GlobalDispatch<wl_output::WlOutput, i32> for Desktop {
         init: &mut DataInit<'_, Self>,
     ) {
         let out = init.init(id, ());
+        OUTPUTS.lock().unwrap().push((out.id(), *n));
         let (sub, turn) = (wl_output::Subpixel::Unknown, wl_output::Transform::Normal);
         out.geometry(n * 1600, 0, 0, 0, sub, "make".into(), "model".into(), turn);
         out.mode(wl_output::Mode::Current, 1600, 1200, 60_000);
@@ -125,7 +126,9 @@ impl ApplicationHandler for Windows {
             let size = winit::dpi::LogicalSize::new(400, 200);
             let look = Window::default_attributes().with_inner_size(size);
             self.app.window = Some(el.create_window(look).unwrap());
-            assert_eq!(window_session_id().as_deref(), Some("new id"));
+            name_next_window(None);
+            let plain = std::env::var(CHILD).as_deref() == Ok("plain");
+            assert_eq!(window_session_id().as_deref(), (!plain).then_some("new id"));
         }
         self.todo.lock().unwrap().remove(0);
     }
@@ -183,14 +186,47 @@ fn restore_script(s: &mut Script, todo: Log, second: wayland_server::backend::Gl
     step(s, "open ", &[]);
 }
 
-/// The work is in a child process, like v2810.
+/// A desktop that can't name windows, like Sway.
+fn plain_script(s: &mut Script, todo: Log) {
+    let step = |s: &mut Script, what: &str, want: &[&str]| {
+        s.desk.log.lock().unwrap().clear();
+        todo.lock().unwrap().push(what.into());
+        s.wait(what, |_| todo.lock().unwrap().is_empty());
+        if let Some(last) = want.last() {
+            s.wait_line(last);
+        }
+        assert_eq!(s.log(), want, "{what}");
+    };
+    step(s, "open rack on out1", &["< fullscreen on out1", "< fullscreen off"]);
+    step(s, "close", &["< window gone"]);
+    step(s, "open rack on out0", &["< fullscreen on out0", "< fullscreen off"]);
+    step(s, "close", &["< window gone"]);
+    // Never on a known display, or that one is unplugged: the desktop chooses.
+    step(s, "open rack", &[]);
+    step(s, "close", &["< window gone"]);
+    step(s, "open rack on out7", &[]);
+}
+
 #[test]
-fn v3950_wayland_names_the_window_for_the_desktop() {
+fn v3950_wayland_display_without_window_names() {
+    if in_child("plain") {
+        let script = Script::new();
+        let dh = script.display.handle();
+        dh.create_global::<Desktop, wl_output::WlOutput, i32>(4, 0);
+        dh.create_global::<Desktop, wl_output::WlOutput, i32>(4, 1);
+        let todo = Log::default();
+        let app = App { window: None, log: script.desk.log.clone() };
+        play(Windows { app, todo: todo.clone() }, script, move |s| plain_script(s, todo));
+    }
+}
+
+/// The work is in a child process, like v2810.
+fn in_child(kind: &str) -> bool {
     if std::env::var_os(CHILD).is_none() {
         let name = std::thread::current().name().unwrap().to_owned();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
+            .env(CHILD, kind)
             .spawn()
             .unwrap();
         let end = Instant::now() + Duration::from_secs(90);
@@ -199,6 +235,14 @@ fn v3950_wayland_names_the_window_for_the_desktop() {
         }
         let _ = child.kill();
         assert!(child.wait().unwrap().success(), "see the output above");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn v3950_wayland_names_the_window_for_the_desktop() {
+    if !in_child("names") {
         return;
     }
     let script = Script::new();

@@ -268,10 +268,15 @@ impl WindowState {
 
     pub fn configure(
         &mut self,
-        configure: WindowConfigure,
+        mut configure: WindowConfigure,
         shm: &Shm,
         subcompositor: &Option<Arc<SubcompositorState>>,
     ) -> bool {
+        // SLOOPER PATCH: see `types::xdg_session`.
+        if let Some(restored) = &self.restored {
+            restored.keep_size(&mut configure);
+        }
+
         // NOTE: when using fractional scaling or wl_compositor@v6 the scaling
         // should be delivered before the first configure, thus apply it to
         // properly scale the physical sizes provided by the users.

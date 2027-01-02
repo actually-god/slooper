@@ -32,6 +32,9 @@ mod v2810_wayland_clipboard_tests;
 type Log = Arc<Mutex<Vec<String>>>;
 
 #[derive(Default)]
+/// Which display an output is.
+static OUTPUTS: Mutex<Vec<(wayland_server::backend::ObjectId, i32)>> = Mutex::new(Vec::new());
+
 struct Desktop {
     surface: Option<wl_surface::WlSurface>,
     xdg: Option<(xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel)>,
@@ -109,9 +112,16 @@ requests!(wl_callback::WlCallback, |_me, _from, _req, _init| ());
 requests!(wl_keyboard::WlKeyboard, |_me, _from, _req, _init| ());
 requests!(wl_data_source::WlDataSource, |_me, _from, _req, _init| ());
 requests!(xdg_toplevel::XdgToplevel, |me, _from, req, _init| {
-    if let xdg_toplevel::Request::Destroy = req {
-        me.log.lock().unwrap().push("< window gone".into());
-    }
+    let line = match req {
+        xdg_toplevel::Request::Destroy => "< window gone".into(),
+        xdg_toplevel::Request::SetFullscreen { output: Some(o) } => {
+            let all = OUTPUTS.lock().unwrap();
+            format!("< fullscreen on out{}", all.iter().find(|(id, _)| *id == o.id()).unwrap().1)
+        }
+        xdg_toplevel::Request::UnsetFullscreen => "< fullscreen off".into(),
+        _ => return,
+    };
+    me.log.lock().unwrap().push(line);
 });
 requests!(wl_seat::WlSeat, |me, _from, req, init| {
     if let wl_seat::Request::GetKeyboard { id } = req {

@@ -4,19 +4,23 @@
 //! the window, and the compositor puts it back where the one of that name last
 //! was (`xdg-session-management`). KWin knows no spot after the displays were
 //! rearranged or rescaled. Then `org_kde_plasma_shell` at least puts the window
-//! on the display it was on.
+//! on the display it was on. A compositor that can't name windows (Sway) only
+//! takes a display together with fullscreen, so ask for that and take it back
+//! right after the first image, before the compositor shows anything.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sctk::globals::GlobalData;
-use sctk::reexports::client::globals::{BindError, GlobalList};
+use sctk::reexports::client::globals::GlobalList;
 use sctk::compositor::SurfaceData;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle};
-use sctk::shell::xdg::window::Window;
+use sctk::reexports::csd_frame::WindowState;
+use sctk::shell::xdg::window::{Window, WindowConfigure};
 use sctk::shell::WaylandSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use wayland_protocols_plasma::plasma_shell::client::org_kde_plasma_shell::OrgKdePlasmaShell;
@@ -54,12 +58,21 @@ thread_local! {
     static ON: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// The display each named window belongs to.
     static HOME: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// Windows that are fullscreen only to get onto their display.
+    static VISITING: RefCell<Vec<XdgToplevel>> = const { RefCell::new(Vec::new()) };
     /// The id the compositor gave our session.
     static ID: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 pub fn name_next_window(window: Option<(String, String, String)>) {
     NEXT.with(|next| *next.borrow_mut() = window);
+    // Their first image is out by now. Tell the compositor at once.
+    for toplevel in VISITING.take() {
+        toplevel.unset_fullscreen();
+        if let Some(backend) = toplevel.backend().upgrade() {
+            let _ = backend.flush();
+        }
+    }
 }
 
 pub fn session_id() -> Option<String> {
@@ -82,7 +95,7 @@ fn full_name(name: &str, display: &str, layout: &str) -> String {
 
 #[derive(Debug)]
 pub struct WindowSessions {
-    manager: XdgSessionManagerV1,
+    manager: Option<XdgSessionManagerV1>,
     plasma: Option<OrgKdePlasmaShell>,
     session: Option<XdgSessionV1>,
     /// Another running copy of the program took the session over.
@@ -92,13 +105,10 @@ pub struct WindowSessions {
 }
 
 impl WindowSessions {
-    pub fn new(
-        globals: &GlobalList,
-        queue_handle: &QueueHandle<WinitState>,
-    ) -> Result<Self, BindError> {
-        let manager = globals.bind(queue_handle, 1..=1, GlobalData)?;
+    pub fn new(globals: &GlobalList, queue_handle: &QueueHandle<WinitState>) -> Self {
+        let manager = globals.bind(queue_handle, 1..=1, GlobalData).ok();
         let plasma = globals.bind(queue_handle, 1..=1, GlobalData).ok();
-        Ok(Self { manager, plasma, session: None, replaced: false, open: Default::default() })
+        Self { manager, plasma, session: None, replaced: false, open: Default::default() }
     }
 
     /// Call before the first commit of `window`.
@@ -112,22 +122,35 @@ impl WindowSessions {
         if self.replaced || self.open.lock().unwrap().contains(&name) {
             return None;
         }
-        let session = self.session.get_or_insert_with(|| {
+        if let (Some(manager), None) = (&self.manager, &self.session) {
             let id = Some(id).filter(|id| !id.is_empty());
-            self.manager.get_session(Reason::Launch, id, queue_handle, GlobalData)
-        });
+            self.session = Some(manager.get_session(Reason::Launch, id, queue_handle, GlobalData));
+        }
         let displays = layout(&monitors);
         let toplevel = window.xdg_toplevel().clone();
         let full = full_name(&name, &display, &displays);
         let known = Arc::new(AtomicBool::new(false));
-        let handle = session.restore_toplevel(&toplevel, full, queue_handle, known.clone());
+        let handle = self
+            .session
+            .as_ref()
+            .map(|s| s.restore_toplevel(&toplevel, full, queue_handle, known.clone()));
+        let mut visiting = None;
+        if handle.is_none() {
+            let monitors = monitors.lock().unwrap();
+            let own = monitors.iter().find(|m| m.name().as_deref() == Some(display.as_str()));
+            if let Some(own) = own.filter(|_| monitors.len() > 1) {
+                window.set_fullscreen(Some(&own.proxy));
+                VISITING.with(|v| v.borrow_mut().push(toplevel.clone()));
+                visiting = Some(Instant::now() + Duration::from_secs(1));
+            }
+        }
         let plasma = self.plasma.as_ref().filter(|_| !display.is_empty());
         let plasma =
             plasma.map(|p| p.get_surface(window.wl_surface(), queue_handle, GlobalData));
         self.open.lock().unwrap().push(name.clone());
         Some(RestoredWindow {
             handle,
-            session: session.clone(),
+            session: self.session.clone(),
             toplevel,
             surface: window.wl_surface().clone(),
             queue_handle: queue_handle.clone(),
@@ -139,6 +162,7 @@ impl WindowSessions {
             known,
             plasma,
             placed: false,
+            visiting,
         })
     }
 }
@@ -148,7 +172,9 @@ impl Drop for WindowSessions {
         if let Some(session) = &self.session {
             session.destroy();
         }
-        self.manager.destroy();
+        if let Some(manager) = &self.manager {
+            manager.destroy();
+        }
     }
 }
 
@@ -156,8 +182,8 @@ impl Drop for WindowSessions {
 /// compositor notes the position when the window goes away.
 #[derive(Debug)]
 pub struct RestoredWindow {
-    handle: XdgToplevelSessionV1,
-    session: XdgSessionV1,
+    handle: Option<XdgToplevelSessionV1>,
+    session: Option<XdgSessionV1>,
     toplevel: XdgToplevel,
     surface: WlSurface,
     queue_handle: QueueHandle<WinitState>,
@@ -172,6 +198,8 @@ pub struct RestoredWindow {
     known: Arc<AtomicBool>,
     plasma: Option<OrgKdePlasmaSurface>,
     placed: bool,
+    /// Until when a fullscreen size is our own doing, see `VISITING`.
+    visiting: Option<Instant>,
 }
 
 /// The displays and where they are. A spot is only good for one layout, so each
@@ -199,6 +227,15 @@ impl RestoredWindow {
         }
     }
 
+    /// Keep the window's own size while it is fullscreen for its display's sake.
+    pub fn keep_size(&self, configure: &mut WindowConfigure) {
+        let ours = self.visiting.is_some_and(|until| Instant::now() < until);
+        if ours && !configure.is_maximized() && !configure.is_tiled() {
+            configure.state.remove(WindowState::FULLSCREEN);
+            configure.new_size = (None, None);
+        }
+    }
+
     /// The window entered or left a display. While it is on two, the one it was
     /// on first counts.
     pub fn moved(&self) {
@@ -215,14 +252,15 @@ impl RestoredWindow {
         let now = layout(&self.monitors);
         let home = HOME.with(|home| home.borrow_mut().remove(&self.name));
         let home = home.unwrap_or_else(|| self.display.clone());
-        if now != self.displays || home != self.display {
-            self.handle.destroy();
+        let session = self.session.as_ref().filter(|_| now != self.displays || home != self.display);
+        if let (Some(session), Some(handle)) = (session, &self.handle) {
+            handle.destroy();
             let name = full_name(&self.name, &home, &now);
             // Adding a name that is still known is a protocol error.
-            self.session.remove_toplevel(name.clone());
+            session.remove_toplevel(name.clone());
             let known = self.known.clone();
             self.handle =
-                self.session.add_toplevel(&self.toplevel, name, &self.queue_handle, known);
+                Some(session.add_toplevel(&self.toplevel, name, &self.queue_handle, known));
         }
         if let Some(plasma) = self.plasma.take() {
             plasma.destroy();
@@ -232,7 +270,9 @@ impl RestoredWindow {
 
 impl Drop for RestoredWindow {
     fn drop(&mut self) {
-        self.handle.destroy();
+        if let Some(handle) = &self.handle {
+            handle.destroy();
+        }
         self.open.lock().unwrap().retain(|name| *name != self.name);
         ON.with(|on| on.borrow_mut().remove(&self.name));
     }

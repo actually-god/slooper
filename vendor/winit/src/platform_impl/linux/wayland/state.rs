@@ -191,7 +191,7 @@ impl WinitState {
             viewporter_state,
             fractional_scaling_manager,
             kwin_blur_manager: KWinBlurManager::new(globals, queue_handle).ok(),
-            window_sessions: WindowSessions::new(globals, queue_handle).ok(),
+            window_sessions: Some(WindowSessions::new(globals, queue_handle)),
 
             seats,
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
