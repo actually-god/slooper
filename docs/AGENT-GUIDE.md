@@ -741,6 +741,8 @@ so concurrent additions survive. Do not add new registrations or pin
      After displays were rearranged or rescaled KWin has no spot, and the window
      opens in the middle of `ExternalWin.wayland_display`.
      Without `xdg_session_manager_v1` only "outside" and the size return.
+     A hidden Wayland window gets no frame events, so `wayland_swap.rs` stops
+     waiting for them while more than the main window is open.
 10. **EXPORT IDENTITY (v48)**: offline renders reproduce the live bus — a
    track's clip sum (per-clip gain × fade, post vol × gain trim) feeds ONE
    continuous fresh-chain pass over the whole render span, then the pan

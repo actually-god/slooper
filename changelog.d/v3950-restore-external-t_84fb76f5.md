@@ -6,3 +6,9 @@
   where you can reach it, and returns when the display is back. On Wayland
   this needs a desktop that can restore windows, such as KDE Plasma 6.8;
   elsewhere the window and its size come back, but not its position.
+
+### Fixed
+
+- **Hiding a separate window no longer freezes slooper on Wayland.**
+  Minimizing it, or putting it on another workspace, stopped the whole
+  window until you brought it back.

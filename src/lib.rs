@@ -74,6 +74,8 @@ pub mod ui;
 pub mod vstedit;
 pub mod vsthost;
 pub mod wake;
+#[cfg(target_os = "linux")]
+pub mod wayland_swap;
 
 pub use midi::{MidiAction, MidiBind, MidiMsg};
 
