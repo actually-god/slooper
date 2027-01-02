@@ -114,17 +114,23 @@ pub(super) fn script_effect_rows(
     hits
 }
 
-/// The same for the scanned effect plugins that match `query`. Files that failed to open are
-/// listed too, dimmed, with the reason on hover.
-pub(super) fn plugin_effect_rows(ui: &mut egui::Ui, app: &mut App, t: usize, query: &str) -> usize {
-    // v76 R1a: a rescan is never silent, even while the last list is shown.
-    if app.vst_scan_rx.is_some() {
-        ui.label(crate::kit::dialog_note("scanning plugin folders\u{2026} (list = previous scan)"));
-    } else if app.vst_scan.is_empty() && query.is_empty() {
+/// v4070: the "+ VST plugin" dropdown, under its search box `find`.
+pub(super) fn plugin_effect_menu(ui: &mut egui::Ui, app: &mut App, t: usize, find: &crate::kit::MenuFilter) {
+    if app.vst_scan_rx.is_none() && app.vst_scan.is_empty() {
         ui.label(crate::kit::dialog_note(
             "no plugins found \u{2014} add the folder your plugins live in (drag-and-drop installs \
              included) and press Rescan Plugins below",
         ));
+    }
+    plugin_effect_rows(ui, app, t, |row| find.shows(row));
+}
+
+/// The same as [`script_effect_rows`] for the scanned effect plugins. Files
+/// that failed to open are listed too, dimmed, with the reason on hover.
+fn plugin_effect_rows(ui: &mut egui::Ui, app: &mut App, t: usize, shows: impl Fn(&str) -> bool) -> usize {
+    // v76 R1a: a rescan is never silent, even while the last list is shown.
+    if app.vst_scan_rx.is_some() {
+        ui.label(crate::kit::dialog_note("scanning plugin folders\u{2026} (list = previous scan)"));
     }
     let mut hits = 0;
     for e in app.vst_scan.clone() {
@@ -134,7 +140,7 @@ pub(super) fn plugin_effect_rows(ui: &mut egui::Ui, app: &mut App, t: usize, que
             None if e.instrument => continue,
             None => format!("[{}] {} \u{2014} {}", e.kind.tag(), e.name, e.vendor),
         };
-        if !search_words_hit(query, &label) {
+        if !shows(&label) {
             continue;
         }
         hits += 1;
@@ -160,7 +166,8 @@ pub(super) fn effect_find_rows(ui: &mut egui::Ui, app: &mut App, t: usize, find:
     let stems = app.fx_registry.pickable_stems();
     let mut hits = script_effect_rows(ui, app, t, &stems, |row| search_words_hit(&find.query, row));
     if t != FX_MASTER {
-        hits += plugin_effect_rows(ui, app, t, &find.query); // MASTER hosts scripts only
+        // MASTER hosts scripts only.
+        hits += plugin_effect_rows(ui, app, t, |row| search_words_hit(&find.query, row));
     }
     if hits == 0 {
         ui.weak("no matches");

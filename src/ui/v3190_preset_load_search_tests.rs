@@ -114,6 +114,20 @@ impl Rig {
         self.settle();
     }
 
+    /// Turn the wheel by `dy` points over `pos`, until the glide ends.
+    pub(super) fn wheel(&mut self, pos: egui::Pos2, dy: f32) {
+        self.step(vec![moved(pos)]);
+        self.step(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        }]);
+        for _ in 0..4 {
+            self.settle();
+        }
+    }
+
     pub(super) fn key(&mut self, key: egui::Key, text: Option<&str>) {
         for pressed in [true, false] {
             let mut events = vec![egui::Event::Key {

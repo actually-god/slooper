@@ -218,6 +218,14 @@ fn v3690_the_search_replaces_an_open_dropdown() {
     rig.escape();
     rig.click_text("+ VST plugin");
     assert!(rig.shows(TWIN) && rig.shows("[VST3] Other"), "the whole plugin list");
+
+    // v4070: the plugin dropdown has its own search, and Ctrl+F replaces it too.
+    rig.type_text("other");
+    assert!(rig.shows("[VST3] Other") && !rig.shows(TWIN), "{:?}", rig.texts);
+    rig.find();
+    assert!(!egui::Popup::is_any_open(&rig.ctx) && rig.shows(BOX), "an empty window search");
+    rig.type_text("second twin");
+    assert_eq!(rig.all(TWIN).len(), 1, "the window still matches words in any order");
     assert_eq!(rig.chain(1), [INSTALLED]);
 }
 
