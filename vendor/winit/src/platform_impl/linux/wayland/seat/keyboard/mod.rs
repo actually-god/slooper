@@ -62,8 +62,9 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     warn!("unknown keymap format 0x{:x}", value)
                 },
             },
-            WlKeyboardEvent::Enter { surface, .. } => {
+            WlKeyboardEvent::Enter { serial, surface, .. } => {
                 let window_id = wayland::make_wid(&surface);
+                state.last_input.set(&data.seat, serial, &surface);
 
                 // SLOOPER PATCH: copying and pasting need the keyboard focus, and
                 // the name of the seat is known by now.
@@ -139,7 +140,8 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             },
-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+            WlKeyboardEvent::Key { serial, key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+                state.last_input.set_serial(&data.seat, serial);
                 let key = key + 8;
 
                 key_input(

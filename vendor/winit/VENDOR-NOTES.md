@@ -1,7 +1,7 @@
 # `vendor/winit` — provenance and patch
 
 Vendored from **winit 0.30.13** (crates-io, Apache-2.0/MIT, `LICENSE` ships
-next to this file). Two deviations, every site marked `SLOOPER PATCH`:
+next to this file). The deviations, every site marked `SLOOPER PATCH`:
 
 * `src/platform_impl/linux/x11/event_processor.rs` — the `FocusIn`/`FocusOut`
   handlers `.expect()` that focusing/unfocusing the X input context succeeds.
@@ -36,6 +36,13 @@ next to this file). Two deviations, every site marked `SLOOPER PATCH`:
   feature in `Cargo.toml` adds `percent-encoding`.
   Tests: `src/v2690_wayland_file_drop_tests.rs` and
   `src/v2810_wayland_clipboard_tests.rs`.
+
+* `src/platform_impl/linux/wayland/` — upstream's `Window::focus_window` is
+  empty, so closing a second window left no window with the keyboard. It now
+  asks for the focus over `xdg_activation_v1`, naming the last key press, click
+  or keyboard focus one of our windows got (`LastInput` in
+  `types/xdg_activation.rs`, filled in `seat/keyboard` and `seat/pointer`).
+  Without such an input nothing is asked. Test: `src/v3960_wayland_focus_tests.rs`.
 
 `tests/` and `images/` trimmed from the vendored copy. Re-derive by copying
 a fresh `~/.cargo/registry/src/*/winit-0.30.13` and re-applying the

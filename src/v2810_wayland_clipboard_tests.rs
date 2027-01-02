@@ -4,7 +4,7 @@
 //! clipboard used to make a second one, and the window got no dragged files.
 
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use smithay_clipboard::Clipboard;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
@@ -113,23 +113,9 @@ fn v2810_egui_uses_the_vendored_clipboard() {
     assert!(!found[0].contains("source ="), "{}", found[0]);
 }
 
-/// The work is in a child process: winit allows a single event loop in each,
-/// and v2690 has the one here.
 #[test]
 fn v2810_wayland_clipboard_leaves_dragged_files_to_the_window() {
-    if std::env::var_os(CHILD).is_none() {
-        let name = std::thread::current().name().unwrap().to_owned();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .spawn()
-            .unwrap();
-        let end = Instant::now() + Duration::from_secs(90);
-        while child.try_wait().unwrap().is_none() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        assert!(child.wait().unwrap().success(), "see the output above");
+    if !in_child(CHILD) {
         return;
     }
 
