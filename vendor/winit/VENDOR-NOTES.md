@@ -33,7 +33,8 @@ next to this file). Every deviation is marked `SLOOPER PATCH`:
   window back. `name_next_window` in `platform/wayland.rs` names the next
   window for `xdg-session-management` (`protocols/`, copied from
   wayland-protocols 0.32.13, whose crate has no Rust module for it yet). The
-  name includes the layout of the displays, because KWin keeps one position per
+  name includes the display the window belongs to (`set_window_home`) and the
+  layout of the displays, because KWin keeps one position per
   name and ignores it in any other layout. For a layout without a spot,
   `org_kde_plasma_shell` puts the window in the middle of the display it was on
   (`window_display` tells which). Needs `wayland-scanner`. Hooks:

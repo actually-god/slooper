@@ -33,6 +33,12 @@ pub fn name_next_window(session_name_display: Option<(String, String, String)>) 
     crate::platform_impl::wayland::name_next_window(session_name_display);
 }
 
+/// SLOOPER PATCH: the display the open window with this name belongs to. Its spot
+/// is kept for the next time it is opened with that display.
+pub fn set_window_home(name: &str, display: &str) {
+    crate::platform_impl::wayland::set_home(name, display);
+}
+
 /// SLOOPER PATCH: the display the open window with this name is on.
 pub fn window_display(name: &str) -> Option<String> {
     crate::platform_impl::wayland::display_of(name)

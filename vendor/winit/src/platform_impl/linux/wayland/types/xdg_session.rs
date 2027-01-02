@@ -52,6 +52,8 @@ thread_local! {
     static NEXT: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
     /// The display each named window is on.
     static ON: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    /// The display each named window belongs to.
+    static HOME: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     /// The id the compositor gave our session.
     static ID: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -66,6 +68,16 @@ pub fn session_id() -> Option<String> {
 
 pub fn display_of(name: &str) -> Option<String> {
     ON.with(|on| on.borrow().get(name).cloned())
+}
+
+pub fn set_home(name: &str, display: &str) {
+    HOME.with(|home| home.borrow_mut().insert(name.into(), display.into()));
+}
+
+/// Each display a window belonged to has its own spot. Otherwise the spot from
+/// before the user took it elsewhere would win.
+fn full_name(name: &str, display: &str, layout: &str) -> String {
+    format!("{name}@{display}@{layout}")
 }
 
 #[derive(Debug)]
@@ -106,7 +118,7 @@ impl WindowSessions {
         });
         let displays = layout(&monitors);
         let toplevel = window.xdg_toplevel().clone();
-        let full = format!("{name}@{displays}");
+        let full = full_name(&name, &display, &displays);
         let known = Arc::new(AtomicBool::new(false));
         let handle = session.restore_toplevel(&toplevel, full, queue_handle, known.clone());
         let plasma = self.plasma.as_ref().filter(|_| !display.is_empty());
@@ -197,15 +209,20 @@ impl RestoredWindow {
         }
     }
 
-    /// Call before the window goes away. If the layout changed since it opened,
-    /// its position belongs to the new one.
+    /// Call before the window goes away. If the layout or its display changed
+    /// since it opened, its position belongs to the new one.
     pub fn closing(&mut self) {
         let now = layout(&self.monitors);
-        if now != self.displays {
+        let home = HOME.with(|home| home.borrow_mut().remove(&self.name));
+        let home = home.unwrap_or_else(|| self.display.clone());
+        if now != self.displays || home != self.display {
             self.handle.destroy();
-            let name = format!("{}@{now}", self.name);
+            let name = full_name(&self.name, &home, &now);
+            // Adding a name that is still known is a protocol error.
+            self.session.remove_toplevel(name.clone());
+            let known = self.known.clone();
             self.handle =
-                self.session.add_toplevel(&self.toplevel, name, &self.queue_handle, self.known.clone());
+                self.session.add_toplevel(&self.toplevel, name, &self.queue_handle, known);
         }
         if let Some(plasma) = self.plasma.take() {
             plasma.destroy();

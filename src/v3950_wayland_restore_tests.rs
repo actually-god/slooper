@@ -65,7 +65,14 @@ requests!(xdg_session_v1::XdgSessionV1, |me, _from, req, init| {
         }
         xdg_session_v1::Request::AddToplevel { id, name, .. } => {
             init.init(id, ());
-            format!("< add {name}")
+            let mut known = KNOWN.lock().unwrap();
+            let used = if known.contains(&name) { " in use" } else { "" };
+            known.push(name.clone());
+            format!("< add {name}{used}")
+        }
+        xdg_session_v1::Request::RemoveToplevel { name } => {
+            KNOWN.lock().unwrap().retain(|n| *n != name);
+            format!("< remove {name}")
         }
         _ => return,
     };
@@ -103,8 +110,13 @@ impl ApplicationHandler for Windows {
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        use winit::platform::wayland::{name_next_window, window_session_id};
+        use winit::platform::wayland::{name_next_window, set_window_home, window_session_id};
         let Some(next) = self.todo.lock().unwrap().first().cloned() else { return };
+        if let Some((name, display)) = next.strip_prefix("take ").and_then(|n| n.split_once(" to ")) {
+            set_window_home(name, display);
+            self.todo.lock().unwrap().remove(0);
+            return;
+        }
         self.app.window = None;
         if let Some(name) = next.strip_prefix("open ") {
             let (name, display) = name.split_once(" on ").unwrap_or((name, ""));
@@ -129,7 +141,7 @@ fn restore_script(s: &mut Script, todo: Log, second: wayland_server::backend::Gl
         s.wait(what, |_| todo.lock().unwrap().is_empty());
         assert_eq!(s.log(), want, "{what}");
     };
-    let both = "< restore rack@out0:0,0,1600x1200+out1:1600,0,1600x1200";
+    let both = "< restore rack@@out0:0,0,1600x1200+out1:1600,0,1600x1200";
     step(s, "open rack", &["< session Some(\"old id\")", both]);
     // The desktop notes the position when the window goes, so that is first.
     step(s, "close", &["< window gone", "< handle gone"]);
@@ -139,13 +151,21 @@ fn restore_script(s: &mut Script, todo: Log, second: wayland_server::backend::Gl
     step(s, "close", &["< window gone", "< handle gone"]);
 
     // No spot for this layout: the middle of the display it was on.
-    let new = both.replace("rack", "roll");
+    let new = both.replace("rack@", "roll@out1");
     step(s, "open roll on out1", &[&new, "< put at 2200,500"]);
     step(s, "close", &["< window gone", "< handle gone"]);
     step(s, "open roll on out1", &[&new]);
     step(s, "close", &["< window gone", "< handle gone"]);
+    // Taken to the other display: the spot on this one doesn't win later.
+    step(s, "open roll on out1", &[&new]);
+    step(s, "take roll to out0", &[]);
+    let old = new.replace("< restore ", "").replace("roll@out1", "roll@out0");
+    let (remove, add) = (format!("< remove {old}"), format!("< add {old}"));
+    step(s, "close", &["< handle gone", &remove, &add, "< window gone", "< handle gone"]);
+    step(s, "open roll on out0", &[&format!("< restore {old}")]);
+    step(s, "close", &["< window gone", "< handle gone"]);
     // That display isn't there: the desktop chooses.
-    step(s, "open drums on out7", &[&both.replace("rack", "drums")]);
+    step(s, "open drums on out7", &[&both.replace("rack@", "drums@out7")]);
     step(s, "close", &["< window gone", "< handle gone"]);
     step(s, "open rack", &[both]);
 
@@ -153,9 +173,10 @@ fn restore_script(s: &mut Script, todo: Log, second: wayland_server::backend::Gl
     s.display.handle().disable_global::<Desktop>(second);
     s.display.flush_clients().unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let one = "rack@out0:0,0,1600x1200";
+    let one = "rack@@out0:0,0,1600x1200";
     let (add, restore) = (format!("< add {one}"), format!("< restore {one}"));
-    step(s, "close", &["< handle gone", &add, "< window gone", "< handle gone"]);
+    let remove = format!("< remove {one}");
+    step(s, "close", &["< handle gone", &remove, &add, "< window gone", "< handle gone"]);
     step(s, "open rack", &[&restore]);
     step(s, "close", &["< window gone", "< handle gone"]);
     // A window without a name is left alone.

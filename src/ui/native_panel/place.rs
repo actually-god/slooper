@@ -257,6 +257,13 @@ pub(super) fn track(ctx: &egui::Context, app: &mut App, idx: usize) {
     });
     let now = ctx.input(|i| i.time);
     track_display(ctx, app, idx, now);
+    #[cfg(target_os = "linux")]
+    {
+        let key = dock_hist_key(app, idx);
+        if let Some(win) = app.external_wins.get(&key) {
+            winit::platform::wayland::set_window_home(&key, &win.wayland_display);
+        }
+    }
     let Some(t) = app.native_track.get_mut(&idx).filter(|_| !away) else { return };
     if now < t.until || (t.restored && t.rest.is_none()) {
         if let Some((want, _)) = t.corner.zip(at).filter(|(w, a)| (*w - *a).abs().max_elem() > 2.0) {
