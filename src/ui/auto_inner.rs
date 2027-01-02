@@ -39,6 +39,11 @@ impl App {
                 .clicked()
             {
                 self.auto_pick_open = true;
+                if self.auto_pick_host.is_some() {
+                    // Already out: bring that window forward.
+                    let picker = egui::ViewportId::from_hash_of(egui::Id::new(AUTO_PICK_ID));
+                    ui.ctx().send_viewport_cmd_to(picker, egui::ViewportCommand::Focus);
+                }
             }
             // Keep the draw-mode selector in the config rows above the canvas.
             // Use the roll’s wording and caption style, with independent
