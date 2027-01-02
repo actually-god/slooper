@@ -258,6 +258,11 @@ fn v3950_changed_scale_or_arrangement_keeps_it_on_its_display() {
     let mut r = r.restart();
     r.settle();
     r.reachable("left");
+    // A bigger GUI takes more room on it.
+    let mut r = r.restart();
+    r.desktop.borrow_mut().zoom = 1.5;
+    r.settle();
+    r.reachable("left");
 }
 
 #[test]
