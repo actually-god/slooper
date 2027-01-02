@@ -85,7 +85,11 @@ impl App {
         }
         instrument_output::InstrumentOutput::take_turns(self.synth_wins.iter_mut().map(|w| &mut w.output));
         self.backend.engine.set_synth_output_tracks(shown);
-        self.backend.engine.set_preview_output(self.drum_output.settle());
+        let drums_visible = self.drum_output.settle() && self.show_drums;
+        self.backend.engine.set_preview_output(drums_visible);
+        if !drums_visible {
+            self.stop_drum_preview();
+        }
     }
 
     /// The preset files of `stem` changed: every window on that synth lists

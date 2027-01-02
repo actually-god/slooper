@@ -299,9 +299,10 @@ struct DrumMachine {
     grid: Vec<Vec<u8>>,
     track: usize,
     playing: bool,
-    /// Engine position when playback was armed (step clock base).
-    step_start: u64,
-    /// Last step fired (audition edge detector).
+    /// Local preview time and progress within the current step (not saved).
+    step_time: f64,
+    step_fraction: f64,
+    /// Last step fired, or usize::MAX before the first hit.
     last_step: usize,
 }
 
@@ -398,7 +399,8 @@ impl DrumMachine {
             grid: vec![vec![0u8; 16]; 8],
             track: 0,
             playing: false,
-            step_start: 0,
+            step_time: 0.0,
+            step_fraction: 0.0,
             last_step: usize::MAX,
         }
     }
@@ -2548,19 +2550,11 @@ fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> Stri
 /// can publish THOUSANDS of parameters (Surge XT: ~2.9 k), so a raw list
 /// is both slow to lay out and impossible to read; a search (`hit` is its
 /// label test) and a 400-row cap keep any target reachable in a keystroke or two.
-fn target_rows(
+fn filtered_targets(
     targets: &[(String, String)],
     hit: impl Fn(&str) -> bool,
 ) -> impl Iterator<Item = &(String, String)> {
     targets.iter().filter(move |(_, label)| hit(label)).take(400)
-}
-
-/// [`target_rows`] for a search box that is not part of the list.
-pub fn filtered_targets(targets: &[(String, String)], q: &str) -> Vec<(String, String)> {
-    let ql = q.trim().to_lowercase();
-    target_rows(targets, |label| ql.is_empty() || label.to_lowercase().contains(&ql))
-        .cloned()
-        .collect()
 }
 
 /// Row wrapper for the shared automation target search. Text persists
@@ -2573,8 +2567,7 @@ pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
 
 /// v584 (card t_5c35b3de): the search box's row-LESS body - the same
 /// widgets `target_search_box` wraps in its own `ui.horizontal`, so a
-/// caller can share ONE header row (the MIDI bindings' search + target +
-/// bind row) instead of stacking a row per control.
+/// caller can share ONE header row instead of stacking a row per control.
 pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
     // Include the placeholder in the temp-data key so each caller keeps its
     // own search text.
@@ -3947,8 +3940,11 @@ pub struct App {
     drum_probe: Vec<(usize, usize, egui::Rect)>,
     /// v3750: the held paint or erase stroke on the drum grid.
     drum_stroke: Option<drum_paint::Stroke>,
-    /// A drum step or effect canvas claimed the last wheel; drain egui's smoothed tail.
+    /// A drum step, effect canvas or track zoom claimed the last wheel; drain
+    /// egui's smoothed tail.
     drum_wheel_claimed: bool,
+    /// v3720: zoomed track heights, not yet in the config file.
+    track_zoom_unsaved: bool,
     /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
     /// over, registered by the paint of the surface that owns it (bound-
     /// control rows, drum step cells) and consumed by `handle_shortcuts`
@@ -4986,6 +4982,7 @@ impl App {
             drum_probe: Vec::new(),
             drum_stroke: None,
             drum_wheel_claimed: false,
+            track_zoom_unsaved: false,
             del_hover: None,
             drum_commit_note: None,
             show_drums: cfg.show_drums,
@@ -9963,9 +9960,9 @@ impl App {
     /// User height for track `t`, the separator not included (clamped to
     /// `TRACK_FLOOR_H` and a sane max).
     ///
-    /// AUDIT (v208) — t_f660f6bc: production keeps exactly ONE call site —
-    /// the arrangement separator-resize drag, the only EXPLICIT user
-    /// height gesture. Retired with this law: the lane-grow seam (it
+    /// AUDIT (v208) — t_f660f6bc: production keeps exactly TWO call sites,
+    /// the EXPLICIT user height gestures: the arrangement separator-resize
+    /// drag and the Alt+wheel zoom (`zoom_tracks`, v3720). Retired with this law: the lane-grow seam (it
     /// inflated the row when recording/fan-out added child lanes) and
     /// `do_remove_lane`'s symmetric shrink — a lane-count change now
     /// NEVER moves the user's height; the lanes divide the fixed row
@@ -9976,6 +9973,39 @@ impl App {
         if let Some(s) = self.trk_height.get_mut(t) {
             *s = h.clamp(TRACK_FLOOR_H, 1600.0);
         }
+    }
+
+    /// v3720: Alt+wheel. Scale every track's height by `e^ln` and scroll so
+    /// the point of the track stack at screen `y` stays there. Separators keep
+    /// their size, and each height stops at its own limit.
+    fn zoom_tracks(&mut self, ctx: &egui::Context, ln: f32, y: f32) {
+        let Some(id) = self.grid_scroll_id else {
+            return;
+        };
+        let view_y = y - self.grid_anchor;
+        let offset = ctx.data(|d| d.get_temp::<egui::scroll_area::State>(id)).unwrap_or_default().offset.y;
+        // Old stack above the pointer still to walk; the same stretch and the
+        // whole stack at the new heights.
+        let mut left = offset + view_y;
+        let (mut above, mut total, mut hit) = (0.0, 0.0, 0);
+        for t in 0..self.n_tracks {
+            let h0 = self.track_h(t);
+            self.set_track_h(t, h0 * ln.exp());
+            let h1 = self.track_h(t);
+            if left > 0.0 {
+                hit = t;
+                let (body, sep) = (left.min(h0), (left - h0).clamp(0.0, TRACK_SEP_HIT));
+                above += body * h1 / h0 + sep;
+                left -= body + sep;
+            }
+            total += h1 + TRACK_SEP_HIT;
+        }
+        let to = (above - view_y).clamp(0.0, (total - self.grid_vis.height()).max(0.0));
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<egui::scroll_area::State>(id).offset.y = to);
+        // The docked mixer paints before the grid and reads this mirror.
+        self.vscroll = to;
+        self.track_zoom_unsaved = true;
+        self.status = format!("track heights zoomed \u{b7} {} {:.0} px", self.trk_phrase(hit), self.track_h(hit));
     }
 
     /// v271 (t_e1e33b3c): user height of the velocity-lane view window —
@@ -14852,34 +14882,32 @@ impl App {
     /// v29 R5: audition a pad impulse at velocity (scaled copy — the
     /// preview engine has no gain parameter, and impulses are short).
     fn audition_impulse(&mut self, k: usize, vel: u8) {
-        self.audition_impulses(&[(k, vel)]);
+        self.audition_impulses(k as u32, &[(k, vel)]);
     }
 
     /// v1280: the preview engine plays ONE voice, so pads that fire on the
-    /// same step go out as one summed buffer. The last pad tags the voice.
-    fn audition_impulses(&mut self, hits: &[(usize, u8)]) {
+    /// same step go out as one summed buffer.
+    fn audition_impulses(&mut self, id: u32, hits: &[(usize, u8)]) {
         if self.sample_rate == 0 {
             return;
         }
-        let audible: Vec<(usize, f32, Arc<[f32]>)> = hits
+        let audible: Vec<(f32, Arc<[f32]>)> = hits
             .iter()
             .filter_map(|&(k, vel)| {
                 let a = self.assets.get(k)?;
                 if vel == 0 || a.is_auto() || a.is_midi() {
                     return None;
                 }
-                Some((k, (vel as f32 / 127.0).powi(2), a.data.clone()))
+                Some(((vel as f32 / 127.0).powi(2), a.data.clone()))
             })
             .collect();
-        let Some(&(k, ..)) = audible.last() else {
-            return;
-        };
         let data: Arc<[f32]> = match &audible[..] {
-            [(_, g, d)] if *g >= 0.995 => d.clone(),
+            [] => return,
+            [(g, d)] if *g >= 0.995 => d.clone(),
             _ => {
-                let len = audible.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
+                let len = audible.iter().map(|(_, d)| d.len()).max().unwrap_or(0);
                 let mut mix = vec![0.0f32; len];
-                for (_, g, d) in &audible {
+                for (g, d) in &audible {
                     for (m, s) in mix.iter_mut().zip(d.iter()) {
                         *m += *s * *g;
                     }
@@ -14888,7 +14916,7 @@ impl App {
             }
         };
         self.backend.cmd(Cmd::PreviewPlay {
-            id: k as u32,
+            id,
             samples: data,
         });
     }
@@ -14956,6 +14984,7 @@ impl App {
             return;
         }
         self.drum_commit_note = None;
+        self.stop_drum_preview();
         self.push_project();
         // v52 R3: make the result impossible to miss — the target track
         // becomes the selected track and every freshly stamped clip is
@@ -15659,9 +15688,8 @@ impl App {
     /// carry a different patch. This window owns: the target track, the
     /// subdivision selector (16th notes by default), one row per kit pad
     /// (name, audition, row clear) and the velocity grid — click toggles
-    /// a hit, a drag paints or erases, the mouse wheel sets velocity, "play" runs the pattern
-    /// off the transport (auditioning hits), and "commit" bounces it to
-    /// the arrangement.
+    /// a hit, a drag paints or erases, the mouse wheel sets velocity.
+    /// Play loops the pattern independently; commit writes the arrangement.
     fn drum_window(&mut self, ui: &mut egui::Ui) {
         // v35: DRUM MACHINE joins the dock system — registry slot, one
         // shared body, floating chrome (with carry tracking) owned here.
@@ -16473,17 +16501,6 @@ impl App {
         let mut commit_now = false;
         let ctx = ui.ctx().clone();
         self.drum_probe.clear();
-        // v30 R1: ONE grid = ONE bar of the chosen subdivision
-        // (steps per bar = metronome beats x steps per beat).
-        let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
-        if want != self.drum.steps {
-            self.drum.resize(want);
-            dirty = true;
-        }
-        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
-        self.drum.ensure_rows(self.kit(trk).len());
-        // Snapshot: the body needs &mut self for audition clicks.
-        let pads: Vec<DrumPad> = self.kit(trk).to_vec();
         ui.horizontal(|ui| {
             ui.label("track");
             egui::ComboBox::from_id_salt("drum_track")
@@ -16539,12 +16556,19 @@ impl App {
                 .min_size(egui::vec2(crate::kit::DRUM_TRANSPORT_W, 0.0));
             if ui
                 .add(pp_btn)
-                .on_hover_text(if playing { "stop the pattern loop" } else { "play the kit in a loop" })
+                .on_hover_text(if playing {
+                    "Stop the pattern loop"
+                } else {
+                    "Loop this pattern at project tempo without starting the transport or writing clips"
+                })
                 .clicked()
             {
-                self.drum.playing = !self.drum.playing;
-                self.drum.step_start = self.backend.engine.pos();
-                self.drum.last_step = usize::MAX;
+                if playing {
+                    self.stop_drum_preview();
+                } else {
+                    self.drum.playing = true;
+                    self.drum.last_step = usize::MAX;
+                }
                 // v178 (TS-023): the step clock starts/stops with no other
                 // feedback than a moving outline — echo the transport verb.
                 self.status = if self.drum.playing {
@@ -16574,27 +16598,29 @@ impl App {
                 commit_now = true;
             }
         });
+        // v30 R1: ONE grid = ONE bar of the chosen subdivision
+        // (steps per bar = metronome beats x steps per beat).
+        let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
+        if want != self.drum.steps {
+            self.drum.resize(want);
+            dirty = true;
+        }
+        let trk = self.drum.track.min(self.n_tracks.saturating_sub(1));
+        self.drum.ensure_rows(self.kit(trk).len());
+        // Snapshot: the body needs &mut self for audition clicks.
+        let pads: Vec<DrumPad> = self.kit(trk).to_vec();
         // v1279: hits show between the config row and the pad grid.
         self.drum_output.show_preview(ui, &self.backend.engine);
-        // Step clock: while playing, the pattern runs off the
-        // transport position; fired steps audition their hits.
-        let step_s = self
-            .drum
-            .step_samples(self.bar_samples(), self.beats())
-            .max(1);
-        let cur = if self.drum.playing {
-            (self
-                .backend
-                .engine
-                .pos()
-                .saturating_sub(self.drum.step_start)
-                / step_s) as usize
-                % self.drum.steps.max(1)
-        } else {
-            usize::MAX
-        };
-        if self.drum.playing && cur != self.drum.last_step {
-            self.drum.last_step = cur;
+        if commit_now {
+            self.drum_commit();
+            dirty = true;
+        }
+        let rate = f64::from(self.bpm()) * f64::from(self.drum.sub) / (60.0 * self.beat_q());
+        let fire = self.drum.advance_preview(ui.input(|i| i.time), rate);
+        let cur = if self.drum.playing { self.drum.last_step } else { usize::MAX };
+        dirty |= self.drum_grid(ui, &pads, cur);
+        // Read after grid input: even edits on the boundary count, exactly once.
+        if fire {
             let fired: Vec<(usize, u8)> = pads
                 .iter()
                 .enumerate()
@@ -16607,9 +16633,8 @@ impl App {
                     }
                 })
                 .collect();
-            self.audition_impulses(&fired);
+            self.audition_impulses(crate::audio::PREVIEW_DRUMS, &fired);
         }
-        dirty |= self.drum_grid(ui, &pads, cur);
         ui.label(crate::kit::dialog_note(format!(
             "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16617,10 +16642,6 @@ impl App {
         )));
         if self.drum.playing {
             ctx.request_repaint();
-        }
-        if commit_now {
-            self.drum_commit();
-            dirty = true;
         }
         // v52 R3: an empty/silent commit gets a popup, not a whisper: the
         // one-line status at the bottom of a fullscreen DAW was missed, and
@@ -21055,27 +21076,32 @@ impl App {
                 egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
                     .width(240.0)
                     .selected_text(format!("#{cur}  {cur_name}"))
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         if audio_assets.is_empty() {
                             ui.label(crate::kit::dialog_note(
                                 "no audio assets yet \u{2014} add a rack folder or record",
                             ));
                         }
                         for (k, name) in audio_assets.iter() {
+                            let label = format!("#{k} {name}");
+                            if !find.shows(&label) {
+                                continue;
+                            }
                             // ComboBox's button response never marks
                             // `changed` on a pick — watch the popup rows.
                             if ui
-                                .selectable_label(cur == *k, format!("#{k} {name}"))
+                                .selectable_label(cur == *k, label)
                                 .on_hover_text(format!("switch the {stem} to this sample"))
                                 .clicked()
                             {
-                                picked = Some(*k);
+                                picked = Some((*k, name));
                             }
                         }
-                    });
+                    }));
             });
-            if let Some(k) = picked {
+            if let Some((k, name)) = picked {
                 self.sampler_set_asset(t, k);
+                self.status = format!("{} {stem}: {name}", self.trk_phrase(t));
             }
             ui.label(crate::kit::dialog_note(
                 "or drag an AUDIO asset from the rack \u{2014} or straight from your \
@@ -25796,6 +25822,11 @@ impl App {
                 tail
             });
         }
+        // v3720: one write per run of the wheel, like a separator drag's release.
+        if self.track_zoom_unsaved && ui.input(|i| i.time_since_last_scroll() > 0.4) {
+            self.track_zoom_unsaved = false;
+            self.save_config();
+        }
         // v331 (THEME-7): the T4 anchor registry resets ONCE per frame,
         // before any surface records — every surface pushes exactly once
         // per frame, so a surface that is not painted leaves NOTHING
@@ -26078,7 +26109,9 @@ impl App {
         // events in one frame compose geometrically, and the per-event
         // scale differs by wheel unit: one notch is a LINE, a trackpad
         // flick reports PIXELS.
+        // v3720: Alt+wheel over the lanes zooms the track heights the same way.
         let mut zoom_ln = 0.0f32;
+        let mut tracks_ln: Option<f32> = None;
         let mut pan = 0.0f32;
         // v34 R13: plain wheel over an automation NODE bends its
         // curvature and is consumed HERE (before any panel or scroll
@@ -26227,6 +26260,7 @@ impl App {
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| docked_panel_at(self, p));
+        let over_lanes = roll_hover.filter(|p| self.grid_vis.contains(*p) && !over_docked);
         ui.ctx().input_mut(|i| {
             i.events.retain(|e| match e {
                 egui::Event::PointerButton {
@@ -26279,13 +26313,24 @@ impl App {
                         };
                         pan += (delta.x + delta.y) * s;
                         false
+                    } else if modifiers.alt
+                        && over_lanes.is_some()
+                        && !covered
+                        && !(modifiers.shift || modifiers.command || modifiers.ctrl)
+                    {
+                        let s = match unit {
+                            egui::MouseWheelUnit::Line => ZOOM_WHEEL_LINE,
+                            _ => ZOOM_WHEEL_PX,
+                        };
+                        *tracks_ln.get_or_insert(0.0) += (delta.y * s).clamp(-1.5, 1.5);
+                        false
                     } else {
                         true
                     }
                 }
                 _ => true,
             });
-            if zoom_ln != 0.0 || pan != 0.0 {
+            if zoom_ln != 0.0 || pan != 0.0 || tracks_ln.is_some() {
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             }
         });
@@ -26294,6 +26339,13 @@ impl App {
         }
         if pan != 0.0 {
             self.hscroll = (self.hscroll - pan).max(0.0);
+        }
+        if let (Some(ln), Some(p)) = (tracks_ln, over_lanes) {
+            self.drum_wheel_claimed = true;
+            // A drag in progress measures against the heights it started with.
+            if ln != 0.0 && !ui.input(|i| i.pointer.any_down()) {
+                self.zoom_tracks(ui.ctx(), ln, p.y);
+            }
         }
         if let Some(pos) = rmb_bpm {
             let cur = self
@@ -26610,7 +26662,7 @@ impl App {
                 } else {
                     crate::kit::ModSurface::Mixer
                 }
-            } else if app.grid_vis.contains(hover) {
+            } else if app.grid_vis.contains(hover) && wheel_uncovered(ctx) {
                 crate::kit::ModSurface::Arrangement
             } else {
                 return;
@@ -32010,7 +32062,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     }
     cmds.push(("open settings".into(), "settings", Act::Settings(None)));
     cmds.extend(hide_settings);
-    for (name, q) in SETTINGS_CHIPS {
+    // v3680: crossfade has no chip, as a tenth would take another row.
+    for (name, q) in SETTINGS_CHIPS.into_iter().chain([("crossfade", "crossfade")]) {
         cmds.push((
             format!("settings \u{b7} {name}"),
             "settings",
@@ -33262,8 +33315,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
         "project value bindings \u{b7} always linked to the main GUI",
     ));
     // v594 (card t_957d44de, UI sweep settings-header): the separator that
-    // sat under this caption is gone and search + target picker + bind
-    // button share ONE wrapped row (was three stacked rows). Laws 3/6.
+    // sat under this caption is gone and target picker + bind button share
+    // ONE wrapped row. Laws 3/6. v3740: the search is in the open picker.
     let track = app.selected.min(app.n_tracks.saturating_sub(1)) as u32;
     let mut target = app
         .vb_target
@@ -33275,8 +33328,6 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
     // v177 (ts-022): the row WRAPS instead of clipping - a plain horizontal
     // row pushes the combo / bind button OUT of a narrow window.
     ui.horizontal_wrapped(|ui| {
-        let q = target_search_inline(ui, "filter binding target");
-        let shown = filtered_targets(&targets, &q);
         let cur = targets
             .iter()
             .find(|(id, _)| id == &target)
@@ -33287,8 +33338,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
             // manager's own target readout (galley-matching pins).
             .selected_text(format!("bind to > {cur}"))
             .width(210.0)
-            .show_ui(ui, |ui| {
-                for (id, label) in shown.iter() {
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                for (id, label) in filtered_targets(&targets, |l| find.shows(l)) {
                     if ui
                         .selectable_value(&mut target, id.clone(), label)
                         .changed()
@@ -33296,7 +33347,7 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
                         app.vb_target = Some(target.clone());
                     }
                 }
-            });
+            }));
         let label = if is_bool { "bind switch" } else { "bind knob\u{2026}" };
         let hover = if is_bool {
             "click, then MOVE/PRESS the control \u{b7} every message toggles this value"
@@ -39750,7 +39801,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             )
             .on_hover_text(
                 "Timeline zoom in pixels per second. Ctrl+wheel over the grid zooms the \
-                 same way; Shift+wheel pans the view.",
+                 same way; Shift+wheel pans the view and Alt+wheel zooms the track heights.",
             );
         let _ = p_changed(&rz, before_z, &mut app.px_per_sec);
         if rz.drag_stopped() {
@@ -46157,8 +46208,56 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ),
             );
 
-            // ---- audio ports -------------------------------------------------
+            // ---- v3680: automatic crossfades ---------------------------------
+            // Below the bindings: their reset button must show without
+            // scrolling (v1087_mixer_scroll_setting_preserves_bindings_reset_fold).
             }
+            if settings_sect(
+                ui,
+                &app.sett_filter,
+                "CROSSFADE",
+                "crossfade auto automatic fade curve overlap overlapping clips root equal power linear sine cosine exp log",
+            ) {
+                any = true;
+                let (mut on, mut curve) = (app.auto_xf, app.auto_xf_curve);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut on, "Auto crossfade").on_hover_text(
+                        "On (default): where two audio clips on a track overlap, the earlier \
+                         one fades out and the later one fades in. Off: they play on top of \
+                         each other. Fades you set by hand always play.",
+                    );
+                    ui.label("curve:");
+                    ui.add_enabled_ui(app.auto_xf, |ui| {
+                        egui::ComboBox::from_id_salt("auto_xf_curve")
+                            .selected_text(curve.label())
+                            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                                for c in crate::xfcurve::XfCurve::BUILTINS {
+                                    if find.shows(c.label()) {
+                                        ui.selectable_value(&mut curve, c, c.label());
+                                    }
+                                }
+                            }))
+                            .response
+                            .on_hover_text(
+                                "Shape of the automatic fades. root (default) keeps the volume \
+                                 even through the overlap. A track with its own Clip crossfade \
+                                 curve keeps that one.",
+                            )
+                            .on_disabled_hover_text("Turn on Auto crossfade to choose a curve.");
+                    });
+                });
+                if (on, curve) != (app.auto_xf, app.auto_xf_curve) {
+                    app.set_auto_xf(on, curve);
+                    app.save_config();
+                    app.status = if on {
+                        format!("auto crossfade: on \u{b7} {}", curve.label())
+                    } else {
+                        "auto crossfade: off".into()
+                    };
+                }
+            }
+
+            // ---- audio ports -------------------------------------------------
             if settings_sect(
                 ui,
                 &app.sett_filter,
@@ -59261,14 +59360,15 @@ mod tests {
                 (format!("vst:{i}"), label)
             })
             .collect();
-        let all = filtered_targets(&targets, "");
+        let found = |q: &str| filtered_targets(&targets, |l| l.to_lowercase().contains(q)).collect::<Vec<_>>();
+        let all = found("");
         assert!(
             !all.is_empty() && all.len() <= 400,
             "cap must bound the list"
         );
-        let hit = filtered_targets(&targets, "resonance");
+        let hit = found("resonance");
         assert!(hit.len() >= 30 && hit.iter().all(|(_, l)| l.contains("Resonance")));
-        assert!(filtered_targets(&targets, "zzz-nothing").is_empty());
+        assert!(found("zzz-nothing").is_empty());
     }
 
     // =====================================================================
@@ -61780,6 +61880,24 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // The unfiltered Windows panel can outgrow even a 2600 px viewport.
+    // Wheel the left dock as in v1028 and require the whole footer in its clip.
+    fn v3810_assert_settings_footer(app: &mut App, ctx: &egui::Context) {
+        assert!(app.sett_filter.is_empty());
+        let screen = egui::vec2(1440.0, 853.0);
+        let want = format!("version: v{} · build {}", env!("CARGO_PKG_VERSION"), crate::BUILD_STAMP);
+        for _ in 0..40 {
+            let wheel = v598_wheel(egui::pos2(200.0, screen.y * 0.5), -60.0);
+            let (texts, _) = v1028_frame(app, ctx, screen, wheel);
+            assert!(!texts.iter().any(|(t, _, _)| t.contains("dev chain:")), "retired footer painted");
+            if v1028_shown(&texts, &want) {
+                assert_eq!(texts.iter().filter(|(t, _, _)| t.starts_with("version: v")).count(), 1);
+                return;
+            }
+        }
+        panic!("Settings footer {want:?} unreachable in theme {:?}", app.ui_theme);
+    }
+
     /// v304 (AC3/R2): the T2 surface hooks change ONLY paint/visibility —
     /// each hidden surface's galley is absent with the flag set, present
     /// without; the protected keys are refused (warning) and still paint.
@@ -61842,8 +61960,7 @@ mod tests {
         // RETIRED (the frozen "v130" stamp under a "dev chain:" label read
         // as "the app is old" — third report after v91/v217/v262). It must
         // never paint in ANY theme state, and the primary footer row (the
-        // sole version row) always stays. The footer sits BELOW the 853 px
-        // fold — probe with the tall-viewport galley_centers.
+        // sole version row) always stays.
         dock_settings(&mut app);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
@@ -61851,10 +61968,7 @@ mod tests {
             galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
             "v325: the retired dev-chain row never paints (baseline theme)"
         );
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "v325: the primary footer row is the sole version row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // PROTECTED keys: the resolver warns and the surfaces still paint.
         // The idle strip only shows the engine state past the status TTL —
         // age status_at so the protected strip's idle summary paints.
@@ -61928,11 +62042,7 @@ mod tests {
             found
         };
         assert!(!topbar_copy, "version_row folded: no topbar copy");
-        // The footer sits below the 853 px fold — tall-viewport probe.
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "reachable via the Settings footer version row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // 2) applied_label folded -> the status strip idle summary carries it.
         app.ui_theme = "applied".to_string();
         app.applied = Some((3, 4));
@@ -61956,10 +62066,7 @@ mod tests {
             galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
             "v325: retired dev-chain row never paints"
         );
-        assert!(
-            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
-            "reachable via the primary footer row"
-        );
+        v3810_assert_settings_footer(&mut app, &ctx);
         // 4) tier fold -> the More… hub carries the same render fns.
         app.ui_theme = "tier".to_string();
         frame(&mut app, &ctx, vec![]);
@@ -63557,12 +63664,12 @@ mod tests {
             ui_src.contains(concat!("wheel_over", "(ui.ctx(), owner, r, hover)")),
             "the roll router's canvas gate goes through the home"
         );
-        // The timeline claims carry the covered test (ctrl zoom + shift
-        // pan — both legs of the pre-pass).
+        // The timeline claims carry the covered test (ctrl zoom, shift
+        // pan, alt track zoom — every leg of the pre-pass).
         assert_eq!(
             ui_src.matches(concat!("&& ", "!covered")).count(),
-            2,
-            "both timeline wheel claims test 'covered'"
+            3,
+            "all three timeline wheel claims test 'covered'"
         );
         // The old raw gates are RETIRED: neither wheel site may read a
         // bare containment of the hover point any more. (Negative
@@ -103825,7 +103932,7 @@ mod tests {
     // ---- v208 (t_f660f6bc): the track height belongs to the user ----
     // LAW: a lane-count change NEVER changes a track's user-set height;
     // the lanes divide the fixed row (lh = track_h / nl). Only the
-    // separator-resize drag may call set_track_h. v3430 retired the 36 px
+    // separator-resize drag and the Alt+wheel zoom may call set_track_h. v3430 retired the 36 px
     // per lane floor, the one growth this law used to allow.
 
     #[test]
@@ -103881,8 +103988,9 @@ mod tests {
 
     #[test]
     fn v208_set_track_h_caller_audit() {
-        // AC4 as a LAW pin: production keeps exactly ONE set_track_h call
-        // site (the separator-resize drag) and grow_for_lanes is gone.
+        // AC4 as a LAW pin: production keeps exactly TWO set_track_h call
+        // sites (the separator-resize drag and v3720's Alt+wheel zoom) and
+        // grow_for_lanes is gone.
         let src = crate::ui::ui_src();
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
         assert!(
@@ -103890,7 +103998,10 @@ mod tests {
             "the lane-grow seam must be gone from production (v208 law)"
         );
         let n = prod.match_indices(".set_track_h(").count();
-        assert_eq!(n, 1, "only the separator-resize drag may set the height, saw {n}");
+        assert_eq!(n, 2, "only the separator drag and the Alt+wheel zoom may set a height, saw {n}");
+        let zoom = &prod[prod.find("fn zoom_tracks(").expect("the zoom")..];
+        assert!(zoom[..zoom.find("\n    }\n").unwrap()].contains(".set_track_h("), "one of them is the zoom");
+        assert_eq!(prod.matches(".zoom_tracks(").count(), 1, "and only the wheel router zooms");
         assert!(prod.contains("AUDIT (v208)"), "the caller audit comment must live above set_track_h");
     }
 
@@ -117515,9 +117626,8 @@ mod tests {
     // =========================================================================
 
     /// v334: the arrangement timeline wears the modifier cursors — ctrl/cmd
-    /// = time zoom (ZoomIn), shift = horizontal pan (AllScroll). Alt has NO
-    /// timeline entry (the snap bypass lives on the curve canvas —
-    /// inventory row 2), and the icon returns to Default on release (the
+    /// = time zoom (ZoomIn), shift = horizontal pan (AllScroll), alt = track
+    /// height zoom (ZoomIn, v3720), and the icon returns to Default on release (the
     /// arbiter is stateless; egui's output resets per frame).
     #[test]
     fn v334_arrangement_mod_cursors() {
@@ -117577,8 +117687,8 @@ mod tests {
                     ..Default::default()
                 }
             ),
-            egui::CursorIcon::Default,
-            "alt does nothing on the timeline: icon unchanged"
+            egui::CursorIcon::ZoomIn,
+            "alt held over the timeline: track-height zoom hint (v3720)"
         );
     }
 
