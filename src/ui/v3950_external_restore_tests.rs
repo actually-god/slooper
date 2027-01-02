@@ -26,13 +26,18 @@ struct Desktop {
     window: Option<(Pos2, Vec2)>,
     /// The builder only speaks up when its size changes, like eframe's.
     asked: Option<Vec2>,
-    text: Vec<(String, Pos2)>,
-    events: Vec<Event>,
+    /// The GUI scale (1 when unset).
+    zoom: f32,
 }
 
 impl Desktop {
     fn scale(&self, at: Pos2) -> f32 {
         self.displays.iter().find(|d| d.area.contains(at)).map_or(1.0, |d| d.scale)
+    }
+
+    /// Pixels per point.
+    fn ppp(&self, at: Pos2) -> f32 {
+        self.scale(at) * self.zoom
     }
 }
 
@@ -47,7 +52,7 @@ impl Rig {
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(false);
         ctx.global_style_mut(|s| s.animation_time = 0.0);
-        let desktop = Rc::new(RefCell::new(Desktop { displays, ..Default::default() }));
+        let desktop = Rc::new(RefCell::new(Desktop { displays, zoom: 1.0, ..Default::default() }));
         let d2 = desktop.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, mut vp| {
             let mut d = d2.borrow_mut();
@@ -57,38 +62,34 @@ impl Rig {
                 size = asked;
             }
             d.window = Some((at, size));
-            let scale = d.scale(at);
+            let (scale, ppp) = (d.scale(at), d.ppp(at));
             let id = vp.ids.this;
             let mut input = egui::RawInput {
                 viewport_id: id, time: Some(test_time()),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                events: std::mem::take(&mut d.events), ..Default::default()
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default()
             };
             let info = input.viewports.entry(id).or_default();
             info.parent = Some(vp.ids.parent);
             info.native_pixels_per_point = Some(scale);
-            info.outer_rect = Some(Rect::from_min_size(at / scale, size));
+            info.outer_rect = Some(Rect::from_min_size(at / ppp, size));
             info.inner_rect = info.outer_rect;
             drop(d);
             let mut out = ctx.run_ui(input, |ui| (vp.viewport_ui_cb)(ui));
             out.textures_delta.clear();
-            d2.borrow_mut().text = out.shapes.iter().filter_map(|s| {
-                let egui::Shape::Text(t) = &s.shape else { return None };
-                Some((t.galley.text().into(), t.pos + t.galley.rect.center().to_vec2()))
-            }).collect();
         });
         Self { app, ctx, desktop }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
-        let displays = self.desktop.borrow().displays.clone();
+        let (displays, zoom) = { let d = self.desktop.borrow(); (d.displays.clone(), d.zoom) };
+        self.ctx.set_zoom_factor(zoom);
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, ROOT)), time: Some(test_time()),
             events, ..Default::default()
         };
         let info = input.viewports.entry(ViewportId::ROOT).or_default();
         info.native_pixels_per_point = Some(1.0);
-        info.inner_rect = Some(Rect::from_min_size(ROOT_AT, ROOT));
+        info.inner_rect = Some(Rect::from_min_size(ROOT_AT / zoom, ROOT));
         info.outer_rect = info.inner_rect;
         let mut out = self.ctx.run_ui(input, |ui| {
             set_displays(ui.ctx(), &mut self.app, displays.clone());
@@ -104,8 +105,8 @@ impl Rig {
         };
         for cmd in &child.commands {
             if let (ViewportCommand::OuterPosition(p), Some((at, size))) = (cmd, d.window) {
-                let scale = d.scale(at);
-                d.window = Some((*p * scale, size));
+                let ppp = d.ppp(at);
+                d.window = Some((*p * ppp, size));
             }
         }
     }
@@ -130,7 +131,7 @@ impl Rig {
         let (at, size) = self.window();
         let d = self.desktop.borrow();
         let on = d.displays.iter().find(|d| d.name == name).unwrap();
-        let r = Rect::from_min_size(at, size * on.scale);
+        let r = Rect::from_min_size(at, size * on.scale * d.zoom);
         assert!(on.area.contains_rect(r), "{r:?} on {name} {:?}", on.area);
     }
 
@@ -185,6 +186,30 @@ fn v3950_restart_returns_to_its_display_with_negative_origin() {
     r.settle();
     r.near(SPOT, SIZE);
     assert!(!is_docked(&r.app, 0));
+}
+
+#[test]
+fn v3950_another_gui_scale_keeps_the_corner() {
+    let mut r = parked("v3950zoom").restart();
+    r.desktop.borrow_mut().zoom = 1.25;
+    r.settle();
+    r.near(SPOT, SIZE);
+}
+
+#[test]
+fn v3950_dynamic_window_returns_too() {
+    let mut r = rack_only("v3950dyn");
+    r.app.show_master = true;
+    r.settle();
+    let idx = win_slot(&r.app, &DynKind::Master.key()).unwrap();
+    r.app.detach_next = Some(idx);
+    r.settle();
+    r.desktop.borrow_mut().window = Some((SPOT, SIZE));
+    r.settle();
+    let mut r = r.restart();
+    r.app.show_master = true;
+    r.settle();
+    r.near(SPOT, SIZE);
 }
 
 #[test]
