@@ -44882,9 +44882,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         let stems = app.fx_registry.pickable_stems();
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
-            .show_ui(ui, |ui| {
-                chain_windows::script_effect_rows(ui, app, loop_i, &stems, "");
-            })
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                chain_windows::script_effect_rows(ui, app, loop_i, &stems, |row| find.shows(row));
+            }))
             // v86 (TS-008): the CLOSED combo explains itself too — the
             // popup items carrying hovers is not enough (the line scans
             // joined their hovers onto the combo statement: false green).

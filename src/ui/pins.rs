@@ -361,6 +361,8 @@
 #[path = "v3630_synth_find_tests.rs"] mod v3630_synth_find_pins;
 // v3690: the same key finds effects to add in an FX chain window.
 #[path = "v3690_effect_find_tests.rs"] mod v3690_effect_find_pins;
+// v3890: the "+ effect" dropdown of that window has a search box.
+#[path = "v3890_effect_combo_search_tests.rs"] mod v3890_effect_combo_search_pins;
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
