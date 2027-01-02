@@ -108,7 +108,7 @@ impl App {
             egui::Popup::menu(&nresp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(crate::kit::scrolled(|ui| {
-                    crate::kit::caption(ui, &format!("pad {}", p + 1), false);
+                    crate::kit::caption(ui, format!("pad {}", p + 1), false);
                     ui.horizontal(|ui| {
                         changed |= self.pad_name_box(ui, &mut edited);
                         changed |= self.pad_velocity(ui, &mut edited);
