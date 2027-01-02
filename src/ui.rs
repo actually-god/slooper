@@ -80955,7 +80955,7 @@ mod tests {
             .find("v69: named kit presets")
             .expect("kit bar present");
         let end = srcs[start..]
-            .find("let audio_rows: Vec<(String, String)>")
+            .find("let audio_rows = self.pad_sounds();")
             .map(|i| start + i)
             .expect("kit bar block ends");
         let bar = &srcs[start..end];
@@ -84536,8 +84536,9 @@ mod tests {
         };
         assert_eq!(
             prod.matches("kit::row_clipped(").count(),
-            2,
-            "the chain row + the drum grid pad-name label detect right-overflow via kit"
+            1,
+            "the chain row detects right-overflow via kit (v3940: a drum pad's hover always \
+             names the pad, with its sound, velocity and mute)"
         );
         // v3690: one row renderer for both add dropdowns and the search results.
         let chain = include_str!("ui/chain_windows.rs");
