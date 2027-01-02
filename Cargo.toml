@@ -136,7 +136,7 @@ members = ["vendor/vst2"]
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 smithay-clipboard = "0.7.3"
 wayland-server = "0.31"
-wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-protocols = { version = "0.32", features = ["server", "staging"] }
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "x11"] }
 
 [build-dependencies]
