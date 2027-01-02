@@ -93,7 +93,8 @@ or rename it. The next buttons play the pad, mute it (**m** while muted) and
 clear its row (**x**). The play button sounds the pad at its velocity, muted or
 not, and stays lit until the sound ends. It adds no step and works with playback
 stopped. All of this edits the drum kit of the **track** chosen
-above, the same kit that track's instrument window shows.
+above, the same kit that track's instrument window shows. The track dropdown
+opens with a search box: type part of a track's name, then click the track.
 Click a step to turn it on or off. Drag from an empty step to **paint** every step
 you cross, or from a lit one to **erase**; dragging with the right button always
 erases. Steps that are already on keep their velocity, and crossing a step twice

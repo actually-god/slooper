@@ -159,6 +159,8 @@
 #[path = "v1239_crush_scope_tests.rs"] mod v1239_crush_scope_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
 #[path = "v1279_drum_output_tests.rs"] mod v1279_drum_output_pins;
+// v4100: the track dropdown of the drum machine has a search box.
+#[path = "v4100_drum_track_search_tests.rs"] mod v4100_drum_track_search_pins;
 #[path = "v1284_fm_routing_tests.rs"] mod v1284_fm_routing_pins;
 #[path = "v1302_additive_partials_tests.rs"] mod v1302_additive_partials_pins;
 #[path = "v1303_grain_window_tests.rs"] mod v1303_grain_window_pins;
