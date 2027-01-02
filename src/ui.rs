@@ -2547,19 +2547,11 @@ fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> Stri
 /// can publish THOUSANDS of parameters (Surge XT: ~2.9 k), so a raw list
 /// is both slow to lay out and impossible to read; a search (`hit` is its
 /// label test) and a 400-row cap keep any target reachable in a keystroke or two.
-fn target_rows(
+fn filtered_targets(
     targets: &[(String, String)],
     hit: impl Fn(&str) -> bool,
 ) -> impl Iterator<Item = &(String, String)> {
     targets.iter().filter(move |(_, label)| hit(label)).take(400)
-}
-
-/// [`target_rows`] for a search box that is not part of the list.
-pub fn filtered_targets(targets: &[(String, String)], q: &str) -> Vec<(String, String)> {
-    let ql = q.trim().to_lowercase();
-    target_rows(targets, |label| ql.is_empty() || label.to_lowercase().contains(&ql))
-        .cloned()
-        .collect()
 }
 
 /// Row wrapper for the shared automation target search. Text persists
@@ -2572,8 +2564,7 @@ pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
 
 /// v584 (card t_5c35b3de): the search box's row-LESS body - the same
 /// widgets `target_search_box` wraps in its own `ui.horizontal`, so a
-/// caller can share ONE header row (the MIDI bindings' search + target +
-/// bind row) instead of stacking a row per control.
+/// caller can share ONE header row instead of stacking a row per control.
 pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
     // Include the placeholder in the temp-data key so each caller keeps its
     // own search text.
@@ -33285,8 +33276,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
         "project value bindings \u{b7} always linked to the main GUI",
     ));
     // v594 (card t_957d44de, UI sweep settings-header): the separator that
-    // sat under this caption is gone and search + target picker + bind
-    // button share ONE wrapped row (was three stacked rows). Laws 3/6.
+    // sat under this caption is gone and target picker + bind button share
+    // ONE wrapped row. Laws 3/6. v3740: the search is in the open picker.
     let track = app.selected.min(app.n_tracks.saturating_sub(1)) as u32;
     let mut target = app
         .vb_target
@@ -33298,8 +33289,6 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
     // v177 (ts-022): the row WRAPS instead of clipping - a plain horizontal
     // row pushes the combo / bind button OUT of a narrow window.
     ui.horizontal_wrapped(|ui| {
-        let q = target_search_inline(ui, "filter binding target");
-        let shown = filtered_targets(&targets, &q);
         let cur = targets
             .iter()
             .find(|(id, _)| id == &target)
@@ -33310,8 +33299,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
             // manager's own target readout (galley-matching pins).
             .selected_text(format!("bind to > {cur}"))
             .width(210.0)
-            .show_ui(ui, |ui| {
-                for (id, label) in shown.iter() {
+            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                for (id, label) in filtered_targets(&targets, |l| find.shows(l)) {
                     if ui
                         .selectable_value(&mut target, id.clone(), label)
                         .changed()
@@ -33319,7 +33308,7 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
                         app.vb_target = Some(target.clone());
                     }
                 }
-            });
+            }));
         let label = if is_bool { "bind switch" } else { "bind knob\u{2026}" };
         let hover = if is_bool {
             "click, then MOVE/PRESS the control \u{b7} every message toggles this value"
@@ -59284,14 +59273,15 @@ mod tests {
                 (format!("vst:{i}"), label)
             })
             .collect();
-        let all = filtered_targets(&targets, "");
+        let found = |q: &str| filtered_targets(&targets, |l| l.to_lowercase().contains(q)).collect::<Vec<_>>();
+        let all = found("");
         assert!(
             !all.is_empty() && all.len() <= 400,
             "cap must bound the list"
         );
-        let hit = filtered_targets(&targets, "resonance");
+        let hit = found("resonance");
         assert!(hit.len() >= 30 && hit.iter().all(|(_, l)| l.contains("Resonance")));
-        assert!(filtered_targets(&targets, "zzz-nothing").is_empty());
+        assert!(found("zzz-nothing").is_empty());
     }
 
     // =====================================================================
