@@ -1535,8 +1535,8 @@ pub(crate) fn armed_outside_click(ui: &Ui, armed: bool, rect: Rect, pad: f32, es
 // (App::request_lane_removal in ui.rs).
 //
 // Contract:
-//   - CENTER-anchored, non-collapsible, non-resizable — the user can
-//     never lose the dialog to a drag (ad-hoc windows could wander off).
+//   - Opens centered, non-collapsible, non-resizable. Only an outside
+//     title-bar drop transfers the question to its own native window.
 //   - Cancel is the safe default: the Cancel button OR an Escape key
 //     press anywhere returns `No`; nothing else is touched.
 //   - `never_warn_label = Some(..)` paints the checkbox UNCHECKED by
@@ -1545,6 +1545,32 @@ pub(crate) fn armed_outside_click(ui: &Ui, armed: bool, rect: Rect, pad: f32, es
 //   - The Yes/No verdict fires EXACTLY ONCE: the caller drops (or
 //     persists) the pending request as soon as `confirm()` resolves.
 // ---------------------------------------------------------------------------
+
+/// Initial native geometry for both panels and dialogs. Don't follow the
+/// root after handoff; on Wayland leave placement to the compositor.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeHost {
+    position: Option<egui::Pos2>,
+    size: egui::Vec2,
+}
+
+impl NativeHost {
+    pub(crate) fn new(ctx: &egui::Context, drop: Option<egui::Pos2>, size: egui::Vec2) -> Self {
+        let position = drop.and_then(|p| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min + p.to_vec2())));
+        Self { position, size }
+    }
+
+    pub(crate) fn builder(self, title: impl Into<String>) -> egui::ViewportBuilder {
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_active(true)
+            .with_inner_size(self.size);
+        match self.position {
+            Some(p) => builder.with_position(p),
+            None => builder,
+        }
+    }
+}
 
 /// One pending standard confirmation. `kind` is the stable window-id
 /// source — one stable value per popup KIND, not per open.
@@ -1595,60 +1621,111 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
 }
 
 /// [`confirm`] with `detail` drawn between the body and the note.
-pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, detail: impl FnOnce(&mut Ui)) -> Confirm {
+pub(crate) fn confirm_with(ui: &Ui, ask: &mut ConfirmAsk, mut detail: impl FnMut(&mut Ui)) -> Confirm {
+    let ctx = ui.ctx();
+    let id = egui::Id::new(("v170-confirm", ask.kind));
+    let title = ask.title;
     let mut verdict = Confirm::Open;
-    egui::Window::new(ask.title)
-        .id(egui::Id::new(("v170-confirm", ask.kind)))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .collapsible(false)
-        .resizable(false)
-        .show(ui.ctx(), |ui| {
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                verdict = Confirm::No;
-                return;
+    let mut body = |ui: &mut Ui| {
+        ui.label(&ask.body);
+        detail(ui);
+        if let Some(note) = &ask.note {
+            ui.label(egui::RichText::new(note.clone()).weak().small());
+        }
+        if let Some(label) = ask.never_warn_label {
+            ui.checkbox(&mut ask.never_warn, label);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            // These are in the undo history.
+            let hover = match ask.kind {
+                "sample_reset" | "env_apply_all" | "bindings_reset" | "lane_rm" => "do it now",
+                "script_run" => "run it on the open project",
+                _ => "do it now \u{2014} this cannot be undone",
+            };
+            if dialog_primary(ui, ask.confirm_label, hover)
+                .clicked()
+            {
+                verdict = Confirm::Yes;
             }
-            ui.label(&ask.body);
-            detail(ui);
-            if let Some(note) = &ask.note {
-                ui.label(egui::RichText::new(note.clone()).weak().small());
-            }
-            if let Some(label) = ask.never_warn_label {
-                ui.checkbox(&mut ask.never_warn, label);
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                // These are in the undo history.
-                let hover = match ask.kind {
-                    "sample_reset" | "env_apply_all" | "bindings_reset" | "lane_rm" => "do it now",
-                    "script_run" => "run it on the open project",
-                    _ => "do it now \u{2014} this cannot be undone",
+            // v181: optional escape hatch between the destructive
+            // button and Cancel — same slot law, same chrome.
+            if let Some(alt) = ask.alt_label {
+                let resp = ui.button(alt);
+                let resp = match ask.alt_hover.as_deref() {
+                    Some(h) => resp.on_hover_text(h),
+                    None => resp,
                 };
-                if dialog_primary(ui, ask.confirm_label, hover)
-                    .clicked()
-                {
-                    verdict = Confirm::Yes;
+                if resp.clicked() {
+                    verdict = Confirm::Alt;
                 }
-                // v181: optional escape hatch between the destructive
-                // button and Cancel — same slot law, same chrome.
-                if let Some(alt) = ask.alt_label {
-                    let resp = ui.button(alt);
-                    let resp = match ask.alt_hover.as_deref() {
-                        Some(h) => resp.on_hover_text(h),
-                        None => resp,
-                    };
-                    if resp.clicked() {
-                        verdict = Confirm::Alt;
-                    }
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("go back \u{2014} nothing changes")
-                    .clicked()
-                {
-                    verdict = Confirm::No;
-                }
-            });
+            }
+            if ui
+                .button("Cancel")
+                .on_hover_text("go back \u{2014} nothing changes")
+                .clicked()
+            {
+                verdict = Confirm::No;
+            }
         });
+    };
+
+    // Keep a modal hit target in the owner even when the only copy of
+    // the question is on another display. No extra chrome or dimming.
+    let shield = id.with("backdrop");
+    let backdrop = egui::Modal::new(shield)
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(egui::Frame::NONE)
+        .show(ctx, |_| {});
+    let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+    if let Some(host) = ctx.data(|d| d.get_temp::<NativeHost>(id)) {
+        let child = egui::ViewportId::from_hash_of(id);
+        if backdrop.backdrop_response.clicked() {
+            ctx.send_viewport_cmd_to(child, egui::ViewportCommand::Focus);
+        }
+        let mut cancel = escape;
+        ctx.show_viewport_immediate(child, host.builder(title).with_resizable(false), |ui, _| {
+            cancel |= ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
+            if !cancel {
+                let frame = egui::Frame::central_panel(ui.style())
+                    .inner_margin(ui.spacing().window_margin).fill(ui.visuals().window_fill());
+                egui::CentralPanel::default().frame(frame).show(ui, &mut body);
+            }
+        });
+        if cancel {
+            verdict = Confirm::No;
+        }
+        if !matches!(verdict, Confirm::Open) {
+            ctx.data_mut(|d| d.remove::<NativeHost>(id));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    } else if escape {
+        return Confirm::No;
+    } else {
+        let layer = egui::LayerId::new(egui::Order::Foreground, id);
+        ctx.set_sublayer(backdrop.response.layer_id, layer);
+        let mut window = egui::Window::new(title).id(id).order(layer.order)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false).resizable(false);
+        if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
+            window = window.current_pos(ctx.content_rect().center());
+        }
+        let shown = window.show(ctx, body);
+        // Use egui's actual title hit, not a second overlapping drag widget.
+        let drop = ctx.pointer_interact_pos().filter(|&p| !ctx.input(|i| i.viewport_rect().contains(p)));
+        let bar = ctx.read_response(id.with("__title_click"))
+            .filter(|r| r.drag_stopped_by(PointerButton::Primary));
+        if let (false, Confirm::Open, Some(shown), Some(bar), Some(pt)) =
+            (ctx.embed_viewports(), &verdict, shown, bar, drop)
+        {
+            let rect = shown.response.rect;
+            let host = NativeHost::new(ctx, Some(pt - (bar.rect.center() - rect.min)), rect.size());
+            ctx.data_mut(|d| d.insert_temp(id, host));
+            ctx.request_repaint();
+        }
+    }
     verdict
 }
 

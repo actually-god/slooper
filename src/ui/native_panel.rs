@@ -2,12 +2,7 @@
 //! eframe lends each child a Ui synchronously, with its own input and clip.
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) struct Host {
-    // Initial desktop geometry only. Never chase the root after the handoff.
-    position: Option<egui::Pos2>,
-    size: egui::Vec2,
-}
+pub(super) use crate::kit::NativeHost as Host;
 
 pub(super) fn available(ctx: &egui::Context, idx: usize) -> bool {
     idx == 0 && !ctx.embed_viewports()
@@ -26,10 +21,7 @@ pub(super) fn detach(ctx: &egui::Context, app: &mut App, idx: usize, drop: Optio
     }
     let [_, _, w, h] = win_rect(app, idx);
     let size = egui::vec2(w.max(def_w(idx)), h.max(def_h(idx)));
-    // X11/Windows expose the root's desktop origin. Wayland doesn't:
-    // leave placement to the compositor and keep OS decorations for moving.
-    let position = drop.and_then(|p| ctx.input(|i| i.viewport().inner_rect.map(|r| r.min + p.to_vec2())));
-    app.native_panels.insert(idx, Host { position, size });
+    app.native_panels.insert(idx, Host::new(ctx, drop, size));
     app.win_float_layers[idx] = None;
     focus_search(app, idx);
     ctx.request_repaint();
@@ -43,14 +35,7 @@ fn focus_search(app: &mut App, idx: usize) {
 
 pub(super) fn show(ctx: &egui::Context, app: &mut App, idx: usize, host: Host) {
     let id = egui::ViewportId::from_hash_of(("panel", dock_hist_key(app, idx)));
-    let mut builder = egui::ViewportBuilder::default()
-        .with_title(win_title(app, idx))
-        .with_active(true)
-        .with_inner_size(host.size)
-        .with_min_inner_size(win_min_size(app, idx));
-    if let Some(p) = host.position {
-        builder = builder.with_position(p);
-    }
+    let builder = host.builder(win_title(app, idx)).with_min_inner_size(win_min_size(app, idx));
     let mut dock = false;
     ctx.show_viewport_immediate(id, builder, |ui, _| {
         let child = ui.ctx();
