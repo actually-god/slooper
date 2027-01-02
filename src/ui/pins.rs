@@ -385,4 +385,7 @@
 #[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;
 
 #[path = "v3820_native_sample_tests.rs"] mod v3820_native_sample_pins;
+// v3940: each row of the drum grid controls its own pad.
+#[path = "v3940_drum_channel_tests.rs"] mod v3940_drum_channel_pins;
+
 #[path = "v3870_drum_audition_tests.rs"] mod v3870_drum_audition_pins;
