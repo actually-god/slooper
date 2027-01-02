@@ -97,6 +97,8 @@ mod ui_source;
 mod main_toolbar;
 mod auto_history;
 mod auto_inner;
+mod drum_grid;
+mod drum_paint;
 mod param_history;
 mod plugin_keys;
 mod pitch_stroke;
@@ -1739,6 +1741,9 @@ struct ClipResize {
     cut0: u64,
     end0: u64,
     pre_pad0: u64,
+    /// v3710: Alt was held at the press: the drag stretches this clip, as it
+    /// was then, instead of trimming it.
+    stretch0: Option<Clip>,
 }
 
 const COL_PLAYHEAD: Color32 = Color32::from_rgb(255, 95, 86);
@@ -2258,18 +2263,22 @@ fn clip_color_items(ui: &mut egui::Ui) -> Option<Option<u8>> {
 /// its own popup.
 fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
     let mut pick: Option<Option<u8>> = None;
-    ui.menu_button("Track color", crate::kit::scrolled(|ui| {
+    // v3790: the colors have the shared search box. Reset is no color, so it
+    // stays below them whatever the search.
+    ui.menu_button("Track color", crate::kit::scrolled(crate::kit::searchable(|ui, find| {
         for (i, sw) in CLIP_PALETTE.iter().enumerate() {
             let nm = CLIP_PALETTE_NAMES[i];
-            if ui
-                .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
-                .on_hover_text("use this color for this track")
-                .clicked()
+            if find.shows(nm)
+                && ui
+                    .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
+                    .on_hover_text("use this color for this track")
+                    .clicked()
             {
                 pick = Some(Some(i as u8));
                 ui.close();
             }
         }
+        find.end_of_choices(ui);
         if ui
             .button("Reset")
             .on_hover_text("clear this track's color \u{b7} clips go back to the built-in blue/red")
@@ -2278,7 +2287,7 @@ fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
             pick = Some(None);
             ui.close();
         }
-    }));
+    })));
     if let Some(col) = pick {
         app.mix_edit(Bus::Track(t), Ctl::Color, |app| app.set_trk_color(t, col));
         app.status = match col {
@@ -3933,6 +3942,8 @@ pub struct App {
     /// as (pad, step, rect); tests drive real clicks without color
     /// archaeology (same pattern as `SmapEdit::probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
+    /// v3750: the held paint or erase stroke on the drum grid.
+    drum_stroke: Option<drum_paint::Stroke>,
     /// A drum step, effect canvas or track zoom claimed the last wheel; drain
     /// egui's smoothed tail.
     drum_wheel_claimed: bool,
@@ -4971,6 +4982,7 @@ impl App {
 
             smap_holds: Vec::new(),
             drum_probe: Vec::new(),
+            drum_stroke: None,
             drum_wheel_claimed: false,
             track_zoom_unsaved: false,
             del_hover: None,
@@ -5462,7 +5474,7 @@ impl App {
             && self.knob_learn.is_none()
             && self.value_learning.is_none()
         {
-            self.open_search();
+            self.open_search(ctx);
             return;
         }
 
@@ -10340,6 +10352,23 @@ impl App {
         let mut cand = cand;
         let asset = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset;
         let alen = self.asset_len(asset);
+        if let Some(c0) = r.stretch0 {
+            // v3710: always from the clip at the press, so a drag back ends
+            // exactly where it began. The other edge stays put.
+            let clip = if r.edge == 1 {
+                c0.stretch_right_to(cand.max(r.pos0 + unit), alen)
+            } else {
+                c0.stretch_left_to(cand.min(r.end0.saturating_sub(unit)), alen)
+            };
+            self.arr.tracks[r.t].lanes[r.lane].clips[r.c] = clip;
+            let (num, den) = clip.stretch.into();
+            self.status = format!(
+                "clip length {} \u{b7} {}",
+                se_seconds(clip.span(alen) as f64 / self.sample_rate.max(1) as f64),
+                se_stretch_caption((num as f64 / den as f64) as f32)
+            );
+            return;
+        }
         // Guaranteed snap at the asset's ORIGINAL boundaries,
         // regardless of the snap setting.
         if r.edge == 1 {
@@ -10376,15 +10405,19 @@ impl App {
                 .map(|a| a.pattern.is_none() && a.automation.is_none())
                 .unwrap_or(false);
             let audio0 = r.pos0 + r.pre_pad0;
+            // v3710: `cut` counts source samples; on the timeline the hidden
+            // part is as long as the clip's stretch makes it.
+            let stretch = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].stretch;
+            let hidden = stretch.to_timeline(r.cut0);
             let orig_start = if paddable {
                 0
             } else {
-                audio0.saturating_sub(r.cut0)
+                audio0.saturating_sub(hidden)
             };
-            if (cand as i64 - (audio0 - r.cut0) as i64).abs()
+            if (cand as i64 - (audio0 as i64 - hidden as i64)).abs()
                 <= (unit / 2).max(1) as i64
             {
-                cand = audio0.saturating_sub(r.cut0);
+                cand = audio0.saturating_sub(hidden);
             }
             cand = cand.max(orig_start).min(r.end0.saturating_sub(unit));
             // Moving right eats the pad, then the source;
@@ -10393,7 +10426,7 @@ impl App {
             let (new_pad, new_cut) = if cand >= audio0 {
                 // Edge is past the audio start: silence gone,
                 // audio skipped from the front.
-                (0u64, r.cut0 + (cand - audio0))
+                (0u64, r.cut0 + stretch.first_source_at(cand - audio0))
             } else {
                 let gap = audio0 - cand;
                 if gap <= r.pre_pad0 {
@@ -10403,18 +10436,19 @@ impl App {
                     // Pad gone: reveal hidden source first;
                     // anything past full reveal becomes new
                     // silence again (R14 both-ends extend).
-                    let reveal = (gap - r.pre_pad0).min(r.cut0);
-                    (gap - reveal, r.cut0 - reveal)
+                    let reveal = (gap - r.pre_pad0).min(hidden);
+                    (gap - reveal, stretch.to_source(hidden - reveal).min(r.cut0))
                 }
             };
             let new_len = r.end0 - cand;
-            let avail = alen.saturating_sub(new_cut);
             let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
             cl.pos = cand;
             cl.pre_pad = new_pad;
             cl.cut = new_cut;
+            let avail = cl.data_len(alen);
             let audio_len = new_len.saturating_sub(new_pad);
-            cl.play_len = if audio_len >= avail {
+            // A stretched tail is rounded; its length keeps the right edge put.
+            cl.play_len = if audio_len == avail || (audio_len > avail && stretch.is_identity()) {
                 None
             } else {
                 Some(audio_len)
@@ -10704,9 +10738,6 @@ impl App {
                 .and_then(|a| a.pattern.as_ref())
                 .map(|p| p.bpm.max(1))
                 .unwrap_or(120);
-            let tick_s = |tick: u32, bpm: u16| {
-                tick as f64 * 60.0 / bpm.max(1) as f64 / PPQ as f64 * sr as f64
-            };
             let s_tick = |s: f64| {
                 ((s / sr as f64) * bpm0 as f64 / 60.0 * PPQ as f64)
                     .round()
@@ -10722,58 +10753,37 @@ impl App {
                 else {
                     continue;
                 };
-                let alen = self.asset_len(cl.asset);
-                let w0 = cl.data_start() as f64;
-                let w1 = cl.data_end(alen).max(cl.data_start()) as f64;
+                // v3720: where playback puts each event: trim and stretch
+                // included. `None` = trimmed away by the clip edges.
+                let (ctx, span) = (crate::tempo::TickCtx::legacy(), cl.span(self.asset_len(cl.asset)));
+                let place = |t: u32| {
+                    let at = ctx.place(&pat, cl, t, span, sr)?;
+                    Some(s_tick((at - base) as f64))
+                };
                 for n in pat.notes.iter() {
-                    let at = (cl.pos as f64) + tick_s(n.start, pat.bpm);
-                    if at < w0 || at >= w1 {
-                        continue; // trimmed away by the clip edges
-                    }
-                    let st = s_tick(at - base as f64);
+                    let Some((on, held)) = ctx.place_note(&pat, cl, n, span, sr) else {
+                        continue;
+                    };
+                    let st = s_tick((on - base) as f64);
+                    let len = s_tick((on + held - base) as f64).saturating_sub(st).max(1);
                     // The curve table is per pattern: bring the entry along.
                     let bend = n.bend.and_then(|i| pat.note_bends.get(i as usize)).map(|nb| {
                         out.note_bends.push(nb.clone());
                         out.note_bends.len() as u32 - 1
                     });
-                    out.notes.push(Note { start: st, bend, ..*n });
-                    out.len_ticks = out.len_ticks.max(st + n.len + 1);
+                    out.notes.push(Note { start: st, len, bend, ..*n });
+                    out.len_ticks = out.len_ticks.max(st + len + 1);
                 }
-                for e in pat.ccs.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.ccs.push(Cc {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
-                for e in pat.press.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.press.push(Press {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
-                for e in pat.bends.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.bends.push(Bend {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
+                out.ccs.extend(pat.ccs.iter().filter_map(|e| Some(Cc { at: place(e.at)?, ..*e })));
+                out.press.extend(pat.press.iter().filter_map(|e| Some(Press { at: place(e.at)?, ..*e })));
+                out.bends.extend(pat.bends.iter().filter_map(|e| Some(Bend { at: place(e.at)?, ..*e })));
                 // Glides stay glides. One that a clip edge cuts keeps its
                 // shape as straight pieces.
                 if out.bend_segs.is_empty() {
                     out.glide_ch = pat.glide_ch;
                 }
                 for g in pat.bend_segs.iter() {
-                    let place = |t: u32| (cl.pos as f64) + tick_s(t, pat.bpm);
-                    let inside = |t: u32| place(t) >= w0 && place(t) < w1;
+                    let inside = |t: u32| place(t).is_some();
                     let mut parts = vec![*g];
                     if !inside(g.t0) || !inside(g.t1) {
                         let mut baked = Vec::new();
@@ -10781,22 +10791,11 @@ impl App {
                         baked.retain(|b| inside(b.at));
                         parts = Pattern::glides_through(&baked);
                     }
-                    let shift = |t: u32| s_tick(place(t) - base as f64);
-                    out.bend_segs.extend(parts.iter().map(|g| crate::midipat::BendSeg {
-                        t0: shift(g.t0),
-                        t1: shift(g.t1),
-                        ..*g
+                    out.bend_segs.extend(parts.iter().filter_map(|g| {
+                        Some(crate::midipat::BendSeg { t0: place(g.t0)?, t1: place(g.t1)?, ..*g })
                     }));
                 }
-                for e in pat.polys.iter() {
-                    let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
-                    if at >= w0 && at < w1 {
-                        out.polys.push(Poly {
-                            at: s_tick(at - base as f64),
-                            ..*e
-                        });
-                    }
-                }
+                out.polys.extend(pat.polys.iter().filter_map(|e| Some(Poly { at: place(e.at)?, ..*e })));
             }
             out.sort();
             out.bake_bends();
@@ -12152,7 +12151,11 @@ impl App {
             "value_binds" => self.value_binds = cfg.value_binds.clone(),
             "drum" => {
                 if let Some(d) = &cfg.drum {
-                    self.drum = DrumMachine::from_save(d);
+                    // An MCP call is one undo step, like a stroke.
+                    let mut next = DrumMachine::from_save(d);
+                    let grid = std::mem::replace(&mut next.grid, std::mem::take(&mut self.drum.grid));
+                    self.drum = next;
+                    self.own_step(|app| app.drum_edit(|g| *g = grid));
                 }
             }
             "show_drums" => self.show_drums = cfg.show_drums,
@@ -14968,8 +14971,8 @@ impl App {
             self.status = "drums: nothing to commit".into();
             self.drum_commit_note = Some(if painted == 0 {
                 "Nothing to commit — the pattern is empty.\n\
-                 Click grid cells to build a beat (click toggles a hit, hover \
-                 + mouse wheel paints its velocity), then press commit again."
+                 Click grid cells or drag across them to build a beat (hover \
+                 + mouse wheel sets a hit's velocity), then press commit again."
                     .to_string()
             } else {
                 format!(
@@ -15684,7 +15687,7 @@ impl App {
     /// carry a different patch. This window owns: the target track, the
     /// subdivision selector (16th notes by default), one row per kit pad
     /// (name, audition, row clear) and the velocity grid — click toggles
-    /// a hit, the mouse wheel paints velocity, "play" runs the pattern
+    /// a hit, a drag paints or erases, the mouse wheel sets velocity, "play" runs the pattern
     /// off the transport (auditioning hits), and "commit" bounces it to
     /// the arrangement.
     fn drum_window(&mut self, ui: &mut egui::Ui) {
@@ -16494,14 +16497,6 @@ impl App {
     /// so both placements behave identically.
     fn drum_win_body(&mut self, ui: &mut egui::Ui) {
         self.drum_resolve();
-        // v178 (TS-023): drum step-grid chrome palette, named and homed
-        // at its painter (kit.rs module doc: data palettes live with
-        // their painter). The painted hit cell is a velocity RAMP
-        // (computed from the pad value), not a palette member. Values
-        // frozen + no-inline-literal scan: v178_stock_tints_single_home.
-        const COL_PAD_DOWN: egui::Color32 = egui::Color32::from_gray(74);
-        const COL_PAD_STEP: egui::Color32 = egui::Color32::from_gray(56);
-        const COL_PAD_DOT: egui::Color32 = egui::Color32::from_gray(130);
         let mut dirty = false;
         let mut commit_now = false;
         let ctx = ui.ctx().clone();
@@ -16509,9 +16504,6 @@ impl App {
         // v30 R1: ONE grid = ONE bar of the chosen subdivision
         // (steps per bar = metronome beats x steps per beat).
         let want = (self.beats().max(1) as usize * self.drum.sub.max(1) as usize).clamp(2, 256);
-        // v30-batch-2: light grey marks every DOWNBEAT — one light column
-        // per beat, i.e. every `sub` steps — never a hardcoded 4.
-        let sub = self.drum.sub.max(1) as usize;
         if want != self.drum.steps {
             self.drum.resize(want);
             dirty = true;
@@ -16593,10 +16585,7 @@ impl App {
                 .on_hover_text("erase every step on every pad")
                 .clicked()
             {
-                for row in self.drum.grid.iter_mut() {
-                    row.iter_mut().for_each(|v| *v = 0);
-                }
-                dirty = true;
+                dirty |= self.drum_edit(|g| g.iter_mut().for_each(|row| row.fill(0)));
                 self.status = format!(
                     "drums: cleared the whole pattern \u{b7} {} pads",
                     self.drum.grid.len()
@@ -16648,166 +16637,7 @@ impl App {
                 .collect();
             self.audition_impulses(&fired);
         }
-        // The window's scroll area moves the entire grid with its header
-        // and footer, including step columns wider than the viewport.
-        egui::Grid::new("drum_grid")
-            .num_columns(self.drum.steps + 3)
-            .spacing([2.0, 3.0])
-            .show(ui, |ui| {
-                for (p, pad) in pads.iter().enumerate() {
-                    // v178 (TS-023): 52 px of monospace silently loses a
-                    // long pad name — a clipped row hovers its identity
-                    // first (v87 law, kit::row_clipped detects).
-                    let nresp = ui.allocate_ui_with_layout(
-                        egui::vec2(INSTR_NAME_W, INSTR_ROW_H),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |cell| {
-                            cell.set_min_width(INSTR_NAME_W);
-                            cell.add(egui::Label::new(crate::kit::chip(pad.name.clone()))
-                                .selectable(false)
-                                .truncate()
-                                .show_tooltip_when_elided(false))
-                        },
-                    ).inner;
-                    let base_tip = format!(
-                        "kit pad {} \u{b7} sound, velocity and mute are \
-                                 edited in this track's SYNTHS window",
-                        p + 1
-                    );
-                    let elided = nresp.intrinsic_size().is_some_and(|s| s.x > INSTR_NAME_W);
-                    let tip = if elided || crate::kit::row_clipped(&nresp, ui) {
-                        format!("pad \u{201c}{}\u{201d}\n{base_tip}", pad.name)
-                    } else {
-                        base_tip
-                    };
-                    nresp.on_hover_text(tip);
-                    if ui
-                        .add(egui::Button::new(crate::kit::chip("\u{266a}")).min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)))
-                        .on_hover_text("Audition this pad")
-                        .clicked()
-                    {
-                        if let Some(k) = pad.asset {
-                            let v = pad.vel.max(1);
-                            self.audition_impulse(k, v);
-                        }
-                    }
-                    if ui
-                        .add(egui::Button::new(crate::kit::chip("x")).min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)))
-                        .on_hover_text("Clear this pad's row")
-                        .clicked()
-                    {
-                        if let Some(row) = self.drum.grid.get_mut(p) {
-                            row.iter_mut().for_each(|v| *v = 0);
-                        }
-                        dirty = true;
-                        // v178 (TS-023): a whole row emptying at once is a
-                        // big invisible change — name the pad.
-                        self.status = format!(
-                            "drums: cleared pad \u{201c}{}\u{201d}'s row",
-                            pad.name
-                        );
-                    }
-                    for s in 0..self.drum.steps {
-                        let v = self.drum.grid[p][s];
-                        let fill = if v == 0 {
-                            // v314: dark visuals keep the frozen palette
-                            // byte-for-byte; light visuals follow the window.
-                            if ui.visuals().dark_mode {
-                                if s % sub == 0 { COL_PAD_DOWN } else { COL_PAD_STEP }
-                            } else {
-                                drum_step_light_fill(ui.visuals(), s % sub == 0)
-                            }
-                        } else {
-                            // velocity ramp (computed, not a palette member)
-                            egui::Color32::from_rgb(90 + v / 2, 55 + v / 4, 55)
-                        };
-                        let mut b = egui::Button::new(
-                            egui::RichText::new(if v == 0 { " " } else { "\u{25a0}" }).color(
-                                if v == 0 {
-                                    COL_PAD_DOT
-                                } else {
-                                    egui::Color32::WHITE
-                                },
-                            ),
-                        )
-                        .fill(fill)
-                        // v314: an explicit fill paints ONLY on a framed
-                        // button; themes with visuals.button_frame=false
-                        // (minimal) swallowed the whole grid. Force the
-                        // frame: a step cell IS its fill.
-                        .frame(true)
-                        .min_size(egui::vec2(INSTR_STEP_W, INSTR_ROW_H));
-                        if cur == s {
-                            b = b.stroke(egui::Stroke::new(1.5, ui.visuals().hyperlink_color));
-                        }
-                        let resp = ui.add(b).on_hover_text(format!(
-                            "pad {} step {} \u{2014} vel {v} (click toggles, wheel paints)",
-                            p + 1,
-                            s + 1
-                        ));
-                        self.drum_probe.push((p, s, resp.rect));
-                        if resp.hovered() {
-                            self.del_hover = Some(DelHover::DrumStep(p, s));
-                        }
-                        if resp.clicked() {
-                            let dv = pad.vel.max(1);
-                            let now = self.drum.grid[p][s];
-                            if now == 0 {
-                                self.drum.grid[p][s] = dv;
-                            } else {
-                                self.drum_step_off(p, s);
-                            }
-                            dirty = true;
-                            if now == 0 {
-                                if let Some(k) = pad.asset {
-                                    let dv2 = self.drum.grid[p][s];
-                                    self.audition_impulse(k, dv2);
-                                }
-                            }
-                        }
-                        if resp.hovered()
-                            && wheel_over(ui.ctx(), ui.layer_id(), resp.interact_rect, ui.ctx().pointer_hover_pos())
-                        {
-                            let nv = ui.input_mut(|i| {
-                                // v575: modified wheels belong to their own pan/zoom
-                                // routes. A horizontal-only wheel also stays with the grid.
-                                let bare_vertical = |ev: &egui::Event| matches!(ev,
-                                    egui::Event::MouseWheel { delta, modifiers, .. }
-                                        if modifiers.is_none() && delta.y != 0.0);
-                                let acc: f32 = i.events.iter().filter(|ev| bare_vertical(ev)).map(|ev| {
-                                    if let egui::Event::MouseWheel { delta, unit, .. } = ev {
-                                        delta.y * if *unit == egui::MouseWheelUnit::Line { 24.0 } else { 1.0 }
-                                    } else {
-                                        0.0
-                                    }
-                                }).sum();
-                                // egui has a single smoothed delta for the batch. If a
-                                // separate pan/zoom is present, leave the batch to it.
-                                if i.raw.events.iter().any(|ev| matches!(ev,
-                                    egui::Event::MouseWheel { delta, .. }
-                                        if *delta != egui::Vec2::ZERO && !bare_vertical(ev)))
-                                {
-                                    return self.drum.grid[p][s];
-                                }
-                                let current = self.drum.grid[p][s];
-                                let d = (acc * 0.35).trunc();
-                                let next = (f32::from(current) + d * 8.0).clamp(0.0, 127.0) as u8;
-                                if d != 0.0 && (current != 0 || next != 0) {
-                                    i.events.retain(|ev| !bare_vertical(ev));
-                                    i.smooth_scroll_delta = egui::Vec2::ZERO;
-                                    self.drum_wheel_claimed = true;
-                                }
-                                next
-                            });
-                            if nv != self.drum.grid[p][s] {
-                                self.drum.grid[p][s] = nv;
-                                dirty = true;
-                            }
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
+        dirty |= self.drum_grid(ui, &pads, cur);
         ui.label(crate::kit::dialog_note(format!(
             "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16840,17 +16670,17 @@ impl App {
         }
     }
 
+    // Moved to src/ui/drum_grid.rs: fn drum_grid
+
     /// v365 (card t_7cc00c74): THE drum step-off body — a click on a lit
     /// step and Delete/Backspace over it both land here. Silent (no
     /// status) — the caller owns the echo (the click path never had one).
     fn drum_step_off(&mut self, p: usize, s: usize) -> bool {
-        match self.drum.grid.get_mut(p).and_then(|r| r.get_mut(s)) {
-            Some(v) if *v != 0 => {
+        self.drum_edit(|g| {
+            if let Some(v) = g.get_mut(p).and_then(|r| r.get_mut(s)) {
                 *v = 0;
-                true
             }
-            _ => false,
-        }
+        })
     }
 
     /// v365 (card t_7cc00c74): Delete/Backspace over a selection-less
@@ -20474,7 +20304,7 @@ impl App {
             crate::kit::dialog_label(ui, crate::kit::dialog_note("xf curve \u{b7}"), col_w);
             let mut picked: Option<crate::xfcurve::XfCurve> = None;
             egui::ComboBox::from_id_salt(("smap_xfcurve", t)).selected_text(sel_text)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, crate::kit::searchable(|ui, find| {
                     for a in [
                         crate::xfcurve::XfCurve::Linear,
                         crate::xfcurve::XfCurve::Sine,
@@ -20483,7 +20313,7 @@ impl App {
                         crate::xfcurve::XfCurve::ExpOut,
                         crate::xfcurve::XfCurve::Custom,
                     ] {
-                        if ui
+                        if find.shows(a.label()) && ui
                             .selectable_label(cur_curve == a.id(), a.label())
                             .on_hover_text("how the LOW side fades out while the HIGH side fades in")
                             .clicked()
@@ -20491,7 +20321,7 @@ impl App {
                             picked = Some(a);
                         }
                     }
-                })
+                }))
                 // v86 doctrine: the CLOSED combo explains itself too —
                 // the hover rides the combo's own Response, never only
                 // the popup rows (the v86 false-green class).
@@ -21591,8 +21421,8 @@ impl App {
                             .selected_text(label.clone())
                             .width(combo_w)
                             .truncate()
-                            .show_ui(ui, |ui| {
-                                if ui
+                            .show_ui(ui, crate::kit::searchable(|ui, find| {
+                                if find.shows("(silent)") && ui
                                     .selectable_label(cur_path.is_empty(), "(silent)")
                                     .on_hover_text("unassign the sample (pad stays silent)")
                                     .clicked()
@@ -21607,7 +21437,7 @@ impl App {
                                         p + 1
                                     );
                                 }
-                                for (path, nm) in &audio_rows {
+                                for (path, nm) in audio_rows.iter().filter(|(_, nm)| find.shows(nm)) {
                                     if ui
                                         .selectable_label(&cur_path == path, nm.as_str())
                                         .on_hover_text("assign this sample to the pad")
@@ -21626,7 +21456,7 @@ impl App {
                                         );
                                     }
                                 }
-                            })
+                            }))
                             .response
                             .on_hover_text(kit_hover);
                     },
@@ -35971,7 +35801,8 @@ fn rack_project_row(
                 }
                 if !app.rack.is_empty() {
                     let mut mv: Option<std::path::PathBuf> = None;
-                    ui.menu_button("move to", crate::kit::scrolled(|ui| {
+                    // v3770: the list of folders has the shared search box.
+                    ui.menu_button("move to", crate::kit::scrolled(crate::kit::searchable(|ui, find| {
                         let f = &app.rack[0];
                         let pref = app
                             .rack_dir_order
@@ -35979,13 +35810,15 @@ fn rack_project_row(
                             .find(|o| o.folder == f.path)
                             .map(|o| o.dirs.clone())
                             .unwrap_or_default();
-                        if ui.button("(primary root)").on_hover_text("move this file into the library root").clicked() {
+                        if find.shows("(primary root)")
+                            && ui.button("(primary root)").on_hover_text("move this file into the library root").clicked()
+                        {
                             mv = Some(std::path::PathBuf::from(
                                 f.path.trim(),
                             ));
                             ui.close();
                         }
-                        for d in f.dirs_in_order(&pref) {
+                        for d in f.dirs_in_order(&pref).iter().filter(|d| find.shows(d)) {
                             if ui.button(d.as_str()).on_hover_text("move this file into this folder").clicked() {
                                 mv = Some(
                                     std::path::PathBuf::from(f.path.trim())
@@ -35997,7 +35830,7 @@ fn rack_project_row(
                                 ui.close();
                             }
                         }
-                    }))
+                    })))
                     .response
                     .on_hover_text("pick a folder to move this file into");
                     if let Some(dest) = mv {
@@ -39588,10 +39421,10 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize, find: &win_find::
         ui.weak("no matches");
     }
     if find.retyped {
-        app.status = match hits {
-            _ if find.query.is_empty() => "synth search \u{b7} showing everything".into(),
-            0 => format!("synth search \u{b7} no match for \u{201c}{}\u{201d}", find.query),
-            _ => format!("synth search \u{b7} {hits} match(es)"),
+        app.status = if find.query.is_empty() {
+            "synth search \u{b7} showing everything".into()
+        } else {
+            find.found("synth", hits)
         };
     }
     if n_rows <= 2 && !alone {
@@ -41719,7 +41552,8 @@ fn lane_row(
         // when the user dragged an edge (the "clips stretch instead of
         // clip" report). Content now stays anchored per-sample; the trim
         // hides it exactly like the engine does.
-        let vlen = (c.span(alen) - c.pre_pad).min(c.avail(alen));
+        // v3710: in SOURCE samples, so a stretched clip shows all it plays.
+        let vlen = c.stretch.to_source((c.span(alen) - c.pre_pad).min(c.data_len(alen)));
         // v0.11 R5: automation clips are the third kind and wear red.
         let is_auto = app
             .assets
@@ -41881,13 +41715,13 @@ fn lane_row(
         // Trimmed state: mark where the asset's ORIGINAL data boundary
         // sits, so the user can see what a re-extend would reveal.
         let trimmed_left = c.cut > 0;
-        let trimmed_right = c.play_len.is_some_and(|l| l < c.avail(alen));
-        let extended = c.play_len.is_some_and(|l| l > c.avail(alen));
+        let trimmed_right = c.play_len.is_some_and(|l| l + c.rounding() < c.data_len(alen));
+        let extended = c.play_len.is_some_and(|l| l > c.data_len(alen) + c.rounding());
         if sel && (trimmed_left || trimmed_right || extended) {
             for bx in [
                 (dend, true),
                 (
-                    x_of(x0, c.data_start().saturating_sub(c.cut), sr, px),
+                    x_of(x0, c.data_start().saturating_sub(c.stretch.to_timeline(c.cut)), sr, px),
                     false,
                 ),
             ] {
@@ -42039,7 +41873,13 @@ fn lane_row(
                 ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
                 app.tool_cursor = Some(crate::kit::ToolCursor::ArrangerPaint);
             } else if let Some((ci, edge)) = edge_at(app, pt) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                // v3710: Alt stretches, and shows it before the press.
+                let stretches = app.clip_resize.map_or(mods.alt, |r| r.stretch0.is_some());
+                ui.ctx().set_cursor_icon(if stretches {
+                    egui::CursorIcon::ResizeColumn
+                } else {
+                    egui::CursorIcon::ResizeHorizontal
+                });
                 let (c, _) = &clips[ci];
                 let alen = app.asset_len(c.asset);
                 let ex = if edge == 0 {
@@ -42275,7 +42115,8 @@ fn lane_row(
                 // v34 R13: a NODE DOT beats every clip gesture — the dot
                 // is what the user sees under the pointer, even when it
                 // happens to sit on the clip's edge (t=0 / t=end nodes).
-                let node_press = clips
+                // v3710: with Alt the edge wins: that drag stretches.
+                let node_press = if mods.alt && edge_at(app, pt).is_some() { None } else { clips
                     .iter()
                     .enumerate()
                     .filter(|(_, (c, _))| {
@@ -42291,7 +42132,7 @@ fn lane_row(
                             x_of(x0, c.end(alen0), sr, px),
                         );
                         auto_node_hit(app, c, pt, 8.0, (x0, sr, px), cres0).map(|idx| (ci, idx))
-                    });
+                    }) };
                 app.auto_press_pt = Some(pt);
                 if let Some((ci, idx)) = node_press {
                     app.auto_node = Some((t, k, ci, idx));
@@ -42319,6 +42160,7 @@ fn lane_row(
                         end0: c.end(app.asset_len(c.asset)),
                         cut0: c.cut,
                         pre_pad0: c.pre_pad,
+                        stretch0: mods.alt.then_some(c),
                     });
                 } else {
                     let hit = clips
@@ -42435,7 +42277,8 @@ fn lane_row(
                     let raw = s_at(x0, pt.x, sr, px);
                     // A tempo map snaps by section; a constant tempo
                     // uses the integer sample unit for this edge drag.
-                    let cand = if app.tempo_compiled().is_some() {
+                    // v3710: a stretch is for fitting the beat: exact grid.
+                    let cand = if app.tempo_compiled().is_some() || r.stretch0.is_some() {
                         app.snap_to(raw)
                     } else {
                         snap_start(raw, unit as f64)
@@ -44532,11 +44375,13 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 crate::kit::dialog_label(ui, "Format:", cap_w);
                 egui::ComboBox::from_id_salt("export_fmt")
                     .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, crate::kit::searchable(|ui, find| {
                         for (k, f) in crate::audio_io::ExportFormat::ALL.iter().enumerate() {
-                            ui.selectable_value(&mut app.export_fmt, k, f.label());
+                            if find.shows(f.label()) {
+                                ui.selectable_value(&mut app.export_fmt, k, f.label());
+                            }
                         }
-                    });
+                    }));
             });
             if crate::audio_io::ExportFormat::ALL[app.export_fmt].needs_ffmpeg() {
                 ui.label(crate::kit::dialog_note("MP3 / OGG encoding needs ffmpeg on PATH."));
@@ -44576,6 +44421,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     let id = egui::Id::new(("dynwin-chain", loop_i));
     if raise {
         app.reveal_window(ui.ctx(), idx, id);
+        app.win_find_use(DynKind::Chain(loop_i));
     }
     let known = app.dyn_rect(idx).is_some();
     if fresh && known {
@@ -44691,16 +44537,23 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
 /// uses the kit's floating scrollbar in both the floating and docked layouts.
 /// v1249: the slot rows, add controls and footer all share this viewport;
 /// the kit reserves the gutter on overflow, including at the 240×120 floor.
+/// v3690: the search row stays in view above it, as in the synth picker.
 fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
+    let find = app.win_find_row(ui, DynKind::Chain(loop_i));
     if !ui.available_size().is_finite() {
+        chain_windows::effect_find_rows(ui, app, loop_i, &find);
         return chain_win_body(ui, app, loop_i);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
     let out = crate::kit::floating_scroll(
         ui,
-        |a| a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]),
+        |a| {
+            let a = a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]);
+            if find.retyped { a.vertical_scroll_offset(0.0) } else { a }
+        },
         |ui| {
             ui.set_max_width(w);
+            chain_windows::effect_find_rows(ui, app, loop_i, &find);
             chain_win_body(ui, app, loop_i)
         },
     );
@@ -44949,28 +44802,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
             .show_ui(ui, |ui| {
-                for s in &stems {
-                    let name = app
-                        .fx_registry
-                        .desc(s)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| s.clone());
-                    // v87 (TS-013): a popup row clipped by the popup width
-                    // hovers its full text + the script file; a fully-visible
-                    // row keeps the plain action copy (kit::row_clipped).
-                    let resp = ui.selectable_label(false, format!("{name}  ({s})"));
-                    let tip = if crate::kit::row_clipped(&resp, ui) {
-                        format!(
-                            "{name}  ({s})\n{}\nadd this effect to the chain",
-                            app.fx_registry.dir().join(format!("{s}.rs")).display()
-                        )
-                    } else {
-                        "add this effect to the chain".to_string()
-                    };
-                    if resp.on_hover_text(tip).clicked() {
-                        app.add_fx_script(loop_i, s);
-                    }
-                }
+                chain_windows::script_effect_rows(ui, app, loop_i, &stems, "");
             })
             // v86 (TS-008): the CLOSED combo explains itself too — the
             // popup items carrying hovers is not enough (the line scans
@@ -44987,56 +44819,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             .height(240.0)
             .popup_style(egui::style::StyleModifier::new(|s| s.spacing.scroll = crate::kit::scroll_style()))
             .show_ui(ui, |ui| {
-                // v76 R1a: a rescan is never silent — the row shows even
-                // while a cached list is painted below it.
-                if app.vst_scan_rx.is_some() {
-                    ui.label(
-                        crate::kit::dialog_note("scanning plugin folders\u{2026} (list = previous scan)",),
-                    );
-                } else if app.vst_scan.is_empty() {
-                    ui.label(
-                        crate::kit::dialog_note("no plugins found \u{2014} add the folder your plugins live \
-                                     in (drag-and-drop installs included) and press \
-                                     Rescan Plugins below",),
-                    );
-                }
-                for e in app.vst_scan.clone() {
-                    if let Some(err) = e.error.as_ref() {
-                        // v76 R1b: broken files are LISTED, dimmed
-                        // and explain themselves — the documented
-                        // VstEntry.error contract (previously a
-                        // silent skip).
-                        let lbl = format!("\u{d7} {} \u{b7} failed to open", e.name);
-                        // A plain weak label: dimmed, inert.
-                        let rr = ui.label(crate::kit::dialog_note(lbl));
-                        rr.on_hover_text(format!("{} \u{b7} {err}", e.path.display()));
-                        continue;
-                    }
-                    // v0.19: an instrument is NOT an effect.
-                    // Synths never belong in the mixer
-                    // chain — they are bound through the
-                    // track header's synth (♪) picker.
-                    if e.instrument {
-                        continue;
-                    }
-                    let label =
-                        format!("[{}] {} \u{2014} {}", e.kind.tag(), e.name, e.vendor);
-                    // v87 (TS-013): clipped row -> full row text + the
-                    // plugin file it names (kit::row_clipped); the
-                    // visible row keeps only the action copy.
-                    let resp = ui.selectable_label(false, &label);
-                    let tip = if crate::kit::row_clipped(&resp, ui) {
-                        format!(
-                            "{label}\n{}\nEffect plugin for this track's chain",
-                            e.path.display()
-                        )
-                    } else {
-                        "Effect plugin for this track's chain".to_string()
-                    };
-                    if resp.on_hover_text(tip).clicked() {
-                        app.add_fx_plugin(loop_i, &e);
-                    }
-                }
+                chain_windows::plugin_effect_rows(ui, app, loop_i, "");
             })
             // v86 (TS-008): closed-combo hover — see the addfx combo note.
             .response
@@ -84173,8 +83956,11 @@ mod tests {
     fn v86_plugin_hover_region_scan() {
         let srcs = crate::ui::ui_src();
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 9] = [
+        // v3690: the rows of both add dropdowns live in chain_windows.rs.
+        let prod = &[prod, include_str!("ui/chain_windows.rs"), "fn end() {}"].join("\n");
+        const REGIONS: [&str; 10] = [
             "fn chain_win_body(",
+            "fn effect_row(",
             "fn plugin_folders_block(",
             "fn arrow_button(",
             "fn synth_pick_body(",
@@ -84234,10 +84020,11 @@ mod tests {
             offenders.join("\n")
         );
         assert!(
-            checked >= 28,
+            checked >= 27,
             // Floor retargets: v980 removed the picker's duplicate "Rescan
-            // Plugins", v1700 the strip's mono/poly button; the floor
-            // stays a broken-scan detector, not a contract count.
+            // Plugins", v1700 the strip's mono/poly button, v3690 made the
+            // rows of the two add dropdowns one; the floor stays a
+            // broken-scan detector, not a contract count.
             "scan found only {checked} plugin affordances \u{b7} broken scan"
         );
     }
@@ -84749,9 +84536,13 @@ mod tests {
         };
         assert_eq!(
             prod.matches("kit::row_clipped(").count(),
-            4,
-            "chain row + both add-combo popups + the drum grid pad-name label detect right-overflow via kit"
+            2,
+            "the chain row + the drum grid pad-name label detect right-overflow via kit"
         );
+        // v3690: one row renderer for both add dropdowns and the search results.
+        let chain = include_str!("ui/chain_windows.rs");
+        assert_eq!(chain.matches("kit::row_clipped(").count(), 1, "the rows that add an effect");
+        assert_eq!(chain.matches("clip_rect().max.x").count(), 0);
         assert_eq!(
             prod.matches("kit::label_clipped(").count(),
             3,
@@ -96976,10 +96767,10 @@ mod tests {
         };
         let on_roll = crate::kit::contrast_ratio(crate::kit::RULER_NUM, band);
         assert!(on_main >= 3.0 && on_roll >= 3.0, "ruler number contrast main {on_main:.2} roll {on_roll:.2}");
-        // Source: both main ruler painters + the roll read the tokens, no GRAY literal.
+        // Source: every painter of ruler numbers reads the tokens, no GRAY literal.
         let src = crate::ui::ui_src();
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 4, "main x2 + roll x1 + sample editor x1 size sites");
+        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 6, "main x2 + roll x1 + sample editor x1 + drum grid x2 (numbers, band height) size sites");
         assert!(!prod.contains(concat!("COL_ROLL_BAR", "_TXT")), "forked roll ruler tone retired");
         assert!(!prod.contains(concat!("COL_VEL_", "LABEL")), "forked lane caption tone retired");
     }
@@ -127351,6 +127142,7 @@ mod tests {
     include!("ui/v760_window_keys_tests.rs");
     include!("ui/v1278_track_header_menu_tests.rs");
     include!("ui/v1490_menu_scroll_tests.rs");
+    include!("ui/v3790_track_color_search_tests.rs");
     include!("ui/v1281_column_header_menu_tests.rs");
     include!("ui/v1289_mixer_names_tests.rs");
 

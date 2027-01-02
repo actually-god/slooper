@@ -1899,7 +1899,8 @@ impl ToolCursor {
 pub enum ModSurface {
     /// The timeline lane area (grid_vis): ctrl/cmd+wheel = time zoom,
     /// shift+wheel = horizontal pan, alt+wheel = track height zoom (v3720).
-    /// The snap bypass lives on the curve canvas (Automation). The ruler band above
+    /// The snap bypass lives on the curve canvas (Automation), and a clip edge
+    /// shows its own stretch cursor (`lane_row`, v3710). The ruler band above
     /// keeps its own v35 owner cursor (PointingHand / ResizeHorizontal).
     Arrangement,
     /// The roll canvas (canvas_rect): ctrl/cmd+wheel = time zoom, alt+wheel

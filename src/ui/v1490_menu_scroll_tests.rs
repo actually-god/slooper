@@ -161,6 +161,94 @@ fn v1490_project_asset_move_to_scrolls_and_last_entry_clicks() {
     v1490_drive("v1490proj", true);
 }
 
+/// v3770 (card t_6100beed): a library with these folders, and the project
+/// asset "hat" whose file is elsewhere. With both directories and the asset.
+fn v3770_rig(tag: &str, folders: &[&str]) -> (V3310, std::path::PathBuf, std::path::PathBuf, usize) {
+    let mut app = headless_app(tag);
+    let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+    let (lib, other) = (base.join("samples"), base.join("elsewhere"));
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&other);
+    for dir in folders {
+        v28_wav(&lib, &format!("{dir}/x.wav"));
+    }
+    v28_wav(&other, "hat.wav");
+    app.rack[0].path = lib.display().to_string();
+    app.rack_rescan(0);
+    let ctx = egui::Context::default();
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    frame(&mut app, &ctx, vec![]);
+    let k = app.ensure_asset(&other.join("hat.wav")).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    (V3310 { app, ctx, popups: vec![] }, lib, other, k)
+}
+
+/// Right-click the asset: where its menu is, and the "move to" entry in it.
+fn v3770_menu(r: &mut V3310) -> (egui::Rect, egui::Pos2) {
+    let row = galley_centers(&mut r.app, &r.ctx, "hat", true)[0];
+    rmb(&mut r.app, &r.ctx, row);
+    (0..3).for_each(|_| r.step(vec![]));
+    assert_eq!(r.popups.len(), 1, "only the asset's menu: {:?}", r.popups);
+    let (area, texts) = &r.popups[0];
+    (*area, texts.iter().find(|(t, _)| t == "move to").expect("move to").1)
+}
+
+#[test]
+fn v3770_asset_destination_search_moves_to_the_original_folder() {
+    let (mut r, lib, other, k) = v3770_rig("v3770", &["bass/kicks", "drums", "drums/kicks", "pads"]);
+    // The list follows the order the user dragged the folders into.
+    let (folder, dirs) = (r.app.rack[0].path.clone(), vec!["pads".into()]);
+    r.app.rack_dir_order.push(crate::config::RackDirOrder { folder, dirs });
+    let all = ["search", "(primary root)", "pads", "bass/kicks", "drums", "drums/kicks"];
+
+    let closed = v3770_menu(&mut r);
+    r.click(closed.1);
+    assert_eq!(r.list(), all, "the list opens with a search box above every folder");
+    assert!(r.ctx.text_edit_focused(), "the search box has the keyboard");
+    assert_eq!(r.popups[0].0, closed.0, "the menu beside it keeps its size and place");
+
+    // Typing narrows and moves nothing, nor does Enter. Escape cancels.
+    let status = r.app.status.clone();
+    r.type_text("KICKS");
+    assert_eq!(r.list(), ["KICKS", "bass/kicks", "drums/kicks"]);
+    r.key(egui::Key::Enter, None);
+    assert_eq!(r.list(), ["KICKS", "bass/kicks", "drums/kicks"], "Enter picks nothing");
+    r.type_text("X");
+    assert_eq!(r.list(), ["KICKSX", "no matches"]);
+    r.key(egui::Key::Escape, None);
+    assert!(r.popups.len() < 2, "Escape closes the list: {:?}", r.popups);
+    assert!(!r.ctx.text_edit_focused(), "and gives the keyboard back");
+    let file = other.join("hat.wav");
+    assert!(file.exists(), "the file stays");
+    assert_eq!((&r.app.assets[k].path, &r.app.status), (&file, &status), "nothing was picked");
+    r.key(egui::Key::Escape, None);
+    assert!(r.popups.is_empty(), "{:?}", r.popups);
+
+    // The next opening starts clean. The second match is still drums/kicks.
+    assert_eq!(v3770_menu(&mut r), closed, "the menu and its entry look as before");
+    r.click(closed.1);
+    assert_eq!(r.list(), all, "no search left from the last time");
+    r.type_text("KICKS");
+    r.pick(2);
+    assert!(r.popups.is_empty(), "a pick closes the menu: {:?}", r.popups);
+    let moved_to = lib.join("drums").join("kicks").join("hat.wav");
+    assert!(moved_to.exists() && !file.exists(), "{}", r.app.status);
+    assert_eq!(r.app.assets[k].path, moved_to);
+}
+
+/// The library root is found like any folder.
+#[test]
+fn v3770_asset_destination_search_finds_the_library_root() {
+    let (mut r, lib, other, k) = v3770_rig("v3770root", &["drums"]);
+    let entry = v3770_menu(&mut r).1;
+    r.click(entry);
+    r.type_text("ROOT");
+    assert_eq!(r.list(), ["ROOT", "(primary root)"]);
+    r.pick(1);
+    assert!(lib.join("hat.wav").exists() && !other.join("hat.wav").exists(), "{}", r.app.status);
+    assert_eq!(r.app.assets[k].path, lib.join("hat.wav"));
+}
+
 /// A bare click menu (egui closes it on any click), wrapped or not.
 fn v1490_bare(
     ctx: &egui::Context,

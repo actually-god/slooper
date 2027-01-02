@@ -82,6 +82,8 @@
 
 // v1033: file-dialogs overlap sweep pins (card t_fefd1954).
 #[path = "v1033_file_dialogs_overlap_tests.rs"] mod v1033_overlap_pins;
+// v3760: the format dropdown of the export window has a search box.
+#[path = "v3760_export_format_search_tests.rs"] mod v3760_export_format_search_pins;
 
 // v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
 #[path = "v1054_sweep_hover_tests.rs"] mod v1054_sweep_hover_pins;
@@ -269,6 +271,8 @@
 #[path = "v2120_missing_sample_tests.rs"] mod v2120_missing_sample_pins;
 // v3190: the load dropdown of every preset bar has a search box.
 #[path = "v3190_preset_load_search_tests.rs"] mod v3190_preset_load_search_pins;
+// v3710: the sound dropdown of a drum kit pad has a search box.
+#[path = "v3710_kit_pad_search_tests.rs"] mod v3710_kit_pad_search_pins;
 // v2440: loading a track template undoes in one step.
 #[path = "v2440_template_undo_tests.rs"] mod v2440_template_undo_pins;
 // v2450: tempo and time signature edits undo.
@@ -281,6 +285,8 @@
 #[path = "v2480_export_playhead_tests.rs"] mod v2480_export_playhead_pins;
 // v3280: the sample loop seam curve dropdown has a search box.
 #[path = "v3280_loop_seam_search_tests.rs"] mod v3280_loop_seam_search_pins;
+// v3730: the curve dropdown of the sampler key map has a search box.
+#[path = "v3730_smap_curve_search_tests.rs"] mod v3730_smap_curve_search_pins;
 // v3090: a stretched curve is heard over its new length.
 #[path = "v3090_auto_stretch_tests.rs"] mod v3090_auto_stretch_pins;
 // v2510: volume, gain, pan, mute and master curves in an export.
@@ -317,6 +323,8 @@
 
 // v2960: a clip's time stretch is saved, copied and per placement.
 #[path = "v2960_clip_stretch_tests.rs"] mod v2960_clip_stretch_pins;
+// v3710: Alt-drag on a clip edge stretches the clip.
+#[path = "v3710_alt_stretch_tests.rs"] mod v3710_alt_stretch_pins;
 // v2940: a track's read-only flag is saved and travels with the track.
 #[path = "v2940_read_only_track_tests.rs"] mod v2940_read_only_track_pins;
 
@@ -346,8 +354,16 @@
 
 // v3630: the search key filters the synth picker while it is in use.
 #[path = "v3630_synth_find_tests.rs"] mod v3630_synth_find_pins;
+// v3690: the same key finds effects to add in an FX chain window.
+#[path = "v3690_effect_find_tests.rs"] mod v3690_effect_find_pins;
 // v3570: each row of the roll's preview list opens the synth picker for itself.
 #[path = "v3570_roll_entry_synth_tests.rs"] mod v3570_roll_entry_synth_pins;
 
 // v3560: only a deliberate title-bar drag moves or docks a window.
 #[path = "v3560_accidental_move_tests.rs"] mod v3560_accidental_move_pins;
+
+// v3640: the drum step grid.
+#[path = "v3640_drum_grid_tests.rs"] mod v3640_drum_grid_pins;
+
+// v3750: drum steps are painted and erased with a drag, one undo each.
+#[path = "v3750_drum_paint_tests.rs"] mod v3750_drum_paint_pins;

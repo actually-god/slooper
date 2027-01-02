@@ -187,11 +187,11 @@ impl App {
 
     /// v3500: the curve and clip that fill the edge drag `r`. `None` = it did
     /// not pass the curve's end, or the clip already repeated its curve before
-    /// the drag: that one goes on repeating.
+    /// the drag: that one goes on repeating. A stretch adds no time to a curve.
     pub(super) fn longer_curve(&self, r: ClipResize) -> Option<(Automation, Clip)> {
         let clip = self.arr.tracks.get(r.t)?.lanes.get(r.lane)?.clips.get(r.c)?;
         let curve = self.assets.get(clip.asset as usize)?.automation.as_ref()?;
-        if r.edge != 1 || r.end0 > clip.data_end(self.asset_len(clip.asset)) {
+        if r.stretch0.is_some() || r.edge != 1 || r.end0 > clip.data_end(self.asset_len(clip.asset)) + clip.rounding() {
             return None;
         }
         curve.extended(&Clip { play_len: None, ..*clip }, clip.stretch.to_source(clip.play_len?))
@@ -214,7 +214,7 @@ impl App {
             }
         }
         let name = self.assets[k].name.clone();
-        if others.iter().any(|c| c.play_len.is_some_and(|l| l > c.data_len(alen))) {
+        if others.iter().any(|c| c.play_len.is_some_and(|l| l > c.data_len(alen) + c.rounding())) {
             let own = (2..).map(|n| format!("{name}-{n}")).find(|own| self.assets.iter().all(|a| a.name != *own));
             let (id, own) = (self.assets.len() as u32, own.unwrap_or_default());
             self.status = format!(

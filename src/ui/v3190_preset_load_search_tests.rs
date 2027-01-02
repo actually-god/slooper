@@ -20,21 +20,21 @@ struct Bar {
     delete: Option<&'static str>,
 }
 
-struct Rig {
-    app: App,
-    ctx: egui::Context,
+pub(super) struct Rig {
+    pub(super) app: App,
+    pub(super) ctx: egui::Context,
     /// Width of the plain dropdown drawn to compare with.
-    plain: f32,
+    pub(super) plain: f32,
     /// Visible texts of the last frame.
-    texts: Vec<(String, egui::Rect)>,
+    pub(super) texts: Vec<(String, egui::Rect)>,
     /// Those of them in an open list, from top to bottom.
-    list: Vec<(String, egui::Rect)>,
+    pub(super) list: Vec<(String, egui::Rect)>,
     /// Filled boxes of the last frame.
     boxes: Vec<egui::Rect>,
 }
 
 impl Rig {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let mut app = headless_app(tag);
         app.show_rack = false;
         app.show_mixer = false;
@@ -47,7 +47,7 @@ impl Rig {
     }
 
     /// The window of a built-in synth on track 1, large enough for its bar.
-    fn synth(tag: &str, stem: &str) -> Self {
+    pub(super) fn synth(tag: &str, stem: &str) -> Self {
         let mut rig = Self::new(tag);
         rig.app.set_track_synth_stem(0, stem);
         assert!(rig.app.track_synth_inst[0].is_some(), "{}", rig.app.status);
@@ -98,13 +98,13 @@ impl Rig {
         self.boxes = boxes.collect();
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..5 {
             self.step(vec![]);
         }
     }
 
-    fn click(&mut self, label: &str) {
+    pub(super) fn click(&mut self, label: &str) {
         let pos = self.at(label).center();
         self.step(vec![moved(pos)]);
         for pressed in [true, false] {
@@ -114,7 +114,7 @@ impl Rig {
         self.settle();
     }
 
-    fn key(&mut self, key: egui::Key, text: Option<&str>) {
+    pub(super) fn key(&mut self, key: egui::Key, text: Option<&str>) {
         for pressed in [true, false] {
             let mut events = vec![egui::Event::Key {
                 key,
@@ -129,14 +129,14 @@ impl Rig {
         self.settle();
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             let c = c.to_string();
             self.key(egui::Key::from_name(&c.to_uppercase()).expect("a letter key"), Some(&c));
         }
     }
 
-    fn listed(&self) -> Vec<&str> {
+    pub(super) fn listed(&self) -> Vec<&str> {
         self.list.iter().map(|(t, _)| t.as_str()).collect()
     }
 
@@ -147,7 +147,7 @@ impl Rig {
     }
 
     /// The closed dropdown that shows `label`, with the pointer away from it.
-    fn button(&mut self, label: &str) -> egui::Rect {
+    pub(super) fn button(&mut self, label: &str) -> egui::Rect {
         self.step(vec![moved(egui::pos2(1430.0, 400.0))]);
         self.settle();
         let text = self.at(label);

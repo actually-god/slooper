@@ -10,14 +10,20 @@ no functions, no clock or random numbers, and no file or network access from
 inside a script. The same script on the same project makes the same calls in
 the same order.
 
-The runner is `slooper --run-script`. It works on Linux and Windows the same
-way. On Windows it attaches to the console you launched it from, so run it
-from `cmd` or PowerShell, not from a double-click.
+There are two ways to run one, and both work the same on Linux and Windows:
+
+- [in the app](#run-a-script-in-the-app), from the command palette or a key.
+  MCP can stay off.
+- from a terminal, with `slooper --run-script`. This needs a running slooper
+  with MCP on.
+
+On Windows the terminal command attaches to the console you launched it from,
+so run it from `cmd` or PowerShell, not from a double-click.
 
 ## Quick start
 
-Enable MCP in slooper first ([MCP.md](MCP.md#enable-it)), then save this as
-`hello.slscript`:
+This is the terminal way. Enable MCP in slooper first
+([MCP.md](MCP.md#enable-it)), then save this as `hello.slscript`:
 
 ```slscript
 {"slscript":1,"mode":"write","name":"hello"}
@@ -38,6 +44,60 @@ echo "exit $?"
 `--dry-run` prints the plan and exits 0 if the script is valid. It needs no
 running instance. Add `--live` to also check the script against the running
 app's own tool list.
+
+## Run a script in the app
+
+This example turns solo off on every track. Save it as `clear-solo.slscript`:
+
+```jsonl
+{"slscript":1,"mode":"write","name":"clear solo"}
+# List the tracks, then turn solo off on each one.
+{"call":"mixer.list","as":"m"}
+{"for":"t","in":"$m.tracks","max":128}
+{"call":"mixer.set","args":{"track":"$t.track","control":"solo","value":false},"expect":[{"path":"row.solo","eq":false}]}
+{"end":true}
+```
+
+1. **Add it.** Press `Ctrl+K`, choose **add script…** and pick the file. Nothing
+   runs yet. The script is now an action called *clear solo*, the `name` in its
+   first line.
+2. **Give it a key** (optional). Open Settings → **MIDI + KEYBOARD BINDINGS**. In
+   the *clear solo* row at the end of the list, click the `—` cell and press a
+   key, for example `Ctrl+Shift+J`. A key that is already in use is refused.
+3. **Dry-run it.** Press the key, or press `Ctrl+K`, type `clear solo` and press
+   `Enter`. slooper checks the file and shows every call it plans, without
+   running any:
+
+   ```text
+   line 3 · read · mixer.list {}
+   line 5 · write · up to 128 times · mixer.set {"control":"solo","track":"<$t.track>","value":false}
+   ```
+
+   `<$t.track>` is filled in during the run. Click **Cancel** to change nothing.
+4. **Run it.** Do the same again and click **Run**. With 8 tracks, the top bar
+   then says `clear-solo.slscript finished: 9 steps`: one for the list and one
+   per track. Undo may not cover everything a script changes, so save first.
+
+To stop a script that is still running, use its key or its palette row again.
+What it already changed stays. If a script cannot run, or stops early, a notice
+names the line and the reason.
+
+What a script may do in the app:
+
+- **Its `mode` is the limit.** With `"mode":"read"`, this example is refused
+  before the question, because `mixer.set` writes. See [Modes](#modes).
+- **You approve every run.** The question says whether the script only reads, can
+  change things or can delete them. You cannot turn the question off.
+- **Read-only wins.** If **read-only (the agent may not write)** is ticked under
+  Settings → **AUTOMATION (MCP)**, a script that writes is refused, even with the
+  MCP server off. A script that only reads still runs.
+- **`vars` keep their defaults.** `--var` and the other options are for the
+  terminal only.
+
+slooper remembers where the file is, not what it says. Edit the file and the next
+run uses the new text, after a new check and question. For removing scripts and
+the other details, see
+[USAGE.md](USAGE.md#driving-slooper-from-an-agent-mcp).
 
 ## Format
 
@@ -72,7 +132,9 @@ read tools. A `write` script can also change state. A `destructive` script
 can also remove things, such as `clips.delete` or `project.load`. A script
 that calls a tool above its declared mode is refused before anything runs.
 
-The CLI can lower the cap further with `--max-mode read|write|destructive`.
+On the command line there is a second limit, `--max-mode`. It is `write` unless
+you set it, so a script that calls a destructive tool also needs
+`--max-mode destructive`. In the app, your answer to the question is that limit.
 
 Scripts cannot change the MCP settings themselves. `settings.set` on
 `mcp_enabled`, `mcp_port` or `mcp_read_only` is refused.
