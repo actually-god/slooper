@@ -43,7 +43,12 @@ impl PointerHandler for WinitState {
         pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
-        let seat = pointer.winit_data().seat();
+        // SLOOPER PATCH: upstream panics here. Events that were queued when the
+        // compositor took the pointer away come after its release, without data.
+        let Some(pointer_data) = pointer.data::<WinitPointerData>() else {
+            return;
+        };
+        let seat = pointer_data.seat();
         let seat_state = match self.seats.get(&seat.id()) {
             Some(seat_state) => seat_state,
             None => {
@@ -131,7 +136,7 @@ impl PointerHandler for WinitState {
                     window.pointer_entered(Arc::downgrade(themed_pointer));
 
                     // Set the currently focused surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = Some(window_id);
+                    pointer_data.inner.lock().unwrap().surface = Some(window_id);
 
                     self.events_sink.push_window_event(
                         WindowEvent::CursorMoved { device_id, position },
@@ -142,7 +147,7 @@ impl PointerHandler for WinitState {
                     window.pointer_left(Arc::downgrade(themed_pointer));
 
                     // Remove the active surface.
-                    pointer.winit_data().inner.lock().unwrap().surface = None;
+                    pointer_data.inner.lock().unwrap().surface = None;
 
                     self.events_sink
                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
@@ -156,7 +161,7 @@ impl PointerHandler for WinitState {
                 ref kind @ PointerEventKind::Press { button, serial, .. }
                 | ref kind @ PointerEventKind::Release { button, serial, .. } => {
                     // Update the last button serial.
-                    pointer.winit_data().inner.lock().unwrap().latest_button_serial = serial;
+                    pointer_data.inner.lock().unwrap().latest_button_serial = serial;
                     self.last_input.set(seat, serial, parent_surface);
 
                     let button = wayland_button_to_winit(button);
@@ -172,7 +177,7 @@ impl PointerHandler for WinitState {
                 },
                 PointerEventKind::Axis { horizontal, vertical, .. } => {
                     // Get the current phase.
-                    let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
+                    let mut pointer_data = pointer_data.inner.lock().unwrap();
 
                     let has_discrete_scroll = horizontal.discrete != 0 || vertical.discrete != 0;
 
